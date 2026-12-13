@@ -29,6 +29,7 @@ import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageC
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliOAuthCommands
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTerminalFollowCommand
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
@@ -49,7 +50,6 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
-import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
 import kotlinx.coroutines.CancellationException
@@ -263,8 +263,7 @@ public suspend fun <R> withCloudBackendServer(
         installCloudSecurityAndAuthPlugins(config, trustedProxies, database, tokenStore, effectiveRegistry)
 
         install(WebSockets) {
-            maxFrameSize = 16L * 1024L * 1024L
-            pingPeriod = 30.seconds
+            maxFrameSize = DefaultEnvironmentMaxFrameBytes.toLong()
             timeout = 60.seconds
             contentConverter = KotlinxWebsocketSerializationConverter(EnvironmentControlJson)
         }

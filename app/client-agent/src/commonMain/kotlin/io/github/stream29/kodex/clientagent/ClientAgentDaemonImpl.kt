@@ -5,10 +5,9 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
@@ -79,12 +78,10 @@ internal expect fun createPlatformClientAgentHttpClient(
     block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
 ): HttpClient
 
-internal fun createClientAgentHttpClient(
-    maxFrameBytes: Long,
-): HttpClient = createPlatformClientAgentHttpClient {
+internal fun createClientAgentHttpClient(): HttpClient = createPlatformClientAgentHttpClient {
     followRedirects = false
     install(WebSockets) {
-        maxFrameSize = maxFrameBytes
+        maxFrameSize = DefaultEnvironmentMaxFrameBytes.toLong()
     }
 }
 
@@ -118,9 +115,7 @@ public actual class ClientAgentDaemon internal constructor(
         allowInsecureLoopback = config.allowInsecureLoopback,
     )
     private val ownsHttpClient: Boolean = suppliedHttpClient == null
-    private val httpClient: HttpClient = suppliedHttpClient ?: createClientAgentHttpClient(
-        maxFrameBytes = config.capabilities.maxFrameBytes.toLong(),
-    )
+    private val httpClient: HttpClient = suppliedHttpClient ?: createClientAgentHttpClient()
 
     private val autoUpdater = createAutoUpdater(httpClient)
 
@@ -249,7 +244,6 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     private suspend fun runSingleSession(): String {
-        val defaultExecutor = executor as? DefaultClientAgentExecutor
         val shellDiscovery = try {
             withTimeoutOrNull(ShellDiscoveryTimeoutMillis) { probeHostShells() } ?: run {
                 DaemonLogger.warn {
@@ -265,16 +259,10 @@ public actual class ClientAgentDaemon internal constructor(
             }
             HostShellDiscovery(emptyList(), null)
         }
-        val agyAvailable = config.capabilities.agyAcp ||
-            (defaultExecutor != null && isAgyExecutableAvailableOnPath(config.osPlatform))
         val resolvedKodexHome = pathResolver.resolveKodexHome(env("KODEX_HOME"))
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
-                if (defaultExecutor != null) {
-                    header(EnvironmentAcpClientProfilesHeader, "1")
-                    header(EnvironmentAcpBridgeEnvironmentHeader, "1")
-                }
             }
         }
         val sendMutex = Mutex()
@@ -318,10 +306,6 @@ public actual class ClientAgentDaemon internal constructor(
                 displayName = config.displayName,
                 osPlatform = config.osPlatform,
                 hostname = config.hostname,
-                capabilities = config.capabilities.copy(
-                    mcpStdio = defaultExecutor != null,
-                    agyAcp = agyAvailable,
-                ),
                 kodexHome = resolvedKodexHome,
                 discoveredShells = shellDiscovery.shells,
                 hostDefaultShell = shellDiscovery.hostDefaultShell,
@@ -351,21 +335,19 @@ public actual class ClientAgentDaemon internal constructor(
             }
 
             activeGeneration = welcome.connectionGeneration
-            mcpHost = defaultExecutor?.let { exec ->
-                (stdioMcpHost ?: exec.createStdioMcpHost(daemonScope, config.environmentId).also { stdioMcpHost = it }).also { host ->
+            if (executor.supportsHostBridges) {
+                mcpHost = (stdioMcpHost ?: ClientAgentStdioMcpHost(
+                    daemonScope,
+                    config.environmentId,
+                    executor.hostUserHomeDirectory(),
+                ).also { stdioMcpHost = it }).also { host ->
                     host.attachSession(welcome.connectionGeneration, ::sendPush)
                 }
-            }
-            if (defaultExecutor != null) {
                 currentAcpHost = (acpHost ?: ClientAgentAcpHost(daemonScope).also { acpHost = it }).also { host ->
                     host.attachSession(welcome.connectionGeneration, ::sendPush)
                 }
             }
-            // Fresh per-Welcome connection-scoped activeJobs + bounded recentCompletedIds (KX-R1-H7).
-            val registry = ConnectionCallRegistry(
-                maxConcurrentCalls = config.capabilities.maxConcurrentCalls,
-                maxRecentCompletedIds = MaxRecentCompletedCallIds,
-            )
+            val registry = ConnectionCallRegistry()
             connectionCalls = registry
 
             mutableState.value = ClientAgentSessionState.Connected(
@@ -517,12 +499,7 @@ public actual class ClientAgentDaemon internal constructor(
                     diagnoseCleanup("detach ACP session") { currentAcpHost?.detachSession(activeGeneration) }
                 }
                 connectionCalls?.clear()
-                if (defaultExecutor != null) {
-                    // Running remote terminals survive short WS disconnects and keep reporting via HTTP.
-                    diagnoseCleanup("cancel transient in-flight calls") { defaultExecutor.cancelInFlightCalls() }
-                } else {
-                    diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
-                }
+                diagnoseCleanup("cancel transient in-flight calls") { executor.cancelInFlightCalls() }
             }
         }
     }
@@ -591,33 +568,11 @@ public actual class ClientAgentDaemon internal constructor(
         }
 
         val handle = ActiveCallHandle()
-        when (registry.tryAdmit(frame.callId, handle)) {
-            CallAdmission.Duplicate -> {
-                sendFrame(
-                    EnvironmentControlFrame.CallResult(
-                        callId = frame.callId,
-                        generation = activeGeneration,
-                        outcome = EnvironmentCallOutcome.DuplicateRejected(
-                            message = "Duplicate execution callId '${frame.callId}' rejected in generation $activeGeneration",
-                        ),
-                    ),
-                )
-                return
+        if (!registry.tryAdmit(frame.callId, handle)) {
+            DaemonLogger.warn {
+                "Ignoring already active DispatchCall ${frame.callId} in generation $activeGeneration"
             }
-            CallAdmission.ConcurrencyLimitReached -> {
-                sendFrame(
-                    EnvironmentControlFrame.CallResult(
-                        callId = frame.callId,
-                        generation = activeGeneration,
-                        outcome = EnvironmentCallOutcome.ToolError(
-                            message = "Concurrency limit reached (${config.capabilities.maxConcurrentCalls})",
-                            code = "CONCURRENCY_LIMIT_REACHED",
-                        ),
-                    ),
-                )
-                return
-            }
-            CallAdmission.Admitted -> Unit
+            return
         }
 
         // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
@@ -641,18 +596,22 @@ public actual class ClientAgentDaemon internal constructor(
                 } else {
                     frame.injectedEnv
                 }
-                val result = (executor as? DefaultClientAgentExecutor)?.execute(
-                    callId = frame.callId,
-                    agentId = frame.agentId,
-                    operation = frame.operation,
-                    injectedEnv = effectiveInjectedEnv,
-                    mcpHost = mcpHost,
-                ) ?: executor.execute(
-                    callId = frame.callId,
-                    agentId = frame.agentId,
-                    operation = frame.operation,
-                    injectedEnv = effectiveInjectedEnv,
-                )
+                val result = when (val operation = frame.operation) {
+                    is EnvironmentOperation.McpCallTool -> {
+                        val host = checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
+                        host.callTool(operation)
+                    }
+                    is EnvironmentOperation.McpReconnect -> {
+                        val host = checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
+                        host.reconnect(operation)
+                    }
+                    else -> executor.execute(
+                        callId = frame.callId,
+                        agentId = frame.agentId,
+                        operation = operation,
+                        injectedEnv = effectiveInjectedEnv,
+                    )
+                }
                 val outcome = if (handle.cancelledByBackend) {
                     EnvironmentCallOutcome.Cancelled(handle.cancelReason)
                 } else {
@@ -727,29 +686,14 @@ public actual fun CoroutineScope.ClientAgentDaemon(
     protocolVersion = protocolVersion,
 )
 
-private enum class CallAdmission {
-    Admitted,
-    Duplicate,
-    ConcurrencyLimitReached,
-}
-
-private class ConnectionCallRegistry(
-    private val maxConcurrentCalls: Int,
-    private val maxRecentCompletedIds: Int,
-) {
+private class ConnectionCallRegistry {
     private val mutex = Mutex()
     private val activeJobs = linkedMapOf<ExecutionCallId, ActiveCallHandle>()
-    private val recentCompletedIds = LinkedHashSet<ExecutionCallId>()
 
-    suspend fun tryAdmit(callId: ExecutionCallId, handle: ActiveCallHandle): CallAdmission = mutex.withLock {
-        if (callId in activeJobs || callId in recentCompletedIds) {
-            return@withLock CallAdmission.Duplicate
-        }
-        if (activeJobs.size >= maxConcurrentCalls) {
-            return@withLock CallAdmission.ConcurrencyLimitReached
-        }
+    suspend fun tryAdmit(callId: ExecutionCallId, handle: ActiveCallHandle): Boolean = mutex.withLock {
+        if (callId in activeJobs) return@withLock false
         activeJobs[callId] = handle
-        CallAdmission.Admitted
+        true
     }
 
     suspend fun findActive(callId: ExecutionCallId): ActiveCallHandle? = mutex.withLock {
@@ -761,18 +705,12 @@ private class ConnectionCallRegistry(
             if (activeJobs[callId] === handle) {
                 activeJobs.remove(callId)
             }
-            recentCompletedIds.add(callId)
-            while (recentCompletedIds.size > maxRecentCompletedIds) {
-                val eldest = recentCompletedIds.firstOrNull() ?: break
-                recentCompletedIds.remove(eldest)
-            }
         }
     }
 
     suspend fun clear() {
         mutex.withLock {
             activeJobs.clear()
-            recentCompletedIds.clear()
         }
     }
 }
@@ -1006,4 +944,3 @@ private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
 private const val ShellDiscoveryTimeoutMillis: Long = 15_000L
 private const val SocketShutdownTimeoutMillis: Long = 1_000L
-private const val MaxRecentCompletedCallIds: Int = 4096

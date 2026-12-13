@@ -101,7 +101,6 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     environmentId = "env-e2e",
                     displayName = "MacBook",
                     online = envOnline.get(),
-                    agyAcp = true,
                     generation = 1L,
                 )
 
@@ -279,7 +278,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             val acpPrompts = mutableListOf<List<String>>()
             val responsesRequests = mutableListOf<ResponsesApiRequest>()
             val generation = 1L
-            val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, agyAcp = true, generation = generation)
+            val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, generation = generation)
             val envProvider = object : AcpEnvironmentBridgeProvider {
                 override fun listAcpEnvironments() = listOf(descriptor)
                 override fun resolveEnvironmentByName(name: String) = descriptor.takeIf { it.displayName == name }

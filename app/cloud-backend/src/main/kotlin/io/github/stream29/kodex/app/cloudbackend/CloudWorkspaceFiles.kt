@@ -85,7 +85,6 @@ private fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = f
             val code = when (val terminal = state) {
                 is RemoteCallState.FailedToolError -> when (terminal.code) {
                     "RESULT_TYPE_MISMATCH" -> BusinessErrorCode.INTERNAL
-                    "CONCURRENCY_LIMIT_REACHED" -> BusinessErrorCode.BUSY
                     else -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
                 }
                 else -> BusinessErrorCode.UNAVAILABLE

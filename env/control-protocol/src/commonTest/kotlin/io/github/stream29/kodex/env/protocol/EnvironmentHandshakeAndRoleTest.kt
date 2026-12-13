@@ -24,7 +24,6 @@ class EnvironmentHandshakeAndRoleTest {
         displayName = displayName,
         osPlatform = OsPlatform.Macos,
         hostname = hostname,
-        capabilities = EnvironmentCapabilities(),
         kodexHome = kodexHome,
     )
 
@@ -63,18 +62,6 @@ class EnvironmentHandshakeAndRoleTest {
         assertEquals(
             HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
             validate(hello = sampleHello(protocolVersion = "5")),
-        )
-        assertEquals(
-            HandshakeErrorCode.UNAUTHORIZED,
-            validate(token = sampleAgentToken(revoked = true)),
-        )
-        assertEquals(
-            HandshakeErrorCode.ROLE_FORBIDDEN,
-            validate(token = sampleAgentToken(role = TokenRole.FrontendClient, boundEnvironmentId = null)),
-        )
-        assertEquals(
-            HandshakeErrorCode.ROLE_FORBIDDEN,
-            validate(token = sampleAgentToken(role = TokenRole.AgentCli)),
         )
         assertEquals(
             HandshakeErrorCode.ENVIRONMENT_MISMATCH,

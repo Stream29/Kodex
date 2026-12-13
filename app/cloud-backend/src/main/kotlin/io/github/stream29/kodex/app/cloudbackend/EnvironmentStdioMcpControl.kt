@@ -3,13 +3,11 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -21,7 +19,6 @@ internal fun McpServerConfiguration?.enabledStdioTarget(): StdioMcpTarget? =
     }
 
 internal val StdioEnvironmentOffline = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline)
-internal val StdioEnvironmentUnsupported = McpClientState.Failed(McpClientFailureReason.EnvironmentUnsupported)
 
 /** Identity (not just a number) pins a published tool handle to its original catalog. */
 internal class StdioMcpCatalog(
@@ -85,7 +82,7 @@ internal class EnvironmentStdioMcpControl(
     fun disconnectedLocked() = publishLocked()
 
     fun accept(live: LiveAgentSession, frame: EnvironmentControlFrame.McpStdioStatePush) = synchronized(stateLock) {
-        if (live.closed || live.stdioSyncFailed || liveSessions[live.environmentId] !== live || !live.capabilities.mcpStdio ||
+        if (live.closed || liveSessions[live.environmentId] !== live ||
             frame.generation != live.generation || frame.revision != live.stdioSync?.revision
         ) return@synchronized
         // A push is a complete snapshot of the enabled servers sent for this environment.
@@ -95,24 +92,19 @@ internal class EnvironmentStdioMcpControl(
 
     fun admitsLocked(live: LiveAgentSession, admission: StdioMcpDispatchAdmission): Boolean {
         val runtime = runtimes.value[admission.serverName] ?: return false
-        return live.capabilities.mcpStdio && !live.stdioSyncFailed && live.environmentId.value == admission.target.environmentId &&
+        return live.environmentId.value == admission.target.environmentId &&
             runtime.target == admission.target && runtime.catalog === admission.catalog &&
             admission.stillConfigured() && admission.serverName in live.stdioStates &&
             (!admission.requiresHealthy || runtime.state == McpClientState.Healthy)
     }
 
     private fun syncLocked(live: LiveAgentSession, specs: Map<String, StdioMcpSpec>) {
-        if (!live.capabilities.mcpStdio || live.stdioSyncFailed || live.stdioSync?.servers == specs) return
+        if (live.stdioSync?.servers == specs) return
         val revision = (live.stdioSync?.revision ?: 0L) + 1L
         val sync = EnvironmentControlFrame.McpStdioConfigSync(live.generation, revision, specs)
         live.stdioStates = emptyMap()
-        if (live.outgoing.trySend(sync).isSuccess) {
+        if (live.outgoing.enqueueConfigSync(sync)) {
             live.stdioSync = sync
-        } else {
-            // Never leave a capable peer permanently on an old revision. The socket's
-            // normal detach path fails in-flight calls; a new handshake gets the latest specs.
-            live.stdioSyncFailed = true
-            live.sessionJob?.cancel(CancellationException("Could not queue MCP stdio configuration sync."))
         }
     }
 
@@ -124,7 +116,6 @@ internal class EnvironmentStdioMcpControl(
             val remote = live?.stdioStates?.get(name)
             val state = when {
                 live == null -> StdioEnvironmentOffline
-                !live.capabilities.mcpStdio -> StdioEnvironmentUnsupported
                 remote == null -> McpClientState.Initializing
                 else -> remote.state
             }

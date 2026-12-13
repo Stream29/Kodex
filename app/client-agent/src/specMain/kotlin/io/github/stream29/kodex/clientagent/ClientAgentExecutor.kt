@@ -7,6 +7,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.io.files.Path
@@ -36,6 +38,12 @@ public interface ClientAgentExecutor : AutoCloseable {
     public suspend fun cancelCall(callId: ExecutionCallId)
 
     /**
+     * Cancels transient in-flight call processes on WebSocket disconnect while allowing
+     * long-lived host terminals to survive short reconnects when supported.
+     */
+    public suspend fun cancelInFlightCalls(): Unit = cleanupDisconnected()
+
+    /**
      * Terminates child processes and releases active terminal handles when the daemon shuts down
      * permanently (or when a custom executor disconnects).
      */
@@ -50,6 +58,17 @@ public interface ClientAgentExecutor : AutoCloseable {
         backendHttpBaseUrl: String,
         token: String,
     ) {}
+
+    /**
+     * Whether this executor backs a host environment capable of hosting daemon-managed
+     * stdio MCP servers and transparent ACP stdio bridges.
+     */
+    public val supportsHostBridges: Boolean get() = false
+
+    /**
+     * Effective user home directory used as default working directory for hosted stdio MCP servers.
+     */
+    public fun hostUserHomeDirectory(): Path? = null
 
     /**
      * Permanently releases all owned shells and background scopes.
@@ -72,6 +91,8 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
 
     public override suspend fun cancelCall(callId: ExecutionCallId)
 
+    public override suspend fun cancelInFlightCalls()
+
     public override suspend fun cleanupDisconnected()
 
     public override fun attachTerminalReportHttpClient(
@@ -79,6 +100,10 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
         backendHttpBaseUrl: String,
         token: String,
     )
+
+    public override val supportsHostBridges: Boolean
+
+    public override fun hostUserHomeDirectory(): Path?
 
     public override fun close()
 }
@@ -92,13 +117,12 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
  * @param userHomeOverride Optional override for the user home directory (used for `~` expansion and
  * isolated multi-environment tests).
  * @param defaultWorkingDirectory Optional default directory for `listDirectories(path = null)`.
- * @param virtualRootDirectory Optional sandbox root directory mapping logical paths onto an isolated
- * host directory for multi-environment simulation tests (`null` uses the real host filesystem directly).
+ * @param fileSystem Coroutine filesystem backing path resolution, scanning, and file operations.
  */
 public expect fun CoroutineScope.DefaultClientAgentExecutor(
     osPlatform: OsPlatform = currentOsPlatform(),
     userContextRoots: List<Path>? = null,
     userHomeOverride: Path? = null,
     defaultWorkingDirectory: Path? = null,
-    virtualRootDirectory: Path? = null,
+    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
 ): DefaultClientAgentExecutor

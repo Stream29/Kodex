@@ -22,9 +22,13 @@ class EnvironmentControlFramesTest {
         val open = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", "acp-client")
         val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(open)
         assertTrue("\"command\":\"acp-client\"" in wire)
-        assertFalse("\"args\"" in wire)
-        assertFalse("\"environment\"" in wire)
         assertEquals(open, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+        assertEquals(
+            open,
+            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                """{"frame_type":"acp_bridge_open","generation":1,"bridgeId":"bridge","command":"acp-client"}""",
+            ),
+        )
 
         val custom = open.copy(
             command = "custom-client",
@@ -99,10 +103,6 @@ class EnvironmentControlFramesTest {
         val backendId = BackendInstanceId("backend-prod-1")
         val gen = ConnectionGeneration(3L)
         val callId = ExecutionCallId("call-42")
-        val capabilities = EnvironmentCapabilities(
-            maxFrameBytes = DefaultEnvironmentMaxFrameBytes,
-            maxConcurrentCalls = DefaultEnvironmentMaxConcurrentCalls,
-        )
 
         val frames: List<EnvironmentControlFrame> = listOf(
             EnvironmentControlFrame.AgentHello(
@@ -112,7 +112,6 @@ class EnvironmentControlFramesTest {
                 displayName = "Workstation Linux",
                 osPlatform = OsPlatform.Linux,
                 hostname = "dev-box.local",
-                capabilities = capabilities,
                 kodexHome = "/home/dev/var/kodex",
             ),
             EnvironmentControlFrame.BackendWelcome(
@@ -311,7 +310,6 @@ class EnvironmentControlFramesTest {
             EnvironmentCallOutcome.Succeeded(results.first()),
             EnvironmentCallOutcome.ToolError(message = "patch conflict", code = "PATCH_CONFLICT"),
             EnvironmentCallOutcome.Cancelled(reason = "timeout"),
-            EnvironmentCallOutcome.DuplicateRejected(message = "already executed in generation 2"),
         )
 
         for (outcome in outcomes) {
@@ -328,7 +326,12 @@ class EnvironmentControlFramesTest {
 
         assertEquals(ContextWorkingDirectoryStatus.Available, available.workingDirectoryStatus)
         assertEquals(available, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(legacyWire))
-        assertFalse("workingDirectoryStatus" in EnvironmentControlJson.encodeToString<EnvironmentOperationResult>(available))
+        assertEquals(
+            available,
+            EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(
+                EnvironmentControlJson.encodeToString<EnvironmentOperationResult>(available),
+            ),
+        )
     }
 
     @Test
@@ -396,20 +399,28 @@ class EnvironmentControlFramesTest {
             displayName = "Workstation",
             osPlatform = OsPlatform.Linux,
             hostname = "workstation.local",
-            capabilities = EnvironmentCapabilities(),
             kodexHome = "/home/workstation/.kodex",
             discoveredShells = discovered,
             hostDefaultShell = "bash",
         )
         val helloWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(hello)
         assertEquals(hello, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(helloWire))
+        assertFalse("\"capabilities\"" in helloWire)
 
         val minimalHelloWire =
-            """{"frame_type":"agent_hello","protocolVersion":"0.17.0","expectedBackendInstanceId":"backend-prod-1","environmentId":"env-linux-shells","displayName":"Workstation","osPlatform":"Linux","hostname":"workstation.local","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32},"kodexHome":"/home/workstation/.kodex"}"""
+            """{"frame_type":"agent_hello","protocolVersion":"0.17.0","expectedBackendInstanceId":"backend-prod-1","environmentId":"env-linux-shells","displayName":"Workstation","osPlatform":"Linux","hostname":"workstation.local","kodexHome":"/home/workstation/.kodex"}"""
         val decodedMinimal = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(minimalHelloWire)
             as EnvironmentControlFrame.AgentHello
         assertEquals(emptyList(), decodedMinimal.discoveredShells)
         assertEquals(null, decodedMinimal.hostDefaultShell)
+        assertFailsWith<SerializationException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                minimalHelloWire.replace(
+                    "\"kodexHome\"",
+                    "\"capabilities\":{\"maxFrameBytes\":16777216,\"maxConcurrentCalls\":32},\"kodexHome\"",
+                ),
+            )
+        }
         assertFailsWith<SerializationException> {
             EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
                 minimalHelloWire.replace("\"protocolVersion\":\"0.17.0\"", "\"protocolVersion\":5"),

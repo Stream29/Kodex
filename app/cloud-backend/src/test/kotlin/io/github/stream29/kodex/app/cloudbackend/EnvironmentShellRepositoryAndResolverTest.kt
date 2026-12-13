@@ -6,7 +6,6 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
@@ -274,7 +273,6 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { TestC
                 displayName = "PG Shells Box",
                 osPlatform = OsPlatform.Linux,
                 hostname = "pg-box",
-                capabilities = EnvironmentCapabilities(),
             )
 
             // 1. Initial host handshake sync

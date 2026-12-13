@@ -12,6 +12,7 @@ import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -43,7 +44,7 @@ internal class ClientAgentFileOperations(
         val logical = resolver.physicalAsLogical(directory)
         val entries = fs.list(directory).mapNotNull { child ->
             currentCoroutineContext().ensureActive()
-            val isSymlink = isWorkspaceSymlink(child)
+            val isSymlink = isSymlink(child)
             val childMetadata = resolver.contextMetadataOrNull(child)
             val kind = kindOf(childMetadata)
             if (operation.directoriesOnly && kind != FileKind.Directory) return@mapNotNull null
@@ -53,7 +54,7 @@ internal class ClientAgentFileOperations(
                 kind = kind,
                 sizeBytes = childMetadata?.size?.takeIf { kind == FileKind.File },
                 isSymlink = isSymlink,
-                readable = childMetadata != null && kind != FileKind.Other && isWorkspaceReadable(child, kind == FileKind.Directory),
+                readable = childMetadata != null && kind != FileKind.Other && isReadable(child, kind == FileKind.Directory),
             )
         }.sortedWith(compareBy<DirectoryEntry> { it.kind != FileKind.Directory }.thenBy { it.name.lowercase() }.thenBy { it.name })
         return DirectoryEntries(
@@ -141,11 +142,11 @@ internal class ClientAgentFileOperations(
             val result = download(transfer, operation, output)
             FilePublicationLocks.withPaths(pathKey) {
                 if (condition is FileWriteCondition.IfMatch) {
-                    writeConflict(requested.copy(existsInVirtualFs = true), condition)?.let { return@withPaths it }
+                    writeConflict(requested, condition)?.let { return@withPaths it }
                     if (lockKey(fs.resolve(requested.physical)) != pathKey) {
                         return@withPaths FileWriteOutcome.Conflict(
                             FileWriteConflictReason.RevisionMismatch,
-                            stat(requested.copy(existsInVirtualFs = true), includeSha256 = true),
+                            stat(requested, includeSha256 = true),
                         )
                     }
                 }
@@ -167,7 +168,7 @@ internal class ClientAgentFileOperations(
             require(resolver.contextMetadataOrNull(parent)?.isDirectory == true) { "Parent directory does not exist: $parent" }
         }
         fs.createDirectories(target.physical)
-        return stat(target.copy(existsInVirtualFs = true))
+        return stat(target)
     }
 
     suspend fun move(operation: EnvironmentOperation.MoveFile): FileStat {
@@ -205,7 +206,7 @@ internal class ClientAgentFileOperations(
         val entry = resolver.resolveEntry(path, workingDirectory)
         val parent = entry.physical.parent ?: return entry
         if (resolver.contextMetadataOrNull(parent)?.isDirectory != true) return entry
-        return entry.copy(physical = Path(fs.resolve(parent), entry.physical.name), existsInVirtualFs = true)
+        return entry.copy(physical = Path(fs.resolve(parent), entry.physical.name))
     }
 
     private fun lockKey(path: Path): String =
@@ -213,24 +214,30 @@ internal class ClientAgentFileOperations(
 
     private suspend fun deleteTree(path: Path) {
         currentCoroutineContext().ensureActive()
-        if (!isWorkspaceSymlink(path) && resolver.contextMetadataOrNull(path)?.isDirectory == true) {
+        if (!isSymlink(path) && resolver.contextMetadataOrNull(path)?.isDirectory == true) {
             for (child in fs.list(path)) deleteTree(child)
         }
         fs.delete(path)
     }
 
+    private suspend fun isSymlink(path: Path): Boolean =
+        fs === SystemCoroutineFileSystem && isWorkspaceSymlink(path)
+
+    private suspend fun isReadable(path: Path, directory: Boolean): Boolean =
+        if (fs === SystemCoroutineFileSystem) isWorkspaceReadable(path, directory) else true
+
     private suspend fun metadata(path: ResolvedEnvironmentPath): FileMetadata? =
-        if (path.existsInVirtualFs) resolver.contextMetadataOrNull(path.physical) else null
+        resolver.contextMetadataOrNull(path.physical)
 
     private suspend fun existsAsEntry(path: ResolvedEnvironmentPath): Boolean =
-        path.existsInVirtualFs && (isWorkspaceSymlink(path.physical) || metadata(path) != null)
+        isSymlink(path.physical) || metadata(path) != null
 
     private suspend fun stat(path: ResolvedEnvironmentPath, includeSha256: Boolean = false): FileStat {
-        val isSymlink = path.existsInVirtualFs && isWorkspaceSymlink(path.physical)
+        val isSymlink = isSymlink(path.physical)
         val metadata = metadata(path)
         val canonical = if (metadata != null) fs.resolve(path.physical) else path.physical
         val kind = kindOf(metadata)
-        val readable = kind != FileKind.Other && isWorkspaceReadable(canonical, kind == FileKind.Directory)
+        val readable = kind != FileKind.Other && isReadable(canonical, kind == FileKind.Directory)
         val fingerprint = metadata?.let { fs.fingerprintOrNull(canonical) }
         return FileStat(
             exists = metadata != null || isSymlink,

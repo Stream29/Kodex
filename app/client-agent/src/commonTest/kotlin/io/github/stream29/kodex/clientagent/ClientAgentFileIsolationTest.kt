@@ -37,15 +37,16 @@ class ClientAgentFileIsolationTest {
                 fs.writeString(Path(directory, "$label.txt"), label)
                 val id = EnvironmentId("workspace-$label")
                 val opened = CompletableDeferred<Path>()
+                val virtualFs = VirtualRootCoroutineFileSystem(virtualRoot, platform)
                 val executor = DefaultClientAgentExecutor(
                     parentScope = this,
                     osPlatform = platform,
                     userContextRoots = emptyList(),
                     userHomeOverride = null,
                     defaultWorkingDirectory = null,
-                    virtualRootDirectory = virtualRoot,
+                    fileSystem = virtualFs,
                     openFile = {
-                        opened.complete(it)
+                        opened.complete(virtualFs.toHostPath(it))
                         LocalFileOpened(true)
                     },
                 )

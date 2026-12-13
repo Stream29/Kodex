@@ -4,6 +4,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -130,6 +132,29 @@ internal class ClientAgentStdioMcpHost(
             releaseConfigurationNow()
             hostScope.coroutineContext[Job]?.join()
         }
+    }
+
+    suspend fun callTool(
+        operation: EnvironmentOperation.McpCallTool,
+    ): EnvironmentOperationResult.McpCallToolOutput = withClient(operation.serverName) { client ->
+        val state = client.state.value
+        check(state == McpClientState.Healthy) {
+            "Stdio MCP server '${operation.serverName}' is not healthy ($state)."
+        }
+        val tool = client.listTools().firstOrNull { it.toolName == operation.toolName }
+            ?: throw IllegalArgumentException(
+                "Stdio MCP server '${operation.serverName}' has no tool '${operation.toolName}'.",
+            )
+        // Keep the call suspending: CancelCall cancels this request and the MCP SDK sends
+        // notifications/cancelled to the stdio server.
+        EnvironmentOperationResult.McpCallToolOutput(tool.call(operation.arguments))
+    }
+
+    suspend fun reconnect(
+        operation: EnvironmentOperation.McpReconnect,
+    ): EnvironmentOperationResult.McpReconnectOutput {
+        withClient(operation.serverName) { it.reconnect() }
+        return EnvironmentOperationResult.McpReconnectOutput
     }
 
     suspend fun <T> withClient(name: String, block: suspend (McpClient) -> T): T {

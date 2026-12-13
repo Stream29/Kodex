@@ -27,6 +27,7 @@ kotlin {
         named("specMain").dependencies {
             api(project(":env-control-protocol"))
             api(project(":agent-storage-clean-models"))
+            api(project(":utils-kotlinx-io-coroutines"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
             api(libs.kotlinx.serialization.json)
@@ -39,7 +40,6 @@ kotlin {
             implementation(project(":tool-spawn-terminal"))
             implementation(project(":tool-spawn-terminal-contract"))
             implementation(project(":utils-coroutines"))
-            implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-os-environment"))
             implementation(project(":utils-process-client"))

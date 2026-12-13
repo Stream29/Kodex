@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -28,7 +27,7 @@ class ClientAgentConfigAndCliTest {
               token: existing-daemon-token
               environment_id: runner
               display_name: Runner
-              max_frame_bytes: not-an-integer
+              reconnect_delay_millis: not-an-integer
         """.trimIndent()
         try {
             SystemCoroutineFileSystem.writeString(auth, malformed)
@@ -41,7 +40,7 @@ class ClientAgentConfigAndCliTest {
             for (failure in listOf(readFailure, saveFailure, mergeFailure)) {
                 val diagnostic = failure.stackTraceToString()
                 assertTrue(auth.toString() in diagnostic, diagnostic)
-                assertTrue("max_frame_bytes" in diagnostic, diagnostic)
+                assertTrue("reconnect_delay_millis" in diagnostic, diagnostic)
                 assertTrue("line " in diagnostic, diagnostic)
                 assertFalse(secret in diagnostic)
                 assertFalse("existing-daemon-token" in diagnostic)
@@ -49,6 +48,47 @@ class ClientAgentConfigAndCliTest {
             assertEquals(malformed, SystemCoroutineFileSystem.readString(auth))
         } finally {
             deleteRecursively(directory)
+        }
+    }
+
+    @Test
+    fun legacyAuthYmlWithRemovedCapacityKeysLoadsLosslesslyAndOmitsThemOnSave(): Unit = runBlocking {
+        val tempDir = createTempTestDirectory("kodex-legacy-auth")
+        val authFile = Path(tempDir, "auth.yml")
+        val legacyYaml = """
+            backend_url: https://kodex.example.com/api
+            client_token: legacy-client-token
+            daemon:
+              token: legacy-daemon-token
+              environment_id: env-legacy-01
+              display_name: Legacy Node
+              hostname: legacy.local
+              os_platform: Linux
+              allow_insecure_loopback: false
+              reconnect_delay_millis: 2500
+              max_frame_bytes: 8388608
+              max_concurrent_calls: 16
+        """.trimIndent()
+        try {
+            SystemCoroutineFileSystem.writeString(authFile, legacyYaml)
+            val snapshot = ClientAgentConfigStore.loadAuth(authFile)
+            assertEquals("https://kodex.example.com/api", snapshot?.backendUrl)
+            assertEquals("legacy-client-token", snapshot?.clientToken)
+            val daemon = snapshot?.daemon ?: error("Expected daemon section")
+            assertEquals("legacy-daemon-token", daemon.token)
+            assertEquals(EnvironmentId("env-legacy-01"), daemon.environmentId)
+            assertEquals("Legacy Node", daemon.displayName)
+            assertEquals("legacy.local", daemon.hostname)
+            assertEquals(OsPlatform.Linux, daemon.osPlatform)
+            assertEquals(2_500L, daemon.reconnectDelayMillis)
+
+            ClientAgentConfigStore.save(authFile, daemon)
+            val rewritten = SystemCoroutineFileSystem.readString(authFile)
+            assertFalse("max_frame_bytes" in rewritten, rewritten)
+            assertFalse("max_concurrent_calls" in rewritten, rewritten)
+            assertEquals(daemon, ClientAgentConfigStore.load(authFile))
+        } finally {
+            deleteRecursively(tempDir)
         }
     }
 
@@ -66,10 +106,6 @@ class ClientAgentConfigAndCliTest {
                 expectedBackendInstanceId = BackendInstanceId("backend-prod-01"),
                 hostname = "mbp-work.local",
                 osPlatform = OsPlatform.Macos,
-                capabilities = EnvironmentCapabilities(
-                    maxFrameBytes = 8 * 1024 * 1024,
-                    maxConcurrentCalls = 16,
-                ),
                 allowInsecureLoopback = false,
                 reconnectDelayMillis = 2_500L,
                 agentConfigFile = configFile,
@@ -81,6 +117,9 @@ class ClientAgentConfigAndCliTest {
             assertTrue("token=<redacted>" in rendered)
 
             ClientAgentConfigStore.save(configFile, original)
+            val rawYaml = SystemCoroutineFileSystem.readString(configFile)
+            assertFalse("max_frame_bytes" in rawYaml, rawYaml)
+            assertFalse("max_concurrent_calls" in rawYaml, rawYaml)
             val loaded = ClientAgentConfigStore.load(configFile)
             assertEquals(original, loaded)
         } finally {
@@ -166,10 +205,6 @@ class ClientAgentConfigAndCliTest {
                     displayName = "Old Name",
                     expectedBackendInstanceId = BackendInstanceId("backend-old"),
                     hostname = "custom-host.local",
-                    capabilities = EnvironmentCapabilities(
-                        maxFrameBytes = 4 * 1024 * 1024,
-                        maxConcurrentCalls = 8,
-                    ),
                     reconnectDelayMillis = 3_500L,
                     agentConfigFile = configFile,
                 ),
@@ -192,8 +227,6 @@ class ClientAgentConfigAndCliTest {
             assertEquals("rotated-token", merged.token)
             assertEquals("Updated Name", merged.displayName)
             assertEquals(3_500L, merged.reconnectDelayMillis)
-            assertEquals(4 * 1024 * 1024, merged.capabilities.maxFrameBytes)
-            assertEquals(8, merged.capabilities.maxConcurrentCalls)
             assertEquals("custom-host.local", merged.hostname)
 
             // Different environmentId -> resets tuning options to defaults!
@@ -212,7 +245,6 @@ class ClientAgentConfigAndCliTest {
             val replaced = ClientAgentConfigStore.load(configFile)
             assertEquals(EnvironmentId("env-other-02"), replaced.environmentId)
             assertEquals(1_000L, replaced.reconnectDelayMillis)
-            assertEquals(defaultClientAgentCapabilities(), replaced.capabilities)
         } finally {
             deleteRecursively(tempDir)
         }

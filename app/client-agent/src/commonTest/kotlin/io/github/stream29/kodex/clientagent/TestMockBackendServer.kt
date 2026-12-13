@@ -336,27 +336,6 @@ internal class MockBackendWsServer(
         return gen
     }
 
-    suspend fun sendDuplicateDispatch(
-        environmentId: EnvironmentId,
-        callId: ExecutionCallId,
-        operation: EnvironmentOperation,
-        generation: ConnectionGeneration,
-    ): CompletableDeferred<EnvironmentControlFrame.CallResult> {
-        val deferred = CompletableDeferred<EnvironmentControlFrame.CallResult>()
-        stateMutex.withLock {
-            callResults[callId] = deferred
-        }
-        sendFrame(
-            environmentId = environmentId,
-            frame = EnvironmentControlFrame.DispatchCall(
-                callId = callId,
-                generation = generation,
-                operation = operation,
-            ),
-        )
-        return deferred
-    }
-
     suspend fun cancelCall(
         environmentId: EnvironmentId,
         callId: ExecutionCallId,

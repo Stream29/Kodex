@@ -30,8 +30,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -53,37 +51,6 @@ private fun acpExecutableLookupFailure(executable: String, environment: Map<Stri
         errors += acpExecutableAccessError(candidate) ?: return null
     }
     return errors.takeIf { it.isNotEmpty() }?.joinToString("; ", prefix = "PATH lookup: ")
-}
-
-/** Lightweight PATH probe for `agy` without spawning a subprocess. */
-internal fun isAgyExecutableAvailableOnPath(
-    osPlatform: OsPlatform,
-    pathEnv: String? = environmentVariable("PATH"),
-): Boolean {
-    val rawPath = pathEnv?.takeIf { it.isNotBlank() } ?: return false
-    val separator = if (osPlatform == OsPlatform.Windows) ';' else ':'
-    val candidates = if (osPlatform == OsPlatform.Windows) {
-        listOf("agy.exe", "agy.cmd", "agy.bat", "agy")
-    } else {
-        listOf("agy")
-    }
-    for (dir in rawPath.split(separator)) {
-        val trimmed = dir.trim().trim('"')
-        if (trimmed.isEmpty()) continue
-        for (name in candidates) {
-            val filePath = Path(trimmed, name)
-            val meta = try {
-                SystemFileSystem.metadataOrNull(filePath)
-            } catch (failure: Exception) {
-                AcpHostLogger.warn { "ACP PATH probe for $filePath failed: ${formatMcpDiagnostic(failure)}" }
-                null
-            }
-            if (meta != null && meta.isRegularFile) {
-                return true
-            }
-        }
-    }
-    return false
 }
 
 /**

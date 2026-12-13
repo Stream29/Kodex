@@ -170,10 +170,6 @@ internal fun RemoteCallState.toMcpToolResult(environmentId: EnvironmentId): Call
     is RemoteCallState.FailedToolError,
     is RemoteCallState.FailedDisconnectedUnknownOutcome,
     -> mcpError(mcpFailureMessage(environmentId))
-    RemoteCallState.PendingDispatch,
-    is RemoteCallState.Dispatched,
-    is RemoteCallState.Cancelling,
-    -> error("Remote MCP call returned a non-terminal state.")
 }
 
 private fun RemoteCallState.mcpFailureMessage(environmentId: EnvironmentId): String =

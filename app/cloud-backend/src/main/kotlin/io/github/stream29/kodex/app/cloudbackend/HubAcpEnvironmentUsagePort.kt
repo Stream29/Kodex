@@ -7,7 +7,6 @@ import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
@@ -28,7 +27,6 @@ internal class HubAcpEnvironmentUsagePort(
                     env.environmentId.value,
                     env.displayName,
                     env.status == EnvironmentStatus.Online && generation != null && generation == env.connectionGeneration,
-                    env.capabilities.agyAcp,
                     generation?.value,
                 )
             }
@@ -79,14 +77,10 @@ internal class HubAcpEnvironmentUsagePort(
                     ),
                 )
             }
-            is RemoteExecutionResult.Failure -> when (val state = result.state) {
-                is RemoteCallState.FailedDisconnectedUnknownOutcome ->
-                    AcpShellExecutionResult.EnvironmentOffline(result.agentFacingMessage)
-                is RemoteCallState.FailedNotDispatched -> if (state.reason == NotDispatchedReason.EnvironmentOffline) {
-                    AcpShellExecutionResult.EnvironmentOffline(result.agentFacingMessage)
-                } else {
-                    AcpShellExecutionResult.Failed(result.agentFacingMessage)
-                }
+            is RemoteExecutionResult.Failure -> when (result.state) {
+                is RemoteCallState.FailedDisconnectedUnknownOutcome,
+                is RemoteCallState.FailedNotDispatched,
+                -> AcpShellExecutionResult.EnvironmentOffline(result.agentFacingMessage)
                 else -> AcpShellExecutionResult.Failed(result.agentFacingMessage)
             }
         }

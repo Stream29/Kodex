@@ -15,9 +15,6 @@ import com.charleskorn.kaml.YamlException
 import com.charleskorn.kaml.YamlPathSegment
 import com.charleskorn.kaml.YamlScalarFormatException
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxConcurrentCalls
-import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
@@ -90,10 +87,6 @@ public actual object ClientAgentConfigStore {
                 expectedBackendInstanceId = daemonSection.expectedBackendInstanceId?.let(::BackendInstanceId),
                 hostname = daemonSection.hostname ?: defaultHostname(),
                 osPlatform = daemonSection.osPlatform ?: currentOsPlatform(),
-                capabilities = EnvironmentCapabilities(
-                    maxFrameBytes = daemonSection.maxFrameBytes,
-                    maxConcurrentCalls = daemonSection.maxConcurrentCalls,
-                ),
                 allowInsecureLoopback = daemonSection.allowInsecureLoopback,
                 reconnectDelayMillis = daemonSection.reconnectDelayMillis,
                 agentConfigFile = sourcePath,
@@ -245,7 +238,7 @@ private fun YamlException.safeAuthYamlCause(): Throwable {
         is MissingRequiredPropertyException -> "missing required field '${propertyName.asField()}'"
         is DuplicateKeyException -> "duplicate key '${key.asField()}' (first declared at line ${originalLocation.line})"
         is YamlScalarFormatException, is InvalidPropertyValueException -> when (fieldPath.substringAfterLast('.')) {
-            "reconnect_delay_millis", "max_frame_bytes", "max_concurrent_calls" -> "expected an integer in range"
+            "reconnect_delay_millis" -> "expected an integer in range"
             "allow_insecure_loopback" -> "expected a boolean"
             "os_platform" -> "expected a supported OS platform"
             else -> "invalid scalar value"
@@ -267,8 +260,6 @@ private fun ClientAgentConfig.toYamlSection(): DaemonAuthYamlSection = DaemonAut
     osPlatform = osPlatform,
     allowInsecureLoopback = allowInsecureLoopback,
     reconnectDelayMillis = reconnectDelayMillis,
-    maxFrameBytes = capabilities.maxFrameBytes,
-    maxConcurrentCalls = capabilities.maxConcurrentCalls,
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -299,10 +290,6 @@ private data class DaemonAuthYamlSection(
     val allowInsecureLoopback: Boolean = false,
     @SerialName("reconnect_delay_millis")
     val reconnectDelayMillis: Long = 1_000L,
-    @SerialName("max_frame_bytes")
-    val maxFrameBytes: Int = DefaultEnvironmentMaxFrameBytes,
-    @SerialName("max_concurrent_calls")
-    val maxConcurrentCalls: Int = DefaultEnvironmentMaxConcurrentCalls,
 )
 
 private val KodexAuthYaml: Yaml = Yaml(

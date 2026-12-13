@@ -10,12 +10,6 @@ public actual fun validateAgentHandshake(
     if (hello.protocolVersion != expectedProtocolVersion) {
         return HandshakeErrorCode.UNSUPPORTED_PROTOCOL
     }
-    if (token.revoked) {
-        return HandshakeErrorCode.UNAUTHORIZED
-    }
-    if (token.role != TokenRole.EnvironmentAgent) {
-        return HandshakeErrorCode.ROLE_FORBIDDEN
-    }
     if (token.boundEnvironmentId != hello.environmentId) {
         return HandshakeErrorCode.ENVIRONMENT_MISMATCH
     }

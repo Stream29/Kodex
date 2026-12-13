@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -19,6 +18,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlin.test.Test
@@ -196,8 +197,8 @@ class ClientAgentDaemonLifecycleTest {
     }
 
     @Test
-    fun lifecycleCallDeduplicatorRejectsDuplicateOnSameGenerationAndAcceptsAfterReconnect() = runBlocking {
-        val envId = EnvironmentId("env-dedup-01")
+    fun reconnectResetsConnectionRegistryAndExecutesCallsOnNewGeneration() = runBlocking {
+        val envId = EnvironmentId("env-reconnect-exec-01")
         val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
         var executionCount = 0
 
@@ -227,9 +228,9 @@ class ClientAgentDaemonLifecycleTest {
             val daemon = ClientAgentDaemon(
                 config = ClientAgentConfig(
                     backendUrl = baseUrl,
-                    token = "dedup-token",
+                    token = "reconnect-token",
                     environmentId = envId,
-                    displayName = "Dedup Node",
+                    displayName = "Reconnect Node",
                     allowInsecureLoopback = true,
                     reconnectDelayMillis = 80L,
                 ),
@@ -240,7 +241,7 @@ class ClientAgentDaemonLifecycleTest {
 
             try {
                 server.awaitConnection(envId, ConnectionGeneration(1L))
-                val callId = ExecutionCallId("call-dup-1")
+                val callId = ExecutionCallId("call-gen-1")
                 val op = EnvironmentOperation.RunOneShotCommand(executable = "echo", arguments = listOf("once"), workingDirectory = "/tmp")
 
                 server.dispatch(envId, callId, op)
@@ -249,12 +250,6 @@ class ClientAgentDaemonLifecycleTest {
                 val firstSuccess = assertIs<EnvironmentCallOutcome.Succeeded>(first.outcome)
                 assertEquals("exec-1", assertIs<EnvironmentOperationResult.OneShotCommandOutput>(firstSuccess.result).output)
                 assertEquals(1, executionCount)
-
-                val duplicateDeferred = server.sendDuplicateDispatch(envId, callId, op, ConnectionGeneration(1L))
-                val duplicate = withTimeout(5_000L) { duplicateDeferred.await() }
-                assertEquals(ConnectionGeneration(1L), duplicate.generation)
-                assertIs<EnvironmentCallOutcome.DuplicateRejected>(duplicate.outcome)
-                assertEquals(1, executionCount, "Duplicate callId on same generation must not re-execute")
 
                 server.forceDropConnection(envId)
                 server.awaitConnection(envId, ConnectionGeneration(2L))
@@ -274,23 +269,29 @@ class ClientAgentDaemonLifecycleTest {
     }
 
     @Test
-    fun concurrencyLimitRejectsOverflowWithoutExecutingHandler(): Unit = runBlocking {
-        val envId = EnvironmentId("env-concurrency-01")
+    fun moreThan32ConcurrentCallsAreAdmittedWithoutConcurrencyLimitRejection(): Unit = runBlocking {
+        val envId = EnvironmentId("env-concurrency-unbounded-01")
         val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
-        val firstStarted = CompletableDeferred<Unit>()
-        val releaseFirst = CompletableDeferred<Unit>()
-        var invokedCount = 0
+        val totalCalls = 40
+        val allEntered = CompletableDeferred<Unit>()
+        val releaseAll = CompletableDeferred<Unit>()
+        val enteredMutex = Mutex()
+        var enteredCount = 0
 
-        val blockingExecutor = object : ClientAgentExecutor {
+        val concurrentExecutor = object : ClientAgentExecutor {
             override suspend fun execute(
                 callId: ExecutionCallId,
                 agentId: AgentId?,
                 operation: EnvironmentOperation,
                 injectedEnv: Map<String, String>,
             ): EnvironmentOperationResult {
-                invokedCount += 1
-                firstStarted.complete(Unit)
-                releaseFirst.await()
+                enteredMutex.withLock {
+                    enteredCount += 1
+                    if (enteredCount == totalCalls) {
+                        allEntered.complete(Unit)
+                    }
+                }
+                releaseAll.await()
                 return EnvironmentOperationResult.SpawnTerminalStarted
             }
 
@@ -306,12 +307,11 @@ class ClientAgentDaemonLifecycleTest {
                     backendUrl = baseUrl,
                     token = "concurrency-token",
                     environmentId = envId,
-                    displayName = "Single Slot Node",
-                    capabilities = EnvironmentCapabilities(maxConcurrentCalls = 1),
+                    displayName = "High Concurrency Node",
                     allowInsecureLoopback = true,
                     reconnectDelayMillis = 100L,
                 ),
-                executor = blockingExecutor,
+                executor = concurrentExecutor,
                 protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
@@ -323,22 +323,20 @@ class ClientAgentDaemonLifecycleTest {
                     workingDirectory = "/tmp",
                     shellSpec = testDirectShellSpec(),
                 )
+                val callIds = List(totalCalls) { index -> ExecutionCallId("call-concurrent-$index") }
+                for (callId in callIds) {
+                    server.dispatch(envId, callId, op)
+                }
+                withTimeout(10_000L) { allEntered.await() }
+                assertEquals(totalCalls, enteredCount)
 
-                val call1 = ExecutionCallId("call-slot-1")
-                val call2 = ExecutionCallId("call-slot-2")
-                server.dispatch(envId, call1, op)
-                withTimeout(5_000L) { firstStarted.await() }
-
-                server.dispatch(envId, call2, op)
-                val overflowResult = server.awaitResult(call2)
-                val overflowError = assertIs<EnvironmentCallOutcome.ToolError>(overflowResult.outcome)
-                assertEquals("CONCURRENCY_LIMIT_REACHED", overflowError.code)
-                assertEquals(1, invokedCount)
-
-                releaseFirst.complete(Unit)
-                val firstResult = server.awaitResult(call1)
-                assertIs<EnvironmentCallOutcome.Succeeded>(firstResult.outcome)
+                releaseAll.complete(Unit)
+                for (callId in callIds) {
+                    val result = server.awaitResult(callId)
+                    assertIs<EnvironmentCallOutcome.Succeeded>(result.outcome)
+                }
             } finally {
+                releaseAll.complete(Unit)
                 daemon.shutdown()
             }
         } finally {

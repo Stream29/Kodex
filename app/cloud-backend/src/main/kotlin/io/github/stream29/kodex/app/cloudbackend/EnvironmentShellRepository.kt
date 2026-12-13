@@ -9,7 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
-import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
@@ -322,26 +321,16 @@ internal class CloudEnvironmentShells(
                     hostDefaultShell = probed.hostDefaultShell,
                 )
             }
-            is RemoteCallState.FailedToolError -> {
-                val code = if (outcome.code == "CONCURRENCY_LIMIT_REACHED") BusinessErrorCode.BUSY else BusinessErrorCode.UNAVAILABLE
-                throw BusinessRejected(
-                    code,
-                    BusinessEffect.NotApplied,
-                    message = "Failed to probe shells on environment '${environmentId.value}': ${outcome.message}",
-                )
-            }
-            is RemoteCallState.FailedNotDispatched -> {
-                val code = if (outcome.reason == NotDispatchedReason.ConcurrencyLimitReached) {
-                    BusinessErrorCode.BUSY
-                } else {
-                    BusinessErrorCode.UNAVAILABLE
-                }
-                throw BusinessRejected(
-                    code,
-                    BusinessEffect.NotApplied,
-                    message = "Environment '${environmentId.value}' is unavailable for shell refresh (${outcome.reason}): ${outcome.message}",
-                )
-            }
+            is RemoteCallState.FailedToolError -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.NotApplied,
+                message = "Failed to probe shells on environment '${environmentId.value}': ${outcome.message}",
+            )
+            is RemoteCallState.FailedNotDispatched -> throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.NotApplied,
+                message = "Environment '${environmentId.value}' is unavailable for shell refresh (${outcome.reason}): ${outcome.message}",
+            )
             is RemoteCallState.FailedDisconnectedUnknownOutcome -> throw BusinessRejected(
                 BusinessErrorCode.UNAVAILABLE,
                 BusinessEffect.Unknown,
@@ -351,11 +340,6 @@ internal class CloudEnvironmentShells(
                 BusinessErrorCode.UNAVAILABLE,
                 BusinessEffect.NotApplied,
                 message = "Shell refresh for environment '${environmentId.value}' was cancelled: ${outcome.reason ?: "cancelled"}",
-            )
-            RemoteCallState.PendingDispatch, is RemoteCallState.Dispatched, is RemoteCallState.Cancelling -> throw BusinessRejected(
-                BusinessErrorCode.INTERNAL,
-                BusinessEffect.Unknown,
-                message = "Unexpected non-terminal ProbeShells call state: ${outcome::class.simpleName}.",
             )
         }
     }

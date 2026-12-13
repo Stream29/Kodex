@@ -4,11 +4,11 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.schema.json.ObjectPropertyDefinition
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -86,9 +85,7 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
     test("only the current socket and exact desired revision reconcile an environment") {
         val control = StdioControlTestRig()
         val envA = control.connect("a", 1)
-        val envB = control.connect("b", 1, supported = false)
         val envC = control.connect("c", 1)
-        assertTrue(envB.outgoing.tryReceive().isFailure)
         assertTrue(envA.nextSync().servers.isEmpty())
         assertTrue(envC.nextSync().servers.isEmpty())
 
@@ -101,9 +98,8 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(envA.generation, sync.generation)
         assertTrue(sync.revision > 1)
         assertEquals(McpClientState.Initializing, control.runtime("one").state)
-        assertEquals(StdioEnvironmentUnsupported, control.runtime("two").state)
-        assertTrue(envB.outgoing.tryReceive().isFailure)
-        assertTrue(envC.outgoing.tryReceive().isFailure)
+        assertEquals(StdioEnvironmentOffline, control.runtime("two").state)
+        assertTrue(envC.outgoing.pollControlForTest() == null)
 
         val tool = catalogTool("one")
         val healthy = RemoteStdioMcpState(McpClientState.Healthy, 1, listOf(tool))
@@ -116,12 +112,12 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
 
         control.stdio.accept(envA, push.copy(servers = push.servers + ("two" to healthy)))
         assertEquals(McpClientState.Healthy, control.runtime("one").state)
-        assertEquals(StdioEnvironmentUnsupported, control.runtime("two").state)
+        assertEquals(StdioEnvironmentOffline, control.runtime("two").state)
         assertEquals(listOf(tool), control.runtime("one").catalog?.tools)
         val catalog = control.runtime("one").catalog
         val admitted = StdioMcpDispatchAdmission("one", target, catalog, requiresHealthy = true) { true }
         assertTrue(control.admits(envA, admitted))
-        assertFalse(control.admits(envB, admitted))
+        assertFalse(control.admits(envC, admitted))
         assertFalse(control.admits(envA, StdioMcpDispatchAdmission("one", target, catalog, true) { false }))
 
         // Editing another server on the same environment invalidates the revision, not the old catalog.
@@ -173,12 +169,12 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
 
         control.stdio.bindTargets(null)
         assertTrue(control.stdio.runtimes.value.isEmpty())
-        assertTrue(live.outgoing.tryReceive().isFailure, "Detach must not sync the live session")
+        assertTrue(live.outgoing.pollControlForTest() == null, "Detach must not sync the live session")
 
         control.stdio.refreshTargets()
         val joinedWhileDetached = control.connect("b", 1)
-        assertTrue(joinedWhileDetached.outgoing.tryReceive().isFailure, "Connect while detached must not sync")
-        assertTrue(live.outgoing.tryReceive().isFailure, "Refresh and connect must not sync existing sessions while detached")
+        assertTrue(joinedWhileDetached.outgoing.pollControlForTest() == null, "Connect while detached must not sync")
+        assertTrue(live.outgoing.pollControlForTest() == null, "Refresh and connect must not sync existing sessions while detached")
         assertTrue(control.stdio.runtimes.value.isEmpty())
 
         control.stdio.bindTargets { emptyMap() }
@@ -230,7 +226,7 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         assertSame(expected, proxyTool.call(arguments))
         assertEquals(EnvironmentOperation.McpCallTool("one", tool.toolName, arguments), operations.single())
 
-        outcome = RemoteCallState.FailedNotDispatched(NotDispatchedReason.ConcurrencyLimitReached, "queue full")
+        outcome = RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, "environment offline")
         assertTrue(proxyTool.call(arguments).errorMessage().contains("safe to retry"))
         outcome = RemoteCallState.FailedToolError("remote failed", "MCP_TOOL")
         assertTrue(proxyTool.call(arguments).errorMessage().contains("[MCP_TOOL]: remote failed"))
@@ -262,6 +258,41 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
             success(invalid).toMcpToolResult(env)
         }.message.orEmpty().contains("10 MiB"))
     }
+
+    test("config sync supersedes unsent earlier sync without killing session under full control budget and preserves sync->call order") {
+        val control = StdioControlTestRig()
+        val live = control.connect("a", 1, controlMaxBytes = 1024L)
+        assertTrue(live.nextSync().servers.isEmpty())
+
+        // Saturate controlOutgoing budget with an existing dispatch frame (estimated 1285 B > 1024 B).
+        val filler = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("filler"),
+            generation = live.generation,
+            operation = EnvironmentOperation.ApplyPatch(workingDirectory = "/work", patch = "x".repeat(1024)),
+        )
+        assertEquals(ControlEnqueueResult.Enqueued, live.outgoing.tryEnqueueControl(filler))
+        val toolCall = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("mcp-call-1"),
+            generation = live.generation,
+            operation = EnvironmentOperation.McpCallTool("one", "echo", buildJsonObject {}),
+        )
+        assertEquals(ControlEnqueueResult.NeedSpace, live.outgoing.tryEnqueueControl(toolCall))
+
+        // Two rapid config updates while budget is saturated must never kill the session and must coalesce to the latest sync.
+        control.update(mapOf("one" to StdioMcpTarget("a", StdioMcpSpec("mcp-v1"))))
+        control.update(mapOf("one" to StdioMcpTarget("a", StdioMcpSpec("mcp-v2"))))
+        assertFalse(live.closed)
+
+        // Drain the filler dispatch, then enqueue the subsequent McpCallTool dispatch.
+        assertEquals(filler, live.outgoing.pollControlForTest())
+        assertEquals(ControlEnqueueResult.Enqueued, live.outgoing.tryEnqueueControl(toolCall))
+
+        // Only the latest McpStdioConfigSync remains, strictly ordered before McpCallTool.
+        val latestSync = live.nextSync()
+        assertEquals("mcp-v2", latestSync.servers.getValue("one").command)
+        assertEquals(toolCall, live.outgoing.pollControlForTest())
+        assertTrue(live.outgoing.pollControlForTest() == null)
+    }
 }
 
 private class StdioControlTestRig {
@@ -269,18 +300,22 @@ private class StdioControlTestRig {
     private val sessions = mutableMapOf<EnvironmentId, LiveAgentSession>()
     val stdio = EnvironmentStdioMcpControl(lock, sessions)
 
-    fun connect(id: String, generation: Long, supported: Boolean = true): LiveAgentSession =
+    fun connect(
+        id: String,
+        generation: Long,
+        controlMaxBytes: Long = DefaultControlOutgoingMaxBytes,
+    ): LiveAgentSession =
         LiveAgentSession(
             environmentId = EnvironmentId(id),
             tokenId = "unused",
             generation = ConnectionGeneration(generation),
-            capabilities = EnvironmentCapabilities(mcpStdio = supported),
             kodexHome = FixtureKodexHome,
             wsSession = Proxy.newProxyInstance(
                 DefaultWebSocketServerSession::class.java.classLoader,
                 arrayOf(DefaultWebSocketServerSession::class.java),
             ) { _, _, _ -> error("Socket I/O is not needed to exercise the ordered outgoing mailbox") }
                 as DefaultWebSocketServerSession,
+            outgoing = AgentSessionOutgoing(ConnectionGeneration(generation), controlMaxBytes = controlMaxBytes),
             lastActivityEpochMillis = 0,
         ).also { live ->
             synchronized(lock) {
@@ -302,7 +337,7 @@ private class StdioControlTestRig {
 }
 
 private fun LiveAgentSession.nextSync(): EnvironmentControlFrame.McpStdioConfigSync =
-    assertIs<EnvironmentControlFrame.McpStdioConfigSync>(outgoing.tryReceive().getOrThrow())
+    assertIs<EnvironmentControlFrame.McpStdioConfigSync>(outgoing.pollControlForTest())
 
 private fun catalogTool(server: String) = McpCatalogTool(
     serverName = server, toolName = "echo", description = "Echo", inputSchema = ObjectPropertyDefinition(),

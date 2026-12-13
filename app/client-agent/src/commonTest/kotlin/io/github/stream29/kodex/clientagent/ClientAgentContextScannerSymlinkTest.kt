@@ -52,7 +52,6 @@ class ClientAgentContextScannerSymlinkTest {
         val executor = DefaultClientAgentExecutor(
             osPlatform = currentOsPlatform(),
             userHomeOverride = homeDir,
-            virtualRootDirectory = null,
         )
         try {
             SystemCoroutineFileSystem.createDirectories(externalDevices)

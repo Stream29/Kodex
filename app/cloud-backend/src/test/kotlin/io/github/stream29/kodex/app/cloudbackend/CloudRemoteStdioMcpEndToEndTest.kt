@@ -10,18 +10,15 @@ import io.github.stream29.kodex.clientagent.ClientAgentDaemon
 import io.github.stream29.kodex.clientagent.ClientAgentSessionState
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.ktor.client.HttpClient
@@ -112,24 +109,28 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                     val marker = fixture.bHome.resolve("cancelled.json")
                     val cancelled = awaitMarker { marker.takeIf(File::isFile)?.readText()?.takeIf(String::isNotBlank) }
                     assertEquals(requestId, Json.parseToJsonElement(cancelled).jsonObject.getValue("id"))
-                    val terminal = awaitMarker {
-                        fixture.handle.environmentHub.callState(dispatch.callId)?.takeIf { it.isTerminal }
+                    val result = withTimeout(10.seconds) {
+                        var match: EnvironmentControlFrame.CallResult? = null
+                        while (match == null) {
+                            val candidate = wire.results.receive()
+                            if (candidate.callId == dispatch.callId) match = candidate
+                        }
+                        match
                     }
-                    assertIs<RemoteCallState.CancelledByBackend>(terminal)
+                    assertEquals(generation, result.generation)
+                    assertIs<EnvironmentCallOutcome.Cancelled>(result.outcome)
                 }
 
                 coroutineScope {
                     val call = async { cli.callMcpTool(StdioServer, "wait", arguments("disconnect")) }
                     val dispatch = withTimeout(10.seconds) { wire.calls.receive() }
+                    assertEquals(generation, dispatch.generation)
                     fixture.awaitStdioStart("disconnect")
                     wire.drop.complete(Unit) // Close the control socket without an AgentDraining frame.
                     val result = withTimeout(10.seconds) { call.await() }
                     assertEquals(true, result.isError)
                     assertTrue(result.content.toString().contains("FAILED_DISCONNECTED_UNKNOWN_OUTCOME"))
-                    val state = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(
-                        fixture.handle.environmentHub.callState(dispatch.callId),
-                    )
-                    assertTrue(state.sideEffectsPossible)
+                    assertTrue(result.content.toString().contains("outcome is unknown; do not retry automatically"))
                 }
                 fixture.mcpState.awaitMcpState(StdioServer, StdioEnvironmentOffline)
                 assertEquals(catalog, cli.mcpStatus(StdioServer).tools)
@@ -319,7 +320,7 @@ private suspend fun withMcpFixture(
         withStage404LiveServer(pg, protocolVersion = CloudBackendBuildInfo.version) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
             val aToken = tokens.createToken("MCP caller node", TokenRole.EnvironmentAgent, EnvironmentA)
             val bToken = tokens.createToken("MCP stdio node", TokenRole.EnvironmentAgent, EnvironmentB)
-            tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b", EnvironmentCapabilities(mcpStdio = true))
+            tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b")
             val global = services.global
             val settings = global.getSettings()
             assertTrue(global.compareAndSetSettings(settings, settings.copy(mcpServers = mapOf(
@@ -396,6 +397,7 @@ private class StdioControlWire {
     val drop = CompletableDeferred<Unit>()
     val calls = Channel<EnvironmentControlFrame.DispatchCall>(Channel.UNLIMITED)
     val cancels = Channel<EnvironmentControlFrame.CancelCall>(Channel.UNLIMITED)
+    val results = Channel<EnvironmentControlFrame.CallResult>(Channel.UNLIMITED)
 
     fun start(httpClient: HttpClient, baseWs: String, token: String) =
         embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
@@ -411,8 +413,13 @@ private class StdioControlWire {
                         coroutineScope {
                             val toCloud = launch {
                                 for (frame in peer.incoming) {
-                                    val push = frame.controlFrame() as? EnvironmentControlFrame.McpStdioStatePush
-                                    if (push != null && firstPush.complete(push)) publish.await()
+                                    when (val control = frame.controlFrame()) {
+                                        is EnvironmentControlFrame.McpStdioStatePush -> {
+                                            if (firstPush.complete(control)) publish.await()
+                                        }
+                                        is EnvironmentControlFrame.CallResult -> results.send(control)
+                                        else -> Unit
+                                    }
                                     upstream.send(frame)
                                 }
                             }

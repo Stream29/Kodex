@@ -6,6 +6,7 @@ import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -13,11 +14,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.tool.spawnterminal.KodexInvocationIdEnvironmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,12 +35,13 @@ internal sealed class AcpBridgeCloseCause(
     val initiator: String,
     val reason: String,
     val notifyDaemon: Boolean,
+    val urgentClose: Boolean = false,
 ) {
     data object LocalClose : AcpBridgeCloseCause("local-close", "Transport closed locally", true)
     data object ConsumerStopped : AcpBridgeCloseCause("local-close", "Incoming stream collector stopped", true)
-    data object InvalidBase64 : AcpBridgeCloseCause("malformed-frame", "Invalid ACP chunk Base64", true)
-    data object OversizedChunk : AcpBridgeCloseCause("malformed-frame", "ACP chunk exceeds 64 KiB", true)
-    data object OversizedLine : AcpBridgeCloseCause("line-limit-exceeded", "ACP JSON-RPC line exceeds 32 MiB", true)
+    data object InvalidBase64 : AcpBridgeCloseCause("malformed-frame", "Invalid ACP chunk Base64", true, urgentClose = true)
+    data object OversizedChunk : AcpBridgeCloseCause("malformed-frame", "ACP chunk exceeds 64 KiB", true, urgentClose = true)
+    data object OversizedLine : AcpBridgeCloseCause("line-limit-exceeded", "ACP JSON-RPC line exceeds 32 MiB", true, urgentClose = true)
     class RemoteExit(exitCode: Int?) :
         AcpBridgeCloseCause("remote-exit", "ACP process exited (exitCode=${exitCode ?: "unknown"})", false)
     class EnvironmentDisconnect(diagnostic: String) :
@@ -63,7 +63,6 @@ internal class HubAcpEnvironmentBridgeProvider(
                 environmentId = env.environmentId.value,
                 displayName = env.displayName,
                 online = env.status == EnvironmentStatus.Online && generation == env.connectionGeneration,
-                agyAcp = env.capabilities.agyAcp,
                 generation = generation?.value,
             )
         }
@@ -110,9 +109,6 @@ internal class HubAcpEnvironmentBridgeProvider(
         val (live, transport) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
-            check(live.supportsAcpClientProfiles && live.supportsAcpBridgeEnvironment) {
-                "The environment daemon must be upgraded to open ACP bridges."
-            }
             val transport = EnvironmentAcpTransport(live) { closed ->
                 synchronized(hub.stateLock) { live.acpBridges.remove(closed.bridgeId, closed) }
             }
@@ -146,9 +142,11 @@ internal class HubAcpEnvironmentBridgeProvider(
                 )
             }.orEmpty()
             val ready = withTimeoutOrNull(10_000) {
-                live.outgoing.send(
-                    EnvironmentControlFrame.AcpBridgeOpen(live.generation, transport.bridgeId, command, args, environment),
-                )
+                check(
+                    live.outgoing.sendControl(
+                        EnvironmentControlFrame.AcpBridgeOpen(live.generation, transport.bridgeId, command, args, environment),
+                    ),
+                ) { "The ACP environment is no longer available." }
                 transport.awaitReady()
                 true
             }
@@ -177,7 +175,7 @@ internal class EnvironmentAcpTransport(
     private val frameOverhead = EnvironmentControlJson.encodeToString(
         EnvironmentControlFrame.serializer(), EnvironmentControlFrame.AcpStreamChunk(live.generation, bridgeId, ""),
     ).length
-    private val chunkSize = ((live.capabilities.maxFrameBytes - frameOverhead) / 4 * 3).coerceAtMost(MaxAcpChunkBytes)
+    private val chunkSize = ((DefaultEnvironmentMaxFrameBytes - frameOverhead) / 4 * 3).coerceAtMost(MaxAcpChunkBytes)
 
     override val isOpen: Boolean get() = closeCause.get() == null && !live.closed
 
@@ -239,7 +237,14 @@ internal class EnvironmentAcpTransport(
         for (offset in line.indices step chunkSize) {
             checkOpen()
             val encoded = Base64.getEncoder().encodeToString(line.copyOfRange(offset, minOf(line.size, offset + chunkSize)))
-            live.outgoing.send(EnvironmentControlFrame.AcpStreamChunk(live.generation, bridgeId, encoded))
+            val sent = live.outgoing.sendAcpChunk(
+                EnvironmentControlFrame.AcpStreamChunk(live.generation, bridgeId, encoded),
+                isStillOpen = ::isOpen,
+            )
+            if (!sent) {
+                checkOpen()
+                error("ACP environment is disconnected: bridgeId=$bridgeId")
+            }
         }
     }
 
@@ -254,10 +259,10 @@ internal class EnvironmentAcpTransport(
         acpTransportLogger.info { diagnostic.singleLineDiagnostic() }
         if (cause.notifyDaemon && !live.closed) {
             val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
-            if (live.outgoing.trySend(frame).isFailure) {
-                CoroutineScope(live.wsSession.coroutineContext).launch {
-                    runCatching { live.outgoing.send(frame) }
-                }
+            if (cause.urgentClose) {
+                live.outgoing.enqueuePriorityControl(frame)
+            } else {
+                live.outgoing.enqueueAcpCloseBarrier(frame)
             }
         }
         return true

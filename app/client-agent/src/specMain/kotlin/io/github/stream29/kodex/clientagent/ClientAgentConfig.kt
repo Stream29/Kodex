@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
@@ -16,12 +15,6 @@ public expect fun currentOsPlatform(): OsPlatform
  * Returns the default hostname reported during Environment Agent registration and handshake.
  */
 public expect fun defaultHostname(): String
-
-/**
- * Returns the default transport/execution quotas advertised by a Client Agent node.
- */
-public fun defaultClientAgentCapabilities(): EnvironmentCapabilities =
-    EnvironmentCapabilities()
 
 /**
  * Resolves the outbound WebSocket URL (`<ws|wss>://<host>[:port][<base>]/agent/v1/connect`)
@@ -50,7 +43,6 @@ public data class ClientAgentConfig(
     public val expectedBackendInstanceId: BackendInstanceId? = null,
     public val hostname: String = defaultHostname(),
     public val osPlatform: OsPlatform = currentOsPlatform(),
-    public val capabilities: EnvironmentCapabilities = defaultClientAgentCapabilities(),
     public val allowInsecureLoopback: Boolean = false,
     public val reconnectDelayMillis: Long = 1_000L,
     public val agentConfigFile: Path? = null,
@@ -76,7 +68,6 @@ public data class ClientAgentConfig(
             "expectedBackendInstanceId=$expectedBackendInstanceId, " +
             "hostname=$hostname, " +
             "osPlatform=$osPlatform, " +
-            "capabilities=$capabilities, " +
             "allowInsecureLoopback=$allowInsecureLoopback, " +
             "reconnectDelayMillis=$reconnectDelayMillis, " +
             "agentConfigFile=$agentConfigFile" +

@@ -64,6 +64,7 @@ import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
+import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
 import io.github.stream29.kodex.env.protocol.TerminalReportRequest
 import io.github.stream29.kodex.env.protocol.TerminalReportResponse
@@ -114,6 +115,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -385,6 +387,7 @@ private suspend fun connectAgentAndWelcome(
     baseWs: String,
     token: String,
     hello: EnvironmentControlFrame.AgentHello,
+    consumeInitialEmptyStdioSync: Boolean = true,
 ): Pair<DefaultClientWebSocketSession, EnvironmentControlFrame.BackendWelcome> {
     val socket = httpClient.webSocketSession(
         urlString = "$baseWs$AgentConnectWebSocketPath",
@@ -393,6 +396,11 @@ private suspend fun connectAgentAndWelcome(
     socket.sendControlFrame(hello)
     val reply = socket.receiveControlFrame()
     val welcome = assertIs<EnvironmentControlFrame.BackendWelcome>(reply)
+    if (consumeInitialEmptyStdioSync) {
+        val sync = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(socket.receiveNextNonHeartbeatFrame())
+        assertEquals(welcome.connectionGeneration, sync.generation)
+        assertTrue(sync.servers.isEmpty())
+    }
     return socket to welcome
 }
 
@@ -489,6 +497,148 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
         val subcommandNames = cli.registeredSubcommandNames().toSet()
         assertTrue("token" in subcommandNames)
         assertTrue("env" in subcommandNames)
+    }
+
+    test("B1a pre-decode identifies mismatched protocolVersion on legacy AgentHello with removed capabilities") {
+        assertEquals(
+            "0.14.2",
+            mismatchedAgentHelloProtocolVersion(
+                """{"frame_type":"agent_hello","protocolVersion":"0.14.2","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32}}""",
+                expectedProtocolVersion = "0.15.0",
+            ),
+        )
+        assertEquals(
+            "5",
+            mismatchedAgentHelloProtocolVersion(
+                """{"frame_type":"agent_hello","protocolVersion":5,"capabilities":{}}""",
+                expectedProtocolVersion = "0.15.0",
+            ),
+        )
+        assertNull(
+            mismatchedAgentHelloProtocolVersion(
+                """{"frame_type":"agent_hello","protocolVersion":"0.15.0","capabilities":{}}""",
+                expectedProtocolVersion = "0.15.0",
+            ),
+        )
+        assertNull(
+            mismatchedAgentHelloProtocolVersion(
+                """{"frame_type":"heartbeat","protocolVersion":"0.14.2"}""",
+                expectedProtocolVersion = "0.15.0",
+            ),
+        )
+        assertNull(mismatchedAgentHelloProtocolVersion("not-json", expectedProtocolVersion = "0.15.0"))
+    }
+
+    test("B2 AgentSessionOutgoing prioritizes coalesced heartbeats, enforces ACP backpressure/tail-barrier/anti-starvation, and reports unsent calls on close") {
+        val gen = ConnectionGeneration(7L)
+        val outgoing = AgentSessionOutgoing(
+            generation = gen,
+            controlMaxBytes = 1024L,
+            acpDataMaxFrames = 2,
+            acpDataMaxBytes = 1024L,
+        )
+
+        // 1. Coalesced heartbeat slot preempts both controlOutgoing and acpDataOutgoing without blocking.
+        val dispatch1 = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-1"),
+            generation = gen,
+            operation = EnvironmentOperation.StatFile("/work"),
+        )
+        val acpChunk1 = EnvironmentControlFrame.AcpStreamChunk(gen, "b-1", "YWFh")
+        assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(dispatch1))
+        assertTrue(outgoing.sendAcpChunk(acpChunk1))
+        outgoing.requestHeartbeat(100L)
+        outgoing.requestHeartbeat(250L)
+
+        assertEquals(EnvironmentControlFrame.Heartbeat(gen, 250L), outgoing.nextFrameOrNull())
+        assertEquals(dispatch1, outgoing.nextFrameOrNull())
+        assertEquals(acpChunk1, outgoing.nextFrameOrNull())
+
+        // 2. McpStdioConfigSync -> McpCallTool order + sync coalescing even under saturated control budget.
+        val largeDispatch = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-large"),
+            generation = gen,
+            operation = EnvironmentOperation.ApplyPatch(workingDirectory = "/work", patch = "p".repeat(1200)),
+        )
+        assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(largeDispatch))
+        assertTrue(outgoing.enqueueConfigSync(EnvironmentControlFrame.McpStdioConfigSync(gen, 2L, mapOf("s" to StdioMcpSpec("old")))))
+        assertTrue(outgoing.enqueueConfigSync(EnvironmentControlFrame.McpStdioConfigSync(gen, 3L, mapOf("s" to StdioMcpSpec("new")))))
+        assertEquals(largeDispatch, outgoing.nextFrameOrNull())
+
+        val mcpCall = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-mcp"),
+            generation = gen,
+            operation = EnvironmentOperation.McpCallTool("s", "echo", buildJsonObject {}),
+        )
+        assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(mcpCall))
+        val syncFrame = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(outgoing.nextFrameOrNull())
+        assertEquals(3L, syncFrame.revision)
+        assertEquals("new", syncFrame.servers.getValue("s").command)
+        assertEquals(mcpCall, outgoing.nextFrameOrNull())
+
+        // 3. ACP bounded backpressure, normal AcpBridgeClose tail barrier, anti-starvation, and urgent close preemption.
+        coroutineScope {
+            val chunkA = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "QQ==")
+            val chunkB = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "Qg==")
+            val chunkC = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "Qw==")
+            assertTrue(outgoing.sendAcpChunk(chunkA))
+            assertTrue(outgoing.sendAcpChunk(chunkB))
+
+            val blockedChunk = async { outgoing.sendAcpChunk(chunkC) }
+            delay(20.milliseconds)
+            assertFalse(blockedChunk.isCompleted, "3rd ACP chunk must wait for acpDataOutgoing capacity")
+
+            assertEquals(chunkA, outgoing.nextFrameOrNull())
+            assertTrue(withTimeout(2.seconds) { blockedChunk.await() })
+
+            val normalClose = EnvironmentControlFrame.AcpBridgeClose(gen, "b-2")
+            assertTrue(outgoing.enqueueAcpCloseBarrier(normalClose))
+
+            // Queue 9 control frames while ACP frames are pending -> anti-starvation yields an ACP frame after 8 controls.
+            val burstControl = List(9) { idx ->
+                EnvironmentControlFrame.DispatchCall(
+                    callId = ExecutionCallId("burst-$idx"),
+                    generation = gen,
+                    operation = EnvironmentOperation.StatFile("/work/$idx"),
+                )
+            }
+            burstControl.forEach { assertTrue(outgoing.enqueuePriorityControl(it)) }
+
+            val drained = List(12) { checkNotNull(outgoing.nextFrameOrNull()) }
+            for (i in 0 until 8) {
+                assertEquals(burstControl[i], drained[i])
+            }
+            assertEquals(chunkB, drained[8], "Anti-starvation must serve ACP after 8 consecutive control writes")
+            assertEquals(burstControl[8], drained[9])
+            assertEquals(chunkC, drained[10])
+            assertEquals(normalClose, drained[11], "Normal AcpBridgeClose must not overtake earlier ACP chunks")
+
+            // Urgent close on controlOutgoing preempts queued ACP chunks.
+            val trailingChunk = EnvironmentControlFrame.AcpStreamChunk(gen, "b-3", "RA==")
+            val urgentClose = EnvironmentControlFrame.AcpBridgeClose(gen, "b-3")
+            assertTrue(outgoing.sendAcpChunk(trailingChunk))
+            assertTrue(outgoing.enqueuePriorityControl(urgentClose))
+            assertEquals(urgentClose, outgoing.nextFrameOrNull())
+            assertEquals(trailingChunk, outgoing.nextFrameOrNull())
+        }
+
+        // 4. closeAndCollectUnsentCallIds returns only DispatchCalls still queued when closed.
+        val sentCall = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-popped"),
+            generation = gen,
+            operation = EnvironmentOperation.StatFile("/sent"),
+        )
+        val unsentCall = EnvironmentControlFrame.DispatchCall(
+            callId = ExecutionCallId("c-unsent"),
+            generation = gen,
+            operation = EnvironmentOperation.StatFile("/unsent"),
+        )
+        assertTrue(outgoing.enqueuePriorityControl(sentCall))
+        assertTrue(outgoing.enqueuePriorityControl(unsentCall))
+        assertEquals(sentCall, outgoing.nextFrameOrNull())
+        val unsent = outgoing.closeAndCollectUnsentCallIds()
+        assertEquals(setOf(unsentCall.callId), unsent)
+        assertNull(outgoing.nextFrameOrNull())
     }
 }
 
@@ -830,9 +980,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Build Box",
                     osPlatform = OsPlatform.Linux,
                     hostname = "build-01",
-                    capabilities = EnvironmentCapabilities(),
                 )
                 assertEquals("Build Box", persisted.displayName)
+                assertEquals(EnvironmentCapabilities(mcpStdio = true), persisted.capabilities)
                 assertFalse(store.isEnvironmentRevoked(envId))
 
                 // Revoking environment marks cloud_environments.revoked_at AND revokes all bound tokens!
@@ -1062,7 +1212,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Sec Test Host",
                     osPlatform = OsPlatform.Linux,
                     hostname = "sec-host",
-                    capabilities = EnvironmentCapabilities(),
                 )
 
                 suspend fun assertHandshakeRejected(
@@ -1109,7 +1258,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         withTimeout(45.seconds) {
             withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
                 val id = EnvironmentId("mcp-workstation")
-                val capabilities = EnvironmentCapabilities(mcpStdio = true)
                 val global = services.global
                 val operator = tokenStore.createToken("MCP operator", TokenRole.FrontendClient)
                 val cli = TestCloudCliCommands(httpClient, baseHttp, operator.plaintextToken)
@@ -1119,7 +1267,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     "remote" to stdio, "disabled" to stdio.copy(enabled = false),
                 ))
                 assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(initial, configured) }
-                tokenStore.upsertEnvironment(id, "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities)
+                tokenStore.upsertEnvironment(id, "MCP Workstation", OsPlatform.Linux, "mcp-host")
                 val agent = tokenStore.createToken("mcp-agent", TokenRole.EnvironmentAgent, id)
                 assertTrue(global.compareAndSetSettings(initial, configured))
 
@@ -1131,11 +1279,15 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                 }
                 awaitState(StdioEnvironmentOffline)
-                val (socket, welcome) = connectAgentAndWelcome(httpClient, baseWs, agent.plaintextToken,
+                val (socket, welcome) = connectAgentAndWelcome(
+                    httpClient,
+                    baseWs,
+                    agent.plaintextToken,
                     EnvironmentControlFrame.AgentHello(
                         CloudBackendBuildInfo.version, handle.backendInstanceId, id,
-                        "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities, FixtureKodexHome,
+                        "MCP Workstation", OsPlatform.Linux, "mcp-host", FixtureKodexHome,
                     ),
+                    consumeInitialEmptyStdioSync = false,
                 )
                 try {
                     val sync = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(socket.receiveNextNonHeartbeatFrame())
@@ -1212,7 +1364,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("Remote dispatch enforces offline immediate failure, capability/concurrency gates, AgentCliToken injection, and HTTP terminal report") {
+    test("Remote dispatch enforces offline immediate failure, >32 concurrent calls, AgentCliToken injection, and HTTP terminal report") {
         val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
             withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
@@ -1247,7 +1399,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 assertFalse(offlineFailure.sideEffectsPossible)
                 assertTrue(offlineFailure.agentFacingMessage.contains("FAILED_NOT_DISPATCHED"))
 
-                // 2. Connect Agent advertising Shell/Filesystem/Directory/ContextDiscovery (no LocalMcp/Hooks)
+                // 2. Connect Agent without capability negotiation
                 val hello = EnvironmentControlFrame.AgentHello(
                     protocolVersion = CloudBackendBuildInfo.version,
                     kodexHome = FixtureKodexHome,
@@ -1256,9 +1408,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Dev Workstation",
                     osPlatform = OsPlatform.Linux,
                     hostname = "dev-box",
-                    capabilities = EnvironmentCapabilities(
-                        maxConcurrentCalls = 1,
-                    ),
                 )
                 val (agentWs, welcome) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
                 try {
@@ -1276,9 +1425,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         assertEquals(envId, daemon.environmentId)
                         assertEquals(EnvironmentStatus.Online, daemon.status)
                         assertEquals(ConnectionGeneration(1L), daemon.connectionGeneration)
+                        assertEquals(EnvironmentCapabilities(mcpStdio = true), daemon.capabilities)
                     }
 
-                    // 3. Happy path SpawnTerminal + injectedEnv + ConcurrencyLimitReached gate!
+                    // 3. Happy path SpawnTerminal + injectedEnv
                     val termRef = EnvironmentTerminalRef.random()
                     val terminalStore = checkNotNull(handle.environmentHub.terminalStore)
                     terminalStore.createPendingRunning(
@@ -1314,13 +1464,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val injectedToken = dispatch.injectedEnv["KODEX_BACKEND_TOKEN"]
                     assertNotNull(injectedToken, "Expected KODEX_BACKEND_TOKEN to be injected into SpawnTerminal")
 
-                    // Verify concurrency limit (maxConcurrentCalls = 1) rejects 2nd concurrent call immediately!
-                    val overLimit = gateway.statFile(EnvironmentOperation.StatFile("/repo"))
-                    val overLimitFail = assertIs<RemoteExecutionResult.Failure>(overLimit)
-                    val limitState = assertIs<RemoteCallState.FailedNotDispatched>(overLimitFail.state)
-                    assertEquals(NotDispatchedReason.ConcurrencyLimitReached, limitState.reason)
-                    assertFalse(overLimitFail.sideEffectsPossible)
-
                     // The injected AgentCli Bearer represents the user, including read-only SQL.
                     val liveTurns = services.sessionRepository.turnStore
                     val liveLease = TurnLeaseId("dispatch-cli-fixture")
@@ -1350,6 +1493,30 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.SpawnTerminalStarted>>(
                         execDeferred.await(),
                     )
+
+                    // 4. More than 32 concurrent in-flight calls are all dispatched without rejection.
+                    val concurrentCount = 36
+                    val concurrentCalls = List(concurrentCount) { index ->
+                        async { gateway.statFile(EnvironmentOperation.StatFile("/repo/concurrent-$index")) }
+                    }
+                    val concurrentDispatches = List(concurrentCount) {
+                        assertIs<EnvironmentControlFrame.DispatchCall>(agentWs.receiveNextNonHeartbeatFrame())
+                    }
+                    for (req in concurrentDispatches) {
+                        val statOp = assertIs<EnvironmentOperation.StatFile>(req.operation)
+                        agentWs.sendControlFrame(
+                            EnvironmentControlFrame.CallResult(
+                                callId = req.callId,
+                                generation = req.generation,
+                                outcome = EnvironmentCallOutcome.Succeeded(fixtureDirectoryStat(statOp.path)),
+                            ),
+                        )
+                    }
+                    val concurrentResults = concurrentCalls.awaitAll()
+                    assertEquals(concurrentCount, concurrentResults.size)
+                    for (res in concurrentResults) {
+                        assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileStat>>(res)
+                    }
 
                     // 5. Happy path ApplyPatch, StatFile, ScanEnvironmentContext
                     val responder = launch {
@@ -1496,7 +1663,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Flaky Box",
                     osPlatform = OsPlatform.Macos,
                     hostname = "flaky-mac",
-                    capabilities = EnvironmentCapabilities(),
                 )
 
                 // A. Abrupt socket drop mid-call -> FailedDisconnectedUnknownOutcome(SocketClosed), zero replay on reconnect
@@ -1596,7 +1762,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Preempt Box",
                     osPlatform = OsPlatform.Linux,
                     hostname = "preempt-host",
-                    capabilities = EnvironmentCapabilities(),
                 )
 
                 val (ws1, welcome1) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
@@ -1676,12 +1841,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     val ok2 = assertIs<RemoteCallState.Succeeded>(call2Deferred.await())
                     assertEquals("g2 ok", assertIs<EnvironmentOperationResult.OneShotCommandOutput>(ok2.result).output)
-
-                    // Verify forged G=1 result NEVER overwrote call1Id's terminal state!
-                    val trackedState1 = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(
-                        handle.environmentHub.callState(call1Id),
-                    )
-                    assertEquals(DisconnectReason.GenerationSuperseded, trackedState1.reason)
                 } finally {
                     runCatching { ws1.close() }
                     runCatching { ws2.close() }
@@ -1704,9 +1863,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Cancel Box",
                     osPlatform = OsPlatform.Linux,
                     hostname = "cancel-host",
-                    capabilities = EnvironmentCapabilities(
-                        maxConcurrentCalls = 1,
-                    ),
                 )
                 val (ws, _) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
                 try {
@@ -1726,9 +1882,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val cancelFrame = assertIs<EnvironmentControlFrame.CancelCall>(ws.receiveNextNonHeartbeatFrame())
                     assertEquals(callId, cancelFrame.callId)
                     assertEquals(ConnectionGeneration(1L), cancelFrame.generation)
-                    assertIs<RemoteCallState.Cancelling>(handle.environmentHub.callState(callId))
 
-                    // Agent acknowledges cancellation -> state transitions to CancelledByBackend and frees slot!
+                    // Agent acknowledges cancellation -> connection remains healthy for subsequent calls.
                     ws.sendControlFrame(
                         EnvironmentControlFrame.CallResult(
                             callId = callId,
@@ -1736,16 +1891,23 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             outcome = EnvironmentCallOutcome.Cancelled("terminated process group"),
                         ),
                     )
-                    // Wait until state reflects CancelledByBackend
-                    withTimeout(3_000L) {
-                        while (handle.environmentHub.callState(callId) !is RemoteCallState.CancelledByBackend) {
-                            delay(20.milliseconds)
-                        }
+                    val followUp = async {
+                        handle.environmentHub.dispatchCall(
+                            environmentId = envId,
+                            operation = EnvironmentOperation.StatFile("/work"),
+                            callId = ExecutionCallId("call-after-cancel"),
+                        )
                     }
-                    val cancelledState = assertIs<RemoteCallState.CancelledByBackend>(
-                        handle.environmentHub.callState(callId),
+                    val followUpDispatch = assertIs<EnvironmentControlFrame.DispatchCall>(ws.receiveNextNonHeartbeatFrame())
+                    assertEquals(ExecutionCallId("call-after-cancel"), followUpDispatch.callId)
+                    ws.sendControlFrame(
+                        EnvironmentControlFrame.CallResult(
+                            callId = followUpDispatch.callId,
+                            generation = ConnectionGeneration(1L),
+                            outcome = EnvironmentCallOutcome.Succeeded(fixtureDirectoryStat("/work")),
+                        ),
                     )
-                    assertEquals("terminated process group", cancelledState.reason)
+                    assertIs<RemoteCallState.Succeeded>(followUp.await())
                 } finally {
                     runCatching { ws.close() }
                 }
@@ -1768,7 +1930,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Revoke Box",
                     osPlatform = OsPlatform.Windows,
                     hostname = "win-box",
-                    capabilities = EnvironmentCapabilities(),
                 )
                 val (ws, _) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
                 try {
@@ -1853,7 +2014,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     displayName = "Env A",
                     osPlatform = OsPlatform.Linux,
                     hostname = "host-a",
-                    capabilities = EnvironmentCapabilities(),
                 )
                 val helloB = helloA.copy(
                     environmentId = envB,
@@ -2022,7 +2182,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "MacBook Pro",
                             osPlatform = OsPlatform.Macos,
                             hostname = "dev.mac",
-                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     wsMac = connectedMac
@@ -2038,7 +2197,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "Linux Box",
                             osPlatform = OsPlatform.Linux,
                             hostname = "dev.linux",
-                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     wsLinux = connectedLinux
@@ -2154,7 +2312,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             displayName = "Cleanup Worker",
                             osPlatform = OsPlatform.Linux,
                             hostname = "worker-cleanup",
-                            capabilities = EnvironmentCapabilities(),
                         ),
                     )
                     assertIs<EnvironmentControlFrame.BackendWelcome>(daemonWs.receiveControlFrame())

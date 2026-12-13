@@ -34,7 +34,6 @@ class ClientAgentStdioMcpHostTest {
     fun currentRevisionsPublishTheirOwnCatalogAndRetireChangedOrRemovedServers(): Unit = runBlocking {
         withFixture {
             val first = backend.awaitConnection(env)
-            assertTrue(first.hello.capabilities.mcpStdio)
             val original = spec("original")
             sync(first.generation, 5, mapOf("echo" to original, "slow" to spec("slow", mode = "hung")))
             val initial = healthy(first.generation, 5)

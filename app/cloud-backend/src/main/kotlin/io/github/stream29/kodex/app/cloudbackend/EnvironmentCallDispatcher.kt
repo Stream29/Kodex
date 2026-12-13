@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -18,29 +17,19 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
-
-private const val CancelFrameSendTimeoutMillis: Long = 500L
 
 internal class PendingCallHandle(
     val ownerSession: LiveAgentSession,
     val callId: ExecutionCallId,
     val generation: ConnectionGeneration,
     val deferred: CompletableDeferred<RemoteCallState> = CompletableDeferred(),
-    var cancelling: Boolean = false,
 )
 
 internal data class DispatchedCallOutcome(
     val state: RemoteCallState,
     val liveSession: LiveAgentSession?,
-)
-
-private data class DispatchedCallRegistration(
-    val immediateState: RemoteCallState,
-    val liveSession: LiveAgentSession?,
-    val handle: PendingCallHandle?,
 )
 
 internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
@@ -55,80 +44,35 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     currentCoroutineContext().ensureActive()
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
     val isStdio = operation is EnvironmentOperation.McpCallTool || operation is EnvironmentOperation.McpReconnect
-    val registration = synchronized(stateLock) {
+
+    fun resolveActiveSessionLocked(): Pair<LiveAgentSession?, RemoteCallState.FailedNotDispatched?> {
         val live = if (exactSession != null) {
             if (!exactSession.closed && liveSessions[environmentId] === exactSession) exactSession else null
         } else {
             liveSessions[environmentId]?.takeIf { !it.closed }
         }
-        fun notDispatched(reason: NotDispatchedReason, message: String): DispatchedCallRegistration {
-            val failed = RemoteCallState.FailedNotDispatched(reason, message)
-            recordTerminalCallStateLocked(effectiveCallId, failed)
-            return DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
-        }
-        when {
-            live == null -> notDispatched(
+        return when {
+            live == null -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
                 exactSession?.let { it.disconnect?.describe(environmentId, it.generation) }
                     ?: "Environment '${environmentId.value}' has no active connection.",
             )
-            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission)) -> notDispatched(
+            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission)) -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
                 "The remote MCP server is unavailable or its configuration or catalog has changed.",
             )
-            effectiveCallId in live.pendingCalls -> {
-                val failed = RemoteCallState.FailedNotDispatched(
-                    reason = NotDispatchedReason.DuplicateCallId,
-                    message = "Call ID '${effectiveCallId.value}' is already active on '${environmentId.value}'.",
-                )
-                DispatchedCallRegistration(immediateState = failed, liveSession = null, handle = null)
-            }
-            live.pendingCalls.size >= live.maxConcurrentCalls -> notDispatched(
-                NotDispatchedReason.ConcurrencyLimitReached,
-                "Environment '${environmentId.value}' reached its concurrency limit (${live.maxConcurrentCalls}).",
-            )
-            else -> {
-                if (isStdio) {
-                    // Order admission and enqueue against config sync on the same socket.
-                    // Never suspend here: a full mailbox must not allow a call to sneak
-                    // onto the wire after a revision for a different configuration.
-                    val sent = live.outgoing.trySend(
-                        EnvironmentControlFrame.DispatchCall(
-                            callId = effectiveCallId,
-                            generation = live.generation,
-                            agentId = agentId,
-                            operation = operation,
-                        ),
-                    )
-                    if (sent.isFailure) {
-                        return@synchronized notDispatched(
-                            if (sent.isClosed) NotDispatchedReason.EnvironmentOffline
-                            else NotDispatchedReason.ConcurrencyLimitReached,
-                            sent.exceptionOrNull()?.let { "The remote MCP dispatch queue closed: ${it.businessDiagnostic()}" }
-                                ?: "The remote MCP dispatch queue is full.",
-                        )
-                    }
-                }
-                val handle = PendingCallHandle(
-                    ownerSession = live,
-                    callId = effectiveCallId,
-                    generation = live.generation,
-                )
-                live.pendingCalls[effectiveCallId] = handle
-                DispatchedCallRegistration(
-                    immediateState = RemoteCallState.Dispatched(live.generation),
-                    liveSession = live,
-                    handle = handle,
-                )
-            }
+            else -> live to null
         }
     }
 
-    val live = registration.liveSession ?: return DispatchedCallOutcome(registration.immediateState, null)
-    val handle = registration.handle ?: return DispatchedCallOutcome(registration.immediateState, null)
+    val initialSession = synchronized(stateLock) {
+        val (live, failed) = resolveActiveSessionLocked()
+        if (failed != null) return DispatchedCallOutcome(failed, null)
+        checkNotNull(live)
+    }
 
     var issuedCliTokenId: String? = null
-    var frameSendAttempted = isStdio
+    var registeredHandle: PendingCallHandle? = null
     var retainCliTokenForTerminal = false
 
     try {
@@ -156,24 +100,64 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
             emptyMap()
         }
 
-        if (!isStdio) {
-            val dispatchFrame = EnvironmentControlFrame.DispatchCall(
-                callId = effectiveCallId,
-                generation = handle.generation,
-                agentId = agentId,
-                operation = operation,
-                injectedEnv = injectedEnv,
-            )
+        val dispatchFrame = EnvironmentControlFrame.DispatchCall(
+            callId = effectiveCallId,
+            generation = initialSession.generation,
+            agentId = agentId,
+            operation = operation,
+            injectedEnv = injectedEnv,
+        )
+        val frameBytes = estimateControlFrameBytes(dispatchFrame)
 
-            frameSendAttempted = true
-            try {
-                live.outgoing.send(dispatchFrame)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (failure: Exception) {
-                detachSession(live, DisconnectReason.SocketClosed, "Dispatch send failed: ${failure.businessDiagnostic()}")
+        while (registeredHandle == null) {
+            if (!initialSession.outgoing.awaitControlCapacity(frameBytes)) {
+                val diagnostic = synchronized(stateLock) {
+                    initialSession.disconnect?.describe(environmentId, initialSession.generation)
+                        ?: "Environment '${environmentId.value}' has no active connection."
+                }
+                return DispatchedCallOutcome(
+                    RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, diagnostic),
+                    null,
+                )
             }
+            val rejected = synchronized(stateLock) {
+                val (live, failed) = resolveActiveSessionLocked()
+                if (failed != null) return@synchronized failed
+                if (live !== initialSession) {
+                    return@synchronized RemoteCallState.FailedNotDispatched(
+                        NotDispatchedReason.EnvironmentOffline,
+                        initialSession.disconnect?.describe(environmentId, initialSession.generation)
+                            ?: "Environment '${environmentId.value}' connection changed before dispatch.",
+                    )
+                }
+                check(effectiveCallId !in live.pendingCalls) {
+                    "Call ID '${effectiveCallId.value}' is already active on '${environmentId.value}'."
+                }
+                // Order admission, config sync, and DispatchCall enqueue on controlOutgoing
+                // atomically under stateLock without ever suspending while holding the lock.
+                when (live.outgoing.tryEnqueueControl(dispatchFrame, frameBytes)) {
+                    ControlEnqueueResult.Enqueued -> {
+                        val handle = PendingCallHandle(
+                            ownerSession = live,
+                            callId = effectiveCallId,
+                            generation = live.generation,
+                        )
+                        live.pendingCalls[effectiveCallId] = handle
+                        registeredHandle = handle
+                        null
+                    }
+                    ControlEnqueueResult.Closed -> RemoteCallState.FailedNotDispatched(
+                        NotDispatchedReason.EnvironmentOffline,
+                        live.disconnect?.describe(environmentId, live.generation)
+                            ?: "Environment '${environmentId.value}' has no active connection.",
+                    )
+                    ControlEnqueueResult.NeedSpace -> null
+                }
+            }
+            if (rejected != null) return DispatchedCallOutcome(rejected, null)
         }
+
+        val handle = checkNotNull(registeredHandle)
         val terminal = handle.deferred.await()
         if (operation is EnvironmentOperation.SpawnTerminal && issuedCliTokenId != null) {
             // Keep terminal-scoped AgentCli credentials alive across short WS disconnects.
@@ -181,50 +165,35 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
             retainCliTokenForTerminal = terminal is RemoteCallState.Succeeded ||
                 terminal is RemoteCallState.FailedDisconnectedUnknownOutcome
         }
-        return DispatchedCallOutcome(terminal, live)
+        return DispatchedCallOutcome(terminal, initialSession)
     } catch (cancel: CancellationException) {
         withContext(NonCancellable) {
-            if (!frameSendAttempted) {
-                // Pre-send cancellation: roll back concurrency slot immediately.
-                synchronized(stateLock) {
-                    if (live.pendingCalls[effectiveCallId] === handle) {
-                        live.pendingCalls.remove(effectiveCallId)
-                    }
-                }
-            } else {
-                // Once a frame may have been sent, HOLD the concurrency slot until terminal
-                // CallResult or socket detach; mark handle cancelling and send CancelCall.
+            val handle = registeredHandle
+            if (handle != null) {
                 val shouldSendCancel = synchronized(stateLock) {
-                    val active = live.pendingCalls[effectiveCallId] === handle && !live.closed
-                    if (active) {
-                        handle.cancelling = true
+                    if (initialSession.pendingCalls[effectiveCallId] === handle && !initialSession.closed) {
+                        if (initialSession.outgoing.removeUnsentDispatch(effectiveCallId)) {
+                            initialSession.pendingCalls.remove(effectiveCallId)
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
                     }
-                    active
                 }
                 if (shouldSendCancel) {
-                    val cancelFrame = EnvironmentControlFrame.CancelCall(
-                        callId = effectiveCallId,
-                        generation = handle.generation,
-                        reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
+                    initialSession.outgoing.enqueuePriorityControl(
+                        EnvironmentControlFrame.CancelCall(
+                            callId = effectiveCallId,
+                            generation = handle.generation,
+                            reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
+                        ),
                     )
-                    runCatching {
-                        withTimeoutOrNull(CancelFrameSendTimeoutMillis) {
-                            live.outgoing.send(cancelFrame)
-                        }
-                    }
                 }
             }
         }
         throw cancel
-    } catch (failure: Throwable) {
-        if (!frameSendAttempted) {
-            synchronized(stateLock) {
-                if (live.pendingCalls[effectiveCallId] === handle) {
-                    live.pendingCalls.remove(effectiveCallId)
-                }
-            }
-        }
-        throw failure
     } finally {
         if (!retainCliTokenForTerminal) {
             issuedCliTokenId?.let { ephemeralCredentialId ->
@@ -247,14 +216,6 @@ public fun formatRemoteCallFailureForAgent(
         NotDispatchedReason.EnvironmentOffline ->
             "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' is offline/unavailable; " +
                 "command was NOT dispatched and no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
-
-        NotDispatchedReason.ConcurrencyLimitReached ->
-            "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' reached its concurrency limit; " +
-                "command was NOT dispatched and no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
-
-        NotDispatchedReason.DuplicateCallId ->
-            "FAILED_NOT_DISPATCHED: Duplicate execution call ID rejected before dispatch on environment " +
-                "'${environmentId.value}'; no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
     }
 
     is RemoteCallState.FailedDisconnectedUnknownOutcome ->
@@ -273,11 +234,6 @@ public fun formatRemoteCallFailureForAgent(
 
     is RemoteCallState.Succeeded ->
         "Remote execution on environment '${environmentId.value}' succeeded."
-
-    RemoteCallState.PendingDispatch,
-    is RemoteCallState.Dispatched,
-    is RemoteCallState.Cancelling,
-    -> "Remote execution on environment '${environmentId.value}' ended in non-terminal state $state."
 }
 
 /**

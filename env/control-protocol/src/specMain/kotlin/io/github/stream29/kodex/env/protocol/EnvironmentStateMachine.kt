@@ -33,8 +33,6 @@ public expect fun validateAgentHandshake(
 @Serializable
 public enum class NotDispatchedReason {
     EnvironmentOffline,
-    ConcurrencyLimitReached,
-    DuplicateCallId,
 }
 
 /**
@@ -50,50 +48,24 @@ public enum class DisconnectReason {
 }
 
 /**
- * Lifecycle state of a Backend-managed remote execution call.
+ * Terminal outcome of a Backend-managed remote execution call.
  */
 public sealed interface RemoteCallState {
-    /**
-     * `true` when the call has reached a final immutable state.
-     */
-    public val isTerminal: Boolean
-
     /**
      * `false` only when the Backend is certain the call was never transmitted to the Environment Agent.
      */
     public val sideEffectsPossible: Boolean
 
-    public data object PendingDispatch : RemoteCallState {
-        override val isTerminal: Boolean get() = false
-        override val sideEffectsPossible: Boolean get() = false
-    }
-
-    public data class Dispatched(
-        public val generation: ConnectionGeneration,
-    ) : RemoteCallState {
-        override val isTerminal: Boolean get() = false
-        override val sideEffectsPossible: Boolean get() = true
-    }
-
-    public data class Cancelling(
-        public val generation: ConnectionGeneration,
-    ) : RemoteCallState {
-        override val isTerminal: Boolean get() = false
-        override val sideEffectsPossible: Boolean get() = true
-    }
-
     public data class FailedNotDispatched(
         public val reason: NotDispatchedReason,
         public val message: String,
     ) : RemoteCallState {
-        override val isTerminal: Boolean get() = true
         override val sideEffectsPossible: Boolean get() = false
     }
 
     public data class Succeeded(
         public val result: EnvironmentOperationResult,
     ) : RemoteCallState {
-        override val isTerminal: Boolean get() = true
         override val sideEffectsPossible: Boolean get() = true
     }
 
@@ -101,14 +73,12 @@ public sealed interface RemoteCallState {
         public val message: String,
         public val code: String? = null,
     ) : RemoteCallState {
-        override val isTerminal: Boolean get() = true
         override val sideEffectsPossible: Boolean get() = true
     }
 
     public data class CancelledByBackend(
         public val reason: String? = null,
     ) : RemoteCallState {
-        override val isTerminal: Boolean get() = true
         override val sideEffectsPossible: Boolean get() = true
     }
 
@@ -117,7 +87,6 @@ public sealed interface RemoteCallState {
         public val reason: DisconnectReason,
         public val message: String,
     ) : RemoteCallState {
-        override val isTerminal: Boolean get() = true
         override val sideEffectsPossible: Boolean get() = true
     }
 }

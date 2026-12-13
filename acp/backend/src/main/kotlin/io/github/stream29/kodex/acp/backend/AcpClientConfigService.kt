@@ -18,7 +18,6 @@ public data class AcpEnvironmentDescriptor(
     public val environmentId: String,
     public val displayName: String,
     public val online: Boolean,
-    public val agyAcp: Boolean,
     public val generation: Long? = null,
 )
 

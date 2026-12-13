@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -313,7 +312,6 @@ private suspend fun HttpClient.connectPatchPeer(
                 displayName,
                 osPlatform,
                 id.value,
-                EnvironmentCapabilities(),
                 kodexHome = "/tmp/${id.value}/.kodex",
             ),
         )
@@ -327,6 +325,7 @@ private suspend fun DefaultClientWebSocketSession.nextPatchDispatch(): Environme
     while (true) {
         when (val frame = receivePatchControl()) {
             is EnvironmentControlFrame.Heartbeat -> sendPatchControl(frame)
+            is EnvironmentControlFrame.McpStdioConfigSync -> Unit
             else -> return assertIs<EnvironmentControlFrame.DispatchCall>(frame)
         }
     }
@@ -364,7 +363,7 @@ private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
             displayName = displayName,
             osPlatform = osPlatform,
             hostname = id.value,
-            capabilities = EnvironmentCapabilities(),
+            capabilities = DefaultEnvironmentCapabilities,
             revokedAt = if (revoked) now else null,
             createdAt = now,
         )
@@ -375,13 +374,12 @@ private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-        capabilities: EnvironmentCapabilities,
     ) = PersistedEnvironmentRecord(
         environmentId,
         displayName,
         osPlatform,
         hostname,
-        capabilities,
+        DefaultEnvironmentCapabilities,
         createdAt = Clock.System.now(),
     ).also { records[environmentId] = it }
 

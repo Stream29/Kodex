@@ -12,10 +12,7 @@ import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -28,7 +25,6 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.header
 import io.ktor.server.application.install
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
@@ -308,6 +304,38 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             logs.assertNoSecrets()
         }
     }
+
+    test("normal local close acts as a tail barrier after previously accepted outbound ACP chunks") {
+        withBridgePeer(auth().database) {
+            val bridge = openBridge()
+            val lines = List(16) { index -> rpcLine(index, 64) }
+            for (line in lines) {
+                bridge.sendLine(line)
+            }
+            bridge.close()
+
+            val receivedBytes = mutableListOf<Byte>()
+            while (true) {
+                val raw = socket.incoming.receive()
+                if (raw !is Frame.Text) continue
+                when (val frame = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(raw.readText())) {
+                    is EnvironmentControlFrame.Heartbeat, is EnvironmentControlFrame.McpStdioConfigSync -> continue
+                    is EnvironmentControlFrame.AcpStreamChunk -> {
+                        assertEquals(bridge.bridgeId, frame.bridgeId)
+                        assertEquals(generation, frame.generation)
+                        receivedBytes += Base64.getDecoder().decode(frame.dataBase64).toList()
+                    }
+                    is EnvironmentControlFrame.AcpBridgeClose -> {
+                        assertEquals(bridge.bridgeId, frame.bridgeId)
+                        assertEquals(generation, frame.generation)
+                        break
+                    }
+                    else -> fail("Unexpected control frame before AcpBridgeClose: $frame")
+                }
+            }
+            assertEquals(lines.joinToString("\n", postfix = "\n"), receivedBytes.toByteArray().decodeToString())
+        }
+    }
 }
 
 /** In-memory WebSocket peer with real frame serialization, hub admission/routing and ACP transport. */
@@ -331,16 +359,12 @@ private fun withBridgePeer(
         }
         createClient { install(ClientWebSockets) }.webSocket(
             urlString = "ws://localhost$AgentConnectWebSocketPath",
-            request = {
-                header(EnvironmentAcpClientProfilesHeader, "1")
-                header(EnvironmentAcpBridgeEnvironmentHeader, "1")
-            },
         ) {
             withTimeout(30.seconds) {
                 send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
                     EnvironmentControlFrame.AgentHello(
                         CloudBackendBuildInfo.version, hub.backendInstanceId, FixtureEnv,
-                        "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true), FixtureKodexHome,
+                        "ACP fixture", OsPlatform.Linux, "fixture-host", FixtureKodexHome,
                     ),
                 )))
                 val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()

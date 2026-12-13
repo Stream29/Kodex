@@ -9,17 +9,10 @@ import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-
-/** Advertises that a daemon can decode an explicit ACP bridge command and arguments. */
-public const val EnvironmentAcpClientProfilesHeader: String = "Kodex-Acp-Client-Profiles"
-/** Advertises that a daemon can decode the optional ACP bridge environment field. */
-public const val EnvironmentAcpBridgeEnvironmentHeader: String = "Kodex-Acp-Bridge-Environment"
 
 /**
  * Canonical JSON codec for Backend <-> Environment Agent control frames.
@@ -86,7 +79,6 @@ public sealed interface EnvironmentControlFrame {
         public val displayName: String,
         public val osPlatform: OsPlatform,
         public val hostname: String,
-        public val capabilities: EnvironmentCapabilities,
         /** Effective KODEX_HOME path on this environment (defaults to `~/.kodex` on the daemon). */
         public val kodexHome: String,
         public val discoveredShells: List<AutoDetectedShell> = emptyList(),
@@ -193,14 +185,11 @@ public sealed interface EnvironmentControlFrame {
     /** Opens a transparent ACP stdio bridge using the specified executable and literal arguments. */
     @Serializable
     @SerialName("acp_bridge_open")
-    @OptIn(ExperimentalSerializationApi::class)
     public data class AcpBridgeOpen(
         public val generation: ConnectionGeneration,
         public val bridgeId: String,
         public val command: String,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val args: List<String> = emptyList(),
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val environment: Map<String, String> = emptyMap(),
     ) : EnvironmentControlFrame {
         init {
@@ -569,13 +558,11 @@ public sealed interface EnvironmentOperationResult {
 
     @Serializable
     @SerialName("environment_context_scanned")
-    @OptIn(ExperimentalSerializationApi::class)
     public data class EnvironmentContextScanned(
         /** The canonical cwd when available, otherwise the normalized requested path. */
         public val canonicalWorkingDirectory: String,
         /** Only user-scoped files are returned when the cwd is missing or not a directory. */
         public val files: List<DiscoveredContextFile>,
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
         public val workingDirectoryStatus: ContextWorkingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
     ) : EnvironmentOperationResult
 
@@ -625,11 +612,5 @@ public sealed interface EnvironmentCallOutcome {
     @SerialName("cancelled")
     public data class Cancelled(
         public val reason: String? = null,
-    ) : EnvironmentCallOutcome
-
-    @Serializable
-    @SerialName("duplicate_rejected")
-    public data class DuplicateRejected(
-        public val message: String,
     ) : EnvironmentCallOutcome
 }

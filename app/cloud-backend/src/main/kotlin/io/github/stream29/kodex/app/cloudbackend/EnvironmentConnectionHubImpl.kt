@@ -17,6 +17,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
@@ -41,6 +42,7 @@ import kotlin.time.Instant
 private val hubLogger = KotlinLogging.logger {}
 
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
+internal val DefaultEnvironmentCapabilities: EnvironmentCapabilities = EnvironmentCapabilities(mcpStdio = true)
 
 /** Durable environment inventory and credential checks used by the live connection hub. */
 internal interface EnvironmentConnectionStore {
@@ -53,7 +55,6 @@ internal interface EnvironmentConnectionStore {
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-        capabilities: EnvironmentCapabilities,
     ): PersistedEnvironmentRecord
     fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean
     fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>>
@@ -83,8 +84,7 @@ private class PostgresEnvironmentConnectionStore(private val store: PostgresDevi
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-        capabilities: EnvironmentCapabilities,
-    ) = store.upsertEnvironment(environmentId, displayName, osPlatform, hostname, capabilities)
+    ) = store.upsertEnvironment(environmentId, displayName, osPlatform, hostname)
     override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
         store.updateEnvironmentHeartbeat(environmentId, heartbeatAt)
     override fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId) =
@@ -131,7 +131,6 @@ public class EnvironmentConnectionHub internal constructor(
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
     internal val fileTransfers = FileTransferHub(clock)
     internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
-    internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
 
@@ -219,28 +218,15 @@ public class EnvironmentConnectionHub internal constructor(
         return next
     }
 
-    internal fun recordTerminalCallStateLocked(callId: ExecutionCallId, state: RemoteCallState) {
-        terminalCallStates.remove(callId)
-        terminalCallStates[callId] = state
-        while (terminalCallStates.size > MaxRetainedTerminalCallStates) {
-            val eldest = terminalCallStates.keys.firstOrNull() ?: break
-            terminalCallStates.remove(eldest)
-        }
-    }
-
     public fun listEnvironments(): List<EnvironmentDescriptor> = _environments.value
 
     public fun refreshEnvironments(): List<EnvironmentDescriptor> {
         val persisted = tokenStore.listEnvironments()
         val liveSnapshot: Map<EnvironmentId, Pair<ConnectionGeneration, Long>>
-        val liveCapsSnapshot: Map<EnvironmentId, EnvironmentCapabilities>
         synchronized(stateLock) {
             liveSnapshot = liveSessions
                 .filterValues { !it.closed }
                 .mapValues { (_, live) -> live.generation to live.lastActivityEpochMillis }
-            liveCapsSnapshot = liveSessions
-                .filterValues { !it.closed }
-                .mapValues { (_, live) -> live.capabilities }
         }
         val descriptors = buildList(persisted.size) {
             for (record in persisted) {
@@ -262,7 +248,7 @@ public class EnvironmentConnectionHub internal constructor(
                         displayName = record.displayName,
                         osPlatform = record.osPlatform,
                         hostname = record.hostname,
-                        capabilities = liveCapsSnapshot[record.environmentId] ?: record.capabilities,
+                        capabilities = DefaultEnvironmentCapabilities,
                         status = status,
                         connectionGeneration = if (status == EnvironmentStatus.Online) liveInfo?.first else null,
                         lastHeartbeatEpochMillis = lastHeartbeat,
@@ -276,24 +262,6 @@ public class EnvironmentConnectionHub internal constructor(
 
     public fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
         synchronized(stateLock) { liveSessions[environmentId]?.takeIf { !it.closed }?.generation }
-
-    public fun activeCallCount(environmentId: EnvironmentId): Int =
-        synchronized(stateLock) { liveSessions[environmentId]?.takeIf { !it.closed }?.pendingCalls?.size ?: 0 }
-
-    public fun callState(callId: ExecutionCallId): RemoteCallState? =
-        synchronized(stateLock) {
-            for (live in liveSessions.values) {
-                val handle = live.pendingCalls[callId]
-                if (handle != null) {
-                    return@synchronized if (handle.cancelling) {
-                        RemoteCallState.Cancelling(handle.generation)
-                    } else {
-                        RemoteCallState.Dispatched(handle.generation)
-                    }
-                }
-            }
-            terminalCallStates[callId]
-        }
 
     public suspend fun dispatchCall(
         environmentId: EnvironmentId,
@@ -467,12 +435,13 @@ public class EnvironmentConnectionHub internal constructor(
     ) {
         val disconnect = EnvironmentDisconnect(reason, details)
         val diagnostic = disconnect.describe(live.environmentId, live.generation)
-        val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState.FailedDisconnectedUnknownOutcome>>()
+        val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState>>()
         val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
             if (live.closed) return
             live.disconnect = disconnect
             live.closed = true
+            val unsentCallIds = live.outgoing.closeAndCollectUnsentCallIds()
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
                 stdioMcp.disconnectedLocked()
@@ -480,12 +449,18 @@ public class EnvironmentConnectionHub internal constructor(
             acpBridges = live.acpBridges.values.toList()
             live.acpBridges.clear()
             for ((callId, handle) in live.pendingCalls) {
-                val failedState = RemoteCallState.FailedDisconnectedUnknownOutcome(
-                    generation = live.generation,
-                    reason = reason,
-                    message = diagnostic,
-                )
-                recordTerminalCallStateLocked(callId, failedState)
+                val failedState = if (callId in unsentCallIds) {
+                    RemoteCallState.FailedNotDispatched(
+                        reason = NotDispatchedReason.EnvironmentOffline,
+                        message = diagnostic,
+                    )
+                } else {
+                    RemoteCallState.FailedDisconnectedUnknownOutcome(
+                        generation = live.generation,
+                        reason = reason,
+                        message = diagnostic,
+                    )
+                }
                 failedHandles.add(handle to failedState)
             }
             live.pendingCalls.clear()
@@ -511,5 +486,3 @@ public class EnvironmentConnectionHub internal constructor(
         }
     }
 }
-
-private const val MaxRetainedTerminalCallStates: Int = 1024

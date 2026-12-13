@@ -140,7 +140,7 @@ class AcpAccountUsageStoreTest {
 
     private class Port : AcpEnvironmentUsagePort, AcpEnvironmentBridgeProvider {
         val calls = Channel<CompletableDeferred<AcpShellExecutionResult>>(Channel.UNLIMITED)
-        private val environments = MutableStateFlow(listOf(AcpEnvironmentDescriptor("host", "Host", true, true)))
+        private val environments = MutableStateFlow(listOf(AcpEnvironmentDescriptor("host", "Host", online = true)))
         var cancelled = false
         fun online(value: Boolean) { environments.value = listOf(environments.value.single().copy(online = value)) }
         override fun observeEnvironments() = environments

@@ -14,7 +14,6 @@ import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DirectoryEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -271,7 +270,7 @@ internal suspend fun HttpClient.workspacePeer(
     webSocket(urlString = "ws://localhost/workspace-daemon/${id.value}") {
         sendControl(EnvironmentControlFrame.AgentHello(
             CloudBackendBuildInfo.version, hub.backendInstanceId, id, id.value,
-            OsPlatform.Linux, id.value, EnvironmentCapabilities(), FixtureKodexHome,
+            OsPlatform.Linux, id.value, FixtureKodexHome,
         ))
         assertEquals(id, assertIs<EnvironmentControlFrame.BackendWelcome>(receiveControl()).environmentId)
         hub.environments.first { environments -> environments.any { it.environmentId == id && it.status == EnvironmentStatus.Online } }
@@ -283,6 +282,7 @@ internal suspend fun DefaultClientWebSocketSession.nextDispatch(): EnvironmentCo
     while (true) {
         when (val frame = receiveControl()) {
             is EnvironmentControlFrame.Heartbeat -> sendControl(frame)
+            is EnvironmentControlFrame.McpStdioConfigSync -> Unit
             else -> return assertIs<EnvironmentControlFrame.DispatchCall>(frame)
         }
     }
@@ -373,9 +373,8 @@ private class WorkspaceEnvironmentStore : EnvironmentConnectionStore {
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-        capabilities: EnvironmentCapabilities,
     ) = PersistedEnvironmentRecord(
-        environmentId, displayName, osPlatform, hostname, capabilities, createdAt = Clock.System.now(),
+        environmentId, displayName, osPlatform, hostname, DefaultEnvironmentCapabilities, createdAt = Clock.System.now(),
     ).also { records[environmentId] = it }
     override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
         records.computeIfPresent(environmentId) { _, record -> record.copy(lastHeartbeatAt = heartbeatAt) } != null

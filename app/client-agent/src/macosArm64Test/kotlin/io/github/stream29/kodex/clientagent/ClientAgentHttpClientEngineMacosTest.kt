@@ -26,7 +26,7 @@ import kotlin.test.fail
 
 val clientAgentHttpClientEngineMacosTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("macosArm64ClientAgentAndDefaultHttpClientsUseDarwinWithWebSocketAndTimeoutSupport") {
-        val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L)
+        val client = createClientAgentHttpClient()
         val defaultClient = HttpClient()
         try {
             assertEquals("DarwinClientEngine", client.engine::class.simpleName)
@@ -49,7 +49,7 @@ val clientAgentHttpClientEngineMacosTest by testSuite(compartment = { TestCompar
             )
             for ((status, expected) in cases) {
                 val server = MockBackendWsServer(httpUpgradeRejection = status)
-                val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L)
+                val client = createClientAgentHttpClient()
                 try {
                     val baseUrl = server.start()
                     val wsUrl = baseUrl.replaceFirst("http://", "ws://") + AgentConnectWebSocketPath
@@ -82,7 +82,7 @@ val clientAgentHttpClientEngineMacosTest by testSuite(compartment = { TestCompar
                     get("/probe") { call.respondText("plain-http") }
                 }
             }.start(wait = false)
-            val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L)
+            val client = createClientAgentHttpClient()
             try {
                 val port = plainServer.engine.resolvedConnectors().first().port
                 val httpsFailure = runCatching { client.get("https://127.0.0.1:$port/probe") }.exceptionOrNull()

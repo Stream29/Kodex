@@ -81,13 +81,13 @@ class DualEnvironmentIsolationTest {
 
             val linuxExecutor = DefaultClientAgentExecutor(
                 osPlatform = OsPlatform.Linux,
-                userHomeOverride = linuxHome,
-                virtualRootDirectory = linuxHostRoot,
+                userHomeOverride = Path("/home/alice"),
+                fileSystem = VirtualRootCoroutineFileSystem(linuxHostRoot, OsPlatform.Linux),
             )
             val winExecutor = DefaultClientAgentExecutor(
                 osPlatform = OsPlatform.Windows,
-                userHomeOverride = winHome,
-                virtualRootDirectory = winHostRoot,
+                userHomeOverride = Path("C:/Users/bob"),
+                fileSystem = VirtualRootCoroutineFileSystem(winHostRoot, OsPlatform.Windows),
             )
 
             val daemonLinux = ClientAgentDaemon(
@@ -198,11 +198,11 @@ class DualEnvironmentIsolationTest {
 
             val linuxExecutor = DefaultClientAgentExecutor(
                 osPlatform = OsPlatform.Linux,
-                virtualRootDirectory = linuxHostRoot,
+                fileSystem = VirtualRootCoroutineFileSystem(linuxHostRoot, OsPlatform.Linux),
             )
             val winExecutor = DefaultClientAgentExecutor(
                 osPlatform = OsPlatform.Windows,
-                virtualRootDirectory = winHostRoot,
+                fileSystem = VirtualRootCoroutineFileSystem(winHostRoot, OsPlatform.Windows),
             )
 
             val daemonLinux = ClientAgentDaemon(

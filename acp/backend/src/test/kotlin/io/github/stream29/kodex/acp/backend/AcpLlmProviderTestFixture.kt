@@ -93,7 +93,7 @@ internal suspend fun TestScope.withProvider(
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
-        private fun descriptor() = AcpEnvironmentDescriptor("env-1", "Dev", online(), agyAcp = true, generation = generation())
+        private fun descriptor() = AcpEnvironmentDescriptor("env-1", "Dev", online(), generation = generation())
         override fun listAcpEnvironments() = listOf(descriptor())
         override fun resolveEnvironmentByName(name: String) = descriptor().takeIf { it.displayName == name }
         override fun resolveEnvironmentById(environmentId: String) = descriptor().takeIf { it.environmentId == environmentId }

@@ -246,7 +246,6 @@ private fun buildConfigFromOptions(
         expectedBackendInstanceId = resolvedExpectedBackendId,
         hostname = hostname ?: base?.hostname ?: defaultHostname(),
         osPlatform = base?.osPlatform ?: currentOsPlatform(),
-        capabilities = base?.capabilities ?: defaultClientAgentCapabilities(),
         allowInsecureLoopback = allowInsecureLoopback,
         reconnectDelayMillis = reconnectDelayMillis,
         agentConfigFile = agentConfigFile,

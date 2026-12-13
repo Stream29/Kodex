@@ -157,7 +157,7 @@ class AcpBridgeHandleTest {
     ): Pair<AcpBridgeHandle, AcpClientConfig> {
         val provider = object : AcpEnvironmentBridgeProvider {
             override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = listOf(
-                AcpEnvironmentDescriptor("env", "Test", online = true, agyAcp = false, generation = 1L),
+                AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L),
             )
 
             override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =

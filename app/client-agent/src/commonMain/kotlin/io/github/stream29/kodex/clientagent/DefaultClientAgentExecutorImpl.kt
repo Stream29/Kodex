@@ -4,12 +4,10 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.applypatch.parsePatch
@@ -59,7 +57,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
     userContextRoots: List<Path>?,
     userHomeOverride: Path?,
     defaultWorkingDirectory: Path?,
-    virtualRootDirectory: Path?,
     private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     openFile: suspend (Path) -> EnvironmentOperationResult.LocalFileOpened = { openFileOnHost(osPlatform, it) },
     private val terminalReportHeartbeatMillis: Long = io.github.stream29.kodex.env.protocol.DefaultTerminalReportHeartbeatMillis,
@@ -71,12 +68,10 @@ public actual class DefaultClientAgentExecutor internal constructor(
         fileSystem = fileSystem,
         userHomeOverride = userHomeOverride,
         defaultWorkingDirectory = defaultWorkingDirectory,
-        virtualRootDirectory = virtualRootDirectory,
     )
     private val contextScanner: ClientAgentContextScanner = ClientAgentContextScanner(
         pathResolver = pathResolver,
         userContextRoots = userContextRoots,
-        virtualRootDirectory = virtualRootDirectory,
     )
     private val fileOperations = ClientAgentFileOperations(pathResolver, {
         checkNotNull(fileTransferClient) { "File transfer requires an active daemon HTTP transport." }
@@ -111,11 +106,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
         )
     }
 
-    internal fun createStdioMcpHost(
-        daemonScope: CoroutineScope,
-        environmentId: EnvironmentId,
-    ): ClientAgentStdioMcpHost =
-        ClientAgentStdioMcpHost(daemonScope, environmentId, pathResolver.effectiveUserHomePhysical())
+    public actual override val supportsHostBridges: Boolean get() = true
+
+    public actual override fun hostUserHomeDirectory(): Path? = pathResolver.effectiveUserHomePhysical()
 
     internal suspend fun activeTerminalCount(): Int = processMutex.withLock { activeTerminals.size }
 
@@ -124,14 +117,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         agentId: AgentId?,
         operation: EnvironmentOperation,
         injectedEnv: Map<String, String>,
-    ): EnvironmentOperationResult = execute(callId, agentId, operation, injectedEnv, mcpHost = null)
-
-    internal suspend fun execute(
-        callId: ExecutionCallId,
-        agentId: AgentId?,
-        operation: EnvironmentOperation,
-        injectedEnv: Map<String, String>,
-        mcpHost: ClientAgentStdioMcpHost?,
     ): EnvironmentOperationResult = when (operation) {
         is EnvironmentOperation.SpawnTerminal -> executeSpawnTerminal(operation, injectedEnv)
         is EnvironmentOperation.WriteTerminal -> executeWriteTerminal(operation)
@@ -152,27 +137,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
             sources = operation.sources,
         )
         is EnvironmentOperation.InvokeEnvironmentHook -> executeEnvironmentHook(callId, operation, injectedEnv)
-        is EnvironmentOperation.McpCallTool -> {
-            checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
-            mcpHost.withClient(operation.serverName) { client ->
-                val state = client.state.value
-                check(state == McpClientState.Healthy) {
-                    "Stdio MCP server '${operation.serverName}' is not healthy ($state)."
-                }
-                val tool = client.listTools().firstOrNull { it.toolName == operation.toolName }
-                    ?: throw IllegalArgumentException(
-                        "Stdio MCP server '${operation.serverName}' has no tool '${operation.toolName}'.",
-                    )
-                // Keep the call suspending: CancelCall cancels this request and the MCP SDK sends
-                // notifications/cancelled to the stdio server.
-                EnvironmentOperationResult.McpCallToolOutput(tool.call(operation.arguments))
-            }
-        }
-        is EnvironmentOperation.McpReconnect -> {
-            checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
-            mcpHost.withClient(operation.serverName) { it.reconnect() }
-            EnvironmentOperationResult.McpReconnectOutput
-        }
+        is EnvironmentOperation.McpCallTool,
+        is EnvironmentOperation.McpReconnect,
+        -> error("Stdio MCP requires an active control session.")
     }
 
     public actual override suspend fun cancelCall(callId: ExecutionCallId) {
@@ -184,7 +151,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
      * Cancels transient in-flight call processes (hooks, one-shot probes) on WebSocket disconnect
      * while leaving running remote terminals alive so they continue reporting over HTTP.
      */
-    internal suspend fun cancelInFlightCalls() {
+    public actual override suspend fun cancelInFlightCalls() {
         val processesToTerminate = processMutex.withLock {
             inFlightCallProcesses.values.toList().also { inFlightCallProcesses.clear() }
         }
@@ -636,14 +603,14 @@ public actual fun CoroutineScope.DefaultClientAgentExecutor(
     userContextRoots: List<Path>?,
     userHomeOverride: Path?,
     defaultWorkingDirectory: Path?,
-    virtualRootDirectory: Path?,
+    fileSystem: CoroutineFileSystem,
 ): DefaultClientAgentExecutor = DefaultClientAgentExecutor(
     parentScope = this,
     osPlatform = osPlatform,
     userContextRoots = userContextRoots,
     userHomeOverride = userHomeOverride,
     defaultWorkingDirectory = defaultWorkingDirectory,
-    virtualRootDirectory = virtualRootDirectory,
+    fileSystem = fileSystem,
 )
 
 private data class StdinOp(

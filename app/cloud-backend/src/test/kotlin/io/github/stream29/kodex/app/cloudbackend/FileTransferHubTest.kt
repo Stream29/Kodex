@@ -271,4 +271,28 @@ val fileTransferHubTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }
     }
+
+    test("legacy string-version hello with removed capabilities field returns UNSUPPORTED_PROTOCOL before strict decode") {
+        withWorkspaceHttp { hub ->
+            val id = workspaceTestAlpha
+            val legacyVersion = "${CloudBackendBuildInfo.version}-legacy"
+            val wsClient = createClient { install(ClientWebSockets) }
+            wsClient.webSocket("ws://localhost/workspace-daemon/${id.value}") {
+                send(Frame.Text(
+                    """{"frame_type":"agent_hello","protocolVersion":"$legacyVersion","expectedBackendInstanceId":"${hub.backendInstanceId.value}","environmentId":"${id.value}","displayName":"Legacy","osPlatform":"Linux","hostname":"legacy","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32,"mcpStdio":true},"kodexHome":"/tmp/.kodex"}""",
+                ))
+                val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(receiveControl())
+                assertEquals(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, rejected.code)
+                assertTrue(CloudBackendBuildInfo.version in rejected.message)
+                assertTrue(legacyVersion in rejected.message)
+            }
+            wsClient.webSocket("ws://localhost/workspace-daemon/${id.value}") {
+                send(Frame.Text(
+                    """{"frame_type":"agent_hello","protocolVersion":"${CloudBackendBuildInfo.version}","expectedBackendInstanceId":"${hub.backendInstanceId.value}","environmentId":"${id.value}","displayName":"Current","osPlatform":"Linux","hostname":"current","capabilities":{"maxConcurrentCalls":32},"kodexHome":"/tmp/.kodex"}""",
+                ))
+                val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(receiveControl())
+                assertEquals(HandshakeErrorCode.INVALID_HELLO, rejected.code)
+            }
+        }
+    }
 }

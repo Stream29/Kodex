@@ -18,7 +18,7 @@ import kotlin.test.assertTrue
 
 val clientAgentHttpClientEngineTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("linuxX64ClientAgentHttpClientUsesKodexCurlWithWebSocketSupport") {
-        val client = createClientAgentHttpClient(maxFrameBytes = 1024L * 1024L)
+        val client = createClientAgentHttpClient()
         try {
             assertEquals("KodexCurlClientEngine", client.engine::class.simpleName)
             assertTrue(WebSocketCapability in client.engine.supportedCapabilities)
@@ -43,7 +43,7 @@ val clientAgentHttpClientEngineTest by testSuite(compartment = { TestCompartment
                     }
                 }
             }.start(wait = false)
-            val client = createClientAgentHttpClient(maxFrameBytes = 4L * 1024L * 1024L)
+            val client = createClientAgentHttpClient()
             try {
                 val port = server.engine.resolvedConnectors().first().port
                 val payload = "A".repeat(256 * 1024) + "-END"

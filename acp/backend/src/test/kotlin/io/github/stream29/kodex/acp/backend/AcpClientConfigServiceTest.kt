@@ -81,7 +81,7 @@ class AcpClientConfigServiceTest {
         var online = true
         val envProvider = object : AcpEnvironmentBridgeProvider {
             override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
-                listOf(AcpEnvironmentDescriptor("env-1", "MacBook", online = online, agyAcp = true, generation = 1L))
+                listOf(AcpEnvironmentDescriptor("env-1", "MacBook", online = online, generation = 1L))
 
             override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
                 listAcpEnvironments().firstOrNull { it.displayName == name }

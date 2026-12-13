@@ -4,10 +4,7 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
-import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -18,7 +15,6 @@ import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.bearerAuth
-import io.ktor.client.request.header
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.cancelAndJoin
@@ -64,13 +60,11 @@ internal class ControlledAcpPeer(
             val scheme = if (handle.isTls) "wss" else "ws"
             client.webSocket("$scheme://127.0.0.1:${handle.boundPort}$AgentConnectWebSocketPath", request = {
                 bearerAuth(token)
-                header(EnvironmentAcpBridgeEnvironmentHeader, "1")
-                header(EnvironmentAcpClientProfilesHeader, "1")
             }) {
                 socket = this
                 sendControl(EnvironmentControlFrame.AgentHello(
                     CloudBackendBuildInfo.version, handle.backendInstanceId, id,
-                    "Controlled ACP peer", OsPlatform.Linux, "fixture", EnvironmentCapabilities(agyAcp = true), FixtureKodexHome,
+                    "Controlled ACP peer", OsPlatform.Linux, "fixture", FixtureKodexHome,
                 ))
                 val welcome = receiveControl() as EnvironmentControlFrame.BackendWelcome
                 generation = welcome.connectionGeneration

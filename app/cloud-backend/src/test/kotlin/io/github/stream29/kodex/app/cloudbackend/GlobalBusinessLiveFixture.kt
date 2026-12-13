@@ -21,6 +21,11 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.FileFingerprint
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.isActive
@@ -53,6 +58,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.files.FileMetadata
+import kotlinx.io.files.FileNotFoundException
 import kotlinx.io.files.Path
 import java.net.URI
 import java.nio.file.Files
@@ -260,19 +267,35 @@ internal class GlobalLiveFixture(
             io.github.stream29.kodex.env.protocol.EnvironmentOperationResult)? = null,
         block: suspend CoroutineScope.(DirectoryDaemon) -> R,
     ): R = coroutineScope {
-        val directory = Files.createTempDirectory("fhp04-daemon-")
+        val directory = Files.createTempDirectory("fhp04-daemon-").toRealPath()
         try {
-            Files.createDirectories(directory.resolve("work/shared/$marker"))
-            Files.writeString(directory.resolve("work/shared/not-a-child-directory.txt"), "synthetic")
-            val executor = DefaultClientAgentExecutor(
+            val realWorkDir = directory.resolve("work")
+            Files.createDirectories(realWorkDir.resolve("shared/$marker"))
+            Files.writeString(realWorkDir.resolve("shared/not-a-child-directory.txt"), "synthetic")
+            val virtualExecutor = DefaultClientAgentExecutor(
                 osPlatform = OsPlatform.Linux,
                 userContextRoots = emptyList(),
                 userHomeOverride = Path("/work"),
                 defaultWorkingDirectory = Path("/work"),
-                virtualRootDirectory = Path(directory.toString()),
+                fileSystem = TestVirtualLinuxFileSystem(Path(directory.toString())),
             )
+            val realExecutor = DefaultClientAgentExecutor(
+                osPlatform = OsPlatform.Linux,
+                userContextRoots = emptyList(),
+                userHomeOverride = Path(realWorkDir.toString()),
+                defaultWorkingDirectory = Path(realWorkDir.toString()),
+            )
+            fun toHostPath(logical: String): String {
+                val normalized = logical.trim()
+                return when {
+                    normalized == "~" -> realWorkDir.toString()
+                    normalized.startsWith("~/") -> realWorkDir.resolve(normalized.removePrefix("~/")).toString()
+                    normalized.startsWith("/") -> directory.resolve(normalized.removePrefix("/")).toString()
+                    else -> realWorkDir.resolve(normalized).toString()
+                }
+            }
             val observed = DirectoryDaemon()
-            val wrapping = object : ClientAgentExecutor by executor {
+            val wrapping = object : ClientAgentExecutor by virtualExecutor {
                 override suspend fun execute(
                     callId: ExecutionCallId, agentId: AgentId?, operation: EnvironmentOperation, injectedEnv: Map<String, String>,
                 ): io.github.stream29.kodex.env.protocol.EnvironmentOperationResult {
@@ -283,15 +306,62 @@ internal class GlobalLiveFixture(
                         observed.listEntered.complete(Unit)
                         try { awaitCancellation() } finally { observed.listCancelled.complete(Unit) }
                     }
-                    val kind = when (operation) {
-                        is EnvironmentOperation.StatFile -> "validate"
-                        is EnvironmentOperation.ListDirectory -> "list"
-                        else -> return executor.execute(callId, agentId, operation, injectedEnv)
+                    return when (operation) {
+                        is EnvironmentOperation.SpawnTerminal -> realExecutor.execute(
+                            callId, agentId,
+                            operation.copy(workingDirectory = toHostPath(operation.workingDirectory)),
+                            injectedEnv,
+                        )
+                        is EnvironmentOperation.WriteTerminal,
+                        is EnvironmentOperation.KillTerminal -> realExecutor.execute(callId, agentId, operation, injectedEnv)
+                        is EnvironmentOperation.RunOneShotCommand -> realExecutor.execute(
+                            callId, agentId,
+                            operation.copy(workingDirectory = toHostPath(operation.workingDirectory)),
+                            injectedEnv,
+                        )
+                        is EnvironmentOperation.StatFile -> {
+                            val started = TimeSource.Monotonic.markNow()
+                            virtualExecutor.execute(callId, agentId, operation, injectedEnv).also {
+                                observed.io.add("validate" to started.elapsedNow().inWholeMicroseconds)
+                            }
+                        }
+                        is EnvironmentOperation.ListDirectory -> {
+                            val started = TimeSource.Monotonic.markNow()
+                            virtualExecutor.execute(callId, agentId, operation, injectedEnv).also {
+                                observed.io.add("list" to started.elapsedNow().inWholeMicroseconds)
+                            }
+                        }
+                        else -> virtualExecutor.execute(callId, agentId, operation, injectedEnv)
                     }
-                    val started = TimeSource.Monotonic.markNow()
-                    return executor.execute(callId, agentId, operation, injectedEnv).also {
-                        observed.io.add(kind to started.elapsedNow().inWholeMicroseconds)
-                    }
+                }
+
+                override fun attachTerminalReportHttpClient(
+                    httpClient: HttpClient,
+                    backendHttpBaseUrl: String,
+                    token: String,
+                ) {
+                    virtualExecutor.attachTerminalReportHttpClient(httpClient, backendHttpBaseUrl, token)
+                    realExecutor.attachTerminalReportHttpClient(httpClient, backendHttpBaseUrl, token)
+                }
+
+                override suspend fun cancelCall(callId: ExecutionCallId) {
+                    virtualExecutor.cancelCall(callId)
+                    realExecutor.cancelCall(callId)
+                }
+
+                override suspend fun cancelInFlightCalls() {
+                    virtualExecutor.cancelInFlightCalls()
+                    realExecutor.cancelInFlightCalls()
+                }
+
+                override suspend fun cleanupDisconnected() {
+                    virtualExecutor.cleanupDisconnected()
+                    realExecutor.cleanupDisconnected()
+                }
+
+                override fun close() {
+                    virtualExecutor.close()
+                    realExecutor.close()
                 }
             }
             val daemonToken = tokens.createToken("test daemon", TokenRole.EnvironmentAgent, id)
@@ -337,4 +407,56 @@ private object NoTestOAuth : OAuthAttemptBusiness {
     override fun observeOAuthAttempt(ref: AttemptRef) = error("FHP-06 is not registered")
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef): Unit = error("FHP-06 is not registered")
     override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit = error("FHP-06 is not registered")
+}
+
+private class TestVirtualLinuxFileSystem(
+    private val root: Path,
+    private val delegate: CoroutineFileSystem = SystemCoroutineFileSystem,
+) : CoroutineFileSystem {
+    private fun normalizedSegments(path: Path): List<String> {
+        val collapsed = mutableListOf<String>()
+        for (segment in path.toString().replace('\\', '/').trimStart('/').split('/')) {
+            when (segment) {
+                "", "." -> Unit
+                ".." -> if (collapsed.isNotEmpty()) collapsed.removeAt(collapsed.lastIndex)
+                else -> collapsed += segment
+            }
+        }
+        return collapsed
+    }
+
+    private fun hostPath(path: Path): Path =
+        normalizedSegments(path).fold(root) { acc, segment -> Path(acc, segment) }
+
+    private fun virtualPath(path: Path): Path {
+        val segments = normalizedSegments(path)
+        return Path(if (segments.isEmpty()) "/" else "/${segments.joinToString("/")}")
+    }
+
+    override suspend fun exists(path: Path): Boolean = delegate.exists(hostPath(path))
+    override suspend fun delete(path: Path, mustExist: Boolean) = delegate.delete(hostPath(path), mustExist)
+    override suspend fun createDirectories(path: Path, mustCreate: Boolean) = delegate.createDirectories(hostPath(path), mustCreate)
+    override suspend fun atomicMove(source: Path, destination: Path) = delegate.atomicMove(hostPath(source), hostPath(destination))
+    override suspend fun metadataOrNull(path: Path): FileMetadata? = delegate.metadataOrNull(hostPath(path))
+    override suspend fun fingerprintOrNull(path: Path): FileFingerprint? = delegate.fingerprintOrNull(hostPath(path))
+
+    override suspend fun resolve(path: Path): Path {
+        if (!delegate.exists(hostPath(path))) throw FileNotFoundException("Virtual path does not exist: $path")
+        return virtualPath(path)
+    }
+
+    override suspend fun list(directory: Path): Collection<Path> {
+        val base = virtualPath(directory)
+        return delegate.list(hostPath(directory)).map { child -> Path(base, child.name) }
+    }
+
+    override suspend fun <R> useSource(path: Path, block: suspend (CoroutineRawSource) -> R): R =
+        delegate.useSource(hostPath(path), block)
+
+    override suspend fun <R> useSink(
+        path: Path,
+        append: Boolean,
+        mustCreate: Boolean,
+        block: suspend (CoroutineRawSink) -> R,
+    ): R = delegate.useSink(hostPath(path), append, mustCreate, block)
 }

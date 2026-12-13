@@ -7,8 +7,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -392,17 +390,12 @@ public class PostgresDeviceTokenStore(
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-        capabilities: EnvironmentCapabilities,
     ): PersistedEnvironmentRecord {
         val trimmedName = displayName.trim()
         val trimmedHost = hostname.trim()
         require(trimmedName.isNotEmpty()) { "Environment displayName must not be blank." }
         require(trimmedHost.isNotEmpty()) { "Environment hostname must not be blank." }
         val now = clock.now()
-        val capabilitiesJson = EnvironmentControlJson.encodeToString(
-            EnvironmentCapabilities.serializer(),
-            capabilities,
-        )
         val rawRow = database.transaction {
             CloudEnvironmentsTable.upsertReturning(
                 CloudEnvironmentsTable.environmentId,
@@ -411,7 +404,7 @@ public class PostgresDeviceTokenStore(
                     it[CloudEnvironmentsTable.displayName] = trimmedName
                     it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
                     it[CloudEnvironmentsTable.hostname] = trimmedHost
-                    it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                    it[CloudEnvironmentsTable.capabilitiesJson] = EmptyCapabilitiesJson
                     it[CloudEnvironmentsTable.lastHeartbeatAt] = now
                 },
             ) {
@@ -420,7 +413,7 @@ public class PostgresDeviceTokenStore(
                 it[CloudEnvironmentsTable.customDisplayName] = null
                 it[CloudEnvironmentsTable.osPlatform] = osPlatform.name
                 it[CloudEnvironmentsTable.hostname] = trimmedHost
-                it[CloudEnvironmentsTable.capabilitiesJson] = capabilitiesJson
+                it[CloudEnvironmentsTable.capabilitiesJson] = EmptyCapabilitiesJson
                 it[CloudEnvironmentsTable.revokedAt] = null
                 it[CloudEnvironmentsTable.lastHeartbeatAt] = now
                 it[CloudEnvironmentsTable.createdAt] = now
@@ -587,16 +580,12 @@ public class PostgresDeviceTokenStore(
 
             val envUpdated = when {
                 envRow == null && tokensRevoked > 0 -> {
-                    val emptyCapsJson = EnvironmentControlJson.encodeToString(
-                        EnvironmentCapabilities.serializer(),
-                        EnvironmentCapabilities(),
-                    )
                     CloudEnvironmentsTable.insert {
                         it[CloudEnvironmentsTable.environmentId] = environmentId.value
                         it[displayName] = environmentId.value
                         it[osPlatform] = OsPlatform.Linux.name
                         it[hostname] = "revoked"
-                        it[capabilitiesJson] = emptyCapsJson
+                        it[capabilitiesJson] = EmptyCapabilitiesJson
                         it[revokedAt] = now
                         it[lastHeartbeatAt] = null
                         it[createdAt] = now
@@ -746,12 +735,13 @@ private fun rowToDeviceTokenRecord(row: ResultRow): DeviceTokenRecord = DeviceTo
     lastUsedAt = row[CloudDeviceTokensTable.lastUsedAt],
 )
 
+private const val EmptyCapabilitiesJson: String = "{}"
+
 private data class RawPersistedEnvironmentRow(
     val environmentId: String,
     val displayName: String,
     val osPlatform: String,
     val hostname: String,
-    val capabilitiesJson: String,
     val revokedAt: Instant?,
     val lastHeartbeatAt: Instant?,
     val createdAt: Instant,
@@ -763,25 +753,17 @@ private fun rowToRawPersistedEnvironment(row: ResultRow): RawPersistedEnvironmen
         ?: row[CloudEnvironmentsTable.displayName],
     osPlatform = row[CloudEnvironmentsTable.osPlatform],
     hostname = row[CloudEnvironmentsTable.hostname],
-    capabilitiesJson = row[CloudEnvironmentsTable.capabilitiesJson],
     revokedAt = row[CloudEnvironmentsTable.revokedAt],
     lastHeartbeatAt = row[CloudEnvironmentsTable.lastHeartbeatAt],
     createdAt = row[CloudEnvironmentsTable.createdAt],
 )
-
-private val LenientCapabilitiesJson = kotlinx.serialization.json.Json {
-    ignoreUnknownKeys = true
-}
 
 private fun decodePersistedEnvironment(row: RawPersistedEnvironmentRow): PersistedEnvironmentRecord = PersistedEnvironmentRecord(
     environmentId = EnvironmentId(row.environmentId),
     displayName = row.displayName,
     osPlatform = parseOsPlatformColumn(row.osPlatform),
     hostname = row.hostname,
-    capabilities = LenientCapabilitiesJson.decodeFromString(
-        EnvironmentCapabilities.serializer(),
-        row.capabilitiesJson,
-    ),
+    capabilities = DefaultEnvironmentCapabilities,
     revokedAt = row.revokedAt,
     lastHeartbeatAt = row.lastHeartbeatAt,
     createdAt = row.createdAt,
