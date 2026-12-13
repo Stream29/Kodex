@@ -125,6 +125,7 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
                 Text("$indent$marker ${item.step}", if (value.pending) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
             }
         }
+        value.failureMessage?.let { RecordedError(it, HistoryTextStyle.Dim) }
     }
     @Composable override fun Tool(
         summary: String, rawName: String?, status: String, expansionKey: Any,

@@ -7,10 +7,14 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.sp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.app.ui.browser.BrowserTheme
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.openai.*
@@ -21,15 +25,18 @@ import kotlin.time.Duration.Companion.microseconds
 val offscreenHistoryToolsTest by testSuite {
     for (width in listOf(160, 360)) for (scale in listOf(1f, 1.5f)) {
         test("Plan status columns stay aligned and compact width=$width scale=$scale") { offscreenTest {
-            val longStep = "Multi-line plan " + "Unicode 步骤 ".repeat(3)
+            val longStep = "核对 app/web/renderer/src/wasmJsMain/kotlin/HistoryContentRenderer.kt " +
+                "并确认长路径和中文步骤能够自然折行"
             val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(null, listOf(
                 PlanItemArg("FIRST_PLAN_STEP", StepStatus.Completed),
                 PlanItemArg(longStep, StepStatus.InProgress),
                 PlanItemArg("FINAL_PLAN_STEP", StepStatus.Pending),
             )))
             val scene = OffscreenScene.create(width = width, height = 2000) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                    HistoryPlanContent(event, rememberComposeHistoryContentRenderer())
+                BrowserTheme {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
+                        HistoryPlanContent(event, rememberComposeHistoryContentRenderer())
+                    }
                 }
             }
             try {
@@ -41,45 +48,162 @@ val offscreenHistoryToolsTest by testSuite {
                 assertTrue(first.left > heading.left)
                 assertEquals(first.left, middle.left)
                 assertEquals(first.left, last.left)
-                assertEquals(first.bottom, middle.top)
-                assertEquals(middle.bottom, last.top)
-                assertTrue(scene.hasText("x"))
-                assertTrue(scene.hasText(">"))
-                assertFalse(scene.hasText("[x]"))
-                val statuses = scene.nodes().mapNotNull { it.config.getOrNull(SemanticsProperties.StateDescription) }
-                assertEquals(listOf("Completed", "In progress", "Pending"),
-                    statuses.filter { it in listOf("Completed", "In progress", "Pending") })
-                fun layout(value: String): TextLayoutResult {
-                    val layouts = mutableListOf<TextLayoutResult>()
-                    assertTrue(assertNotNull(scene.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-                    return layouts.single()
+                assertTrue(middle.top - first.bottom in 1f..6f)
+                assertTrue(last.top - middle.bottom in 1f..6f)
+                assertTrue(listOf(first, middle, last).all { it.right <= width })
+                assertTrue(listOf("[x]", ">", "x").none(scene::hasText))
+
+                val statuses = listOf("Completed", "In progress", "Pending")
+                val statusRows = scene.nodes().filter {
+                    it.config.getOrNull(SemanticsProperties.StateDescription) in statuses
                 }
-                val middleLayout = layout(longStep)
-                assertTrue(middleLayout.lineCount > 1)
-                assertFalse(middleLayout.hasVisualOverflow)
+                assertEquals(statuses, statusRows.map { it.config.getOrNull(SemanticsProperties.StateDescription) })
+                assertTrue(statusRows.all { it.config.getOrNull(SemanticsActions.OnClick) == null })
+                assertEquals(
+                    listOf("history-plan-icon-completed", "history-plan-icon-in-progress", "history-plan-icon-pending"),
+                    scene.nodes().mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+                        .filter { it.startsWith("history-plan-icon-") },
+                )
+                with(scene.planTextLayout("Update Plan").layoutInput.style) {
+                    assertEquals(14.sp, fontSize)
+                    assertEquals(21.sp, lineHeight)
+                    assertEquals(FontWeight.Bold, fontWeight)
+                }
+                for ((step, weight) in listOf(
+                    "FIRST_PLAN_STEP" to FontWeight.Normal,
+                    longStep to FontWeight.SemiBold,
+                    "FINAL_PLAN_STEP" to FontWeight.Normal,
+                )) {
+                    val layout = scene.planTextLayout(step)
+                    with(layout.layoutInput.style) {
+                        assertEquals(13.sp, fontSize)
+                        assertEquals(19.sp, lineHeight)
+                        assertEquals(weight, fontWeight)
+                    }
+                    if (step == longStep) assertTrue(layout.lineCount > 1)
+                    assertFalse(layout.hasVisualOverflow)
+                }
             } finally { scene.close() }
         } }
     }
-    test("shared Plan shows ordered read-only steps and status semantics with elapsed time") { offscreenTest {
+    test("Plan progress count and elapsed time share the heading without a middle dot") { offscreenTest {
         val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs("  Explanation  ", listOf(
             PlanItemArg("First", StepStatus.Completed), PlanItemArg("Second", StepStatus.InProgress), PlanItemArg("Third", StepStatus.Pending),
         )))
-        val scene = OffscreenScene.create { HistoryPlanContent(event, rememberComposeHistoryContentRenderer(1_500.microseconds)) }
+        val scene = OffscreenScene.create { BrowserTheme { HistoryPlanContent(event, rememberComposeHistoryContentRenderer(1_500.microseconds)) } }
         try {
-            scene.settle { scene.hasText("Update Plan") && scene.hasText(" +2ms") }
-            val rows = listOf("Explanation", "First", "Second", "Third")
-            assertTrue(rows.all(scene::hasText))
-            assertTrue(scene.text("Explanation").boundsInRoot.left > scene.text("Update Plan").boundsInRoot.left)
-            assertEquals(rows, rows.sortedBy { scene.text(it).boundsInWindow.top })
-            val statuses = scene.nodes().filter {
-                it.config.getOrNull(SemanticsProperties.StateDescription) in listOf("Completed", "In progress", "Pending")
+            scene.settle { scene.hasText("1/3") && scene.hasText(" +2ms") }
+            val heading = scene.text("Update Plan").boundsInRoot
+            val explanation = scene.text("Explanation").boundsInRoot
+            val count = scene.text("1/3").boundsInRoot
+            val elapsed = scene.text(" +2ms").boundsInRoot
+            assertTrue(heading.right < explanation.left && explanation.right < count.left && count.right < elapsed.left)
+            assertTrue(listOf(explanation, count, elapsed).all { it.center.y in heading.top..heading.bottom })
+            for (label in listOf("1/3", " +2ms")) {
+                with(scene.planTextLayout(label).layoutInput.style) {
+                    assertEquals(12.sp, fontSize)
+                    assertEquals("tnum", fontFeatureSettings)
+                }
             }
-            assertEquals(listOf("Completed", "In progress", "Pending"),
-                statuses.map { it.config.getOrNull(SemanticsProperties.StateDescription) })
-            assertTrue(statuses.all { it.config.getOrNull(SemanticsActions.OnClick) == null })
-            assertFalse(scene.hasText("    [x] First"))
-            assertFalse(scene.hasText("Plan updated"))
-            scene.frame()
+            assertEquals(FontWeight.SemiBold, scene.planTextLayout("1/3").layoutInput.style.fontWeight)
+            val renderedText = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+            assertTrue(renderedText.none { text -> text.text.any { it.code == 0x00B7 } })
+        } finally { scene.close() }
+    } }
+
+    test("single-line Plan explanation ellipsizes inline and expands to selectable wrapped text") { offscreenTest {
+        val note = "Review the full plan explanation. ".repeat(8).trim()
+        val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(note, listOf(
+            PlanItemArg("First step", StepStatus.InProgress),
+        )))
+        val scene = OffscreenScene.create(width = 160) {
+            BrowserTheme { HistoryPlanContent(event, rememberComposeHistoryContentRenderer()) }
+        }
+        try {
+            scene.settle { scene.hasText(note) }
+            val heading = scene.text("Update Plan").boundsInRoot
+            val collapsed = scene.text(note)
+            assertTrue(collapsed.boundsInRoot.left > heading.right)
+            assertTrue(collapsed.boundsInRoot.center.y in heading.top..heading.bottom)
+            assertEquals("Expand plan explanation", collapsed.config.getOrNull(SemanticsActions.OnClick)?.label)
+            val collapsedLayout = scene.planTextLayout(note)
+            assertEquals(1, collapsedLayout.lineCount)
+            assertEquals(1, collapsedLayout.layoutInput.maxLines)
+            assertEquals(TextOverflow.Ellipsis, collapsedLayout.layoutInput.overflow)
+            assertTrue(
+                collapsedLayout.isLineEllipsized(0) || collapsedLayout.hasVisualOverflow ||
+                    collapsedLayout.getLineEnd(0, visibleEnd = true) < note.length,
+            )
+            assertEquals(12.sp, collapsedLayout.layoutInput.style.fontSize)
+
+            scene.click(note)
+            scene.settle { scene.hasText(note) && scene.text(note).boundsInRoot.top >= heading.bottom }
+            val expanded = scene.text(note)
+            assertTrue(expanded.boundsInRoot.bottom < scene.text("First step").boundsInRoot.top)
+            assertEquals("Collapse plan explanation", expanded.config.getOrNull(SemanticsActions.OnClick)?.label)
+            val expandedLayout = scene.planTextLayout(note)
+            assertTrue(expandedLayout.lineCount > 1)
+            assertFalse(expandedLayout.hasVisualOverflow)
+            assertEquals(note, expandedLayout.layoutInput.text.text)
+
+            scene.click(note)
+            scene.settle { scene.text(note).boundsInRoot.center.y in heading.top..heading.bottom }
+            val recollapsed = scene.planTextLayout(note)
+            assertEquals(1, recollapsed.lineCount)
+            assertEquals(TextOverflow.Ellipsis, recollapsed.layoutInput.overflow)
+            assertTrue(
+                recollapsed.isLineEllipsized(0) || recollapsed.hasVisualOverflow ||
+                    recollapsed.getLineEnd(0, visibleEnd = true) < note.length,
+            )
+        } finally { scene.close() }
+    } }
+
+    test("multiline Plan explanation stays below the heading and above its steps") { offscreenTest {
+        val note = "Plan details\nSkipped: optional follow-up"
+        val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(note, listOf(
+            PlanItemArg("First step", StepStatus.Completed),
+        )))
+        val scene = OffscreenScene.create(width = 160) {
+            BrowserTheme { HistoryPlanContent(event, rememberComposeHistoryContentRenderer()) }
+        }
+        try {
+            scene.settle { scene.hasText(note) }
+            val explanation = scene.text(note)
+            assertTrue(scene.text("Update Plan").boundsInRoot.bottom < explanation.boundsInRoot.top)
+            assertTrue(explanation.boundsInRoot.bottom < scene.text("First step").boundsInRoot.top)
+            assertNull(explanation.config.getOrNull(SemanticsActions.OnClick))
+            val layout = scene.planTextLayout(note)
+            assertEquals(12.sp, layout.layoutInput.style.fontSize)
+            assertEquals(note, layout.layoutInput.text.text)
+            assertTrue(layout.lineCount >= 2)
+            assertFalse(layout.hasVisualOverflow)
+        } finally { scene.close() }
+    } }
+
+    test("failed Plan update shows one inline error and does not emphasize draft progress") { offscreenTest {
+        val message = "Update rejected: the previous plan is still active."
+        val explanation = "Draft explanation"
+        val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(explanation, listOf(
+            PlanItemArg("Draft step", StepStatus.InProgress),
+        )), result = StablePlanUpdateResult.Failure(message))
+        val scene = OffscreenScene.create {
+            BrowserTheme { HistoryPlanContent(event, rememberComposeHistoryContentRenderer()) }
+        }
+        try {
+            scene.settle { scene.hasText("Plan update failed") && scene.hasText(message) }
+            assertTrue(scene.hasText("Unapplied"))
+            assertFalse(scene.hasText("0/1"))
+            val rows = listOf(message, "Not applied; previous plan unchanged.", explanation, "Draft step")
+            assertEquals(rows, rows.sortedBy { scene.text(it).boundsInRoot.top })
+            assertTrue(scene.text(message).boundsInRoot.top > scene.text("Plan update failed").boundsInRoot.bottom)
+            assertNull(scene.text(explanation).config.getOrNull(SemanticsActions.OnClick))
+            with(scene.planTextLayout(message).layoutInput.style) {
+                assertEquals(14.sp, fontSize)
+                assertEquals(21.sp, lineHeight)
+            }
+            assertEquals(FontWeight.Normal, scene.planTextLayout("Draft step").layoutInput.style.fontWeight)
+            assertEquals(1, scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                .count { it.text == message })
         } finally { scene.close() }
     } }
 
@@ -87,14 +211,16 @@ val offscreenHistoryToolsTest by testSuite {
         test("empty Plan is explicit rather than a missing body pending=$pending") { offscreenTest {
             val arguments = UpdatePlanArgs(plan = emptyList())
             val scene = OffscreenScene.create {
-                val renderer = rememberComposeHistoryContentRenderer()
-                if (pending) HistoryPlanContent(PendingPlanUpdate("plan", arguments = arguments), renderer)
-                else HistoryPlanContent(StablePlanUpdate("plan", arguments = arguments), renderer)
+                BrowserTheme {
+                    val renderer = rememberComposeHistoryContentRenderer()
+                    if (pending) HistoryPlanContent(PendingPlanUpdate("plan", arguments = arguments), renderer)
+                    else HistoryPlanContent(StablePlanUpdate("plan", arguments = arguments), renderer)
+                }
             }
             try {
                 scene.settle { scene.hasText("(no steps provided)") }
                 assertTrue(scene.hasText(if (pending) "Updating Plan" else "Update Plan"))
-                scene.frame()
+                assertFalse(scene.hasText("0/0"))
             } finally { scene.close() }
         } }
     }
@@ -241,4 +367,11 @@ val offscreenHistoryToolsTest by testSuite {
             scene.frame()
         } finally { scene.close() }
     } }
+}
+
+private fun OffscreenScene.planTextLayout(value: String): TextLayoutResult {
+    val layouts = mutableListOf<TextLayoutResult>()
+    val action = assertNotNull(text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
+    assertTrue(action(layouts))
+    return layouts.single()
 }

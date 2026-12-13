@@ -15,13 +15,9 @@ import kotlin.time.Duration
 
 @Composable
 public actual fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer) {
-    PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer)
-    if (event is StablePlanUpdate) {
-        val failure = event.result as? StablePlanUpdateResult.Failure
-        failure?.message?.takeIf(String::isNotBlank)?.let { message ->
-            renderer.RecordedError(message, HistoryTextStyle.Dim)
-        }
-    }
+    val failureMessage = ((event as? StablePlanUpdate)?.result as? StablePlanUpdateResult.Failure)
+        ?.message?.takeIf(String::isNotBlank)
+    PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer, failureMessage)
 }
 
 @Composable
@@ -32,9 +28,10 @@ public actual fun HistoryPlanContent(event: PendingPlanUpdate, renderer: History
 @Composable
 private fun PlanContent(
     explanation: String?, plan: List<PlanItemArg>, pending: Boolean, renderer: HistoryContentRenderer,
+    failureMessage: String? = null,
 ) {
     val note = explanation?.trim()?.takeIf(String::isNotEmpty)
-    renderer.Plan(HistoryPlanModel(note, plan, pending, "(no steps provided)"))
+    renderer.Plan(HistoryPlanModel(note, plan, pending, "(no steps provided)", failureMessage = failureMessage))
 }
 
 @Composable

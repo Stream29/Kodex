@@ -25,6 +25,7 @@ public data class HistoryPlanModel(
     public val steps: List<PlanItemArg>,
     public val pending: Boolean,
     public val emptyLabel: String?,
+    public val failureMessage: String? = null,
 )
 
 /** Shared History/Index elapsed display, rounding nearest-millisecond ties away from zero. */

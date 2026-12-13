@@ -260,7 +260,7 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
             val renderer = rememberComposeHistoryFormRenderer()
             questions.forEach { renderer.Row(it) }
         }
-        plan != null -> ComposeHistoryPlanBody(plan)
+        plan != null -> ComposeHistoryPlanBody(plan, showGuideLine = false)
         else -> SelectionContainer { Text(detail.content) }
     }
 }
