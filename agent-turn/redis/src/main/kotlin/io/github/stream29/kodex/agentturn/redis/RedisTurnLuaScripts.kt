@@ -18,7 +18,7 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     """
     $CLOCK
     local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
-    local stream, queued, turnEvents, controlEvents, admission = unpack(KEYS, 7, 11)
+    local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
 
@@ -102,8 +102,18 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       if popped then controlsChanged() end
     end
 
-    local function appendUnseen(raw, fingerprint)
+    local function existingAdmissionFingerprint()
       local existing = redis.call('GET', admission)
+      if existing then return existing end
+      if legacyAdmission and legacyAdmission ~= '' then
+        local legacy = redis.call('GET', legacyAdmission)
+        if legacy then return legacy end
+      end
+      return nil
+    end
+
+    local function appendUnseen(raw, fingerprint)
+      local existing = existingAdmissionFingerprint()
       if existing then
         return existing == fingerprint and 'AlreadyAccepted' or 'PayloadConflict'
       end
@@ -384,7 +394,7 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
       end
       if not covered then
         -- A deduplication marker alone does not mean there is a FailTurn to run.
-        if stopped and redis.call('EXISTS', admission) == 1 then return 0 end
+        if stopped and existingAdmissionFingerprint() then return 0 end
         appendUnseen(ARGV[9], ARGV[10])
       end
     end
@@ -403,3 +413,36 @@ internal val LUA_RESOLVE_WATCHDOG = turnScript("""
     disarm()
     return 1
 """)
+
+// Maintenance cutover primitive (v8 -> v9): removes retired completion-cleanup ClearPending entries
+// matched by exact raw JSON predicate (type == "clear_pending" and JSON boolean from_completion == true).
+internal val LUA_DRAIN_LEGACY_COMPLETION_CLEAR_PENDING = RedisLuaScript("""
+    local controls, version, controlEvents = KEYS[1], KEYS[2], KEYS[3]
+    if redis.call('TYPE', controls).ok ~= 'list' then return 0 end
+    local queue = redis.call('LRANGE', controls, 0, -1)
+    if #queue == 0 then return 0 end
+    local kept = {}
+    local removed = 0
+    for _, raw in ipairs(queue) do
+      local ok, record = pcall(cjson.decode, raw)
+      if ok and type(record) == 'table'
+          and record.type == 'clear_pending'
+          and type(record.from_completion) == 'boolean'
+          and record.from_completion == true then
+        removed = removed + 1
+      else
+        kept[#kept + 1] = raw
+      end
+    end
+    if removed == 0 then return 0 end
+    redis.call('DEL', controls)
+    if #kept > 0 then
+      for i = 1, #kept, 256 do
+        local chunkEnd = math.min(i + 255, #kept)
+        redis.call('RPUSH', controls, unpack(kept, i, chunkEnd))
+      end
+    end
+    redis.call('INCR', version)
+    redis.call('PUBLISH', controlEvents, 'changed')
+    return removed
+""".trimIndent())

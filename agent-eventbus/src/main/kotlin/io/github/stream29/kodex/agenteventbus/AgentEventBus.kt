@@ -18,7 +18,7 @@ public interface AgentEventBus {
     /** An empty [content] is a no-op. */
     public suspend fun submitUserMessage(agentId: AgentId, content: List<ContentItem>)
 
-    /** Queues a completion notice unless the parent is itself a completed subagent. */
+    /** Queues a completion notice for [parentAgentId] regardless of completion status. */
     public suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId)
 
     /** Writes only the parallel AskUser track; does not enqueue a control or interrupt a turn. */
@@ -37,6 +37,6 @@ public interface AgentEventBus {
      */
     public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
 
-    /** Queues a fired schedule trigger unless the target is a completed subagent. */
+    /** Queues a fired schedule trigger for [agentId]. */
     public suspend fun submitScheduleTrigger(agentId: AgentId, scheduleId: Long, description: String)
 }

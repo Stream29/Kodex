@@ -36,10 +36,13 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 SELECT a.agent_id,
                        a.parent_agent_id,
                        a.root_agent_id,
+                       (a.parent_agent_id IS NULL) AS is_root,
                        rs.archived_at AS root_archived_at,
-                       EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = a.root_agent_id) AS root_has_schedule
+                       (a.parent_agent_id IS NULL AND EXISTS (
+                           SELECT 1 FROM schedules sc WHERE sc.root_agent_id = rs.root_agent_id
+                       )) AS root_has_schedule
                 FROM agents a
-                LEFT JOIN sessions rs ON rs.root_agent_id = a.root_agent_id
+                LEFT JOIN sessions rs ON rs.root_agent_id = a.agent_id AND a.parent_agent_id IS NULL
                 WHERE a.agent_id = ?
             ), args AS (
                 SELECT ?::integer[] AS running, ?::boolean AS include_completed,
@@ -85,6 +88,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                    a.frontier_kind,
                    a.has_pending_ask,
                    (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
+                   selected.is_root,
                    selected.root_archived_at,
                    selected.root_has_schedule
             FROM selected
@@ -121,11 +125,16 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 var parent: StoredAgentSummary? = null
                 var selected: StoredAgentSummary? = null
                 val hidden = rows.getLong(14).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val rootArchivedAt = rows.getObject(15, OffsetDateTime::class.java)?.toInstant()?.let {
+                val selectedIsRoot = rows.getBoolean(15)
+                val rootArchivedAt = rows.getObject(16, OffsetDateTime::class.java)?.toInstant()?.let {
                     Instant.fromEpochSeconds(it.epochSecond, it.nano)
                 }
-                val rootHasSchedule = rows.getBoolean(16)
-                val selectedSessionLifecycle = SessionLifecycle.fromFacts(rootArchivedAt, rootHasSchedule)
+                val rootHasSchedule = rows.getBoolean(17)
+                val selectedSessionLifecycle = if (selectedIsRoot) {
+                    SessionLifecycle.fromFacts(rootArchivedAt, rootHasSchedule)
+                } else {
+                    null
+                }
                 do {
                     val id = rows.getInt(1)
                     if (rows.wasNull()) continue

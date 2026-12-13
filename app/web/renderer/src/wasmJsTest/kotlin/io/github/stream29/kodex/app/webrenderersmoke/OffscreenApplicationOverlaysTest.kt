@@ -131,7 +131,7 @@ val offscreenApplicationOverlaysTest by testSuite {
             CompositionLocalProvider(LocalSidebarFocusRestoreAllowed provides { !dialog }) {
                 SessionCatalogPanel(
                     "Sessions", listOf(SessionGroupRow.Entry(null, entry, false)), false, {},
-                    rememberComposeSessionGroupsRenderer(), { throw it }, onOpen = {}, onSetCompletion = { _, _ -> },
+                    rememberComposeSessionGroupsRenderer(), { throw it }, onOpen = {}, onSetCompletion = null,
                     onRename = {
                         dialog = true
                         focusManager.clearFocus()

@@ -8,6 +8,9 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -215,7 +218,6 @@ internal class FakeAgentBackend(
             rootAgentId = agent.rootAgentId, name = displayNameLocked(agent),
             createdAt = agent.createdAt, updatedAt = agent.updatedAt,
             lifecycle = lifecycle,
-            completionStatus = agent.completionStatus,
             hasError = hasError,
             running = agent.running.value, isActive = true,
             cwd = cwd, providerConfig = provider,
@@ -287,6 +289,7 @@ internal class FakeAgentBackend(
         unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.outcome, b.expectedInvocationId) }
         unary(S.reopenAgent) { p, _ ->
             val agent = requireAgent(p.agentId)
+            if (agent.parentAgentId == null) rejectFakeRoute(INVALID_REQUEST)
             agent.turnMutex.withLock {
                 val reopened = agent.completed
                 agent.completionStatus = null
@@ -327,7 +330,8 @@ internal class FakeAgentBackend(
         if (head.revertClock != position.revertClock) rejectFakeRoute(REVERT_CLOCK_MISMATCH)
         if (position.commitIndex > head.headIndex) rejectFakeRoute(INVALID_HISTORY_BOUNDARY)
         return try {
-            storage.getStateAt(position.revertClock, position.commitIndex).toSnapshot()
+            storage.getStateAt(position.revertClock, position.commitIndex)
+                .toSnapshot(storage, position.revertClock, position.commitIndex)
         } catch (_: RevertClockMismatchException) {
             rejectFakeRoute(REVERT_CLOCK_MISMATCH)
         }
@@ -375,6 +379,7 @@ internal class FakeAgentBackend(
         agentId: AgentId, outcome: AgentCompletionOutcome, expectedInvocationId: String?,
     ): AgentCompletionReceipt {
         val agent = requireAgent(agentId)
+        if (agent.parentAgentId == null) rejectFakeRoute(INVALID_REQUEST)
         return agent.turnMutex.withLock {
             if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
             val actual = agent.completionStatus ?: outcome
@@ -384,7 +389,7 @@ internal class FakeAgentBackend(
         }
     }
 
-    private suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+    internal suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
         if (request.message.isBlank()) return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidMessage)
         val child = mutex.withLock {
             val parent = agents[request.source.agentId]?.takeIf { it.invocationId == request.source.invocationId }
@@ -413,7 +418,6 @@ internal class FakeAgentBackend(
     private suspend fun createAsk(agentId: AgentId, request: BusinessRequests.CreateAsk) =
         requireAgent(agentId).let { agent ->
             agent.turnMutex.withLock {
-                if (agent.completed) rejectFakeRoute(AGENT_COMPLETED)
                 if (requireSettings(agent).requestUserInputMode != RequestUserInputMode.AskUser) rejectFakeRoute(ASK_DISABLED)
                 agent.storage.createAskUser(request.arguments, deliveryMode = request.deliveryMode).also {
                     agent.updatedAt = it.createdAt
@@ -437,7 +441,7 @@ internal class FakeAgentBackend(
                 rejectFakeRoute(ASK_ALREADY_ANSWERED)
             }
             agent.admissions[request.commandId] = payload
-            if (agent.completed) agent.completionStatus = null
+            if (agent.parentAgentId != null && agent.completed) agent.completionStatus = null
             if (agent.parentAgentId == null && agent.archivedAt != null) agent.archivedAt = null
             if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn) {
                 val epoch = agent.storage.currentHead().revertClock
@@ -530,7 +534,7 @@ internal class FakeAgentBackend(
             agent.admissions[command.commandId] = command
             val interactive = command is TurnControl.Steer || command is TurnControl.Resume
             if (interactive) {
-                val reopened = agent.completed
+                val reopened = agent.parentAgentId != null && agent.completed
                 if (reopened) agent.completionStatus = null
                 val unarchived = agent.parentAgentId == null && agent.archivedAt != null
                 if (unarchived) agent.archivedAt = null
@@ -851,7 +855,11 @@ private suspend fun InMemoryKodexAgentStorage.append(commits: List<AgentCommit>)
     return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits)
 }
 
-private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
+private suspend fun AgentState.toSnapshot(
+    storage: InMemoryKodexAgentStorage,
+    revertClock: RevertClock,
+    commitIndex: Int,
+): AgentStateSnapshot = when (this) {
     AgentState.Empty -> AgentStateSnapshot.Empty
     AgentState.UserMessage -> AgentStateSnapshot.UserMessage
     AgentState.AssistantCommentary -> AgentStateSnapshot.AssistantCommentary
@@ -860,7 +868,13 @@ private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
     is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
     AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
     AgentState.Compacted -> AgentStateSnapshot.Compacted
-    AgentState.Error -> AgentStateSnapshot.Error
+    AgentState.Error -> {
+        val predecessor = storage.errorPredecessorAt(revertClock, commitIndex)
+        AgentStateSnapshot.Error(
+            canResume = predecessor.canResumeFromErrorPredecessor,
+            canCompact = predecessor.canCompactFromErrorPredecessor,
+        )
+    }
 }
 
 private fun TurnControl.kind(): String = when (this) {

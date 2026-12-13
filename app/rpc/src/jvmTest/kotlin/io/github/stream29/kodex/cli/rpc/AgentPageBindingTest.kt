@@ -169,9 +169,10 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertTrue(services.runtime.getLatestIndex(aid) < aTail)
                 assertEquals(bTail, services.runtime.getLatestIndex(bid))
                 services.runtime.completeAgent(aid)
-                assertFailsWith<io.github.stream29.kodex.utils.rpcexception.AgentCompleted> {
-                    a.binding.submit(listOf(ContentItem.InputText("No new work.")))
-                }
+                a.binding.submit(listOf(ContentItem.InputText("Follow-up after completion.")))
+                a.turnState.first { it is TurnState.Active }
+                services.runtime.cancelRunningTurn(aid)
+                a.turnState.first { it == TurnState.NotActive }
             } finally {
                 settings.close()
                 application.closeTab(bTab)
@@ -204,8 +205,8 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             val catalog = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
                 global = services.global,
                 reads = RpcCatalogReads(owner, services.global, global.environments),
-                openEntry = { id, name, environment, outcome, lifecycle, hasError ->
-                    views.openImmediate(id, name, environment, outcome, lifecycle, hasError)
+                openEntry = { id, name, environment, lifecycle, hasError ->
+                    views.openImmediate(id, name, environment, lifecycle, hasError)
                 },
                 renameEntry = services.agent::renameSession,
             )

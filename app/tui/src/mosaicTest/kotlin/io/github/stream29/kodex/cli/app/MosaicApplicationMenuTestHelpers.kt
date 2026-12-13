@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
@@ -15,7 +14,7 @@ internal fun BoxScope.SessionTabContextMenuPopup(
     onDismiss: () -> Unit, onClose: () -> Unit, onArchiveAndClose: (PersistedSessionViewModel) -> Unit,
     onRename: () -> Unit, onDelete: () -> Unit,
     onSetArchived: (Boolean) -> Unit = {},
-    onComplete: (AgentCompletionOutcome) -> Unit = {},
+    statusLabels: List<String> = emptyList(),
     createdAt: String? = null, updatedAt: String? = null,
 ) {
     val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
@@ -23,14 +22,14 @@ internal fun BoxScope.SessionTabContextMenuPopup(
         MosaicSessionTabMenuPlacement(anchor, clickPosition),
         applicationTabMenuEntries(
             agentId = target.rootAgentId, title = target.name.value, isRoot = true, openReady = true,
-            completionStatus = target.completionStatus.value, createdAt = createdAt, updatedAt = updatedAt,
+            completionStatus = null, createdAt = createdAt, updatedAt = updatedAt,
             deleteEnabled = true, onCopyText = null, onRename = onRename, onClose = onClose,
-            onCompleteAndClose = onComplete,
             onReopen = {}, onDelete = onDelete,
             sessionLifecycle = target.sessionLifecycle.value,
             onSetArchived = onSetArchived,
             onArchiveAndClose = { onArchiveAndClose(target) },
-            onComplete = onComplete,
+            onComplete = {},
+            statusLabels = statusLabels,
         ),
         onDismiss,
     )

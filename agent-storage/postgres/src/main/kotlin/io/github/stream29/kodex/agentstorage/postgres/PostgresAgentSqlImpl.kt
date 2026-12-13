@@ -645,7 +645,6 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("name", "TEXT", nullable = true),
                 pgColumn("archived_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("session_lifecycle", "TEXT"),
-                pgColumn("completion_status", "TEXT", nullable = true),
                 pgColumn("frontier_is_error", "BOOLEAN"),
                 pgColumn("created_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),

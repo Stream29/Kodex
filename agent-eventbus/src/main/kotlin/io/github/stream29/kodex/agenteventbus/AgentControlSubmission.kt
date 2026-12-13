@@ -1,10 +1,8 @@
 package io.github.stream29.kodex.agenteventbus
 
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
-import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -37,12 +35,10 @@ public class AgentControlSubmission(
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     internal suspend fun submitSteer(agentId: AgentId, event: AgentCommit.Steerable) {
-        checkAdmission()
-        if (!canSubmitSteer(agentId, event)) return
+        checkAgent(agentId)
         val epoch = targetEpoch(agentId)
-        // The frontier read can suspend while the child completes or the target is deleted.
-        checkAdmission()
-        if (!canSubmitSteer(agentId, event)) return
+        // The frontier read can suspend while the target is deleted.
+        checkAgent(agentId)
 
         val command = TurnControl.Steer(Uuid.generateV7().toString(), epoch, listOf(event))
         val scope = if (event is StableUserMessage) {
@@ -53,16 +49,8 @@ public class AgentControlSubmission(
         check(admitControl(agentId, command, scope).isAccepted) { "Control command ID collision." }
     }
 
-    private suspend fun canSubmitSteer(agentId: AgentId, event: AgentCommit.Steerable): Boolean {
-        val record = requireNotNull(agents.getAgentRecord(agentId)) { "Agent $agentId does not exist." }
-        return record.canReceiveSteer(event)
-    }
-
-    private fun StoredAgent.canReceiveSteer(event: AgentCommit.Steerable): Boolean =
-        event is StableUserMessage || event is StableScheduleEvent || completionStatus == null
-
     /**
-     * Delivers a terminal outbox event. Returns `null` when the owner is gone or a completed subagent.
+     * Delivers a terminal outbox event. Returns `null` when the owner does not exist.
      * Retry with the same [commandId] and [event]; the mailbox deduplicates within its admission window.
      * Terminal notices are not epoch-fenced, so a revert cannot change the retry's payload.
      */
@@ -72,8 +60,7 @@ public class AgentControlSubmission(
         event: StableTerminalExitedEvent,
     ): ControlAdmission? {
         checkAdmission()
-        val record = agents.getAgentRecord(agentId) ?: return null
-        if (!record.canReceiveSteer(event)) return null
+        if (agents.getAgentRecord(agentId) == null) return null
         return admitControl(
             agentId,
             TurnControl.Steer(commandId, targetEpoch = null, events = listOf(event)),
@@ -88,6 +75,21 @@ public class AgentControlSubmission(
         deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
     ): ControlAdmission {
         checkAgent(agentId)
+        return admitControl(agentId, command, deduplicationScope)
+    }
+
+    /**
+     * Admits [command] for an Agent whose existence was already verified under an outer lock
+     * (such as `SessionApplicationService.admitInteractiveControl`), skipping a redundant
+     * [AgentReadService.getAgentRecord] lookup while preserving admission checks, queue-observation
+     * stripping, and [observeEnqueue].
+     */
+    public suspend fun admitVerifiedControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission {
+        checkAdmission()
         return admitControl(agentId, command, deduplicationScope)
     }
 

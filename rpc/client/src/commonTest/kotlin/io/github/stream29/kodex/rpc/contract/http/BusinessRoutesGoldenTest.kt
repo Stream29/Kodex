@@ -103,9 +103,21 @@ class BusinessRoutesGoldenTest {
             if (row.response.event != null) assertNotNull(row.budget.streamIdleTimeout, row.id)
         }
         assertEquals("A64", StatelessAgentRoutes.completeAgent.id)
+        assertEquals(
+            setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
+            StatelessAgentRoutes.completeAgent.domainErrors,
+        )
         assertEquals("A66", StatelessAgentRoutes.reopenAgent.id)
         assertEquals(BusinessHttpMethod.POST, StatelessAgentRoutes.reopenAgent.method)
         assertEquals("/api/agents/{agentId}/reopen", StatelessAgentRoutes.reopenAgent.pathTemplate)
+        assertEquals(
+            setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST),
+            StatelessAgentRoutes.reopenAgent.domainErrors,
+        )
+        for (control in StatelessAgentRoutes.controls) {
+            assertTrue(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT in control.domainErrors, control.id)
+            assertFalse(control.domainErrors.any { it.name == "AGENT_COMPLETED" }, control.id)
+        }
         assertTrue(routes.none { it.id == "G53" || it.id == "G54" })
         for (unregistered in listOf(
             "/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect",
@@ -351,8 +363,13 @@ class BusinessRoutesGoldenTest {
             assertEquals(wire, BusinessJson.encode(updateSchedule.responseSerializer, record))
             assertEquals(record, BusinessJson.decode(updateSchedule.responseSerializer, wire))
             val catalogWire = """[{"record":$wire}]"""
+            val detailedWire = """[{"record":$wire,"sessionAwaitingEvent":true,"sessionHasError":true}]"""
             for (route in listOf(listAllSchedules, getSchedule)) {
                 assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
+                assertEquals(
+                    listOf(ManagedScheduleEntry(record, sessionAwaitingEvent = true, sessionHasError = true)),
+                    BusinessJson.decode(route.responseSerializer, detailedWire),
+                )
             }
         }
     }

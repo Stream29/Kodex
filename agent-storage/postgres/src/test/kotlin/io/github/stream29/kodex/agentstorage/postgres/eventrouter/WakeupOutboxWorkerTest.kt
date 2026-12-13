@@ -84,16 +84,17 @@ private suspend fun PostgresDatabase.waitUntilEmpty() = withTimeout(5.seconds) {
 }
 
 val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("completion guards never enter due claims or future scheduling") {
+    test("due rows are delivered cleanly and future rows report positive nextFutureDelay") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seed()
             val now = Clock.System.now()
-            val dueGuard = "completion-guard:pending:12"
-            val futureGuard = "completion-guard:term:12:future"
-            db.enqueue(dueGuard, now - 1.seconds)
-            db.enqueue(futureGuard, now + 60.seconds)
-            db.enqueue("probe", now - 1.seconds)
             db.jdbcDataSource.connection.use { assertNull(it.nextFutureDelay()) }
+            db.enqueue("future-row", now + 60.seconds)
+            db.jdbcDataSource.connection.use {
+                val delay = it.nextFutureDelay()
+                assertTrue(delay != null && delay > 0.seconds)
+            }
+            db.enqueue("probe", now - 1.seconds)
             val delivered = Channel<String>(Channel.UNLIMITED)
             coroutineScope {
                 WakeupOutboxWorker(db, this, { _, entry -> delivered.send(entry.commandId) }).use {
@@ -101,7 +102,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
                     withTimeout(5.seconds) {
                         while (db.wakeups().any { it.commandId == "probe" }) delay(15.milliseconds)
                     }
-                    assertEquals(listOf(dueGuard, futureGuard), db.wakeups().map { it.commandId })
+                    assertEquals(listOf("future-row"), db.wakeups().map { it.commandId })
                     assertTrue(delivered.tryReceive().isFailure)
                 }
             }

@@ -75,7 +75,7 @@ public interface ApplicationViewModel : AutoCloseable {
     public val popup: StateFlow<ApplicationPopupState>
 
     /**
-     * Opens or reuses one Session child and selects its tab without changing persisted completion.
+     * Opens or reuses one Session child and selects its tab without mutating Session lifecycle.
      * @throws IllegalStateException if the Application is closed or the registry
      * violates stable-handle reuse.
      * @throws Exception if opening fails; navigation remains unchanged.
@@ -83,7 +83,7 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel
 
-    /** Opens or reuses an exact Agent without changing persisted completion. */
+    /** Opens or reuses an exact Agent without mutating persisted state. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
 
     /** Validates the exact creation row both before and after opening its child. */
@@ -141,28 +141,16 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun closeTab(target: AgentTabViewModel): Boolean
 
-    /** Archives an exact owned root Session without altering Agent completion or closing its tab. */
-    public suspend fun archiveSession(target: PersistedSessionViewModel): Boolean
+    /** Archives an exact owned root Session; closes its tab only when [closeTab] is true and archiving succeeds. */
+    public suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean = false): Boolean
 
-    /** Archives an exact owned root Session and closes its tab only after archiving succeeds. */
-    public suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean
-
-    /** Unarchives an exact owned root Session without altering Agent completion. */
+    /** Unarchives an exact owned root Session. */
     public suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean
 
-    /** Completes an exact owned root or subagent without closing its tab or altering Session archive state. */
+    /** Completes an exact owned subagent without closing its tab. */
     public suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
 
-    /**
-     * Completes an exact owned root or subagent and closes its tab only after completion succeeds.
-     * Returns false when [target] is no longer owned.
-     * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if completion or local release fails.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
-     */
-    public suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
-
-    /** Reopens an exact owned Agent. Neither success nor failure releases the current binding. */
+    /** Reopens an exact owned subagent. Neither success nor failure releases the current binding. */
     public suspend fun reopenAgent(target: AgentTabViewModel): Boolean
 
     /**

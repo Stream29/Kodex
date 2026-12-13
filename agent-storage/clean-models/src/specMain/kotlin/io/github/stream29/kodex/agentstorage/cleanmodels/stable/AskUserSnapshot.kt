@@ -36,6 +36,7 @@ public data class AskUserAnswer(
 
 @Serializable
 public enum class AskUserCancellationReason {
+    /** Retained only for read-only decoding of historical snapshots; completion no longer cancels pending asks. */
     @SerialName("agent_completed")
     AgentCompleted,
 

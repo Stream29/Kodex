@@ -72,8 +72,11 @@ public interface TurnStore : AutoCloseable {
      * version, publish the mutation, and request an Agent-coalesced wakeup/arm Watchdog if idle.
      * On first admission, returns [ControlAdmission.Accepted]. Within the window, the same command
      * ID and fingerprint in the same [deduplicationScope] return [ControlAdmission.AlreadyAccepted]
-     * without appending or requesting another wakeup. A different fingerprint for that ID in the
+     * without appending or requesting another wakeup; if a prior wakeup for queued work was lost,
+     * Watchdog `claimTtl` recovery drives resumption. A different fingerprint for that ID in the
      * same [deduplicationScope] returns [ControlAdmission.PayloadConflict] without changing state.
+     * During cross-version cutover, implementations may read-only fall back to a legacy unscoped
+     * deduplication key on scoped miss without extending its TTL.
      */
     public suspend fun enqueueControl(
         agentId: AgentId,

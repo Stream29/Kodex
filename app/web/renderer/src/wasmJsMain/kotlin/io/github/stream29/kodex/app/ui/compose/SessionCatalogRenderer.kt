@@ -45,6 +45,7 @@ import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuActions
+import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuInformationLines
 import kotlinx.datetime.TimeZone
 import kotlin.math.roundToInt
 import kotlin.time.Instant
@@ -62,7 +63,7 @@ internal fun CatalogContextMenu(
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
-    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
 ) {
     val entry = row.entry
     val graphical = origin as ComposeCatalogOrigin
@@ -93,12 +94,15 @@ internal fun CatalogContextMenu(
         )
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) },
             enabledKeys = actions.filter { it.enabled }.map { it.label }) { focus ->
-            UiText(entry.title, UiTextRole.Title)
-            UiText(if (entry.isChild) "Agent #${entry.displayId}" else "Index: ${entry.displayId}", UiTextRole.Supporting)
-            UiText("Environment: ${entry.environmentDisplayLabel}", UiTextRole.Supporting)
             val zone = TimeZone.currentSystemDefault()
-            entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
-            entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
+            val lines = sessionCatalogMenuInformationLines(
+                row = entry,
+                createdAt = entry.createdAt?.let { formatPopupTimestamp(it, zone) },
+                updatedAt = entry.updatedAt?.let { formatPopupTimestamp(it, zone) },
+            )
+            lines.forEachIndexed { index, line ->
+                UiText(line, if (index == 0) UiTextRole.Title else UiTextRole.Supporting)
+            }
             HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
             actions.forEach { action ->
                 key(action.label) {
@@ -207,7 +211,6 @@ internal fun CatalogRow(
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
     val time = entry.visibleUpdatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
-    val awaitingEvent = taskStatus == TaskSessionStatus.AwaitingEvent
     SidebarMenuRow(
         title = entry.title, identity = entry.rootAgentId, fallback = fallback, onOpen = onOpen,
         selected = selected, onMenu = onMenu,
@@ -216,7 +219,7 @@ internal fun CatalogRow(
             stateDescription = buildList {
                 if (entry.running) add("Running")
                 if (entry.hasPendingAsk) add("Awaiting reply")
-                if (awaitingEvent) add("Awaiting event")
+                if (entry.awaitingEvent) add("Awaiting event")
                 if (entry.hasError) add("Error")
                 if (entry.offline) add("Offline")
                 entry.completionLabel?.let(::add)
@@ -228,12 +231,12 @@ internal fun CatalogRow(
         SidebarSessionTitle(entry.title, entry.running, time)
         SidebarCompletionLabel(entry.completionLabel, entry.completionStatus)
         SidebarSessionStatus(
-            awaitingReply = taskStatus == null && entry.hasPendingAsk,
+            awaitingReply = entry.hasPendingAsk,
             archived = entry.archived,
             scheduled = entry.hasSchedule,
             error = entry.hasError,
             offline = taskStatus != null && entry.offline,
-            awaitingEvent = awaitingEvent,
+            awaitingEvent = entry.awaitingEvent,
         )
         if (taskStatus != null) TaskDirectoryContext(entry.cwd)
     }

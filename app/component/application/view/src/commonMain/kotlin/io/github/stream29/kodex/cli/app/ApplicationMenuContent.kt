@@ -6,18 +6,22 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
+import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.datetime.TimeZone
@@ -36,18 +40,38 @@ public actual fun applicationTabMenuEntries(
     onCopyText: ((text: String, toast: String) -> Unit)?,
     onRename: () -> Unit,
     onClose: () -> Unit,
-    onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
+    onComplete: (AgentCompletionOutcome) -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
-    sessionLifecycle: SessionLifecycle,
+    sessionLifecycle: SessionLifecycle?,
     onSetArchived: (Boolean) -> Unit,
     onArchiveAndClose: () -> Unit,
-    onComplete: (AgentCompletionOutcome) -> Unit,
+    statusLabels: List<String>,
 ): List<ApplicationMenuEntry> = buildList {
     val kind = if (isRoot) "Session" else "Agent"
     add(ApplicationMenuEntry.Information("tab-information", buildList {
         add(title)
         add("$kind #${agentId.value}")
+        val status = buildList {
+            if (isRoot) {
+                when (sessionLifecycle) {
+                    SessionLifecycle.Active -> add("Active")
+                    SessionLifecycle.Scheduled -> add("Scheduled")
+                    is SessionLifecycle.Archived -> add("Archived")
+                    null -> Unit
+                }
+            } else {
+                add(
+                    when (completionStatus) {
+                        AgentCompletionOutcome.Success -> "Completed"
+                        AgentCompletionOutcome.Failure -> "Failed"
+                        null -> "Open"
+                    },
+                )
+            }
+            statusLabels.forEach { token -> if (token.isNotBlank() && token !in this) add(token) }
+        }
+        if (status.isNotEmpty()) add("Status: ${status.joinToString(", ")}")
         if (openReady) {
             createdAt?.let { add("Created at: $it") }
             updatedAt?.let { add("Updated at: $it") }
@@ -68,30 +92,18 @@ public actual fun applicationTabMenuEntries(
             is SessionLifecycle.Archived -> {
                 add(ApplicationMenuEntry.Action("unarchive", "Unarchive") { onSetArchived(false) })
             }
-            SessionLifecycle.Scheduled -> {
-                add(ApplicationMenuEntry.Action("archive", "Archive", enabled = false) {})
-            }
-        }
-        if (completionStatus == null) {
-            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful") {
-                onComplete(AgentCompletionOutcome.Success)
-            })
-            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed", destructive = true) {
-                onComplete(AgentCompletionOutcome.Failure)
-            })
-        } else {
-            add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+            SessionLifecycle.Scheduled, null -> Unit
         }
         add(ApplicationMenuEntry.Action("delete", "Delete", enabled = deleteEnabled, destructive = true) {
             if (deleteEnabled) onDelete()
         })
     } else {
         if (completionStatus == null) {
-            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful and close") {
-                onCompleteAndClose(AgentCompletionOutcome.Success)
+            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful") {
+                onComplete(AgentCompletionOutcome.Success)
             })
-            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed and close", destructive = true) {
-                onCompleteAndClose(AgentCompletionOutcome.Failure)
+            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed", destructive = true) {
+                onComplete(AgentCompletionOutcome.Failure)
             })
         } else {
             add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
@@ -132,7 +144,7 @@ public actual fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onCompleteAndClose: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
+    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
     onReopen: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
@@ -140,7 +152,6 @@ public actual fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
-    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
 ) {
     val current = opening ?: return
     val lifecycle = current.target.lifecycle.collectAsState().value
@@ -159,37 +170,67 @@ public actual fun ApplicationTabMenuContent(
         } else {
             current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
         }
+    val isRoot = current.target is PersistedSessionViewModel
     val name = current.target.name.collectAsState().value
-    val sessionLifecycle = current.target.sessionLifecycle.collectAsState().value
-    val completion = current.target.completionStatus.collectAsState().value
+    val sessionLifecycle = if (isRoot) current.target.sessionLifecycle.collectAsState().value else null
+    val completion = if (isRoot) null else current.target.completionStatus.collectAsState().value
+    val tabHasError = current.target.hasError.collectAsState().value
+    val turnState = binding?.turnState?.collectAsState()?.value
+    val agentState = binding?.state?.collectAsState()?.value
+    val askState = binding?.requestUserInput?.state?.collectAsState()?.value
+    val statusLabels = buildList {
+        when {
+            turnState?.isCancelling() == true -> add("Cancelling")
+            turnState is TurnState.Active -> add("Running")
+        }
+        if (askState is RequestUserInputState.Pending) add("Awaiting reply")
+        when (agentState) {
+            is AgentStateSnapshot.AwaitPending -> add("Awaiting event")
+            is AgentStateSnapshot.ToolPending -> add("Pending tools")
+            is AgentStateSnapshot.Error -> add("Error")
+            else -> if (tabHasError) add("Error")
+        }
+    }
     val created = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
     val updated = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
     val entries = applicationTabMenuEntries(
-        current.target.agentId, name, current.target is PersistedSessionViewModel, openReady,
-        completion, created, updated, deleteEnabled,
+        agentId = current.target.agentId,
+        title = name,
+        isRoot = isRoot,
+        openReady = openReady,
+        completionStatus = completion,
+        createdAt = created,
+        updatedAt = updated,
+        deleteEnabled = deleteEnabled,
         onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
-        onRename = { if (isCurrent()) onRename(current) },
+        onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
-        onCompleteAndClose = { outcome ->
-            if (isCurrent() && current.target.completionStatus.value == null) onCompleteAndClose(current, outcome)
+        onComplete = { outcome ->
+            if (isCurrent() && !isRoot && current.target.completionStatus.value == null) {
+                onComplete(current, outcome)
+            }
         },
-        onReopen = { if (isCurrent() && current.target.completionStatus.value != null) onReopen(current) },
-        onDelete = { if (isCurrent()) onDelete(current) },
+        onReopen = {
+            if (isCurrent() && !isRoot && current.target.completionStatus.value != null) {
+                onReopen(current)
+            }
+        },
+        onDelete = { if (isCurrent() && isRoot) onDelete(current) },
         sessionLifecycle = sessionLifecycle,
         onSetArchived = { archived ->
             val live = current.target.sessionLifecycle.value
-            if (isCurrent() && ((archived && live == SessionLifecycle.Active) || (!archived && live.isArchived))) {
+            if (isCurrent() && isRoot &&
+                ((archived && live == SessionLifecycle.Active) || (!archived && live?.isArchived == true))
+            ) {
                 onSetArchived(current, archived)
             }
         },
         onArchiveAndClose = {
-            if (isCurrent() && current.target.sessionLifecycle.value == SessionLifecycle.Active) {
+            if (isCurrent() && isRoot && current.target.sessionLifecycle.value == SessionLifecycle.Active) {
                 onArchiveAndClose(current)
             }
         },
-        onComplete = { outcome ->
-            if (isCurrent() && current.target.completionStatus.value == null) onComplete(current, outcome)
-        },
+        statusLabels = statusLabels,
     )
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }

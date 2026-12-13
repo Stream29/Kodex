@@ -139,7 +139,6 @@ internal class PostgresSessionProjections(
             override val createdAt = row.createdAt
             override val lastActivityAt = row.updatedAt
             override val lifecycle = row.lifecycle
-            override val completionStatus = row.completionStatus
             override val hasError = row.hasError
             override val running = rootAgentId in runningAgents
             override val cwd = row.cwd

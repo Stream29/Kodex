@@ -26,6 +26,7 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.lettuce.core.Limit
 import io.lettuce.core.Range
+import io.lettuce.core.SetArgs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -569,6 +570,237 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 }
                 assertTrue(client.ping())
                 assertFailsWith<IllegalStateException> { store.subscribeTurnState(AgentId(96)).first() }
+            }
+        }
+    }
+
+    test("legacy unscoped admission fallback is read-only without extending TTL or guessing prefixes") {
+        val keys = uniqueKeys()
+        val legacyTtlMs = 1_200L
+        val agents = listOf(AgentId(117), AgentId(118), AgentId(119), AgentId(120))
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, dedupTtlMs = 60_000L).use { store ->
+                    try {
+                        contract.testLegacyUnscopedAdmissionFallback(
+                            store = store,
+                            legacyTtlMs = legacyTtlMs,
+                            seedLegacyUnscoped = { agent, control, ttlMs ->
+                                commands.set(
+                                    keys.legacyAdmissionKey(agent, control.commandId),
+                                    controlFingerprint(control),
+                                    SetArgs.Builder.px(ttlMs),
+                                ).awaitRedisCancellable()
+                            },
+                            readLegacyTtlMs = { agent, commandId ->
+                                commands.pttl(keys.legacyAdmissionKey(agent, commandId))
+                                    .awaitRedisCancellable()
+                                    .takeIf { it > 0L }
+                            },
+                            hasScopedAdmission = { agent, scope, commandId ->
+                                commands.exists(keys.admissionKey(agent, scope, commandId))
+                                    .awaitRedisCancellable() == 1L
+                            },
+                            advanceMs = { ms ->
+                                // Neither initial seeding nor read-only fallback hits may emit a wakeup.
+                                assertEquals(0L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                                delay(ms + if (ms >= legacyTtlMs) 150L else 0L)
+                            },
+                        )
+                        assertEquals(agents.size.toLong(), commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    } finally {
+                        val cleanup = buildList {
+                            add(keys.wakeupStreamKey)
+                            add(keys.watchdogKey)
+                            add(keys.watchdogStatesKey)
+                            add(keys.watchdogClaimsKey)
+                            for (agent in agents) {
+                                add(keys.controlsKey(agent))
+                                add(keys.controlsVersionKey(agent))
+                                add(keys.wakeupQueuedKey(agent))
+                            }
+                        }
+                        commands.del(*cleanup.toTypedArray()).awaitRedisCancellable()
+                    }
+                }
+            }
+        }
+    }
+
+    test("drainLegacyCompletionClearPending drains v8 completion clears across undelivered, delivered, and same-epoch reopen prefixes") {
+        val keys = uniqueKeys()
+        val undeliveredAgent = AgentId(201)
+        val deliveredAgent = AgentId(202)
+        val deliveredOnlyAgent = AgentId(203)
+        val predicateBoundaryAgent = AgentId(204)
+        val sameEpochReopenAgent = AgentId(205)
+        val allAgents = listOf(
+            undeliveredAgent,
+            deliveredAgent,
+            deliveredOnlyAgent,
+            predicateBoundaryAgent,
+            sameEpochReopenAgent,
+        )
+
+        val epoch7 = RevertClock(7L)
+        val steerWithLiteralFlag = TurnControl.Steer(
+            commandId = "steer-literal",
+            targetEpoch = epoch7,
+            events = listOf(StableUserMessage(listOf(ContentItem.InputText("""{"from_completion":true}""")))),
+        )
+        val userClearNormal = TurnControl.ClearPending(commandId = "user-clear-normal", targetEpoch = epoch7, includeAwaits = true)
+        val sharedClearId = "shared-clear-cmd"
+        val userClearSameId = TurnControl.ClearPending(commandId = sharedClearId, targetEpoch = epoch7, includeAwaits = false)
+        val resumeAfter = TurnControl.Resume(commandId = "resume-after", targetEpoch = epoch7)
+        val reopenedUserClear = TurnControl.ClearPending(commandId = "reopen-clear-epoch7", targetEpoch = epoch7, includeAwaits = true)
+        val reopenedSteer = TurnControl.Steer(
+            commandId = "reopen-steer-epoch7",
+            targetEpoch = epoch7,
+            events = listOf(StableUserMessage(listOf(ContentItem.InputText("continue after reopen")))),
+        )
+
+        val legacyClearAll4 =
+            """{"type":"clear_pending","commandId":"$sharedClearId","targetEpoch":"7","include_awaits":true,"completed_by_terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","from_completion":true,"allowed_pending_keys":["await_terminal:AAAAAAAAAAAAAAAAAAAAAA"],"completion_head_index":17}"""
+        val legacyClearOnly =
+            """{"type":"clear_pending","commandId":"legacy-only-clear","targetEpoch":"7","from_completion":true}"""
+        val legacyClearEpoch7 =
+            """{"type":"clear_pending","commandId":"legacy-epoch7-clear","targetEpoch":"7","from_completion":true,"allowed_pending_keys":[]}"""
+        val boundaryStringTrue = """{"type":"clear_pending","commandId":"str-true","from_completion":"true"}"""
+        val boundaryBoolFalse = """{"type":"clear_pending","commandId":"bool-false","from_completion":false}"""
+        val boundaryWrongType = """{"type":"resume","commandId":"wrong-type","from_completion":true}"""
+
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    try {
+                        // 1) Undelivered prefix: only regular controls in Redis :controls, no legacy completion clear yet.
+                        commands.set(keys.controlsVersionKey(undeliveredAgent), "5").awaitRedisCancellable()
+                        commands.rpush(
+                            keys.controlsKey(undeliveredAgent),
+                            encodeControl(steerWithLiteralFlag),
+                            encodeControl(userClearNormal),
+                        ).awaitRedisCancellable()
+
+                        // 2) Delivered prefix: legacy completion clear mixed with regular controls and same-commandId user ClearPending.
+                        commands.set(keys.controlsVersionKey(deliveredAgent), "10").awaitRedisCancellable()
+                        commands.rpush(
+                            keys.controlsKey(deliveredAgent),
+                            encodeControl(steerWithLiteralFlag),
+                            legacyClearAll4,
+                            encodeControl(userClearSameId),
+                            encodeControl(resumeAfter),
+                        ).awaitRedisCancellable()
+
+                        // 2b) Delivered-only queue: becomes empty when drained.
+                        commands.set(keys.controlsVersionKey(deliveredOnlyAgent), "3").awaitRedisCancellable()
+                        commands.rpush(keys.controlsKey(deliveredOnlyAgent), legacyClearOnly).awaitRedisCancellable()
+
+                        // 2c) Exact JSON predicate boundary: non-boolean from_completion or non-clear_pending type must stay untouched.
+                        commands.set(keys.controlsVersionKey(predicateBoundaryAgent), "8").awaitRedisCancellable()
+                        commands.rpush(
+                            keys.controlsKey(predicateBoundaryAgent),
+                            boundaryStringTrue,
+                            boundaryBoolFalse,
+                            boundaryWrongType,
+                        ).awaitRedisCancellable()
+
+                        // 3) Same-epoch reopen prefix: legacy completion clear and post-reopen user ClearPending share epoch 7.
+                        commands.set(keys.controlsVersionKey(sameEpochReopenAgent), "20").awaitRedisCancellable()
+                        commands.rpush(
+                            keys.controlsKey(sameEpochReopenAgent),
+                            legacyClearEpoch7,
+                            encodeControl(reopenedUserClear),
+                            encodeControl(reopenedSteer),
+                        ).awaitRedisCancellable()
+
+                        // Legacy unscoped admission:* keys and Watchdog keys must survive untouched.
+                        val legacyAdmissionA = keys.legacyAdmissionKey(undeliveredAgent, "undelivered-cmd")
+                        val legacyAdmissionB = keys.legacyAdmissionKey(deliveredAgent, sharedClearId)
+                        val legacyAdmissionC = keys.legacyAdmissionKey(sameEpochReopenAgent, "legacy-epoch7-clear")
+                        for ((key, value) in listOf(
+                            legacyAdmissionA to "fp-a",
+                            legacyAdmissionB to "fp-b",
+                            legacyAdmissionC to "fp-c",
+                        )) {
+                            commands.set(key, value, SetArgs.Builder.px(30_000L)).awaitRedisCancellable()
+                        }
+                        commands.zadd(keys.watchdogKey, 9_999_999_999_000.0, deliveredAgent.value.toString()).awaitRedisCancellable()
+                        commands.hset(keys.watchdogStatesKey, deliveredAgent.value.toString(), """{"type":"active","leaseId":"l1","phase":{"type":"running"}}""").awaitRedisCancellable()
+                        commands.hset(keys.watchdogClaimsKey, deliveredAgent.value.toString(), "claim-1").awaitRedisCancellable()
+
+                        val firstDrain = drainLegacyCompletionClearPending(client, keys.prefix)
+                        assertEquals(
+                            LegacyCompletionClearPendingDrainResult(
+                                scannedControlsKeys = 5,
+                                modifiedControlsKeys = 3,
+                                removedCommands = 3,
+                            ),
+                            firstDrain,
+                        )
+
+                        // Undelivered agent: untouched queue and controls_ver.
+                        assertEquals(
+                            ControlsSnapshot(5L, listOf(steerWithLiteralFlag, userClearNormal)),
+                            store.listControlsWithVersion(undeliveredAgent),
+                        )
+                        // Delivered agent: legacy clear removed, controls_ver incremented, same-id user ClearPending & order preserved.
+                        assertEquals(
+                            ControlsSnapshot(11L, listOf(steerWithLiteralFlag, userClearSameId, resumeAfter)),
+                            store.listControlsWithVersion(deliveredAgent),
+                        )
+                        // Delivered-only agent: queue empty and controls_ver incremented.
+                        assertEquals(
+                            ControlsSnapshot(4L, emptyList()),
+                            store.listControlsWithVersion(deliveredOnlyAgent),
+                        )
+                        // Predicate boundary agent: all 3 non-matching raw JSON entries preserved, controls_ver untouched.
+                        assertEquals("8", commands.get(keys.controlsVersionKey(predicateBoundaryAgent)).awaitRedisCancellable())
+                        assertEquals(
+                            listOf(boundaryStringTrue, boundaryBoolFalse, boundaryWrongType),
+                            commands.lrange(keys.controlsKey(predicateBoundaryAgent), 0, -1).awaitRedisCancellable(),
+                        )
+                        // Same-epoch reopen agent: legacy clear removed, post-reopen same-epoch user ClearPending & Steer preserved.
+                        assertEquals(
+                            ControlsSnapshot(21L, listOf(reopenedUserClear, reopenedSteer)),
+                            store.listControlsWithVersion(sameEpochReopenAgent),
+                        )
+
+                        // Legacy unscoped admission:* keys and Watchdog keys remain intact.
+                        assertEquals("fp-a", commands.get(legacyAdmissionA).awaitRedisCancellable())
+                        assertEquals("fp-b", commands.get(legacyAdmissionB).awaitRedisCancellable())
+                        assertEquals("fp-c", commands.get(legacyAdmissionC).awaitRedisCancellable())
+                        assertTrue(commands.pttl(legacyAdmissionB).awaitRedisCancellable() > 0L)
+                        assertEquals(9_999_999_999_000.0, commands.zscore(keys.watchdogKey, deliveredAgent.value.toString()).awaitRedisCancellable())
+                        assertNotNull(commands.hget(keys.watchdogStatesKey, deliveredAgent.value.toString()).awaitRedisCancellable())
+                        assertEquals("claim-1", commands.hget(keys.watchdogClaimsKey, deliveredAgent.value.toString()).awaitRedisCancellable())
+
+                        // Idempotent second run via RedisTurnStoreHandle modifies nothing and leaves versions untouched.
+                        val secondDrain = store.drainLegacyCompletionClearPending()
+                        assertEquals(0, secondDrain.modifiedControlsKeys)
+                        assertEquals(0, secondDrain.removedCommands)
+                        assertEquals("5", commands.get(keys.controlsVersionKey(undeliveredAgent)).awaitRedisCancellable())
+                        assertEquals("11", commands.get(keys.controlsVersionKey(deliveredAgent)).awaitRedisCancellable())
+                        assertEquals("4", commands.get(keys.controlsVersionKey(deliveredOnlyAgent)).awaitRedisCancellable())
+                        assertEquals("8", commands.get(keys.controlsVersionKey(predicateBoundaryAgent)).awaitRedisCancellable())
+                        assertEquals("21", commands.get(keys.controlsVersionKey(sameEpochReopenAgent)).awaitRedisCancellable())
+                    } finally {
+                        val cleanup = buildList {
+                            add(keys.watchdogKey)
+                            add(keys.watchdogStatesKey)
+                            add(keys.watchdogClaimsKey)
+                            add(keys.legacyAdmissionKey(undeliveredAgent, "undelivered-cmd"))
+                            add(keys.legacyAdmissionKey(deliveredAgent, sharedClearId))
+                            add(keys.legacyAdmissionKey(sameEpochReopenAgent, "legacy-epoch7-clear"))
+                            for (agent in allAgents) {
+                                add(keys.controlsKey(agent))
+                                add(keys.controlsVersionKey(agent))
+                            }
+                        }
+                        commands.del(*cleanup.toTypedArray()).awaitRedisCancellable()
+                    }
+                }
             }
         }
     }

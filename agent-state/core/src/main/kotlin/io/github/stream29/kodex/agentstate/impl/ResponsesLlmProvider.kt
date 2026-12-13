@@ -463,19 +463,11 @@ public class ResponsesLlmProvider(
         message: String,
         includeAwaits: Boolean,
         onCommitted: (Int) -> Unit,
-    ): Int = clearPendingMatching(host, message, includeAwaits, onCommitted = onCommitted)
-
-    override suspend fun clearPendingMatching(
-        host: ProviderHost,
-        message: String,
-        includeAwaits: Boolean,
-        shouldClear: (PendingRecord) -> Boolean,
-        onCommitted: (Int) -> Unit,
     ): Int {
         val frontier = host.captureFrontier()
         var index = frontier.mainTrackIndex
         for (pending in host.storage.pendingAt(frontier)) {
-            if ((!includeAwaits && pending is PendingAwaitRecord) || !shouldClear(pending)) continue
+            if (!includeAwaits && pending is PendingAwaitRecord) continue
             index = when (pending) {
                 is PendingToolCall -> host.settlePending(pending, pending.toFailedToolEvent(message))
                 is PendingServerToolSearch -> host.settlePending(pending, null)

@@ -748,7 +748,6 @@ internal class FakeGlobalBackend(
                     cwd = entry.cwd.path,
                     environmentId = entry.cwd.environmentId,
                     lifecycle = lifecycle,
-                    completionStatus = entry.completionStatus,
                     running = entry.running,
                     hasPendingAsk = ask,
                     awaitingEvent = wait,
@@ -803,11 +802,14 @@ internal class FakeGlobalBackend(
             if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
             val selected = kernel.agents[agentId] ?: rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
             val online = onlineEnvironmentIds()
-            val root = kernel.agents[selected.rootAgentId]
-            val selectedLifecycle = SessionLifecycle.fromFacts(
-                archivedAt = root?.archivedAt,
-                hasSchedule = schedules.values.any { it.agentId == selected.rootAgentId },
-            )
+            val selectedLifecycle = if (selected.parentAgentId == null) {
+                SessionLifecycle.fromFacts(
+                    archivedAt = selected.archivedAt,
+                    hasSchedule = schedules.values.any { it.agentId == selected.rootAgentId },
+                )
+            } else {
+                null
+            }
             suspend fun summary(agent: FakeAgent): SubagentSummary {
                 val entry = kernel.catalogEntry(agent)
                 val frontier = agent.storage.currentFrontierKind()
@@ -821,12 +823,13 @@ internal class FakeGlobalBackend(
                     name = entry.name,
                     cwd = entry.cwd,
                     providerConfig = entry.providerConfig,
-                    status = TaskSessionStatus.fromFacts(ask, entry.running, wait, hasError),
                     running = entry.running,
                     completionStatus = agent.completionStatus,
                     updatedAt = entry.updatedAt,
                     online = entry.cwd.environmentId in online,
                     createdAt = entry.createdAt,
+                    hasPendingAsk = ask,
+                    awaitingEvent = wait,
                     hasError = hasError,
                 )
             }
@@ -1040,11 +1043,11 @@ internal class FakeGlobalBackend(
                     sessionName = session.name,
                     cwd = session.cwd,
                     environmentId = session.environmentId,
-                    sessionCompletionStatus = session.completionStatus,
                     createdAt = session.createdAt,
                     updatedAt = session.updatedAt,
                     sessionRunning = session.running,
                     sessionHasPendingAsk = session.hasPendingAsk,
+                    sessionAwaitingEvent = session.awaitingEvent,
                     sessionHasError = session.hasError,
                     environmentOnline = session.environmentOnline,
                 )

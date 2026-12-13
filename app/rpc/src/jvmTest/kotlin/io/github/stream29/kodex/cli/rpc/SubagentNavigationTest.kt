@@ -107,7 +107,6 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(application.closeTab(view))
             assertSame(childTab, application.navigation.value.selectedTab)
             assertSame(selected, childTab.agent.value)
-            services.agent.completeAgent(root.rootAgentId, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
             services.global.archiveSession(root.rootAgentId)
             application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
             val reopened = assertNotNull(application.navigation.value.selectedTab)
@@ -116,7 +115,6 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertNotNull(reopened.agent.value?.history?.pendingScrollEffect?.first { it != null })
             val catalogEntry = services.global.getSessionCatalog(true).single { it.rootAgentId == root.rootAgentId }
             assertTrue(catalogEntry.lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Success, catalogEntry.completionStatus)
             assertTrue(application.selectTab(childTab))
             assertEquals("unsent at A", childTab.agent.value?.composer?.state?.value?.text)
             assertTrue(application.closeTab(childTab))
@@ -251,29 +249,25 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("direct Agent and Session open reuse the root without unarchiving or reopening its Session") {
+    test("direct Agent and Session open reuse the root without unarchiving its Session and root rejects completion") {
         frontend {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = services.global.spawnFixtureSession(home.toString())
-            services.agent.completeAgent(root, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
             services.global.archiveSession(root)
             val tab = application.openAgent(root)
             assertSame(tab, application.openAgent(root))
             assertEquals(listOf(tab), application.navigation.value.builtInTabs)
             val afterAgentOpen = services.global.getSessionCatalog(true).single { it.rootAgentId == root }
             assertTrue(afterAgentOpen.lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Success, afterAgentOpen.completionStatus)
             val session = application.openSession(root)
             assertSame(tab, session)
             val afterSessionOpen = services.global.getSessionCatalog(true).single { it.rootAgentId == root }
             assertTrue(afterSessionOpen.lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Success, afterSessionOpen.completionStatus)
+            assertFalse(application.completeAgent(session, AgentCompletionOutcome.Success))
+            assertFalse(application.reopenAgent(session))
             assertTrue(application.unarchiveSession(session))
             val afterUnarchive = services.global.getSessionCatalog(true).single { it.rootAgentId == root }
             assertEquals(SessionLifecycle.Active, afterUnarchive.lifecycle)
-            assertEquals(AgentCompletionOutcome.Success, afterUnarchive.completionStatus)
-            assertTrue(application.reopenAgent(session))
-            assertNull(services.global.getSessionCatalog(true).single { it.rootAgentId == root }.completionStatus)
         }
     }
 

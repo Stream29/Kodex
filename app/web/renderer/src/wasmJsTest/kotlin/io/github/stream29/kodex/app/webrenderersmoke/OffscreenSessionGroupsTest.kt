@@ -68,7 +68,7 @@ val offscreenSessionGroupsTest by testSuite {
                 }
             }
             menu?.let { (row, origin) ->
-                renderer.ContextMenu(row, origin, { menu = null }, {}, {}, true, null, "Copy session ID", null, { _, _ -> })
+                renderer.ContextMenu(row, origin, { menu = null }, {}, {}, true, null, "Copy session ID", { _, _ -> }, null)
             }
         }
         try {
@@ -386,7 +386,6 @@ val offscreenSessionGroupsTest by testSuite {
                         createdAt = timestamp.takeIf { index == 1500 },
                         updatedAt = timestamp.takeIf { index == 1500 },
                         archived = index == 1500,
-                        completionStatus = AgentCompletionOutcome.Success.takeIf { index == 1500 },
                     ),
                     selected = false,
                 )
@@ -413,7 +412,7 @@ val offscreenSessionGroupsTest by testSuite {
                         row, origin, ::dismiss,
                         onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
                         onSetArchived = { id, archived -> dismiss(); commands += (if (archived) "archive" else "unarchive") to id },
-                        onSetCompletion = { id, outcome -> dismiss(); commands += (if (outcome == null) "reopen" else "fail") to id },
+                        onSetCompletion = null,
                         deleteEnabled = !row.entry.running,
                         onCopyId = null,
                         copyIdLabel = "Copy session ID",
@@ -443,10 +442,14 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.contextDescription("Bulk row 1500")
                 scene.settle { scene.overlayTextFocused("Rename") }
                 val formatted = formatPopupTimestamp(timestamp, TimeZone.currentSystemDefault())
+                assertTrue(scene.hasText("Session #1500"))
+                assertTrue(scene.hasText("Status: Archived"))
                 assertTrue(scene.hasText("Created at: $formatted"))
                 assertTrue(scene.hasText("Updated at: $formatted"))
-                assertTrue(scene.hasText("Unarchive") && scene.hasText("Reopen"))
-                assertFalse(scene.hasText("Fork"))
+                assertTrue(scene.hasText("Unarchive"))
+                assertFalse(scene.hasText("Reopen") || scene.hasText("Complete as successful") || scene.hasText("Fork"))
+                val menuTexts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+                assertTrue(menuTexts.none { '\u00B7' in it }, "Catalog menu must not render U+00B7: $menuTexts")
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
                 val lastRef = AgentId(1500)
@@ -460,7 +463,7 @@ val offscreenSessionGroupsTest by testSuite {
                 assertEquals(expected, commands)
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
-                val stale = scene.controlText("Reopen").config[SemanticsActions.OnClick].action!!
+                val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
                 last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("New session") }
                 stale()
@@ -752,19 +755,23 @@ internal fun catalogFixtureRow(
     id: AgentId, name: String, environmentId: String = "", archived: Boolean = false,
     running: Boolean = false, updatedAt: Instant? = null, createdAt: Instant? = null,
     hasError: Boolean = false, completionStatus: AgentCompletionOutcome? = null,
+    isChild: Boolean = false, hasPendingAsk: Boolean = false, awaitingEvent: Boolean = false,
+    lifecycle: SessionLifecycle? = if (isChild) null else if (archived) SessionLifecycle.Archived(Instant.DISTANT_PAST) else SessionLifecycle.Active,
 ) = SessionCatalogRow(
     rootAgentId = id,
     name = name,
     cwd = null,
     environmentId = environmentId,
-    lifecycle = if (archived) SessionLifecycle.Archived(Instant.DISTANT_PAST) else SessionLifecycle.Active,
+    lifecycle = lifecycle,
     running = running,
-    hasPendingAsk = false,
+    hasPendingAsk = hasPendingAsk,
+    awaitingEvent = awaitingEvent,
     hasError = hasError,
     offline = false,
     updatedAt = updatedAt,
     createdAt = createdAt,
     completionStatus = completionStatus,
+    isChild = isChild,
 )
 
 private fun OffscreenScene.control(label: String) = nodes().single {

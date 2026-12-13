@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.schedules.view
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
@@ -13,7 +12,6 @@ public interface SchedulesCatalogActions {
     public fun toggleSession(rootAgentId: AgentId)
     public fun openSession(rootAgentId: AgentId)
     public fun renameSession(rootAgentId: AgentId)
-    public fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?)
     public fun deleteSession(rootAgentId: AgentId)
     public fun sessionMenu(session: ScheduleSessionGroup, environmentName: String?): ScheduleSessionMenu
 }
@@ -39,7 +37,6 @@ public expect fun scheduleSessionMenu(
     onCopyId: ((text: String, toast: String) -> Unit)?,
     onToggle: () -> Unit,
     onRename: () -> Unit,
-    onSetCompletion: (AgentCompletionOutcome?) -> Unit,
     onDelete: () -> Unit,
 ): ScheduleSessionMenu
 

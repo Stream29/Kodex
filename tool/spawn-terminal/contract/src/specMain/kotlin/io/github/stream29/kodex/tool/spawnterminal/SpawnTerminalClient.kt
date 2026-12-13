@@ -61,15 +61,6 @@ public interface SpawnTerminalClient : AutoCloseable {
         timedOut: Boolean,
     ): SpawnTerminalOutput? = null
 
-    /** Waits briefly for a terminal update where supported, then reads retained output. */
-    public suspend fun awaitTerminalSnapshot(
-        terminalId: EnvironmentTerminalRef,
-        maxOutputTokens: Long,
-        startedAt: Instant,
-        timedOut: Boolean = false,
-        timeoutMs: Long,
-    ): SpawnTerminalOutput? = snapshotTerminal(terminalId, maxOutputTokens, startedAt, timedOut)
-
     /**
      * Disables future background exit/kill notifications for [terminalId].
      * Called when a `spawn_terminal` wait settles while still running and `notify_on_exit` is `false`.

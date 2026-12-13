@@ -413,7 +413,9 @@ val postgresSchemaTest by testSuite {
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
             reject("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (9, 'env', '.')", "23503")
             reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
-            reject("UPDATE agents SET completion_status = 'unknown' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET completion_status = 'success' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET completion_status = 'failure' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET completion_status = 'unknown' WHERE agent_id = 9", "23514")
             reject("UPDATE agents SET cwd_environment = E' \\t' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET cwd_path = '' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET provider_config = '{}' WHERE agent_id = 1", "23514")
@@ -549,6 +551,9 @@ val postgresSchemaTest by testSuite {
             db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_last_error_turn_clock_check") }
             val missingErrorClockCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
             assertTrue(missingErrorClockCheck.message.orEmpty().contains("agents_last_error_turn_clock_check"))
+            db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_root_no_completion_check") }
+            val missingRootCompletionCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue(missingRootCompletionCheck.message.orEmpty().contains("agents_root_no_completion_check"))
         }
     }
 }

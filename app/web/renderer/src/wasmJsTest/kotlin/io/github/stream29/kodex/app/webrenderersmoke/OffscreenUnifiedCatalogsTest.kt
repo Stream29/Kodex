@@ -13,7 +13,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.runtime.collectAsState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
@@ -44,7 +43,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
             val entries = listOf(
                 unifiedFixtureEntry(
                     acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false,
-                    hasError = true, runnerKind = SessionRunnerKind.Acp,
+                    awaitingEvent = true, hasError = true, runnerKind = SessionRunnerKind.Acp,
                 ),
                 unifiedFixtureEntry(builtIn, "Run build", TaskSessionStatus.Running, updatedMinutesAgo = 5),
                 unifiedFixtureEntry(AgentId(32), "Wait for build", TaskSessionStatus.AwaitingEvent),
@@ -53,7 +52,6 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 unifiedFixtureEntry(
                     AgentId(34), "Retired build", TaskSessionStatus.Idle,
                     lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST),
-                    completionStatus = AgentCompletionOutcome.Success,
                 ),
                 unifiedFixtureEntry(
                     AgentId(35), "Daily build", TaskSessionStatus.Idle,
@@ -91,6 +89,8 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 val reviewRowTexts = scene.nodes()
                     .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$acp" }
                     .collectDescendantTexts()
+                assertTrue("Awaiting reply" in reviewRowTexts, "Awaiting reply badge must render: $reviewRowTexts")
+                assertTrue("Awaiting event" in reviewRowTexts, "Awaiting event badge must render independently outside AwaitingEvent bucket: $reviewRowTexts")
                 assertTrue("Error" in reviewRowTexts, "Awaiting reply must not hide Error badge: $reviewRowTexts")
                 val review = scene.text("Review pending").boundsInWindow
                 val runRowAllTexts = scene.nodes()
@@ -138,17 +138,21 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 scene.click("Rename")
                 scene.settle { fixture.renamed == listOf(acp) && !scene.hasText("Rename") }
                 scene.contextText("Run build")
-                scene.settle { scene.overlayTextFocused("Copy session ID") && scene.hasText("Complete as failed") }
+                scene.settle { scene.overlayTextFocused("Copy session ID") && scene.hasText("Archive") }
+                assertTrue(scene.hasText("Session #31") && scene.hasText("Status: Active, Running"))
+                assertFalse(scene.hasText("Complete as successful") || scene.hasText("Complete as failed") || scene.hasText("Reopen") || scene.hasText("Stop"))
+                val activeMenuTexts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+                assertTrue(activeMenuTexts.none { '\u00B7' in it }, "Catalog menu must not render U+00B7: $activeMenuTexts")
                 scene.click("Delete")
                 assertTrue(scene.hasText("Copy session ID") && fixture.deleted.isEmpty())
                 scene.key(Key.MoveEnd)
-                scene.settle { scene.overlayTextFocused("Complete as failed") }
+                scene.settle { scene.overlayTextFocused("Archive") }
                 fixture.entries = fixture.entries.map { if (it.rootAgentId == builtIn) it.copy(name = "Run refreshed") else it }
                 fixture.bumpNonce()
                 scene.settle {
                     scene.nodes().count { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == "Run refreshed" } == true } == 2
                 }
-                assertTrue(scene.overlayTextFocused("Complete as failed"), "G87 must keep the menu and its focused action")
+                assertTrue(scene.overlayTextFocused("Archive"), "G87 must keep the menu and its focused action")
                 scene.key(Key.MoveHome)
                 scene.settle { scene.overlayTextFocused("Copy session ID") }
                 scene.key(Key.Enter)
@@ -160,10 +164,6 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 scene.settle { scene.overlayTextFocused("Copy session ID") }
                 scene.click("Archive")
                 scene.settle { fixture.archivedCalls == listOf(builtIn to true) }
-                scene.key(Key.F10, shift = true)
-                scene.settle { scene.overlayTextFocused("Copy session ID") }
-                scene.click("Complete as successful")
-                scene.settle { fixture.completions == listOf(builtIn to AgentCompletionOutcome.Success) }
 
                 val panel = if (tasks) "Tasks" else "Sessions"
                 scene.toggleCatalogFilter(panel, "Show archived")
@@ -171,14 +171,14 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     scene.settle { scene.hasText("Show more (1)") }
                     scene.click("Show more (1)")
                 }
-                scene.settle { scene.hasText("Retired build") && scene.hasText("Archived") && scene.hasText("Completed") }
-                assertFalse(scene.hasText("Daily build"))
+                scene.settle { scene.hasText("Retired build") && scene.hasText("Archived") }
+                assertFalse(scene.hasText("Completed") || scene.hasText("Daily build"))
                 scene.toggleCatalogFilter(panel, "Show scheduled")
-                scene.settle { scene.hasText("Daily build") && scene.hasText("Retired build") }
+                scene.settle { scene.hasText("Daily build") && scene.hasText("Retired build") && scene.hasText("Scheduled") }
                 scene.contextText("Daily build")
-                scene.settle { scene.hasText("Archive") }
-                assertTrue(generateSequence(scene.text("Archive")) { it.parent }
-                    .any { SemanticsProperties.Disabled in it.config })
+                scene.settle { scene.hasText("Session #35") && scene.hasText("Status: Scheduled") && scene.hasText("Rename") }
+                assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive"))
+                assertFalse(scene.hasText("Complete as successful") || scene.hasText("Complete as failed") || scene.hasText("Reopen") || scene.hasText("Stop"))
                 scene.escape()
                 scene.settle { !scene.hasText("Copy session ID") }
                 scene.toggleCatalogFilter(panel, "Show archived")
@@ -447,7 +447,7 @@ internal fun unifiedFixtureEntry(
     rootAgentId: AgentId, title: String, status: TaskSessionStatus = TaskSessionStatus.Idle,
     running: Boolean = status == TaskSessionStatus.Running, online: Boolean = true,
     lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    completionStatus: AgentCompletionOutcome? = null,
+    awaitingEvent: Boolean = status == TaskSessionStatus.AwaitingEvent,
     hasError: Boolean = status == TaskSessionStatus.Error,
     updatedMinutesAgo: Int? = 0,
     environmentId: String = "fixture-host", cwd: String = "/work/project",
@@ -460,10 +460,9 @@ internal fun unifiedFixtureEntry(
     cwd = cwd,
     environmentId = environmentId,
     lifecycle = lifecycle,
-    completionStatus = completionStatus,
     running = running,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
-    awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
+    awaitingEvent = awaitingEvent,
     hasError = hasError,
     environmentOnline = online,
     createdAt = createdAt,
@@ -475,7 +474,6 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
     val archivedCalls = mutableListOf<Pair<AgentId, Boolean>>()
-    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val deleted = mutableListOf<AgentId>()
     val newSessions = mutableListOf<Pair<String?, String?>>()
     private val nonce = MutableStateFlow(1L)
@@ -520,7 +518,6 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { archivedCalls += rootAgentId to archived }
-    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleted += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { newSessions += environmentId to cwd }
 }

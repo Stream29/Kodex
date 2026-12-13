@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -100,7 +99,7 @@ internal fun JdbcTransaction.readSessionGroupFingerprint(cwd: AgentCwd, running:
         return jdbc.prepareStatement(
             """
             SELECT count(*), coalesce(bit_xor(hashtextextended(
-                ROW(s.root_agent_id, s.archived_at, a.completion_status, a.frontier_kind, a.has_pending_ask,
+                ROW(s.root_agent_id, s.archived_at, a.frontier_kind, a.has_pending_ask,
                     EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id),
                     s.name, s.created_at, s.updated_at,
                     a.provider_config, s.root_agent_id = ANY(?))::text, 0)), 0)
@@ -135,7 +134,7 @@ internal fun JdbcTransaction.readSessionGroupPage(
         """
         WITH matched AS (
             SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name,
-                   archived_at, session_lifecycle, completion_status, frontier_is_error,
+                   archived_at, session_lifecycle, frontier_is_error,
                    created_at, updated_at
             FROM session_catalog_view
             WHERE cwd_environment = ? AND cwd_path = ? AND (? OR archived_at IS NULL)
@@ -145,7 +144,7 @@ internal fun JdbcTransaction.readSessionGroupPage(
             LIMIT ?::integer
         )
         SELECT p.root_agent_id, p.cwd_environment, p.cwd_path, p.provider_config, p.name,
-               p.archived_at, p.session_lifecycle, p.completion_status, p.frontier_is_error,
+               p.archived_at, p.session_lifecycle, p.frontier_is_error,
                p.created_at, p.updated_at,
                (SELECT count(*) FROM matched) AS total_count
         FROM (SELECT 1) AS anchor
@@ -161,7 +160,7 @@ internal fun JdbcTransaction.readSessionGroupPage(
             val entries = mutableListOf<PostgresSessionCatalogRow>()
             var total = 0L
             while (rows.next()) {
-                total = rows.getLong(12)
+                total = rows.getLong(11)
                 val id = rows.getInt(1)
                 if (rows.wasNull()) continue
                 val archivedAt = rows.getObject(6, OffsetDateTime::class.java)?.toInstant()?.let {
@@ -174,10 +173,10 @@ internal fun JdbcTransaction.readSessionGroupPage(
                         checkNotNull(archivedAt) { "Archived session_catalog_view row missing archived_at." },
                     )
                 }
-                val createdAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.let {
+                val createdAt = rows.getObject(9, OffsetDateTime::class.java)?.toInstant()?.let {
                     Instant.fromEpochSeconds(it.epochSecond, it.nano)
                 }
-                val updatedAt = rows.getObject(11, OffsetDateTime::class.java)?.toInstant()?.let {
+                val updatedAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.let {
                     Instant.fromEpochSeconds(it.epochSecond, it.nano)
                 }
                 entries += PostgresSessionCatalogRow(
@@ -185,9 +184,8 @@ internal fun JdbcTransaction.readSessionGroupPage(
                     cwd = AgentCwd(rows.getString(2), rows.getString(3)),
                     providerConfig = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(4)),
                     name = rows.getString(5)?.takeIf(String::isNotBlank),
-                    completionStatus = rows.getString(8)?.let(AgentCompletionOutcome::fromWireName),
                     lifecycle = lifecycle,
-                    hasError = rows.getBoolean(9),
+                    hasError = rows.getBoolean(8),
                     createdAt = createdAt,
                     updatedAt = updatedAt,
                 )

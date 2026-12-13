@@ -210,7 +210,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(1, backend.services.global.readFixtureSessions().size)
         }
     }
-    test("failed completion and reopen leave the exact child binding mounted; completion releases only after success") {
+    test("completion and reopen keep the exact subagent binding mounted and reject root sessions") {
         withCommandApplication {
             val root = openPersisted()
             root.agent.first { it != null }
@@ -220,7 +220,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val failure = IllegalStateException("command was unconfirmed")
             letChildMutation = { _, _ -> throw failure }
             assertSame(failure, assertFailsWith<IllegalStateException> {
-                application.completeAndCloseAgent(child, AgentCompletionOutcome.Failure)
+                application.completeAgent(child, AgentCompletionOutcome.Failure)
             })
             assertSame(failure, assertFailsWith<IllegalStateException> { application.reopenAgent(child) })
             assertSame(child, application.navigation.value.selectedTab)
@@ -229,10 +229,16 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
 
             val mutations = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
             letChildMutation = { id, outcome -> mutations += id to outcome }
+            assertFalse(application.completeAgent(root, AgentCompletionOutcome.Success))
+            assertFalse(application.reopenAgent(root))
             assertTrue(application.reopenAgent(child))
             assertSame(binding, child.agent.value)
-            assertTrue(application.completeAndCloseAgent(child, AgentCompletionOutcome.Failure))
+            assertTrue(application.completeAgent(child, AgentCompletionOutcome.Failure))
             assertEquals(listOf(child.agentId to null, child.agentId to AgentCompletionOutcome.Failure), mutations)
+            assertTrue(releasedChildren.isEmpty(), "Completing a subagent tab must not close its tab.")
+            assertSame(child, application.navigation.value.selectedTab)
+            assertSame(binding, child.agent.value)
+            assertTrue(application.closeTab(child))
             assertEquals(listOf(child), releasedChildren)
             assertSame(root, application.navigation.value.selectedTab)
             assertFalse(application.reopenAgent(child))

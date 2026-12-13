@@ -40,7 +40,6 @@ import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjection
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjectionSink
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -487,7 +486,6 @@ private fun classifyError(
         failure is SessionNotFound -> BusinessErrorCode.SESSION_NOT_FOUND to BusinessEffect.NotApplied
         failure is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS to BusinessEffect.NotApplied
         failure is SessionHasSchedules -> BusinessErrorCode.SESSION_HAS_SCHEDULES to BusinessEffect.NotApplied
-        failure is AgentCompleted -> BusinessErrorCode.AGENT_COMPLETED to BusinessEffect.NotApplied
         failure is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
         failure is RevertClockMismatchException -> {
             val code = if (BusinessErrorCode.CACHE_NONCE_MISMATCH in domainErrors) {

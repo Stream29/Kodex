@@ -19,8 +19,12 @@ public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> =
         AgentStateSnapshot.Empty, AgentStateSnapshot.Compacted -> emptyList()
         AgentStateSnapshot.AssistantFinal -> listOf(AgentIdleControl.Compact)
         AgentStateSnapshot.UserMessage, AgentStateSnapshot.AssistantCommentary,
-        AgentStateSnapshot.ToolCompleted, AgentStateSnapshot.Error ->
+        AgentStateSnapshot.ToolCompleted ->
             listOf(AgentIdleControl.Resume, AgentIdleControl.Compact)
+        is AgentStateSnapshot.Error -> buildList {
+            if (canResume) add(AgentIdleControl.Resume)
+            if (canCompact) add(AgentIdleControl.Compact)
+        }
         is AgentStateSnapshot.ToolPending -> listOf(AgentIdleControl.Resume, AgentIdleControl.ClearPending)
         is AgentStateSnapshot.AwaitPending -> listOf(AgentIdleControl.ClearPending)
     }

@@ -137,7 +137,10 @@ val offscreenSessionConfigPanelTest by testSuite {
                 scene.clickDescription("Session Config")
                 scene.settle("Session Config panel opens from the right rail") {
                     scene.hasDescription("Session config panel") &&
+                        !scene.hasDescription("Session header") &&
                         scene.hasText("Execution") &&
+                        scene.hasText("Status") &&
+                        scene.hasText("Idle") &&
                         scene.hasText("Runtime") &&
                         scene.hasText("Context & Usage") &&
                         scene.hasText("Workspace") &&
@@ -149,14 +152,38 @@ val offscreenSessionConfigPanelTest by testSuite {
                 assertEquals(ToolWindowId.SessionConfig, sidebars.state.value.activeRight)
                 val workspace = "Working directory: MacBook Pro:/opaque/config-panel"
                 val workspaceButton = scene.configWorkspace(workspace)
-                assertTrue(scene.text("Execution").boundsInWindow.bottom <= scene.text("Workspace").boundsInWindow.top)
+                assertTrue(scene.text("Execution").boundsInWindow.bottom <= scene.text("Status").boundsInWindow.top)
+                assertTrue(scene.text("Status").boundsInWindow.bottom <= scene.text("Workspace").boundsInWindow.top)
                 assertTrue(workspaceButton.boundsInWindow.bottom <= scene.text("Runtime").boundsInWindow.top)
                 assertTrue(scene.text("Runtime").boundsInWindow.bottom <= scene.text("Questions").boundsInWindow.top)
                 assertEquals("Online", workspaceButton.config.getOrNull(SemanticsProperties.StateDescription))
                 assertFalse(scene.hasText("Environment"))
                 assertFalse(scene.hasText("Working directory"))
                 assertFalse(scene.hasText("Online"))
-                // OffscreenV015RendererTest exercises the Header with the expansion input wired.
+
+                // Execution status reflects live running state and predecessor-driven Error controls.
+                base.turnState.value = activeTestTurnState()
+                scene.settle(waitForIdle = false) {
+                    scene.hasText("Running") &&
+                        scene.nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "session-config-stop" }
+                }
+                val configStop = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.TestTag) == "session-config-stop"
+                }
+                val stopClick = assertNotNull(generateSequence(configStop) { it.parent }
+                    .firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.action })
+                assertTrue(stopClick())
+                assertEquals(2, cancels)
+                base.turnState.value = TurnState.NotActive
+                base.state.value = io.github.stream29.kodex.rpc.models.AgentStateSnapshot.Error(canResume = false, canCompact = true)
+                scene.settle {
+                    scene.hasText("Idle") &&
+                        scene.hasText("Error") &&
+                        scene.nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "session-config-idle-Compact" } &&
+                        scene.nodes().none { it.config.getOrNull(SemanticsProperties.TestTag) == "session-config-idle-Resume" }
+                }
+                base.state.value = io.github.stream29.kodex.rpc.models.AgentStateSnapshot.AssistantFinal
+                scene.settle { !scene.hasText("Error") }
 
                 // Zero-change RuntimeCascadeMenu works from the right panel and stays within window bounds.
                 scene.clickDescription("Runtime: test-model max fast")
@@ -189,11 +216,23 @@ val offscreenSessionConfigPanelTest by testSuite {
 
                 // Switching right rail tool is mutually exclusive and clicking active rail collapses.
                 scene.clickDescription("History Index")
-                scene.settle { sidebars.state.value.activeRight == ToolWindowId.HistoryIndex && !scene.hasDescription("Session config panel") }
+                scene.settle {
+                    sidebars.state.value.activeRight == ToolWindowId.HistoryIndex &&
+                        !scene.hasDescription("Session config panel") &&
+                        scene.hasDescription("Session header")
+                }
                 scene.clickDescription("Session Config")
-                scene.settle { sidebars.state.value.activeRight == ToolWindowId.SessionConfig && scene.hasDescription("Session config panel") }
+                scene.settle {
+                    sidebars.state.value.activeRight == ToolWindowId.SessionConfig &&
+                        scene.hasDescription("Session config panel") &&
+                        !scene.hasDescription("Session header")
+                }
                 scene.clickDescription("Session Config")
-                scene.settle { sidebars.state.value.activeRight == null && !scene.hasDescription("Session config panel") }
+                scene.settle {
+                    sidebars.state.value.activeRight == null &&
+                        !scene.hasDescription("Session config panel") &&
+                        scene.hasDescription("Session header")
+                }
             } finally {
                 try { scene.close() } finally { base.closeFixture() }
             }

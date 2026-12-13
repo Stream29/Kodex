@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -25,7 +24,6 @@ public data class PostgresSessionCatalogRow(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
     public val name: String?,
-    public val completionStatus: AgentCompletionOutcome?,
     public val lifecycle: SessionLifecycle,
     public val hasError: Boolean,
     public val createdAt: Instant?,
@@ -46,7 +44,6 @@ public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = 
         cwd = AgentCwd(this@toPostgresSessionCatalogRow[cwdEnvironment], this@toPostgresSessionCatalogRow[cwdPath]),
         providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
         name = this@toPostgresSessionCatalogRow[name]?.takeIf(String::isNotBlank),
-        completionStatus = this@toPostgresSessionCatalogRow[completionStatus]?.let(AgentCompletionOutcome::fromWireName),
         lifecycle = lifecycle,
         hasError = this@toPostgresSessionCatalogRow[frontierIsError],
         createdAt = this@toPostgresSessionCatalogRow[createdAt],

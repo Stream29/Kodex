@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.agentsession.inmemory
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -34,11 +33,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
-import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -72,8 +67,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
@@ -108,45 +101,44 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
     } closeWith {
         cancelAndJoin()
     } asContextForEach {
-        test("a peer's terminal guard survives reopen and control removal; revert renews only honest settlement") {
+        test("completed subagent has zero runtime cleanup, allows spawning children and AskUsers, and notifies already-completed parents") {
             val store = InMemorySessionStore()
             val dependencies = testKodexAgentDependencies()
             val repository = InMemoryKodexSessionRepository(dependencies, store)
             val peer = InMemoryKodexSessionRepository(dependencies, store)
-            val id = repository.createInitialized()
-            val storage = assertNotNull(repository.storageOrNull(id))
-            val arguments = SpawnTerminalArguments("true", "complete", 1)
-            fun await(callId: String) = PendingSpawnTerminalAwait(
-                callId, arguments = arguments, terminalId = EnvironmentTerminalRef.random(),
-                startedAt = Clock.System.now(), timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+            val root = repository.createInitialized(fixtureSettings("root"))
+            val child = repository.spawnSubagent(root, fixtureSettings("child"), userMessage()).agentId
+            val storage = assertNotNull(repository.storageOrNull(child))
+            val wait = PendingAwait(
+                "wait-call",
+                arguments = AwaitEventArguments("Wait for input", 60),
+                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
             )
-            val self = await("self")
-            val sibling = await("sibling")
-            val at = storage.append(UnstableSnapshot(listOf(self, sibling)))
-            val frontier = storage.currentMainTrackFrontier()
-            assertFalse(repository.hasPendingCompletionForTerminal(id, self.terminalId))
-            peer.completeAgent(id, AgentCompletionOutcome.Success, null, callerTerminalId = self.terminalId)
-            val cleanup = assertIs<TurnControl.ClearPending>(peer.turnStore.listControlsWithVersion(id).commands.single())
-            assertEquals(listOf(self.completionScopeKey(), sibling.completionScopeKey()).sorted(), cleanup.allowedPendingKeys)
-            assertEquals(at, cleanup.completionHeadIndex)
-            assertTrue(peer.reopenAgent(id))
-            assertEquals(listOf(cleanup), peer.turnStore.pruneControls(id, frontier.revertClock))
-            assertTrue(repository.hasPendingCompletionForTerminal(id, self.terminalId))
-            assertFalse(repository.hasPendingCompletionForTerminal(id, sibling.terminalId))
-            assertFailsWith<TerminalCompletionPreemptedException> {
-                storage.settlePendingIfNotCompletedByTerminal(
-                    frontier.revertClock, frontier.turnClock, self, completed = null,
-                    rejectIfTerminalGuarded = self.terminalId, rejectIfCompleted = true,
-                )
-            }
-            val head = storage.revertTo(frontier.revertClock, frontier.turnClock, at)
-            val renewed = assertIs<TurnControl.ClearPending>(repository.turnStore.listControlsWithVersion(id).commands.single())
-            assertEquals(head.revertClock, renewed.targetEpoch)
-            assertEquals(self.terminalId, renewed.completedByTerminalId)
-            assertEquals(emptyList(), renewed.allowedPendingKeys)
-            storage.settlePendingIfAt(head.revertClock, frontier.turnClock, self, completed = null)
-            assertFalse(repository.hasPendingCompletionForTerminal(id, self.terminalId))
-            assertEquals(listOf(sibling), storage.getUnstableAtOrNull(storage.latestIndex()))
+            storage.append(UnstableSnapshot(listOf(wait)))
+
+            val completed = peer.completeAgent(child, AgentCompletionOutcome.Success, null)
+            assertTrue(completed.transitioned)
+            assertEquals(AgentCompletionOutcome.Success, completed.outcome)
+            // Zero cleanup: initial steer stays, no ClearPending injected, pending await stays intact.
+            assertTrue(peer.turnStore.listControlsWithVersion(child).commands.none { it is TurnControl.ClearPending })
+            assertEquals(listOf(wait), storage.getUnstableAtOrNull(storage.latestIndex()))
+
+            // Completed subagent may still spawn children and create AskUsers.
+            val grandchild = repository.spawnSubagent(child, fixtureSettings("grandchild"), userMessage("nested")).agentId
+            val ask = repository.create(
+                child,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Ask", "Continue?"))),
+                AskUserDeliveryMode.SynchronousCli,
+            )
+            assertTrue(ask.isPending)
+
+            // Completing grandchild still notifies its already-completed direct parent.
+            assertTrue(peer.completeAgent(grandchild, AgentCompletionOutcome.Success, null).transitioned)
+            val noticesToChild = peer.turnStore.listControlsWithVersion(child).commands
+                .filterIsInstance<TurnControl.Steer>()
+                .flatMap { it.events }
+                .filterIsInstance<StableSubagentCompletedEvent>()
+            assertEquals(listOf(StableSubagentCompletedEvent(grandchild)), noticesToChild)
         }
 
         test("a timeout enqueued by one host wakes only its original Agent on another host") {
@@ -447,9 +439,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertTrue(repository.markChildCompleted(child.agentId).transitioned)
             assertEquals(2, repository.turnStore.listControlsWithVersion(root).commands.map { it.commandId }.distinct().size)
             assertFalse(repository.getEntry(root).lifecycle.isArchived)
-            assertTrue(repository.completeAgent(root).completed)
+            assertFailsWith<IllegalArgumentException> { repository.completeAgent(root) }
+            assertFailsWith<IllegalArgumentException> { repository.reopenAgent(root) }
             assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
-            assertEquals(AgentCompletionOutcome.Success, repository.getEntry(root).completionStatus)
+            assertNull(repository.getAgentRecord(root)?.completionStatus)
         }
 
         test("deletion rejects leased descendants, then removes the family and cancels its timeouts") {
@@ -488,7 +481,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(AgentId(2), repository.createInitialized())
         }
 
-        test("child completion removes its delayed timeout and cancels pending AskUsers") {
+        test("child completion leaves delayed timeout active and pending AskUsers open") {
             val store = InMemorySessionStore()
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), store)
             val root = repository.createInitialized()
@@ -506,14 +499,12 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
 
             val result = repository.markChildCompleted(child)
             assertTrue(result.transitioned)
-            assertTrue(result.askUsersCancelled)
-            assertTrue(timeouts.isEmpty())
-            assertTrue(timeout.isCancelled)
-            val cancelled = storage.getAskUsersAt(Int.MAX_VALUE).single()
-            assertEquals(ask.askId, cancelled.askId)
-            assertFalse(cancelled.isPending)
-            assertEquals(AskUserCancellationReason.AgentCompleted, cancelled.cancelled?.reason)
-            assertFalse(repository.markChildCompleted(child).askUsersCancelled)
+            assertTrue(timeout.isActive)
+            val storedAsk = storage.getAskUsersAt(Int.MAX_VALUE).single()
+            assertEquals(ask.askId, storedAsk.askId)
+            assertTrue(storedAsk.isPending)
+            assertNull(storedAsk.cancelled)
+            assertFalse(repository.markChildCompleted(child).transitioned)
         }
 
         test("draining a wakeup retains neither an execution owner nor a lease") {
@@ -691,8 +682,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     assertEquals(schedule.scheduleId, managed.record.scheduleId)
                     assertEquals("asking", managed.sessionName)
                     assertTrue(managed.sessionHasPendingAsk)
+                    assertFalse(managed.sessionAwaitingEvent)
                     assertFalse(managed.sessionHasError)
                     assertTrue(managed.environmentOnline)
+                    assertEquals(SessionLifecycle.Scheduled, assertNotNull(repository.readAgentNeighborhood(askingId)).selectedSessionLifecycle)
                 } finally {
                     collector.cancelJobAndJoin()
                     if ((repository.turnStore.getTurnState(runningId) as? TurnState.Active)?.leaseId == lease) {
@@ -727,14 +720,19 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertTrue(schedules.delete(secondSchedule.scheduleId))
             assertNotNull(repository.archiveSession(root))
 
-            // Interactive admission reopens and unarchives only on Accepted (not AlreadyAccepted or PayloadConflict),
+            // Interactive admission reverses only the target's own domain on Accepted (not AlreadyAccepted or PayloadConflict),
             // and child interactive admission never unarchives root.
-            repository.completeAgent(root, AgentCompletionOutcome.Success, null)
+            assertFailsWith<IllegalArgumentException> { repository.completeAgent(root, AgentCompletionOutcome.Success, null) }
+            assertFailsWith<IllegalArgumentException> { repository.reopenAgent(root) }
+            assertNull(assertNotNull(repository.readAgentNeighborhood(child)).selectedSessionLifecycle)
             repository.completeAgent(child, AgentCompletionOutcome.Success, null)
             val duplicate = assertNotNull(repository.admitInteractiveControl(root) { ControlAdmission.AlreadyAccepted })
             assertFalse(duplicate.reopenedAgent || duplicate.unarchivedSession)
             assertTrue(repository.getEntry(root).lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Success, repository.getAgentRecord(root)?.completionStatus)
+
+            val childDuplicate = assertNotNull(repository.admitInteractiveControl(child) { ControlAdmission.AlreadyAccepted })
+            assertFalse(childDuplicate.reopenedAgent || childDuplicate.unarchivedSession)
+            assertEquals(AgentCompletionOutcome.Success, repository.getAgentRecord(child)?.completionStatus)
 
             val childAdmitted = assertNotNull(repository.admitInteractiveControl(child) { ControlAdmission.Accepted })
             assertTrue(childAdmitted.reopenedAgent)
@@ -743,43 +741,45 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertNull(repository.getAgentRecord(child)?.completionStatus)
 
             val rootAdmitted = assertNotNull(repository.admitInteractiveControl(root) { ControlAdmission.Accepted })
-            assertTrue(rootAdmitted.reopenedAgent && rootAdmitted.unarchivedSession)
+            assertFalse(rootAdmitted.reopenedAgent)
+            assertTrue(rootAdmitted.unarchivedSession)
             assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
             assertNull(repository.getAgentRecord(root)?.completionStatus)
 
-            // AskUser creation rejects completed agents; answering an AskUser on an archived root unarchives and soft-reopens it.
-            val ask = repository.create(
-                root,
-                RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "H", "Q?"))),
+            // AskUser creation succeeds on completed subagents; answering soft-reopens subagents or unarchives roots.
+            repository.completeAgent(child, AgentCompletionOutcome.Success, null)
+            val childAsk = repository.create(
+                child,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("cq", "H", "Q?"))),
                 AskUserDeliveryMode.SynchronousCli,
             )
             assertNotNull(repository.archiveSession(root))
-            repository.completeAgent(root, AgentCompletionOutcome.Success, null)
-            assertFailsWith<AgentAlreadyCompletedException> {
-                repository.create(
-                    root,
-                    RequestUserInputArgs(listOf(RequestUserInputQuestion("q2", "H", "Q2?"))),
-                    AskUserDeliveryMode.SynchronousCli,
-                )
-            }
-            // Re-seed an ask while open, then archive and answer to verify root unarchive + soft reopen.
-            repository.reopenAgent(root)
-            val openAsk = repository.create(
+            repository.answer(child, childAsk.askId, RequestUserInputResponse(mapOf("cq" to RequestUserInputAnswer(listOf("ok")))))
+            assertNull(repository.getAgentRecord(child)?.completionStatus)
+            assertTrue(repository.getEntry(root).lifecycle.isArchived)
+
+            val rootAsk = repository.create(
                 root,
                 RequestUserInputArgs(listOf(RequestUserInputQuestion("q3", "H", "Q3?"))),
                 AskUserDeliveryMode.SynchronousCli,
             )
-            assertTrue(ask.askId != openAsk.askId)
-            assertNotNull(repository.archiveSession(root))
-            repository.answer(root, openAsk.askId, RequestUserInputResponse(mapOf("q3" to RequestUserInputAnswer(listOf("yes")))))
+            repository.answer(root, rootAsk.askId, RequestUserInputResponse(mapOf("q3" to RequestUserInputAnswer(listOf("yes")))))
             assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
 
-            // StableError terminates only children (never root).
+            // StableError terminates only Open children (never root, and never overwrites a completed child's outcome).
             assertNotNull(repository.storageOrNull(root)).append(StableError("root error"))
             assertNull(repository.getAgentRecord(root)?.completionStatus)
             assertTrue(repository.getEntry(root).hasError)
             assertNotNull(repository.storageOrNull(child)).append(StableError("child error"))
             assertEquals(AgentCompletionOutcome.Failure, repository.getAgentRecord(child)?.completionStatus)
+
+            // Monotonic terminal state: an already-Success child stays Success on StableError without re-notifying parent.
+            assertTrue(repository.reopenAgent(child))
+            assertTrue(repository.completeAgent(child, AgentCompletionOutcome.Success, null).transitioned)
+            val noticesBefore = repository.turnStore.listControlsWithVersion(root).commands.size
+            assertNotNull(repository.storageOrNull(child)).append(StableError("late child error"))
+            assertEquals(AgentCompletionOutcome.Success, repository.getAgentRecord(child)?.completionStatus)
+            assertEquals(noticesBefore, repository.turnStore.listControlsWithVersion(root).commands.size)
         }
     }
 }

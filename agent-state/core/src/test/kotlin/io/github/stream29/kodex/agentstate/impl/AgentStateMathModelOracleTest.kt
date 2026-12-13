@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -329,6 +330,11 @@ private suspend fun assertEightStatePartitionAndTrackErasureInvariance(model: Xa
         val afterErasure = stripped.getStateAt(strippedClock, pos)
         assertEquals(expected, actual, "getStateAt($pos) diverged from independent 8-state oracle")
         assertEquals(actual, afterErasure, "getStateAt($pos) was NOT invariant to H_meta/O/A track removal")
+        val expectedErrorPred = model.projectErrorPredecessorAt(pos)
+        val actualErrorPred = sut.storage.errorPredecessorAt(head.revertClock, pos)
+        val erasedErrorPred = stripped.errorPredecessorAt(strippedClock, pos)
+        assertEquals(expectedErrorPred, actualErrorPred, "errorPredecessorAt($pos) diverged from oracle")
+        assertEquals(actualErrorPred, erasedErrorPred, "errorPredecessorAt($pos) was NOT invariant to H_meta/O/A track removal")
         // Verify exact 9-state partition membership.
         val partitionTag = when (actual) {
             AgentState.Empty -> 1

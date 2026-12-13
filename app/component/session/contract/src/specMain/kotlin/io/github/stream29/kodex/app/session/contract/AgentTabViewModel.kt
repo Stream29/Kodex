@@ -17,9 +17,9 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    /** Persisted root Session lifecycle (`Active | Scheduled | Archived(at)`), independent of completion. */
-    public val sessionLifecycle: StateFlow<SessionLifecycle> get() = activeSessionLifecycle
-    /** Persisted completion, independent of the local binding, root Session lifecycle, and runtime turn. */
+    /** Persisted root Session lifecycle (`Active | Scheduled | Archived(at)`), or null for subagents and before first metadata load. */
+    public val sessionLifecycle: StateFlow<SessionLifecycle?> get() = noSessionLifecycle
+    /** Persisted subagent completion (`null` for root Sessions and Open subagents), independent of local binding and runtime turn. */
     public val completionStatus: StateFlow<AgentCompletionOutcome?> get() = noCompletion
     /** Whether this Agent's current frontier holds an unresolved error, independent of completion/archive. */
     public val hasError: StateFlow<Boolean> get() = noError
@@ -43,7 +43,7 @@ public interface AgentTabViewModel : AutoCloseable {
     ): Unit = Unit
 }
 
-private val activeSessionLifecycle: StateFlow<SessionLifecycle> = MutableStateFlow(SessionLifecycle.Active)
+private val noSessionLifecycle: StateFlow<SessionLifecycle?> = MutableStateFlow(null)
 private val noCompletion: StateFlow<AgentCompletionOutcome?> = MutableStateFlow(null)
 private val noError: StateFlow<Boolean> = MutableStateFlow(false)
 private val noParentName: StateFlow<String?> = MutableStateFlow(null)

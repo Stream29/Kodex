@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stateFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -53,6 +54,14 @@ public val AgentState.canRequestLlm: Boolean
 public val AgentState.canCompact: Boolean
     get() = frontierKind.canCompact
 
+/** Whether `Resume` is eligible when an [AgentState.Error] frontier follows this non-error predecessor state. */
+public val AgentState.canResumeFromErrorPredecessor: Boolean
+    get() = this != AgentState.Error && canRequestLlm
+
+/** Whether `Compact` is eligible when an [AgentState.Error] frontier follows this non-error predecessor state. */
+public val AgentState.canCompactFromErrorPredecessor: Boolean
+    get() = this != AgentState.Error && canCompact
+
 public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: RevertClock, commitIndex: Int): Boolean =
     getLastCommitsIn(0..commitIndex, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
         .lastOrNull()?.commit?.commitType == AgentCommitType.TurnAborted
@@ -89,5 +98,34 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
         ExecutionFrontierKind.AwaitPending -> AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
         ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
         ExecutionFrontierKind.Compacted -> AgentState.Compacted
+    }
+}
+
+/**
+ * Projects the latest non-[AgentCommitType.Error] phase-bearing history state at or before
+ * [commitIndex] in O(1), bounded by [commitIndex] and validated against [revertClock] without
+ * inspecting the live head. Used to derive `Resume` / `Compact` capabilities for
+ * [AgentState.Error] at the requested history position (`Compacted + Error` returns
+ * [AgentState.Compacted]).
+ */
+public suspend fun KodexAgentStorage.errorPredecessorAt(revertClock: RevertClock, commitIndex: Int): AgentState {
+    require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
+    val latestNonError = getLastCommitsIn(
+        0..commitIndex,
+        AgentCommitType.StateHistoryTypes - AgentCommitType.Error,
+        limit = 1,
+        expectedRevertClock = revertClock,
+    ).lastOrNull()
+    return when (stateFrontierKind(latestNonError?.commit?.commitType)) {
+        ExecutionFrontierKind.Empty -> AgentState.Empty
+        ExecutionFrontierKind.UserMessage -> AgentState.UserMessage
+        ExecutionFrontierKind.AssistantCommentary -> AgentState.AssistantCommentary
+        ExecutionFrontierKind.AssistantFinal -> AgentState.AssistantFinal
+        ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
+        ExecutionFrontierKind.Compacted -> AgentState.Compacted
+        ExecutionFrontierKind.Error,
+        ExecutionFrontierKind.ToolPending,
+        ExecutionFrontierKind.AwaitPending,
+        -> error("Unexpected non-Error predecessor frontier for ${latestNonError?.commit?.commitType}.")
     }
 }

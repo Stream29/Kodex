@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -52,11 +51,11 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.open(Acp)
                 vm.rename(Acp)
                 vm.setArchived(BuiltIn, true)
-                vm.setCompletion(BuiltIn, AgentCompletionOutcome.Success)
                 // Scheduled session rejects archive at the catalog owner gate.
                 val scheduledKey = SessionGroupKey("env", "/scheduled")
                 if (!vm.state.value.isDirectoryExpanded(scheduledKey, null)) vm.toggleGroup(scheduledKey, null)
                 runCurrent()
+                assertTrue(vm.state.value.visibleEntries(scheduledKey).single().awaitingEvent)
                 vm.setArchived(AgentId(3), true)
                 vm.requestDelete(Acp)
                 assertFalse(actions.calls.any { it.first == "delete" })
@@ -66,7 +65,7 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.requestDelete(Acp)
                 vm.requestNewSession(key.environmentId, key.cwd)
                 assertEquals(listOf("open" to BuiltIn, "open" to Acp, "rename" to Acp,
-                    "archive:true" to BuiltIn, "completion:Success" to BuiltIn, "delete" to Acp), actions.calls)
+                    "archive:true" to BuiltIn, "delete" to Acp), actions.calls)
                 assertEquals("env" to "/default", actions.creation)
             }
             runCurrent()
@@ -472,7 +471,6 @@ private fun entry(
     cwd: String,
     status: TaskSessionStatus,
     lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    completionStatus: AgentCompletionOutcome? = null,
     runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     clientConfigId: String? = null,
 ) = UnifiedSessionEntry(
@@ -482,7 +480,6 @@ private fun entry(
     cwd = cwd,
     environmentId = "env",
     lifecycle = lifecycle,
-    completionStatus = completionStatus,
     running = status == TaskSessionStatus.Running || status == TaskSessionStatus.AwaitingReply,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
@@ -500,9 +497,6 @@ private class RecordingActions : SessionGroupActions {
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
         calls += "archive:$archived" to rootAgentId
-    }
-    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
-        calls += "completion:$outcome" to agentId
     }
     override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { creation = environmentId to cwd }

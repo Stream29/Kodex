@@ -27,7 +27,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val sessionCatalogContextMenuTest by testSuite {
-    test("secondaryClickOpensMenuAndRoutesArchiveAndCompletionSeparately") {
+    test("secondaryClickOpensActiveRootMenuWithArchiveAndDeleteOnly") {
         val result = selectSessionCatalogMenu(
             entry = catalogRow(rootAgentId = AgentId(4), name = "Active"),
             moveDown = 0,
@@ -37,30 +37,24 @@ val sessionCatalogContextMenuTest by testSuite {
             sendMouseEvent(MouseEvent(4, 0, MouseEvent.Type.Release))
         }
 
+        assertTrue("Session #4" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("Status: Active" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse('\u00B7' in result.menuSnapshot, result.menuSnapshot)
         assertTrue("[Archive" in result.menuSnapshot, result.menuSnapshot)
-        assertTrue("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
-        assertFalse("[Reopen" in result.menuSnapshot, result.menuSnapshot)
-        assertFalse("[Unarchive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Complete as successful" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Complete as failed" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Reopen" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Unarchive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Stop" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("selection=archive" in result.selectionSnapshot, result.selectionSnapshot)
-
-        val completed = selectSessionCatalogMenu(
-            entry = catalogRow(rootAgentId = AgentId(4), name = "Active"),
-            moveDown = 1,
-            expectedSelection = "complete-success",
-        ) {
-            sendMouseEvent(MouseEvent(4, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-            sendMouseEvent(MouseEvent(4, 0, MouseEvent.Type.Release))
-        }
-        assertTrue("selection=complete-success" in completed.selectionSnapshot, completed.selectionSnapshot)
     }
 
-    test("shiftF10OpensMenuForArchivedCompletedRootAndRoutesUnarchiveAndReopenSeparately") {
+    test("shiftF10OpensArchivedRootMenuAndRoutesUnarchive") {
         val archivedEntry = catalogRow(
             rootAgentId = AgentId(5),
             name = "Archived",
             lifecycle = SessionLifecycle.Archived(Instant.parse("2026-09-08T10:02:03Z")),
-            completionStatus = AgentCompletionOutcome.Success,
         )
         val unarchived = selectSessionCatalogMenu(
             entry = archivedEntry,
@@ -75,28 +69,19 @@ val sessionCatalogContextMenuTest by testSuite {
             )
         }
 
-        assertTrue("[Unarchive" in unarchived.menuSnapshot, unarchived.menuSnapshot)
-        assertTrue("[Reopen" in unarchived.menuSnapshot, unarchived.menuSnapshot)
-        assertTrue("Delete" in unarchived.menuSnapshot, unarchived.menuSnapshot)
-        assertFalse("[Complete as successful" in unarchived.menuSnapshot, unarchived.menuSnapshot)
+        assertTrue("Session #5" in unarchived.menuSnapshot, unarchived.menuSnapshot)
+        val menuBody = unarchived.menuSnapshot.substringAfter("Session #5")
+        assertTrue("Status: Archived" in menuBody, unarchived.menuSnapshot)
+        assertFalse('\u00B7' in unarchived.menuSnapshot, unarchived.menuSnapshot)
+        assertTrue("[Unarchive" in menuBody, unarchived.menuSnapshot)
+        assertTrue("Delete" in menuBody, unarchived.menuSnapshot)
+        assertFalse("[Archive" in menuBody, unarchived.menuSnapshot)
+        assertFalse("Complete as successful" in menuBody, unarchived.menuSnapshot)
+        assertFalse("Reopen" in menuBody, unarchived.menuSnapshot)
         assertTrue("selection=unarchive" in unarchived.selectionSnapshot, unarchived.selectionSnapshot)
-
-        val reopened = selectSessionCatalogMenu(
-            entry = archivedEntry,
-            moveDown = 1,
-            expectedSelection = "reopen",
-        ) {
-            sendKeyEvent(
-                KeyboardEvent(
-                    codepoint = KeyboardEvent.F10,
-                    modifiers = KeyboardEvent.ModifierShift,
-                ),
-            )
-        }
-        assertTrue("selection=reopen" in reopened.selectionSnapshot, reopened.selectionSnapshot)
     }
 
-    test("scheduledRootDisablesArchiveAndRoutesCompletion") {
+    test("scheduledRootOmitsArchiveAndRoutesDelete") {
         val result = selectSessionCatalogMenu(
             entry = catalogRow(
                 rootAgentId = AgentId(7),
@@ -104,19 +89,77 @@ val sessionCatalogContextMenuTest by testSuite {
                 lifecycle = SessionLifecycle.Scheduled,
             ),
             moveDown = 0,
+            expectedSelection = "delete",
+        ) {
+            sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
+        }
+
+        assertTrue("Session #7" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("Status: Scheduled" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse('\u00B7' in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Archive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Unarchive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Complete as successful" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Reopen" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("selection=delete" in result.selectionSnapshot, result.selectionSnapshot)
+    }
+
+    test("childMenuRoutesCompletionWhileRunningAndReopenWhenCompleted") {
+        val runningChild = catalogRow(
+            rootAgentId = AgentId(6),
+            name = "Running child",
+            isChild = true,
+            running = true,
+        )
+        val completed = selectSessionCatalogMenu(
+            entry = runningChild,
+            moveDown = 0,
             expectedSelection = "complete-success",
         ) {
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
         }
 
-        assertTrue("Archive" in result.menuSnapshot, result.menuSnapshot)
-        assertTrue("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
-        assertTrue("selection=complete-success" in result.selectionSnapshot, result.selectionSnapshot)
+        assertTrue("Agent #6" in completed.menuSnapshot, completed.menuSnapshot)
+        assertTrue("Status: Open, Running" in completed.menuSnapshot, completed.menuSnapshot)
+        assertFalse('\u00B7' in completed.menuSnapshot, completed.menuSnapshot)
+        assertTrue("[Complete as successful" in completed.menuSnapshot, completed.menuSnapshot)
+        assertTrue("Complete as failed" in completed.menuSnapshot, completed.menuSnapshot)
+        assertFalse("Archive" in completed.menuSnapshot || "Unarchive" in completed.menuSnapshot, completed.menuSnapshot)
+        assertFalse("Delete" in completed.menuSnapshot || "Rename" in completed.menuSnapshot || "Stop" in completed.menuSnapshot, completed.menuSnapshot)
+        assertTrue("selection=complete-success" in completed.selectionSnapshot, completed.selectionSnapshot)
+
+        val failed = selectSessionCatalogMenu(
+            entry = runningChild,
+            moveDown = 1,
+            expectedSelection = "complete-failure",
+        ) {
+            sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
+        }
+        assertTrue("selection=complete-failure" in failed.selectionSnapshot, failed.selectionSnapshot)
+
+        val reopened = selectSessionCatalogMenu(
+            entry = catalogRow(
+                rootAgentId = AgentId(8),
+                name = "Done child",
+                isChild = true,
+                completionStatus = AgentCompletionOutcome.Success,
+            ),
+            moveDown = 0,
+            expectedSelection = "reopen",
+        ) {
+            sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
+        }
+        assertTrue("Agent #8" in reopened.menuSnapshot, reopened.menuSnapshot)
+        assertTrue("Status: Completed" in reopened.menuSnapshot, reopened.menuSnapshot)
+        assertTrue("[Reopen" in reopened.menuSnapshot, reopened.menuSnapshot)
+        assertFalse("Archive" in reopened.menuSnapshot || "Delete" in reopened.menuSnapshot, reopened.menuSnapshot)
+        assertTrue("selection=reopen" in reopened.selectionSnapshot, reopened.selectionSnapshot)
     }
 
-    test("menuKeyRoutesDeleteThroughContextMenu") {
+    test("menuKeyRoutesDeleteThroughRootContextMenu") {
         val result = selectSessionCatalogMenu(
-            entry = catalogRow(rootAgentId = AgentId(6), name = "Delete target"),
+            entry = catalogRow(rootAgentId = AgentId(9), name = "Delete target"),
             jumpToEnd = true,
             expectedSelection = "delete",
         ) {
@@ -124,8 +167,8 @@ val sessionCatalogContextMenuTest by testSuite {
         }
 
         assertTrue("[Archive" in result.menuSnapshot, result.menuSnapshot)
-        assertTrue("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("selection=delete" in result.selectionSnapshot, result.selectionSnapshot)
     }
 }
@@ -146,56 +189,56 @@ private suspend fun selectSessionCatalogMenu(
     runMosaicTest {
         setContentAndSnapshot {
             io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-            TuiPopupHost(modifier = Modifier.width(58).height(16)) {
-                Column(modifier = Modifier.width(58).height(16)) {
-                    SessionCatalogRow(
-                        entry = entry,
-                        maximumLabelColumns = 46,
-                        onClick = { selection = "open" },
-                        onOpenContextMenu = { anchor, clickPosition ->
-                            menuAnchor = anchor
-                            menuClickPosition = clickPosition
-                        },
-                    )
-                    Text("selection=$selection")
-                }
-                menuAnchor?.let { anchor ->
-                    SessionCatalogContextMenuPopup(
-                        entry = entry,
-                        anchor = anchor,
-                        createdAt = "2026-09-08 09:02:03 UTC+08:00",
-                        updatedAt = "2026-09-08 10:02:03 UTC+08:00",
-                        clickPosition = menuClickPosition,
-                        onDismissRequest = { menuAnchor = null },
-                        deleteEnabled = true,
-                        onCopyId = null,
-                        copyIdLabel = "Copy session ID",
-                        onSetArchived = { _, archived ->
-                            menuAnchor = null
-                            selection = if (archived) "archive" else "unarchive"
-                        },
-                        onSetCompletion = { _, outcome ->
-                            menuAnchor = null
-                            selection = when (outcome) {
-                                AgentCompletionOutcome.Success -> "complete-success"
-                                AgentCompletionOutcome.Failure -> "complete-failure"
-                                null -> "reopen"
-                            }
-                        },
-                        onDelete = {
-                            menuAnchor = null
-                            selection = "delete"
-                        },
-                    )
+                TuiPopupHost(modifier = Modifier.width(58).height(16)) {
+                    Column(modifier = Modifier.width(58).height(16)) {
+                        SessionCatalogRow(
+                            entry = entry,
+                            maximumLabelColumns = 46,
+                            onClick = { selection = "open" },
+                            onOpenContextMenu = { anchor, clickPosition ->
+                                menuAnchor = anchor
+                                menuClickPosition = clickPosition
+                            },
+                        )
+                        Text("selection=$selection")
+                    }
+                    menuAnchor?.let { anchor ->
+                        SessionCatalogContextMenuPopup(
+                            entry = entry,
+                            anchor = anchor,
+                            createdAt = "2026-09-08 09:02:03 UTC+08:00",
+                            updatedAt = "2026-09-08 10:02:03 UTC+08:00",
+                            clickPosition = menuClickPosition,
+                            onDismissRequest = { menuAnchor = null },
+                            deleteEnabled = !entry.isChild,
+                            onCopyId = null,
+                            copyIdLabel = if (entry.isChild) "Copy agent ID" else "Copy session ID",
+                            onSetArchived = if (entry.isChild) null else { _, archived ->
+                                menuAnchor = null
+                                selection = if (archived) "archive" else "unarchive"
+                            },
+                            onSetCompletion = if (entry.isChild) { _, outcome ->
+                                menuAnchor = null
+                                selection = when (outcome) {
+                                    AgentCompletionOutcome.Success -> "complete-success"
+                                    AgentCompletionOutcome.Failure -> "complete-failure"
+                                    null -> "reopen"
+                                }
+                            } else null,
+                            onDelete = if (entry.isChild) null else ({
+                                menuAnchor = null
+                                selection = "delete"
+                            }),
+                        )
+                    }
                 }
             }
         }
-        }
 
         openMenu()
-        menuSnapshot = awaitSnapshotContaining(if (entry.completionStatus != null) "[Reopen" else "[Complete as successful")
+        val expectedHeader = if (entry.isChild) "Agent #${entry.displayId}" else "Session #${entry.displayId}"
+        menuSnapshot = awaitSnapshotContaining(expectedHeader)
         assertTrue(entry.title in menuSnapshot, menuSnapshot)
-        assertTrue("Index: ${entry.displayId}" in menuSnapshot, menuSnapshot)
         assertTrue("Created at:" in menuSnapshot, menuSnapshot)
         assertTrue("Updated at:" in menuSnapshot, menuSnapshot)
         if (jumpToEnd) {

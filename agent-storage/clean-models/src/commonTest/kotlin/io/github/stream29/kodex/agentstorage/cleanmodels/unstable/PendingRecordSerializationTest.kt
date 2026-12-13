@@ -31,7 +31,7 @@ private val spawnArguments = SpawnTerminalArguments(cmd = "echo ready", name = "
 private val terminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 
 val pendingToolEventHierarchySerializationTest by testSuite {
-    test("round trips a pending hosted server tool search and scopes it by ID or arguments") {
+    test("round trips a pending hosted server tool search through the unstable root") {
         val call = ResponseItem.ServerToolSearchCall(
             id = ResponseItemId("search_call"),
             status = "in_progress",
@@ -46,11 +46,6 @@ val pendingToolEventHierarchySerializationTest by testSuite {
 
         assertEquals(JsonPrimitive("server_tool_search"), element["type"])
         assertEquals(event, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
-        assertEquals("search:id:search_call", event.completionScopeKey())
-        assertEquals(
-            """search:json:{"query":"connected drive tools"}""",
-            PendingServerToolSearch(call.copy(id = null)).completionScopeKey(),
-        )
     }
 
     test("round trips a pending ACP tool call through the unstable root") {
@@ -68,10 +63,9 @@ val pendingToolEventHierarchySerializationTest by testSuite {
 
         assertEquals(JsonPrimitive("acp_tool_call"), element["type"])
         assertEquals(event, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
-        assertEquals("acp:acp_call_1", event.completionScopeKey())
     }
 
-    test("round trips every pending tool event kind and gives it a completion scope key") {
+    test("round trips every pending tool event kind") {
         val events: List<Pair<PendingToolCall, String>> = listOf(
             PendingPatch(
                 callId = "call_apply_patch",
@@ -134,16 +128,6 @@ val pendingToolEventHierarchySerializationTest by testSuite {
                 ),
             ) to "plan_update",
         )
-        val scopeKeys = mapOf(
-            "apply_patch" to "tool:call_apply_patch",
-            "invalid_tool_call" to "tool:call_invalid_tool",
-            "read_media" to "tool:call_read_media",
-            "await_event" to "tool:call_await_event",
-            "spawn_terminal_await" to "await_terminal:AAAAAAAAAAAAAAAAAAAAAA",
-            "spawn_terminal" to "pending_spawn:call_spawn_terminal",
-            "plan_update" to "tool:call_plan_update",
-        )
-
         events.forEach { (event, serialName) ->
             val encoded = pendingHierarchyJson.encodeToString<PendingToolCall>(event)
             val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
@@ -156,24 +140,7 @@ val pendingToolEventHierarchySerializationTest by testSuite {
             val rootEncoded = pendingHierarchyJson.encodeToString<PendingRecord>(event)
             val decoded = pendingHierarchyJson.decodeFromString<PendingRecord>(rootEncoded)
             assertEquals(event, decoded)
-            assertEquals(scopeKeys.getValue(serialName), decoded.completionScopeKey())
         }
-    }
-
-    test("terminal completion scope tracks the started terminal rather than a reusable call ID") {
-        val spawn = PendingSpawnTerminal(callId = "shared", arguments = spawnArguments)
-        val started = PendingSpawnTerminalAwait(
-            callId = "shared",
-            arguments = spawnArguments,
-            terminalId = terminalRef,
-            startedAt = startedAt,
-            timeoutAt = timeoutAt,
-        )
-        val nextTerminal = started.copy(terminalId = EnvironmentTerminalRef("BAAAAAAAAAAAAAAAAAAAAA"))
-        assertEquals("pending_spawn:shared", spawn.completionScopeKey())
-        assertEquals("await_terminal:AAAAAAAAAAAAAAAAAAAAAA", started.completionScopeKey())
-        assertEquals("await_terminal:BAAAAAAAAAAAAAAAAAAAAA", nextTerminal.completionScopeKey())
-        assertEquals(started.completionScopeKey(), started.copy(callId = "different").completionScopeKey())
     }
 
     test("decodes both mailbox wait kinds through PendingAwaitRecord and preserves historical waits without deadlines") {
@@ -249,7 +216,6 @@ val pendingToolEventHierarchySerializationTest by testSuite {
                 call,
                 pendingHierarchyJson.decodeFromString<PendingToolCall>(encoded),
             )
-            assertEquals("tool:${call.callId}", call.completionScopeKey())
         }
     }
 }

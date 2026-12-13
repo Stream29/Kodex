@@ -324,7 +324,7 @@ private open class OverlayApplication(tab: NavigationSession) : NavigationApplic
     override val subagentsSidebar = object : SubagentsSidebarViewModel {
         override val state = MutableStateFlow<SubagentsSidebarState>(SubagentsSidebarState.Ready(
             tab.agentId, null, listOf(TaskSessionGroup(TaskSessionStatus.Idle,
-                listOf(catalogFixtureRow(AgentId(500), "Escape child").copy(isChild = true)))),
+                listOf(catalogFixtureRow(AgentId(500), "Escape child", isChild = true)))),
         ))
         override val environments = emptyFlow<List<EnvironmentDescriptor>>()
         override val includeCompleted = MutableStateFlow(false)

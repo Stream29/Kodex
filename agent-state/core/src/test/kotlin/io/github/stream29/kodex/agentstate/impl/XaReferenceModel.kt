@@ -634,6 +634,20 @@ internal class XaOracleModel {
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
         if (latestState is StableError) return AgentState.Error
+        return projectNonPendingState(latestState)
+    }
+
+    fun projectErrorPredecessorAt(commitIndex: Int): AgentState {
+        require(commitIndex >= -1)
+        val latestNonError = hState.lastOrNull {
+            it.index <= commitIndex &&
+                it.commit !is StableSubagentCreatedEvent &&
+                it.commit !is StableError
+        }?.commit
+        return projectNonPendingState(latestNonError)
+    }
+
+    private fun projectNonPendingState(latestState: AgentCommit?): AgentState {
         if (latestState == null) return AgentState.Empty
         return when (latestState) {
             is StableUserMessage,

@@ -95,7 +95,6 @@ internal fun runtimeForTest(
     loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
     isSubagent: Boolean = false,
     readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
-    hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
@@ -107,7 +106,6 @@ internal fun runtimeForTest(
         acpProviderFactory = acpFactory,
         loadAgentPath = loadAgentPath,
         readCompletionStatus = readCompletionStatus,
-        hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
     ),
     turnStore = store,
     responsesProvider = provider,
@@ -132,7 +130,6 @@ internal suspend fun <T> CoroutineScope.fixture(
     onWakeup: ((AgentId) -> Unit)? = null,
     isSubagent: Boolean = false,
     readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
-    hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     block: suspend (RuntimeFixture) -> T,
 ): T = InMemoryTurnStore(nowMs = nowMs, onWakeup = onWakeup).use { store ->
@@ -148,8 +145,7 @@ internal suspend fun <T> CoroutineScope.fixture(
             val runtime = runtimeForTest(storage, recordingStore, catalog, client, provider, tools, publisher,
                 clock = clock, recoverInterrupted = recoverInterrupted, execClient = execClient,
                 reconfigureHooks = reconfigureHooks, acpFactory = acpFactory, isSubagent = isSubagent,
-                readCompletionStatus = readCompletionStatus, hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
-                acpBridgeRegistry = acpBridgeRegistry)
+                readCompletionStatus = readCompletionStatus, acpBridgeRegistry = acpBridgeRegistry)
             block(RuntimeFixture(runtime, store, storage, errors))
         }
     }

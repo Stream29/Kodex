@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -71,7 +70,6 @@ class UnifiedSessionCatalogGoldenTest {
             cwd = "/repo",
             environmentId = "env-1",
             lifecycle = SessionLifecycle.Archived(archivedAt),
-            completionStatus = AgentCompletionOutcome.Success,
             running = false,
             hasPendingAsk = true,
             awaitingEvent = false,
@@ -90,11 +88,15 @@ class UnifiedSessionCatalogGoldenTest {
         val serializer = UnifiedSessionEntry.serializer()
         val encoded = BusinessJson.encode(serializer, entry)
         assertEquals(entry, BusinessJson.decode(serializer, encoded))
-        assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, encoded.dropLast(1) + ""","taskStatus":"Idle"}""")
-        }
-        assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, encoded.dropLast(1) + ""","hasSchedule":false}""")
+        for (legacyField in listOf(
+            """"taskStatus":"Idle"""",
+            """"hasSchedule":false""",
+            """"completionStatus":"success"""",
+            """"archived":true""",
+        )) {
+            assertFailsWith<SerializationException>(legacyField) {
+                BusinessJson.decode(serializer, encoded.dropLast(1) + ",$legacyField}")
+            }
         }
     }
 
@@ -109,24 +111,31 @@ class UnifiedSessionCatalogGoldenTest {
             createdAt = t,
             updatedAt = t,
             lifecycle = SessionLifecycle.Scheduled,
-            completionStatus = AgentCompletionOutcome.Failure,
             hasError = true,
             running = false,
             isActive = true,
         )
         val catalogSerializer = SessionCatalogEntry.serializer()
-        assertEquals(catalogEntry, BusinessJson.decode(catalogSerializer, BusinessJson.encode(catalogSerializer, catalogEntry)))
+        val catalogWire = BusinessJson.encode(catalogSerializer, catalogEntry)
+        assertEquals(catalogEntry, BusinessJson.decode(catalogSerializer, catalogWire))
+        for (legacyField in listOf(""""completionStatus":"failure"""", """"archived":false""")) {
+            assertFailsWith<SerializationException>(legacyField) {
+                BusinessJson.decode(catalogSerializer, catalogWire.dropLast(1) + ",$legacyField}")
+            }
+        }
 
         val schedule = ManagedScheduleEntry(
             record = ScheduleRecord(1L, AgentId(9), t, null, "check", t),
+            sessionAwaitingEvent = true,
             sessionHasError = true,
-            sessionCompletionStatus = AgentCompletionOutcome.Success,
         )
         val scheduleSerializer = ManagedScheduleEntry.serializer()
         val scheduleWire = BusinessJson.encode(scheduleSerializer, schedule)
         assertEquals(schedule, BusinessJson.decode(scheduleSerializer, scheduleWire))
-        assertFailsWith<SerializationException> {
-            BusinessJson.decode(scheduleSerializer, scheduleWire.dropLast(1) + ""","sessionArchived":true}""")
+        for (legacyField in listOf(""""sessionArchived":true""", """"sessionCompletionStatus":"success"""")) {
+            assertFailsWith<SerializationException>(legacyField) {
+                BusinessJson.decode(scheduleSerializer, scheduleWire.dropLast(1) + ",$legacyField}")
+            }
         }
     }
 }

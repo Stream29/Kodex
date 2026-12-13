@@ -83,6 +83,15 @@ class FrontendHttpModelGoldenTest {
             assertEquals(golden, BusinessJson.encode(ser, state))
             assertEquals(state, BusinessJson.decode(ser, golden))
         }
+        for ((canResume, canCompact) in listOf(false to false, false to true, true to true)) {
+            val state = AgentStateSnapshot.Error(canResume = canResume, canCompact = canCompact)
+            val golden = """{"type":"error","canResume":$canResume,"canCompact":$canCompact}"""
+            assertEquals(golden, BusinessJson.encode(ser, state))
+            assertEquals(state, BusinessJson.decode(ser, golden))
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(ser, """{"type":"error"}""")
+        }
         assertEquals(
             """{"type":"request_message","nonce":42}""",
             Json.encodeToString(AgentStateValue.serializer(), AgentStateValue.RequestResponse.Message(42)),
@@ -142,15 +151,32 @@ class FrontendHttpModelGoldenTest {
             name = "Worker",
             cwd = AgentCwd("env-1", "/repo"),
             providerConfig = AgentProviderConfig.Acp("acp-1"),
-            status = TaskSessionStatus.Error,
             running = false,
             completionStatus = AgentCompletionOutcome.Failure,
             updatedAt = archivedAt,
             online = true,
             createdAt = archivedAt,
+            hasPendingAsk = false,
+            awaitingEvent = false,
             hasError = true,
         )
-        val snapshot = SubagentsSnapshot(
+        assertEquals(TaskSessionStatus.Error, summary.status)
+        assertEquals(TaskSessionStatus.AwaitingReply, summary.copy(hasPendingAsk = true, running = true, awaitingEvent = true).status)
+        assertEquals(TaskSessionStatus.Running, summary.copy(running = true, awaitingEvent = true).status)
+        assertEquals(TaskSessionStatus.AwaitingEvent, summary.copy(awaitingEvent = true).status)
+        assertEquals(TaskSessionStatus.Idle, summary.copy(hasError = false).status)
+
+        val summarySer = SubagentSummary.serializer()
+        val summaryWire = BusinessJson.encode(summarySer, summary)
+        assertEquals(summary, BusinessJson.decode(summarySer, summaryWire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(summarySer, summaryWire.dropLast(1) + ""","status":"Error"}""")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            summary.copy(agentId = AgentId(7), parentAgentId = null, completionStatus = AgentCompletionOutcome.Success)
+        }
+
+        val rootSnapshot = SubagentsSnapshot(
             children = listOf(summary),
             parent = null,
             hiddenIdleCount = 0,
@@ -158,6 +184,18 @@ class FrontendHttpModelGoldenTest {
             selectedSessionLifecycle = SessionLifecycle.Archived(archivedAt),
         )
         val snapSer = SubagentsSnapshot.serializer()
-        assertEquals(snapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, snapshot)))
+        assertEquals(rootSnapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, rootSnapshot)))
+
+        val rootParent = summary.copy(agentId = AgentId(7), parentAgentId = null, completionStatus = null)
+        val childSnapshot = SubagentsSnapshot(
+            children = emptyList(),
+            parent = rootParent,
+            selected = summary,
+            selectedSessionLifecycle = null,
+        )
+        assertEquals(childSnapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, childSnapshot)))
+        assertFailsWith<IllegalArgumentException> {
+            childSnapshot.copy(selectedSessionLifecycle = SessionLifecycle.Active)
+        }
     }
 }

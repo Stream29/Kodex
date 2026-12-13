@@ -38,7 +38,7 @@ public expect fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onSetCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: (suspend (AgentId, AgentCompletionOutcome?) -> Unit)? = null,
     showArchivedLabel: String = "Show archived",
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)? = null,
     showScheduled: Boolean = false,

@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -80,7 +79,6 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -433,30 +431,35 @@ private suspend fun AgentHttpFixture.turnError(
 
 // Match Q01's storage selection: these HTTP fixtures all use real PG and Redis.
 val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("A52 does not expose completion cleanup metadata from the shared queue") {
+    test("A52 exposes ClearPending public fields verbatim and stateAt reports Error capabilities") {
         withRealAgentHttp { f ->
             val id = f.root(active = false)
             val head = f.storage(id).currentHead()
-            val lease = TurnLeaseId("hold-completion-cleanup")
+            val lease = TurnLeaseId("hold-clear-pending")
             f.turns.actual.startTurn(id, lease)
             try {
-                val command = TurnControl.ClearPending(
-                    "completion-cleanup", head.revertClock,
-                    completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-                    fromCompletion = true,
-                    allowedPendingKeys = listOf("pending_spawn:call"),
-                    completionHeadIndex = head.headIndex,
-                )
+                val command = TurnControl.ClearPending("clear-pending", head.revertClock, includeAwaits = false)
                 assertEquals(ControlAdmission.Accepted, f.turns.actual.enqueueControl(id, command))
                 val queued = f.turns.actual.listControlsWithVersion(id)
                 assertEquals(command, queued.commands.single())
                 f.business { ports ->
                     val snapshot = ports.turns.observeControlsSnapshot(id).first()
-                    assertEquals(queued.copy(commands = listOf(TurnControl.ClearPending(command.commandId, head.revertClock))), snapshot)
+                    assertEquals(queued, snapshot)
                 }
                 assertEquals(queued, f.turns.actual.listControlsWithVersion(id))
             } finally {
                 withContext(NonCancellable) { f.turns.actual.releaseAndWake(id, lease) }
+            }
+            val storage = f.storage(id)
+            val frontier = storage.currentMainTrackFrontier()
+            val errorIndex = storage.commitIfAt(
+                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(StableError("empty failure")),
+            )
+            f.business { ports ->
+                assertEquals(
+                    AgentStateSnapshot.Error(canResume = false, canCompact = false),
+                    ports.turns.getStateAt(AgentStatePosition(id, frontier.revertClock, errorIndex)),
+                )
             }
         }
     }
@@ -944,8 +947,18 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 assertEquals(StopResult.Requested, op.stop(child, AgentControlStopRequest(lease)))
                 stopped.await()
                 op.observeTurnState(child).first { it == TurnState.NotActive }
-                assertEquals(parent, op.completeAgent(parent, BusinessRequests.CompleteAgent()).agentId)
-                assertEquals(AgentCompletionOutcome.Success, f.repo.getEntry(parent).completionStatus)
+                val completeRootFailure = assertFailsWith<BusinessCallException> {
+                    op.completeAgent(parent, BusinessRequests.CompleteAgent())
+                }
+                assertEquals(BusinessCallFailure.Unconfirmed, completeRootFailure.failure)
+                assertEquals(INVALID_REQUEST, completeRootFailure.reportedError?.code)
+                assertEquals(BusinessEffect.NotApplied, completeRootFailure.reportedError?.effect)
+                val reopenRootFailure = assertFailsWith<BusinessCallException> {
+                    op.reopenAgent(parent)
+                }
+                assertEquals(BusinessCallFailure.Unconfirmed, reopenRootFailure.failure)
+                assertEquals(INVALID_REQUEST, reopenRootFailure.reportedError?.code)
+                assertEquals(BusinessEffect.NotApplied, reopenRootFailure.reportedError?.effect)
                 assertFalse(f.repo.getEntry(parent).lifecycle.isArchived)
                 assertTrue(f.services.global.archiveSession(parent).lifecycle.isArchived)
                 assertTrue(f.repo.getEntry(parent).lifecycle.isArchived)

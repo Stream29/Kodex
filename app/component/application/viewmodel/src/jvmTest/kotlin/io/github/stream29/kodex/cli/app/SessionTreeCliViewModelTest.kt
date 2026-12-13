@@ -30,7 +30,7 @@ val sessionTreeCliViewModelTest by testSuite {
             assertSame(target, vm.newSession)
         }
     }
-    test("opening a completed session is read-only; explicit reopen keeps the binding") {
+    test("opening an archived session is read-only; explicit unarchive keeps the binding and root rejects completion") {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
@@ -38,22 +38,26 @@ val sessionTreeCliViewModelTest by testSuite {
                 val cwd = session.settings.value.cwd.path
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.setCompletion(row.rootAgentId, AgentCompletionOutcome.Failure)
-                val completed = catalog.state.first {
-                    it.pages[key]?.entries?.singleOrNull()?.completionStatus == AgentCompletionOutcome.Failure
+                catalog.setArchived(row.rootAgentId, true)
+                catalog.setShowArchived(true)
+                val archived = catalog.state.first {
+                    it.pages[key]?.entries?.singleOrNull()?.archived == true
                 }
                     .pages.getValue(key).entries.single()
-                assertFalse(completed.archived)
-                session.completionStatus.first { it == AgentCompletionOutcome.Failure }
+                assertTrue(archived.archived)
+                assertNull(archived.completionStatus)
+                session.sessionLifecycle.first { it?.isArchived == true }
+                assertNull(session.completionStatus.value)
+                assertFalse(vm.completeAgent(session, AgentCompletionOutcome.Failure))
+                assertFalse(vm.reopenAgent(session))
                 val binding = assertNotNull(session.agent.value)
                 vm.openNewSession()
-                catalog.open(completed.rootAgentId)
+                catalog.open(archived.rootAgentId)
                 assertSame(session, vm.navigation.value.selectedSession)
-                assertEquals(AgentCompletionOutcome.Failure, session.completionStatus.value)
-                assertEquals(SessionLifecycle.Active, session.sessionLifecycle.value)
-                assertTrue(vm.reopenAgent(session))
-                catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.completionStatus == null }
-                session.completionStatus.first { it == null }
+                assertTrue(session.sessionLifecycle.value?.isArchived == true)
+                assertTrue(vm.unarchiveSession(session))
+                catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == false }
+                session.sessionLifecycle.first { it == SessionLifecycle.Active }
                 assertSame(binding, session.agent.value)
                 assertSame(catalog, vm.sessionCatalog)
             }
@@ -63,7 +67,7 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            assertTrue(vm.archiveAndCloseSession(session))
+            assertTrue(vm.archiveSession(session, closeTab = true))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             vm.withMountedCatalog { catalog ->
                 catalog.setShowArchived(true)
@@ -73,9 +77,9 @@ val sessionTreeCliViewModelTest by testSuite {
                 assertTrue(row.archived)
                 assertNull(row.completionStatus)
             }
-            assertFalse(vm.archiveAndCloseSession(session))
+            assertFalse(vm.archiveSession(session, closeTab = true))
             assertFalse(vm.unarchiveSession(session))
-            assertFalse(vm.completeAndCloseAgent(session, AgentCompletionOutcome.Failure))
+            assertFalse(vm.completeAgent(session, AgentCompletionOutcome.Failure))
             assertFalse(vm.reopenAgent(session))
         }
     }

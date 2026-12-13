@@ -120,20 +120,22 @@ public class PostgresAcpClientConfigStore(
             val prevAutoCommit = conn.autoCommit
             conn.autoCommit = false
             try {
-                // Check the live binding without enforcing a hard FK on historical Revert/Fork.
-                val hasActiveReference = conn.prepareStatement(
+                // Check the current provider binding across all persisted Agents (including archived
+                // Sessions and completed subagents) without enforcing a hard FK on historical Revert/Fork.
+                val hasCurrentReference = conn.prepareStatement(
                     """
-                    SELECT 1 FROM agents a JOIN agents root ON root.agent_id = a.root_agent_id
+                    SELECT 1 FROM agents a
                     WHERE a.provider_config->>'type' = 'acp' AND a.provider_config->>'clientConfigId' = ?
-                      AND root.completion_status IS NULL AND a.completion_status IS NULL
                     LIMIT 1
                     """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, id)
                     ps.executeQuery().use { it.next() }
                 }
-                if (hasActiveReference) {
-                    throw AcpClientConfigConflict("The ACP client configuration is still referenced by an active Agent.")
+                if (hasCurrentReference) {
+                    throw AcpClientConfigConflict(
+                        "The ACP client configuration is still referenced by an existing Agent (including archived Sessions and completed subagents). Switch its configuration or delete the owning Session first.",
+                    )
                 }
                 val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
                     ps.setString(1, id)
@@ -231,7 +233,9 @@ public class InMemoryAcpClientConfigStore(
 
     override suspend fun deleteClientConfig(id: String): Boolean = mutex.withLock {
         if (hasActiveSessionReference(id)) {
-            throw AcpClientConfigConflict("The ACP client configuration is still referenced by active sessions.")
+            throw AcpClientConfigConflict(
+                "The ACP client configuration is still referenced by an existing Agent (including archived Sessions and completed subagents). Switch its configuration or delete the owning Session first.",
+            )
         }
         configs.remove(id) != null
     }

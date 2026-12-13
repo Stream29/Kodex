@@ -224,6 +224,7 @@ class AcpV1BridgeSystemPromptTest {
             "Your shell tool runs on this host", "kodex terminal spawn --env",
             "Backend MCP servers can also be hosted on other environments",
             "kodex ask create --wait", "kodex schedule",
+            "`agent complete` and `agent reopen` apply only to subagents; root sessions use `kodex session archive` / `unarchive`.",
             "Before a new step or tool call, record a concise progress note in the conversation's language: " +
                 """`kodex agent commit -m "<note>"`""",
             """`kodex agent commit -m "<note>" && <command>`""",
@@ -252,6 +253,7 @@ class AcpV1BridgeSystemPromptTest {
             "$root\n\n$hierarchy\n\n" +
                 "Send your full final reply first. Then run `kodex agent complete --success` or " +
                 "`kodex agent complete --failure --reason \"<reason>\"` in your shell tool. " +
+                "Completion marks your delegated task and notifies your parent without stopping running work or closing the ACP session. " +
                 "A text-only reply does not notify your parent. " +
                 "Omit `--agent` so the command uses your own invocation.",
             child,

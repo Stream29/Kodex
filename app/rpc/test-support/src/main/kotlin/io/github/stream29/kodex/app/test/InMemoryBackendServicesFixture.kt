@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.app.test
 
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-
 import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
@@ -359,7 +357,6 @@ internal class TestInMemoryBackendPersistence(
         toolSetFactory = dependencies.toolSetFactory,
         loadAgentPath = ::loadAgentPath,
         readCompletionStatus = ::readCompletionStatus,
-        hasPendingCompletionForTerminal = ::hasPendingCompletionForTerminal,
     ).withTestToolSet()
 
     internal val streamingStore: InMemoryStreamingStore = InMemoryStreamingStore(ownedTurnStore)
@@ -407,9 +404,6 @@ internal class TestInMemoryBackendPersistence(
 
     private suspend fun readCompletionStatus(agentId: AgentId) = delegateSessions.getAgentRecord(agentId)?.completionStatus
 
-    private suspend fun hasPendingCompletionForTerminal(agentId: AgentId, terminalId: EnvironmentTerminalRef): Boolean =
-        delegateSessions.hasPendingCompletionForTerminal(agentId, terminalId)
-
     override val answerTransaction: AskUserAnswerTransaction =
         AskUserAnswerTransaction { storage, askId, response ->
             val agentId = checkNotNull(storage.agentId) { "Agent storage has no AgentId." }
@@ -452,17 +446,13 @@ internal class TestInMemoryBackendPersistence(
                 name = summary.name,
                 cwd = summary.cwd,
                 providerConfig = summary.providerConfig,
-                status = TaskSessionStatus.fromFacts(
-                    hasPendingAsk = summary.hasPendingAsk,
-                    running = running,
-                    awaitingEvent = summary.awaitingEvent,
-                    hasError = summary.hasError,
-                ),
                 running = running,
                 completionStatus = summary.identity.completionStatus,
                 updatedAt = summary.updatedAt,
                 online = summary.cwd.environmentId in online,
                 createdAt = summary.createdAt,
+                hasPendingAsk = summary.hasPendingAsk,
+                awaitingEvent = summary.awaitingEvent,
                 hasError = summary.hasError,
             )
         }
@@ -851,21 +841,6 @@ private class PublishingStorage(
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int = delegate.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
         .also { publish() }
-
-    override suspend fun settlePendingIfNotCompletedByTerminal(
-        revertClock: RevertClock,
-        turnClock: TurnClock,
-        pending: PendingRecord,
-        completed: AgentCommit.CompletedTool?,
-        timestamp: Instant,
-        trailingCommits: List<AgentCommit>,
-        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-        rejectIfTerminalGuarded: EnvironmentTerminalRef,
-        rejectIfCompleted: Boolean,
-    ): Int = delegate.settlePendingIfNotCompletedByTerminal(
-        revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings,
-        rejectIfTerminalGuarded, rejectIfCompleted,
-    ).also { publish() }
 
     override suspend fun replacePendingIfAt(
         revertClock: RevertClock,

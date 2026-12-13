@@ -56,9 +56,10 @@ public data class SessionCatalogRow(
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
-    public val lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    public val lifecycle: SessionLifecycle? = SessionLifecycle.Active,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
+    public val awaitingEvent: Boolean = false,
     public val hasError: Boolean = false,
     public val offline: Boolean,
     public val updatedAt: Instant?,
@@ -69,9 +70,18 @@ public data class SessionCatalogRow(
     public val completionStatus: AgentCompletionOutcome? = null,
     public val isChild: Boolean = false,
 ) {
-    public val archived: Boolean get() = !isChild && lifecycle.isArchived
-    public val hasSchedule: Boolean get() = !isChild && lifecycle.isScheduled
-    public val completionLabel: String? get() = when (completionStatus) {
+    init {
+        require(isChild || completionStatus == null) {
+            "Root SessionCatalogRow cannot carry completionStatus."
+        }
+        require(!isChild || lifecycle == null) {
+            "Subagent SessionCatalogRow cannot carry SessionLifecycle."
+        }
+    }
+
+    public val archived: Boolean get() = !isChild && lifecycle?.isArchived == true
+    public val hasSchedule: Boolean get() = !isChild && lifecycle?.isScheduled == true
+    public val completionLabel: String? get() = if (!isChild) null else when (completionStatus) {
         AgentCompletionOutcome.Success -> "Completed"
         AgentCompletionOutcome.Failure -> "Failed"
         null -> null
@@ -128,7 +138,7 @@ public data class SessionGroupsState(
     public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogRow> {
         if (key !in visibleKeys) return emptyList()
         return pages[key]?.entries.orEmpty().asSequence()
-            .filter { isLifecycleVisible(it.lifecycle.kind) }
+            .filter { it.lifecycle != null && isLifecycleVisible(it.lifecycle.kind) }
             .take(pageLimit(key)).toList()
     }
 }

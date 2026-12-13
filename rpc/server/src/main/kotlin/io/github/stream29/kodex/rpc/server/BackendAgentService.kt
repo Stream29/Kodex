@@ -11,6 +11,9 @@ import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -23,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -53,8 +55,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -87,13 +87,13 @@ public class BackendAgentService internal constructor(
 ) : StatelessAgentBusiness {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
-    internal val turns = BackendTurnService(access, sessions, turnStore, controls, invocations)
+    internal val turns = BackendTurnService(access, sessions, controls, invocations)
     internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
     override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
 
     public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
-        access.incomplete(agentId)
+        access.record(agentId)
         val problem = when {
             message.isBlank() -> "Commit message must not be blank."
             '\u0000' in message -> "Commit message must not contain NUL."
@@ -117,7 +117,8 @@ public class BackendAgentService internal constructor(
         if (position.commitIndex > head.headIndex) {
             throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
         }
-        storage.getStateAt(position.revertClock, position.commitIndex).toSnapshot()
+        storage.getStateAt(position.revertClock, position.commitIndex)
+            .toSnapshot(storage, position.revertClock, position.commitIndex)
     }
 
     override fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
@@ -201,8 +202,8 @@ public class BackendAgentService internal constructor(
 
     override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
         val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
-        val (accepted, admission) = turns.submitWithAdmission(agentId, request)
-        if (admission == ControlAdmission.Accepted) {
+        val (accepted, firstAdmission) = turns.submitWithAdmission(agentId, request)
+        if (firstAdmission) {
             sessionTitles?.launchPreparedTitle(prepared)
         }
         return accepted
@@ -220,37 +221,36 @@ public class BackendAgentService internal constructor(
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 
-    override suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt =
-        completeAgent(agentId, request, callerTerminalId = null)
-
-    /** Server-only ingress for a terminal identity established by CLI authentication. */
-    public suspend fun completeAgent(
+    override suspend fun completeAgent(
         agentId: AgentId,
         request: BusinessRequests.CompleteAgent,
-        callerTerminalId: EnvironmentTerminalRef? = null,
     ): AgentCompletionReceipt {
-        access.record(agentId)
+        val record = access.record(agentId)
+        if (record.parentAgentId == null) {
+            throw AgentOperationRejected(
+                BusinessErrorCode.INVALID_REQUEST,
+                "Root Sessions cannot be completed; use session archive instead.",
+            )
+        }
         invocations.requireLive(agentId, request.expectedInvocationId)
         val reason = request.reason
         require(reason == null || request.outcome == AgentCompletionOutcome.Failure && '\u0000' !in reason) {
             "A completion reason is only valid for failure and must not contain NUL."
         }
         return withContext(NonCancellable) {
-            val completion = sessions.completeAgent(agentId, request.outcome, reason, callerTerminalId)
-            if (completion.askUsersCancelled) {
-                try {
-                    sessions.getAgentStorage(agentId)?.let { turnStore.publishDurableHead(agentId, it) }
-                } catch (failure: Exception) {
-                    // Completion is durable; failures while finding or publishing the head cannot reject it.
-                    AgentEffectsLogger.warn(failure) { "Could not notify head readers for completed Agent $agentId." }
-                }
-            }
+            val completion = sessions.completeAgent(agentId, request.outcome, reason)
             AgentCompletionReceipt(agentId, completion.outcome)
         }
     }
 
     override suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt {
-        access.record(agentId)
+        val record = access.record(agentId)
+        if (record.parentAgentId == null) {
+            throw AgentOperationRejected(
+                BusinessErrorCode.INVALID_REQUEST,
+                "Root Sessions cannot be reopened; use session unarchive instead.",
+            )
+        }
         return AgentReopenReceipt(agentId, sessions.reopenAgent(agentId))
     }
 
@@ -311,13 +311,13 @@ internal class AgentAccess(private val agents: AgentReadService, private val che
 
     suspend fun mutableStorage(agentId: AgentId): MutableKodexAgentStorage =
         checkNotNull(storage(agentId) as? MutableKodexAgentStorage) { "Agent $agentId storage is read-only." }
-
-    suspend fun incomplete(agentId: AgentId) = record(agentId).also {
-        if (it.completed) throw AgentCompleted()
-    }
 }
 
-private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
+private suspend fun AgentState.toSnapshot(
+    storage: KodexAgentStorage,
+    revertClock: RevertClock,
+    commitIndex: Int,
+): AgentStateSnapshot = when (this) {
     AgentState.Empty -> AgentStateSnapshot.Empty
     AgentState.UserMessage -> AgentStateSnapshot.UserMessage
     AgentState.AssistantCommentary -> AgentStateSnapshot.AssistantCommentary
@@ -326,5 +326,11 @@ private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
     is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
     AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
     AgentState.Compacted -> AgentStateSnapshot.Compacted
-    AgentState.Error -> AgentStateSnapshot.Error
+    AgentState.Error -> {
+        val predecessor = storage.errorPredecessorAt(revertClock, commitIndex)
+        AgentStateSnapshot.Error(
+            canResume = predecessor.canResumeFromErrorPredecessor,
+            canCompact = predecessor.canCompactFromErrorPredecessor,
+        )
+    }
 }

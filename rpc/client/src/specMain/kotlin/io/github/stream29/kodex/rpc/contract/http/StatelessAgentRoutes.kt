@@ -100,7 +100,7 @@ public object StatelessAgentRoutes {
         listOf(headChanges, turnState, controlsSnapshot, streamingContent, turnErrors)
 
     public val submit: TurnControlRoute<BusinessParameters.Agent, TurnControlRequests.Submit> =
-        agent("A57", "submit", "/messages", BusinessScope.AgentInvocation, AGENT_COMPLETED, CONTROL_PAYLOAD_CONFLICT)
+        agent("A57", "submit", "/messages", BusinessScope.AgentInvocation, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.Submit.serializer(), BusinessBudget.WX)
 
     public val submitAskUserAnswer: TurnControlRoute<BusinessParameters.Ask, TurnControlRequests.SubmitAskUserAnswer> =
@@ -128,16 +128,18 @@ public object StatelessAgentRoutes {
     public val controls: List<TurnControlRoute<*, *>> =
         listOf(submit, submitAskUserAnswer, resume, compact, switchLlm, revertTo, clearPending)
 
+    /** Subagent-only completion; root Sessions are rejected with [BusinessErrorCode.INVALID_REQUEST]. */
     public val completeAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompleteAgent, AgentCompletionReceipt> =
-        agent("A64", "completeAgent", "/complete", BusinessScope.AgentInvocation)
+        agent("A64", "completeAgent", "/complete", BusinessScope.AgentInvocation, INVALID_REQUEST)
             .post(agentUrl, BusinessRequests.CompleteAgent.serializer(), AgentCompletionReceipt.serializer(), BusinessBudget.W)
 
     public val stop: BusinessHttpRoute<BusinessParameters.Agent, AgentControlStopRequest, StopResult> =
         agent("A65", "stop", "/controls/stop", BusinessScope.CurrentTurn)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
+    /** Subagent-only reopen; root Sessions are rejected with [BusinessErrorCode.INVALID_REQUEST]. */
     public val reopenAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentReopenReceipt> =
-        agent("A66", "reopenAgent", "/reopen", BusinessScope.PersistentAgent)
+        agent("A66", "reopenAgent", "/reopen", BusinessScope.PersistentAgent, INVALID_REQUEST)
             .post(agentUrl, AgentReopenReceipt.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> = listOf(head, stateAt, completeAgent, stop, reopenAgent) + subscriptions
@@ -160,7 +162,7 @@ private fun agent(
 )
 
 private fun turnControl(id: String, method: String, path: String): BusinessOperation =
-    agent(id, method, path, BusinessScope.PersistentAgent, AGENT_COMPLETED, CONTROL_PAYLOAD_CONFLICT)
+    agent(id, method, path, BusinessScope.PersistentAgent, CONTROL_PAYLOAD_CONFLICT)
 
 private fun <P, B> BusinessOperation.accept(
     url: BusinessUrl<P>, body: KSerializer<B>, budget: BusinessBudget = BusinessBudget.W,

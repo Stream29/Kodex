@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -44,7 +43,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             requireNotNull(fresh.rootAgent.value).state.first { it == AgentStateValue.AssistantMessage }
         }
     }
-    test("create, completed open and fork never issue Reopen") {
+    test("create, archived open and fork never issue Reopen") {
         var reopenCalls = 0
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
@@ -55,16 +54,12 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             }
         }) {
             val session = create("source")
-            views.completeAgent(session.rootAgentId, AgentCompletionOutcome.Failure)
-            val afterComplete = services.global.getSessionCatalog(true).single()
-            assertEquals(AgentCompletionOutcome.Failure, afterComplete.completionStatus)
-            assertEquals(SessionLifecycle.Active, afterComplete.lifecycle)
+            assertEquals(SessionLifecycle.Active, services.global.getSessionCatalog(true).single().lifecycle)
             views.archiveSession(session.rootAgentId)
             assertTrue(services.global.getSessionCatalog(true).single().lifecycle.isArchived)
             assertSame(session, views.open(session.rootAgentId))
             val afterOpen = services.global.getSessionCatalog(true).single()
             assertTrue(afterOpen.lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Failure, afterOpen.completionStatus)
             val fork = services.global.forkAgent(session.agentId)
             views.open(fork).name.first { it == "[fork] source" }
             assertEquals(0, reopenCalls)

@@ -33,16 +33,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 closeFailure?.let { throw it }
                 return true
             }
-            override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean {
-                calls += "archive" to target
-                return true
-            }
-            override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean {
-                calls += "archive-and-close" to target
-                return true
-            }
-            override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
-                calls += (if (outcome == AgentCompletionOutcome.Success) "complete-success" else "fail") to target
+            override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean {
+                calls += (if (closeTab) "archive-and-close" else "archive") to target
                 return true
             }
             override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession {
@@ -75,9 +67,13 @@ val offscreenApplicationRootCommandsTest by testSuite {
             oldClose.onClick()
             scene.advance()
             assertTrue(calls.isEmpty())
+            assertEquals(
+                listOf("copy-id", "rename", "close", "archive", "archive-and-close", "delete"),
+                renderer.tab.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key },
+            )
             for ((key, label) in listOf(
                 "rename" to "rename", "archive" to "archive", "archive-and-close" to "archive-and-close",
-                "complete-success" to "complete-success", "complete-failure" to "fail", "delete" to "delete",
+                "delete" to "delete",
             )) {
                 val request = next()
                 opening = request
@@ -97,26 +93,30 @@ val offscreenApplicationRootCommandsTest by testSuite {
             }
             scene.advance()
             assertEquals<List<Throwable>>(listOf(failure), failures)
-            assertEquals(listOf("rename", "archive", "archive-and-close", "complete-success", "fail", "delete", "close", "close"), calls.map { it.first })
+            assertEquals(listOf("rename", "archive", "archive-and-close", "delete", "close", "close"), calls.map { it.first })
             calls.forEach { assertSame(session, it.second) }
             scene.frame()
         } finally { scene.close() }
         assertEquals(0, session.closeCount + app.closeCount)
     } }
 
-    test("a Child tab has copy, local close and completion but no root management") { offscreenTest {
+    test("a Child tab has copy, local close and completion without closing tab and no root management") { offscreenTest {
         val root = NavigationSession(4, "root", NavigationAgent())
         val child = NavigationAgentTab(41, "child", NavigationAgent())
-        val calls = mutableListOf<AgentTabViewModel>()
+        val closed = mutableListOf<AgentTabViewModel>()
+        val completed = mutableListOf<Pair<AgentTabViewModel, AgentCompletionOutcome>>()
         val app = object : NavigationApplication(listOf(root, child)) {
             override suspend fun closeTab(target: AgentTabViewModel): Boolean {
-                calls += target
+                closed += target
+                return true
+            }
+            override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
+                completed += target to outcome
                 return true
             }
         }
-        var opening by mutableStateOf<ApplicationTabMenuTarget?>(
-            ApplicationTabMenuTarget(child, "child", object : SessionTabMenuPlacement {}),
-        )
+        fun next() = ApplicationTabMenuTarget(child, "child", object : SessionTabMenuPlacement {})
+        var opening by mutableStateOf<ApplicationTabMenuTarget?>(next())
         val renderer = RootCommandSlots()
         val scene = OffscreenScene.create {
             ApplicationMenusContent(
@@ -129,8 +129,13 @@ val offscreenApplicationRootCommandsTest by testSuite {
             scene.settle { renderer.tab.isNotEmpty() }
             assertEquals(listOf("copy-id", "close", "complete-success", "complete-failure"),
                 renderer.tab.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key })
+            renderer.tab.action("complete-success").onClick()
+            scene.settle { completed == listOf(child to AgentCompletionOutcome.Success) && opening == null }
+            assertTrue(closed.isEmpty())
+            opening = next()
+            scene.settle { renderer.tab.isNotEmpty() }
             renderer.tab.action("close").onClick()
-            scene.settle { calls.singleOrNull() === child }
+            scene.settle { closed.singleOrNull() === child }
         } finally { scene.close() }
     } }
     test("history commands preserve boundary and owner while navigation cannot redirect draft or focus") { runtimeScene { _, runtime, owner ->

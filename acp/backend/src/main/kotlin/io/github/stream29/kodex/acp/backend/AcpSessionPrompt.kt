@@ -40,6 +40,7 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - Do not use the ACP host's native subagent tools to delegate work; they do not create Kodex children.
     - Your shell tool runs on this host. For another environment, use `kodex terminal spawn --env <env> [--cwd <dir>] <command>`. Backend MCP servers can also be hosted on other environments.
     - `kodex ask` and `kodex schedule create`/`list` use `KODEX_AGENT_ID` when no `--agent` is given. To ask the operator and wait for their answer, use `kodex ask create --wait` with `--json JSON` or `--stdin`.
+    - `agent complete` and `agent reopen` apply only to subagents; root sessions use `kodex session archive` / `unarchive`.
     - Before a new step or tool call, record a concise progress note in the conversation's language: `kodex agent commit -m "<note>"` (in shell, prepend `kodex agent commit -m "<note>" && <command>`).
     - Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.
     - Do not put `kodex agent commit` in the same parallel tool batch as fast local file tools such as `read_file` or `edit_file`. Wait for the note to be recorded so the actions appear under the right step.
@@ -59,6 +60,7 @@ internal fun renderAcpSystemPromptAppend(agentPath: List<Int>): String = buildSt
         append("\n\n")
         append("Send your full final reply first. Then run `kodex agent complete --success` or " +
             "`kodex agent complete --failure --reason \"<reason>\"` in your shell tool. " +
+            "Completion marks your delegated task and notifies your parent without stopping running work or closing the ACP session. " +
             "A text-only reply does not notify your parent. " +
             "Omit `--agent` so the command uses your own invocation.")
     }

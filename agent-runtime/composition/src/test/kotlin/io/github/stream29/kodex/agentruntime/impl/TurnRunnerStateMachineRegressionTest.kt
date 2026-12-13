@@ -27,8 +27,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -41,6 +43,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -517,6 +520,125 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertTrue(host2.rollbackAcpContinuationIfPresent("ext-2", created = false, expectedNextWatermark = 5, previousWatermark = 2))
                 val restored = storage.activeAcpContinuationWithIndex(settings, storage.currentMainTrackFrontier())
                 assertEquals(2, restored?.cursor?.lastDispatchedCommitIndex)
+            }
+        }
+    }
+
+    test("RuntimeProviderHost.pendingCleanupHost().commit commits under Cancelling via ownedFrontier(cleanup = true) and fences mismatches") {
+        coroutineScope {
+            InMemoryTurnStore().use { store ->
+                val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+                val lease = store.startTurn(testAgent, TurnLeaseId("cleanup-commit-lease")).leaseId
+                val (_, frontier) = storage.beginTurn()
+                assertTrue(
+                    store.transitionTurnState(
+                        testAgent,
+                        TurnState.Active(lease),
+                        TurnState.Active(lease, frontier.turnClock, TurnPhase.Running),
+                    ),
+                )
+                val mirror = ControlsMirror(store, testAgent, lease).also { it.refresh() }
+                val job = Job()
+                val host = RuntimeProviderHost(
+                    storage, store, testAgent, lease, frontier, job, mirror, Clock.System, streamPublisher = null,
+                )
+
+                assertEquals(StopResult.Requested, store.signalCancel(testAgent, lease))
+                job.cancel()
+
+                // Normal host.commit is rejected under Cancelling / cancelled job.
+                assertFailsWith<CancellationException> {
+                    host.commit(frontier, listOf(StableError("normal must fail")))
+                }
+
+                // pendingCleanupHost().commit still enforces exact frontier CAS.
+                val cleanupHost = host.pendingCleanupHost()
+                assertFailsWith<RevertClockMismatchException> {
+                    cleanupHost.commit(frontier.copy(revertClock = RevertClock(frontier.revertClock.value + 1)), listOf(StableError("bad clock")))
+                }
+                assertFailsWith<MainTrackFrontierMismatchException> {
+                    cleanupHost.commit(frontier.copy(mainTrackIndex = frontier.mainTrackIndex + 1), listOf(StableError("bad index")))
+                }
+
+                // Exact frontier succeeds under Cancelling + cancelled job and updates lastErrorTurnClock.
+                val committed = cleanupHost.commit(frontier, listOf(StableError("cleanup commit succeeded")))
+                assertEquals(frontier.mainTrackIndex + 1, committed)
+                assertEquals(frontier.turnClock, storage.lastErrorTurnClock())
+                assertEquals(AgentState.Error, storage.getStateAt(frontier.revertClock, committed))
+            }
+        }
+    }
+
+    test("failActiveTurn isolates non-cancellation publishTurnError failure without losing durable StableError or lease release") {
+        for (viaFailTurn in listOf(false, true)) coroutineScope {
+            val wakeups = mutableListOf<AgentId>()
+            InMemoryTurnStore(onWakeup = { wakeups += it }).use { rawStore ->
+                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
+                    ownedOpenAiModelCatalog(client).use { catalog ->
+                        val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+                        var publishAttempts = 0
+                        val flakyErrorStore = object : TurnStore by rawStore {
+                            override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
+                                publishAttempts++
+                                throw IllegalStateException("Redis pubsub error channel down")
+                            }
+                        }
+                        val entered = CompletableDeferred<Unit>()
+                        val provider = ScriptedProvider {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                        val runtime = runtimeForTest(storage, flakyErrorStore, catalog, client, provider = provider)
+                        val followUp = steer("follow-up-after-pubsub-failure")
+                        if (viaFailTurn) {
+                            val epoch = storage.currentHead().revertClock
+                            rawStore.enqueueControl(testAgent, followUp)
+                            rawStore.enqueueControl(testAgent, TurnControl.FailTurn("fail-pubsub", epoch, "Turn cancelled."), ControlDeduplicationScope.System)
+                            wakeups.clear()
+                            runtime.drainControls()
+                        } else {
+                            rawStore.enqueueControl(testAgent, steer("running"))
+                            val worker = async { runtime.drainControls() }
+                            withTimeout(5_000) { entered.await() }
+                            rawStore.enqueueControl(testAgent, followUp)
+                            wakeups.clear()
+                            val active = assertIs<TurnState.Active>(rawStore.getTurnState(testAgent))
+                            assertEquals(StopResult.Requested, rawStore.signalCancel(testAgent, active.leaseId))
+                            assertFailsWith<CancellationException> { withTimeout(5_000) { worker.await() } }
+                        }
+
+                        assertEquals(1, publishAttempts)
+                        assertEquals(1, storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.Error)).size)
+                        assertEquals(TurnState.NotActive, rawStore.getTurnState(testAgent))
+                        assertEquals(listOf(followUp), rawStore.listControlsWithVersion(testAgent).commands)
+                        assertEquals(listOf(testAgent), wakeups)
+                    }
+                }
+            }
+        }
+    }
+
+    test("withTurn finally non-Cancelling terminalFailure skips duplicate StableError when lastErrorTurnClock matches live turnClock") {
+        coroutineScope {
+            val wakeups = mutableListOf<AgentId>()
+            val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
+            lateinit var storeRef: InMemoryTurnStore
+            val provider = ScriptedProvider {
+                // Commit StableError under this turn's turnClock, then escape with a non-cancellation exception.
+                commit(currentFrontier(), listOf(StableError("already committed this turn")))
+                storeRef.enqueueControl(testAgent, steer("follow-up-after-error"))
+                error("unhandled failure after durable StableError")
+            }
+            fixture(provider, storage = backing, onWakeup = { wakeups += it }) { f ->
+                storeRef = f.store
+                f.store.enqueueControl(testAgent, steer("trigger"))
+                wakeups.clear()
+                val failure = assertFailsWith<IllegalStateException> { f.runtime.drainControls() }
+                assertTrue(failure.message.orEmpty().contains("unhandled failure after durable StableError"))
+                assertEquals(1, backing.getCommitsIn(0..backing.latestIndex(), setOf(AgentCommitType.Error)).size)
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                assertEquals(listOf(steer("follow-up-after-error")), f.store.listControlsWithVersion(testAgent).commands)
+                assertEquals(listOf(testAgent), wakeups)
             }
         }
     }

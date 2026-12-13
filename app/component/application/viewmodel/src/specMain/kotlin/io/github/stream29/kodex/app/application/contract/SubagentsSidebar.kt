@@ -42,6 +42,7 @@ public sealed interface SubagentsSidebarState {
     ) : SubagentsSidebarState
     public data class Ready(
         public val agentId: AgentId,
+        /** Read-only navigation handle for the top AgentParentNavigation banner; never rendered as a catalog row or menu target. */
         public val parent: SessionCatalogRow?,
         public val groups: List<TaskSessionGroup>,
         public val includeCompleted: Boolean = true,
@@ -49,7 +50,7 @@ public sealed interface SubagentsSidebarState {
         public val hiddenIdleCount: Int = 0,
         public val collapsedEnvironments: Set<TaskEnvironmentKey> = emptySet(),
         public val failure: Failed? = null,
-        public val selectedSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+        public val selectedSessionLifecycle: SessionLifecycle? = null,
     ) : SubagentsSidebarState
 }
 

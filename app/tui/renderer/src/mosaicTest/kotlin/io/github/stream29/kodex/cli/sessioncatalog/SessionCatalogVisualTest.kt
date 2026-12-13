@@ -65,40 +65,50 @@ val sessionCatalogVisualTest by testSuite {
         )
         val runningAcpAwaitingReply = catalogRow(
             AgentId(2), "Review", runnerKind = SessionRunnerKind.Acp,
-            running = true, updatedAt = Instant.parse("2026-09-28T10:25:00Z"),
-        ).copy(hasPendingAsk = true)
-        assertEquals("⠹Review", runningAcpAwaitingReply.sessionBrowserLabel(80, now, "⠹").text)
+            running = true, hasPendingAsk = true, updatedAt = Instant.parse("2026-09-28T10:25:00Z"),
+        )
+        assertEquals("⠹[Awaiting reply] Review", runningAcpAwaitingReply.sessionBrowserLabel(80, now, "⠹").text)
         assertEquals(
-            "Review 5m ago",
+            "[Awaiting reply] Review 5m ago",
             runningAcpAwaitingReply.copy(running = false).sessionBrowserLabel(80, now, "⠹").text,
         )
         assertEquals(
-            "Review 1m ago",
+            "[Awaiting reply] Review 1m ago",
             runningAcpAwaitingReply.copy(running = false, updatedAt = Instant.parse("2026-09-28T10:29:00Z"))
                 .sessionBrowserLabel(80, now, "⠹").text,
         )
         assertEquals(
-            "⠹[Error] Review",
+            "⠹[Awaiting reply] [Error] Review",
             runningAcpAwaitingReply.copy(hasError = true).sessionBrowserLabel(80, now, "⠹").text,
         )
         assertEquals(
-            "[Error] [Failed] [Archived] Build",
+            "[Awaiting event] [Error] [Archived] Build",
             catalogRow(
                 AgentId(3),
                 "Build",
                 lifecycle = SessionLifecycle.Archived(now),
-                completionStatus = AgentCompletionOutcome.Failure,
                 hasError = true,
+                awaitingEvent = true,
             ).sessionBrowserLabel(80, now).text,
         )
         assertEquals(
-            "[Completed] Worker",
+            "[Scheduled] Daily",
+            catalogRow(
+                AgentId(5),
+                "Daily",
+                lifecycle = SessionLifecycle.Scheduled,
+            ).sessionBrowserLabel(80, now).text,
+        )
+        assertEquals(
+            "[Awaiting reply] [Awaiting event] [Completed] Worker",
             catalogRow(
                 AgentId(4),
                 "Worker",
-                lifecycle = SessionLifecycle.Archived(now),
+                isChild = true,
                 completionStatus = AgentCompletionOutcome.Success,
-            ).copy(isChild = true).sessionBrowserLabel(80, now).text,
+                hasPendingAsk = true,
+                awaitingEvent = true,
+            ).sessionBrowserLabel(80, now).text,
         )
     }
 
@@ -118,51 +128,99 @@ val sessionCatalogVisualTest by testSuite {
         KeyboardEvent(KeyboardEvent.Menu),
         KeyboardEvent(KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift),
     )) {
-        test("keyboard menu ${key.codepoint} renders captured dates and routes reopen") {
+        test("keyboard menu ${key.codepoint} renders captured dates and routes entity-scoped actions") {
             var anchor by mutableStateOf<TuiPopupAnchor?>(null)
             var result by mutableStateOf("none")
-            val entry = catalogRow(AgentId(9), "completed", completionStatus = AgentCompletionOutcome.Success)
+            val rootEntry = catalogRow(AgentId(9), "active")
             runMosaicTest {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    TuiPopupHost(modifier = Modifier.width(80).height(12)) {
-                        Column {
-                            SessionCatalogRow(
-                                entry, 60,
-                                onClick = { result = "open" },
-                                onOpenContextMenu = { next, position ->
-                                    assertNull(position)
-                                    anchor = next
-                                },
-                            )
-                            Text("result=$result")
-                        }
-                        anchor?.let {
-                            SessionCatalogContextMenuPopup(
-                                entry, it, null,
-                                onDismissRequest = { anchor = null },
-                                deleteEnabled = true,
-                                onCopyId = null,
-                                copyIdLabel = "Copy session ID",
-                                onSetCompletion = { _, outcome ->
-                                    result = if (outcome == null) "reopen" else "complete"
-                                    anchor = null
-                                },
-                                onDelete = { result = "delete"; anchor = null },
-                                // Missing timestamp zero is omitted independently of updatedAt.
-                                updatedAt = "2026-01-02 03:04:05 UTC+00:00",
-                            )
+                        TuiPopupHost(modifier = Modifier.width(80).height(12)) {
+                            Column {
+                                SessionCatalogRow(
+                                    rootEntry, 60,
+                                    onClick = { result = "open" },
+                                    onOpenContextMenu = { next, position ->
+                                        assertNull(position)
+                                        anchor = next
+                                    },
+                                )
+                                Text("result=$result")
+                            }
+                            anchor?.let {
+                                SessionCatalogContextMenuPopup(
+                                    rootEntry, it, null,
+                                    onDismissRequest = { anchor = null },
+                                    deleteEnabled = true,
+                                    onCopyId = null,
+                                    copyIdLabel = "Copy session ID",
+                                    onSetArchived = { _, archived ->
+                                        result = if (archived) "archive" else "unarchive"
+                                        anchor = null
+                                    },
+                                    onDelete = { result = "delete"; anchor = null },
+                                    // Missing timestamp zero is omitted independently of updatedAt.
+                                    updatedAt = "2026-01-02 03:04:05 UTC+00:00",
+                                )
+                            }
                         }
                     }
                 }
-                }
                 sendKeyEvent(key)
-                val menu = visualSnapshot("[Reopen]")
-                assertTrue("Index: 9" in menu, menu)
+                val menu = visualSnapshot("[Archive]")
+                assertTrue("Session #9" in menu, menu)
+                assertTrue("Status: Active" in menu, menu)
+                assertFalse("Index: 9" in menu || '\u00B7' in menu, menu)
                 assertTrue("Updated at: 2026-01-02 03:04:05 UTC+00:00" in menu, menu)
                 assertFalse("Created at:" in menu, menu)
                 assertTrue("[Delete]" in menu, menu)
-                assertFalse("[Fork]" in menu, menu)
+                assertFalse("[Reopen]" in menu || "[Complete as successful]" in menu || "[Fork]" in menu, menu)
+                sendKeyEvent(KeyboardEvent(13))
+                visualSnapshot("result=archive")
+            }
+
+            var childAnchor by mutableStateOf<TuiPopupAnchor?>(null)
+            var childResult by mutableStateOf("none")
+            val childEntry = catalogRow(AgentId(9), "completed", isChild = true, completionStatus = AgentCompletionOutcome.Success)
+            runMosaicTest {
+                setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        TuiPopupHost(modifier = Modifier.width(80).height(12)) {
+                            Column {
+                                SessionCatalogRow(
+                                    childEntry, 60,
+                                    onClick = { childResult = "open" },
+                                    onOpenContextMenu = { next, position ->
+                                        assertNull(position)
+                                        childAnchor = next
+                                    },
+                                )
+                                Text("result=$childResult")
+                            }
+                            childAnchor?.let {
+                                SessionCatalogContextMenuPopup(
+                                    childEntry, it, null,
+                                    onDismissRequest = { childAnchor = null },
+                                    deleteEnabled = false,
+                                    onCopyId = null,
+                                    copyIdLabel = "Copy agent ID",
+                                    onSetCompletion = { _, outcome ->
+                                        childResult = if (outcome == null) "reopen" else "complete"
+                                        childAnchor = null
+                                    },
+                                    onDelete = null,
+                                    updatedAt = "2026-01-02 03:04:05 UTC+00:00",
+                                )
+                            }
+                        }
+                    }
+                }
+                sendKeyEvent(key)
+                val menu = visualSnapshot("[Reopen]")
+                assertTrue("Agent #9" in menu, menu)
+                assertTrue("Status: Completed" in menu, menu)
+                assertFalse('\u00B7' in menu, menu)
+                assertFalse("[Delete]" in menu || "[Archive]" in menu || "[Unarchive]" in menu, menu)
                 sendKeyEvent(KeyboardEvent(13))
                 visualSnapshot("result=reopen")
             }

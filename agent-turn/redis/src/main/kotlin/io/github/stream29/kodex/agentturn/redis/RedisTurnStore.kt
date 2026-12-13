@@ -9,12 +9,30 @@ import io.github.stream29.kodex.utils.redis.redactRedisUri
 
 private const val DEFAULT_DEDUP_TTL_MS: Long = 86_400_000L
 
+/** Summary of retired v8 completion-cleanup `ClearPending` entries drained during v8 -> v9 cutover. */
+public data class LegacyCompletionClearPendingDrainResult(
+    public val scannedControlsKeys: Int,
+    public val modifiedControlsKeys: Int,
+    public val removedCommands: Int,
+)
+
 /**
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore {
     /** Removes retired `kodex:stream:*` keys; does not rearm parked queues or migrate old leases. */
     public suspend fun reconcileLegacyStateOnStartup()
+
+    /**
+     * Drains retired v8 completion-cleanup `ClearPending` entries (`type == "clear_pending"` and JSON
+     * boolean `from_completion == true`) from `<prefix>:{*}:controls` lists during v8 -> v9 cutover.
+     * Increments `<prefix>:{<agentId>}:controls_ver` and publishes a controls invalidation only for
+     * keys where at least one entry was removed. Preserves user `ClearPending` entries, remaining queue
+     * order, legacy unscoped `admission:*` keys, and Watchdog keys.
+     */
+    public suspend fun drainLegacyCompletionClearPending(
+        batchSize: Long = 200L,
+    ): LegacyCompletionClearPendingDrainResult
 }
 
 /**
@@ -100,4 +118,22 @@ public fun RedisTurnStore(
         dedupTtlMs = dedupTtlMs,
         nowMs = nowMs,
     )
+}
+
+/**
+ * Standalone v8 -> v9 maintenance primitive that drains retired completion-cleanup `ClearPending`
+ * entries (`type == "clear_pending"` and JSON boolean `from_completion == true`) from all
+ * `<keyPrefix>:{<agentId>}:controls` lists without requiring a live [RedisTurnStoreHandle].
+ */
+public suspend fun drainLegacyCompletionClearPending(
+    client: SharedRedisClient,
+    keyPrefix: String = "kodex:turn",
+    batchSize: Long = 200L,
+): LegacyCompletionClearPendingDrainResult {
+    require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
+    require(batchSize > 0L) { "batchSize must be positive, got $batchSize." }
+    val keys = RedisTurnKeys(keyPrefix)
+    return client.connectStrings().use { connection ->
+        drainLegacyCompletionClearPendingOnConnection(connection, keys, batchSize)
+    }
 }

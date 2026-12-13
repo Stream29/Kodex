@@ -38,7 +38,6 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -53,12 +52,16 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Test
     test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates() }
     test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns() }
 
-    test("completion cleanup and schedule wakeups reach an already completed Agent on the caller connection") {
+    test("outbox wakeups deliver background, schedule, and matching await timeouts to completed subagents without completion gating") {
         withIsolatedTurnPostgres { database ->
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 0L }, onWakeup = { wakeups += it }).use { turns ->
-                val idleStorage = database.seedTurnTestAgent(AgentId(101), completed = true)
-                val activeStorage = database.seedTurnTestAgent(AgentId(102), completed = true)
+                val root = database.seedTurnTestAgent(AgentId(100))
+                val idleStorage = database.seedTurnTestAgent(AgentId(101), parent = root.agentId, completed = true)
+                val activeStorage = database.seedTurnTestAgent(AgentId(102), parent = root.agentId, completed = true)
+                val awaitRecord = PendingAwait("await-open", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"))
+                idleStorage.appendWatchdogHistory(UnstableSnapshot(listOf(awaitRecord)))
+                activeStorage.appendWatchdogHistory(UnstableSnapshot(listOf(awaitRecord)))
                 turns.startTurn(activeStorage.agentId, TurnLeaseId("active-completion"))
 
                 database.jdbcDataSource.connection.use { connection ->
@@ -76,22 +79,16 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Test
                         val background = TurnControl.Steer(
                             "background-${id.value}", head.revertClock, listOf(StableTerminalExitedEvent(17, "worker", "exit 0", 0)),
                         )
-                        deliver(id, background)
-                        assertTrue(turns.listControlsWithVersion(id).commands.isEmpty())
-
-                        val cleanup = TurnControl.ClearPending(
-                            "complete-clear-pending:${id.value}:test", head.revertClock,
-                            completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-                            fromCompletion = true,
-                            allowedPendingKeys = emptyList(),
-                            completionHeadIndex = head.headIndex,
-                        )
-                        repeat(2) { deliver(id, cleanup) }
+                        repeat(2) { deliver(id, background) }
+                        val staleTimeout = TurnControl.AwaitTimeout("await-stale-${id.value}", head.revertClock, "missing-call")
+                        deliver(id, staleTimeout)
+                        val matchingTimeout = TurnControl.AwaitTimeout("await-match-${id.value}", head.revertClock, awaitRecord.callId)
+                        repeat(2) { deliver(id, matchingTimeout) }
                         val scheduled = TurnControl.Steer(
                             "schedule-${id.value}", head.revertClock, listOf(StableScheduleEvent(1L, "nightly")),
                         )
                         repeat(2) { deliver(id, scheduled) }
-                        assertEquals(listOf(cleanup, scheduled), turns.listControlsWithVersion(id).commands)
+                        assertEquals(listOf(background, matchingTimeout, scheduled), turns.listControlsWithVersion(id).commands)
                         assertEquals(state, turns.getTurnState(id))
                     }
                 }

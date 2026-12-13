@@ -40,6 +40,9 @@ private val CoreDdl = listOf(
             END
         ) IS TRUE),
         UNIQUE (agent_id, root_agent_id),
+        CONSTRAINT agents_root_no_completion_check CHECK (
+            parent_agent_id IS NOT NULL OR completion_status IS NULL
+        ),
         CONSTRAINT agents_root_shape_check CHECK (
             (parent_agent_id IS NULL AND root_agent_id = agent_id)
             OR (parent_agent_id IS NOT NULL AND root_agent_id <> agent_id)
@@ -140,7 +143,6 @@ private val CoreDdl = listOf(
                WHEN EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id) THEN 'scheduled'::text
                ELSE 'active'::text
            END AS session_lifecycle,
-           a.completion_status,
            (a.frontier_kind = 'error') AS frontier_is_error,
            s.created_at,
            s.updated_at
@@ -248,7 +250,7 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
         "session_catalog_view",
         "root_agent_id:int4", "cwd_environment:text", "cwd_path:text", "provider_config:jsonb",
         "name:text", "archived_at:timestamptz", "session_lifecycle:text",
-        "completion_status:text", "frontier_is_error:bool", "created_at:timestamptz", "updated_at:timestamptz",
+        "frontier_is_error:bool", "created_at:timestamptz", "updated_at:timestamptz",
     )
     requireReadOnlyView(
         "agent_timeline_preview_view",
@@ -263,6 +265,7 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
     requireConstraint("agents", "FOREIGN KEY (parent_agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE")
     requireConstraint("agents", "CHECK ((((parent_agent_id IS NULL) AND (root_agent_id = agent_id)) OR ((parent_agent_id IS NOT NULL) AND (root_agent_id <> agent_id))))")
     requireConstraint("agents", "CHECK ((completion_status = ANY (ARRAY['success'::text, 'failure'::text])))")
+    requireCheck("agents", "agents_root_no_completion_check", listOf("parent_agent_id IS NOT NULL", "completion_status IS NULL"))
     requireCheck("agents", "agents_turn_clock_check")
     requireCheck("agents", "agents_frontier_kind_check", ExecutionFrontierKind.entries.map { "'${it.wireName}'" })
     requireCheck("agents", "agents_last_error_turn_clock_check")

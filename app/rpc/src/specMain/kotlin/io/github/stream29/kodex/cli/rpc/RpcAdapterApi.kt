@@ -205,8 +205,7 @@ public expect class RpcSessionView : PersistedSessionViewModel {
     override val environmentId: StateFlow<String>
     override val name: StateFlow<String>
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    override val sessionLifecycle: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle>
-    override val completionStatus: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome?>
+    override val sessionLifecycle: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle?>
     override val hasError: StateFlow<Boolean>
     override val parentNameFlow: StateFlow<String?>
 

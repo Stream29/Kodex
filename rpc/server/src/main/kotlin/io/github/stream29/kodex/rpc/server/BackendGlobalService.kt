@@ -681,7 +681,6 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     createdAt = createdAt,
     updatedAt = lastActivityAt,
     lifecycle = lifecycle,
-    completionStatus = completionStatus,
     hasError = hasError,
     running = running,
     cwd = cwd,

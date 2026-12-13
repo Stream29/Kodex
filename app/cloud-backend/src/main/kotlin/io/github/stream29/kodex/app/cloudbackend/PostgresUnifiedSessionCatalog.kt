@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -66,7 +65,6 @@ private data class CatalogRow(
     val cwd: String?,
     val name: String?,
     val lifecycle: SessionLifecycle,
-    val completionStatus: AgentCompletionOutcome?,
     val frontierKind: ExecutionFrontierKind,
     val hasPendingAsk: Boolean,
     val createdAt: Instant?,
@@ -80,7 +78,6 @@ private data class CatalogRow(
         cwd = cwd,
         environmentId = environmentId,
         lifecycle = lifecycle,
-        completionStatus = completionStatus,
         running = rootAgentId in running,
         hasPendingAsk = hasPendingAsk,
         awaitingEvent = frontierKind.isAwaitPending,
@@ -153,17 +150,13 @@ internal class PostgresUnifiedSessionCatalog(
                 name = row.name,
                 cwd = row.cwd,
                 providerConfig = row.providerConfig,
-                status = TaskSessionStatus.fromFacts(
-                    hasPendingAsk = row.hasPendingAsk,
-                    running = isRunning,
-                    awaitingEvent = row.awaitingEvent,
-                    hasError = row.hasError,
-                ),
                 running = isRunning,
                 completionStatus = agent.completionStatus,
                 updatedAt = row.updatedAt,
                 online = row.cwd.environmentId in online,
                 createdAt = row.createdAt,
+                hasPendingAsk = row.hasPendingAsk,
+                awaitingEvent = row.awaitingEvent,
                 hasError = row.hasError,
             )
         }
@@ -200,9 +193,9 @@ internal class PostgresUnifiedSessionCatalog(
                 environmentId = session.environmentId,
                 sessionRunning = session.running,
                 sessionHasPendingAsk = session.hasPendingAsk,
+                sessionAwaitingEvent = session.awaitingEvent,
                 sessionHasError = session.hasError,
                 environmentOnline = session.environmentOnline,
-                sessionCompletionStatus = session.completionStatus,
                 createdAt = session.createdAt,
                 updatedAt = session.updatedAt,
             )
@@ -298,7 +291,6 @@ private fun JdbcTransaction.readTaskRows(
                        s.cwd_path,
                        s.name,
                        s.archived_at,
-                       a.completion_status,
                        a.frontier_kind,
                        a.has_pending_ask,
                        s.created_at,
@@ -333,7 +325,6 @@ private fun JdbcTransaction.readTaskRows(
                    c.cwd_path,
                    c.name,
                    c.archived_at,
-                   c.completion_status,
                    c.frontier_kind,
                    c.has_pending_ask,
                    c.created_at,
@@ -353,12 +344,12 @@ private fun JdbcTransaction.readTaskRows(
                 val result = mutableListOf<CatalogRow>()
                 var hidden = 0
                 while (rows.next()) {
-                    hidden = rows.getLong(13).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+                    hidden = rows.getLong(12).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                     val rootId = rows.getInt(1)
                     if (rows.wasNull()) continue
                     val provider = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(2))
                     val archivedAt = rows.getObject(6, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
-                    val hasSchedule = rows.getBoolean(12)
+                    val hasSchedule = rows.getBoolean(11)
                     result += CatalogRow(
                         rootAgentId = AgentId(rootId),
                         runnerKind = when (provider) {
@@ -369,11 +360,10 @@ private fun JdbcTransaction.readTaskRows(
                         cwd = rows.getString(4),
                         name = rows.getString(5),
                         lifecycle = SessionLifecycle.fromFacts(archivedAt, hasSchedule),
-                        completionStatus = rows.getString(7)?.let(AgentCompletionOutcome::fromWireName),
-                        frontierKind = ExecutionFrontierKind.fromWireName(rows.getString(8)),
-                        hasPendingAsk = rows.getBoolean(9),
-                        createdAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
-                        updatedAt = rows.getObject(11, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+                        frontierKind = ExecutionFrontierKind.fromWireName(rows.getString(7)),
+                        hasPendingAsk = rows.getBoolean(8),
+                        createdAt = rows.getObject(9, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+                        updatedAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
                         clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId,
                     )
                 }
@@ -405,7 +395,6 @@ private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<Lis
     val scheduled = HasSchedule
     val columns = SessionsTable.columns +
         AgentsTable.providerConfig +
-        AgentsTable.completionStatus +
         AgentsTable.frontierKind +
         AgentsTable.hasPendingAsk +
         scheduled
@@ -431,7 +420,6 @@ private fun ResultRow.catalogRow(hasSchedule: Boolean): CatalogRow = CatalogRow(
     cwd = this[SessionsTable.cwdPath],
     name = this[SessionsTable.name],
     lifecycle = SessionLifecycle.fromFacts(this[SessionsTable.archivedAt], hasSchedule),
-    completionStatus = this[AgentsTable.completionStatus]?.let(AgentCompletionOutcome::fromWireName),
     frontierKind = ExecutionFrontierKind.fromWireName(this[AgentsTable.frontierKind]),
     hasPendingAsk = this[AgentsTable.hasPendingAsk],
     createdAt = this[SessionsTable.createdAt],

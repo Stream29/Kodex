@@ -746,14 +746,6 @@ public class AcpLlmProvider(
         message: String,
         includeAwaits: Boolean,
         onCommitted: (Int) -> Unit,
-    ): Int = clearPendingMatching(host, message, includeAwaits, onCommitted = onCommitted)
-
-    override suspend fun clearPendingMatching(
-        host: ProviderHost,
-        message: String,
-        includeAwaits: Boolean,
-        shouldClear: (PendingRecord) -> Boolean,
-        onCommitted: (Int) -> Unit,
     ): Int {
         val frontier = host.currentFrontier()
         var index = frontier.mainTrackIndex
@@ -763,7 +755,7 @@ public class AcpLlmProvider(
         val detail = message.withoutNul()
         val pendingSnapshot = host.storage.latestAcpCommit(frontier, AgentCommitType.UnstableTypes) as? UnstableSnapshot
         for (pending in pendingSnapshot?.events.orEmpty()) {
-            if ((pending is PendingAwaitRecord && !includeAwaits) || !shouldClear(pending)) continue
+            if (pending is PendingAwaitRecord && !includeAwaits) continue
             val completed = when (pending) {
                 is PendingToolCall -> pending.toFailedToolEvent(detail)
                 is PendingServerToolSearch -> null

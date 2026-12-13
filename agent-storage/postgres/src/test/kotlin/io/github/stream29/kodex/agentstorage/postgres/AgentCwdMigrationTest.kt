@@ -223,7 +223,7 @@ val agentCwdMigrationTest by testSuite {
                 assertEquals(listOf(expectedProviders[0], expectedProviders[2]), rows.map { it.providerConfig })
                 assertEquals(SessionLifecycle.Active, rows[0].lifecycle)
                 assertTrue(rows[1].lifecycle.isArchived)
-                assertNull(rows[1].completionStatus)
+                assertNull(exec("SELECT completion_status FROM agents WHERE agent_id = 12") { it.next(); it.getString(1) })
                 assertEquals(true, exec("SELECT manually_renamed FROM sessions WHERE root_agent_id = 10") { it.next(); it.getBoolean(1) })
                 val defaultSettings = exec("SELECT backend_json::jsonb->'newSession' FROM cloud_settings") {
                     it.next()

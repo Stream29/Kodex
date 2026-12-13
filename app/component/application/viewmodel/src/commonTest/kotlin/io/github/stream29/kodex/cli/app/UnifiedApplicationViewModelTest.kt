@@ -232,13 +232,17 @@ class UnifiedApplicationViewModelTest {
             assertEquals(SessionLifecycle.Scheduled, ready.selectedSessionLifecycle)
             assertNull(ready.parent)
             assertEquals("Agent #2", ready.groups[0].rows.single().title)
+            assertTrue(ready.groups[0].rows.single().hasPendingAsk)
             assertTrue(ready.groups[0].rows.single().hasError)
+            assertNull(ready.groups[0].rows.single().lifecycle)
             assertFalse(ready.groups[0].rows.single().archived)
             assertEquals(listOf("Work #3", "Work #6"), ready.groups[1].rows.map { it.title })
             assertEquals(AgentCompletionOutcome.Success, ready.groups[1].rows.first().completionStatus)
+            assertNull(ready.groups[1].rows.first().lifecycle)
             assertFalse(ready.groups[1].rows.first().archived)
             assertTrue(ready.groups[1].rows.last().offline)
             assertEquals(Instant.parse("2026-12-01T00:00:00Z"), ready.groups[1].rows.last().createdAt)
+            assertTrue(ready.groups[2].rows.single().awaitingEvent)
             assertEquals(TaskSessionStatus.Error, ready.groups[3].status)
             assertTrue(ready.groups[3].rows.single().hasError)
             assertEquals(listOf("Work #8", "Agent #7"), ready.groups.last().rows.map { it.title })
@@ -250,6 +254,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(root, vm.navigation.value.parentAgentIds[child])
             val next = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
             assertEquals("Main", next.parent?.title)
+            assertNull(next.parent?.lifecycle)
             assertEquals(AgentId(10), next.groups.last().rows.single().rootAgentId)
             assertTrue(sidebar.activate(next, root))
             assertSame(rootTab, vm.navigation.value.selectedTab)
@@ -653,6 +658,8 @@ private fun subagentSettings() = KodexAgentSettings(
 private fun subagent(
     id: Int, parent: Int? = 1, name: String? = null, status: TaskSessionStatus = TaskSessionStatus.Idle,
     completed: Boolean = false, hasError: Boolean = false,
+    hasPendingAsk: Boolean = status == TaskSessionStatus.AwaitingReply,
+    awaitingEvent: Boolean = status == TaskSessionStatus.AwaitingEvent,
 ) = SubagentSummary(
     agentId = AgentId(id),
     parentAgentId = parent?.let(::AgentId),
@@ -660,12 +667,13 @@ private fun subagent(
     name = name,
     cwd = subagentSettings().cwd,
     providerConfig = subagentSettings().runner.providerConfig,
-    status = status,
     running = status == TaskSessionStatus.Running,
-    completionStatus = AgentCompletionOutcome.Success.takeIf { completed },
+    hasPendingAsk = hasPendingAsk,
+    awaitingEvent = awaitingEvent,
+    completionStatus = AgentCompletionOutcome.Success.takeIf { completed && parent != null },
     updatedAt = null,
     online = true,
-    hasError = hasError,
+    hasError = hasError || status == TaskSessionStatus.Error,
 )
 
 private class TestSubagentsPort(private val load: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot) : SubagentsCatalogPort {

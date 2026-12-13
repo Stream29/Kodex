@@ -391,9 +391,12 @@ val offscreenAgentPageTest by testSuite {
 
 private const val RasterComposerLabel = "Raster Composer editor"
 
-internal fun OffscreenScene.composerActionButton(label: String): SemanticsNode? = nodes().singleOrNull { node ->
-    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
-}?.let { text ->
+internal fun OffscreenScene.composerActionButton(label: String): SemanticsNode? = nodes().filter { node ->
+    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true &&
+        generateSequence(node) { it.parent }.any {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Agent page") == true
+        }
+}.singleOrNull()?.let { text ->
     generateSequence(text) { it.parent }.firstOrNull { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
 }
 
@@ -402,7 +405,7 @@ internal fun OffscreenScene.hasComposerAction(label: String, enabled: Boolean): 
 
 internal fun OffscreenScene.assertOnlyComposerAction(label: String): SemanticsNode {
     val button = assertNotNull(composerActionButton(label))
-    assertFalse(hasText(if (label == "Stop") "Send" else "Stop"))
+    assertNull(composerActionButton(if (label == "Stop") "Send" else "Stop"))
     assertTrue(generateSequence(button) { it.parent }.any {
         it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Agent page") == true
     }, "$label must be inside the Agent page body, not in the session header.")

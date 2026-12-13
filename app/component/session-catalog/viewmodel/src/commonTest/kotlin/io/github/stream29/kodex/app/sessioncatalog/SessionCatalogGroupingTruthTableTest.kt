@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.sessioncatalog
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -117,7 +116,7 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
         assertTrue(manualExpanded.isDirectoryExpanded(g4.key, null))
     }
 
-    test("visibleEntries respects visibleGroups membership, lifecycle filters (not completionStatus), and page budget") {
+    test("visibleEntries respects visibleGroups membership, lifecycle filters, and page budget") {
         val visibleGroup = groupSummary("env", "/visible")
         val archivedOnlyGroup = UnifiedSessionGroupSummary(
             environmentId = "env",
@@ -126,8 +125,8 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
                 SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(false, false, null),
             ),
         )
-        val completedActiveRow = row(AgentId(1), "/visible", "env", completionStatus = AgentCompletionOutcome.Success)
-        val rows7 = listOf(completedActiveRow) + (2..7).map { row(AgentId(it), "/visible", "env") }
+        val erroredActiveRow = row(AgentId(1), "/visible", "env").copy(hasError = true, awaitingEvent = true)
+        val rows7 = listOf(erroredActiveRow) + (2..7).map { row(AgentId(it), "/visible", "env") }
         val archivedRows = listOf(row(AgentId(99), "/archived", "env", lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST)))
         val state = SessionGroupsState(
             groups = listOf(visibleGroup, archivedOnlyGroup),
@@ -137,7 +136,7 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             ),
             showArchived = false,
         )
-        // A completed Active session stays visible even when showArchived=false.
+        // An Active session with error/awaitingEvent stays visible even when showArchived=false.
         assertEquals(rows7.take(5), state.visibleEntries(visibleGroup.key))
         assertEquals(emptyList(), state.visibleEntries(archivedOnlyGroup.key))
 
@@ -333,7 +332,6 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
             assertFailsWith<CancellationException> { closedVm.open(AgentId(1)) }
             assertFailsWith<CancellationException> { closedVm.rename(AgentId(1)) }
             assertFailsWith<CancellationException> { closedVm.setArchived(AgentId(1), true) }
-            assertFailsWith<CancellationException> { closedVm.setCompletion(AgentId(1), AgentCompletionOutcome.Success) }
             assertFailsWith<CancellationException> { closedVm.requestDelete(AgentId(1)) }
         }
     }
@@ -361,7 +359,6 @@ private fun row(
     env: String,
     name: String? = "Row ${id.value}",
     lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    completionStatus: AgentCompletionOutcome? = null,
     envDisplayName: String? = null,
 ) = SessionCatalogRow(
     rootAgentId = id,
@@ -376,7 +373,6 @@ private fun row(
     updatedAt = null,
     createdAt = null,
     environmentDisplayName = envDisplayName,
-    completionStatus = completionStatus,
 )
 
 private fun catalogEntry(
@@ -392,7 +388,6 @@ private fun catalogEntry(
     cwd = cwd,
     environmentId = env,
     lifecycle = SessionLifecycle.Active,
-    completionStatus = null,
     running = status == TaskSessionStatus.Running,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
@@ -434,7 +429,6 @@ private class GroupingActions : SessionGroupActions {
     override suspend fun open(row: SessionCatalogRow) = Unit
     override suspend fun rename(row: SessionCatalogRow) = Unit
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = Unit
-    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) = Unit
     override suspend fun requestDelete(row: SessionCatalogRow) = Unit
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) {
         creations += environmentId to cwd

@@ -549,16 +549,36 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
         }
     }
 
-    test("Route B completes a parked child, cancels its AskUser and drops background events until explicit reopen") {
+    test("Route B rejects root completion and keeps completed subagent pending work, AskUser, and background events open") {
         T21bBackendFixture().use { f ->
             f.environment("route-b-env").running { env ->
                 ResponsesPeer().use { peer ->
                     val parent = f.responses(env, peer)
+                    val rootComplete = f.cli("agent", "complete", "--success", "--agent", "$parent")
+                    assertNotEquals(0, rootComplete.exitCode)
+                    assertTrue(
+                        "kodex session archive" in "${rootComplete.stdout}\n${rootComplete.stderr}",
+                        "${rootComplete.stdout}\n${rootComplete.stderr}",
+                    )
+                    val rootReopen = f.cli("agent", "reopen", "--agent", "$parent")
+                    assertNotEquals(0, rootReopen.exitCode)
+                    assertTrue(
+                        "kodex session unarchive" in "${rootReopen.stdout}\n${rootReopen.stderr}",
+                        "${rootReopen.stdout}\n${rootReopen.stderr}",
+                    )
+                    assertFalse(f.completed(parent))
+
                     val child = f.spawnChild(peer, parent, "route-b")
                     val release = f.scratch.resolve("release-completed-child-terminal")
                     val call = "route-b-terminal"
                     val prompt = "park-route-b"
-                    peer.script(prompt, spawnTool(call, waitForFile(release), 120))
+                    peer.script(
+                        prompt,
+                        spawnTool(call, waitForFile(release), 120),
+                        final("route-b-terminal-woke"),
+                        final("route-b-ask-woke"),
+                        awaitTool("route-b-ask-park", 120),
+                    )
                     f.submit(child, prompt)
                     val terminal = f.pending(child, call, "spawn_terminal_await", parked = true).text("terminal_id")
                     val parked = Parked(child, call, f.agentValue(child, "cache_nonce"), "")
@@ -572,34 +592,54 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertTrue(ask["cancelled"] == null, "The legacy-compatible pending CLI output omits cancelled")
                     f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-first-notice")
-                    eventually("completed child has no pending record or timeout") {
-                        true.takeIf { f.completed(child) && !f.hasLease(child) &&
-                            f.snapshot(child).records().isEmpty() && f.outboxCount(child) == 0 }
-                    }
-                    val cancelled = f.askSnapshot(child).single()
-                    assertEquals("agent_completed", cancelled.getValue("cancelled").jsonObject.text("reason"))
-                    assertTrue(cancelled["answer"].isAbsent())
-                    assertNotEquals(0, f.cli("ask", "answer", "--agent", "$child", "${ask.int("ask_id")}",
-                        "--stdin", stdin = Answer).exitCode)
-                    assertEquals(0, f.commits(child, "event_ask_user"))
+                    assertTrue(f.completed(child))
+                    assertFalse(f.hasLease(child))
+                    assertEquals("await_pending", f.state(child))
+                    assertTrue(
+                        f.snapshot(child).records().any {
+                            it.text("call_id") == call && it.text("type") == "spawn_terminal_await"
+                        },
+                    )
+                    assertEquals(1, f.outboxCount(child))
+                    val stillPending = f.askSnapshot(child).single()
+                    assertTrue(stillPending["cancelled"] == null, "Completing a subagent must not cancel pending AskUser")
+                    assertTrue(stillPending["answer"].isAbsent())
                     assertEquals(1, peer.calls(prompt))
 
-                    val turn = f.agentValue(child, "turn_clock")
                     Files.createFile(release)
                     f.awaitTerminal(terminal, "exited")
-                    val terminalOutbox = "${f.turnKeyPrefix}:env-terminal:terminal-event-outbox"
-                    eventually("completed child's terminal notification acknowledged without admission") {
-                        true.takeIf { f.redis("HEXISTS", terminalOutbox, terminal) == "0" }
-                    }
-                    assertFalse(f.admitted(child, "terminal-exit:$terminal"))
+                    f.finished(child, "route-b-terminal-woke")
+                    assertTrue(f.admitted(child, "terminal-exit:$terminal"))
+                    assertTrue(f.completed(child))
+                    eventually("settled await timeout removed") { true.takeIf { f.outboxCount(child) == 0 } }
                     f.redeliverTimeout(parked, late)
                     assertFalse(f.admitted(child, parked.command))
-                    assertEquals(turn, f.agentValue(child, "turn_clock"))
+                    assertEquals(2, peer.calls(prompt))
 
+                    f.answer(child, ask)
+                    f.finished(child, "route-b-ask-woke")
+                    f.pending(child, "route-b-ask-park", "await_event", parked = true)
+                    assertFalse(f.completed(child))
+                    assertEquals(1, f.commits(child, "event_ask_user", "blue"))
+                    val answered = f.askSnapshot(child).single()
+                    assertTrue(answered["cancelled"] == null)
+                    assertFalse(answered["answer"].isAbsent())
+                    assertEquals(4, peer.calls(prompt))
+
+                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
+                    f.finished(parent, "route-b-second-notice")
+                    assertTrue(f.completed(child))
+                    assertTrue(f.snapshot(child).records().any { it.text("call_id") == "route-b-ask-park" })
+
+                    val beforeRevertEpoch = f.agentValue(child, "cache_nonce")
                     f.cli("agent", "clear-pending", "--agent", "$child").ok()
+                    eventually("explicit clear-pending clears parked await without reopening") {
+                        true.takeIf { f.snapshot(child).records().isEmpty() && !f.hasLease(child) }
+                    }
+                    assertTrue(f.completed(child))
                     f.revert(child, f.head(child).int("headIndex") + 1)
                     eventually("completed child processed revert without reopening") {
-                        true.takeIf { f.agentValue(child, "cache_nonce") > parked.epoch && !f.hasLease(child) }
+                        true.takeIf { f.agentValue(child, "cache_nonce") > beforeRevertEpoch && !f.hasLease(child) }
                     }
                     assertTrue(f.completed(child))
                     val nextCwd = Files.createDirectory(f.scratch.resolve("new-route-b-cwd")).toRealPath()
@@ -609,7 +649,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         true.takeIf { config.text("cwd") == "${env.id}:$nextCwd" && !f.hasLease(child) }
                     }
                     assertTrue(f.completed(child))
-                    assertEquals(1, peer.calls(prompt))
+                    assertEquals(4, peer.calls(prompt))
 
                     peer.script(
                         "route-b-submit",
@@ -622,7 +662,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.finished(child, "route-b-submitted")
                     assertFalse(f.completed(child))
                     f.cli("agent", "complete", "--success", "--agent", "$child").ok()
-                    f.finished(parent, "route-b-second-notice")
+                    f.finished(parent, "route-b-third-notice")
                     assertTrue(f.completed(child))
                     val finalIndex = f.sql(
                         "SELECT min(commit_index) FROM agent_commits WHERE agent_id = $child " +
@@ -637,8 +677,11 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.finished(child, "route-b-resumed")
                     assertFalse(f.completed(child))
                     f.cli("agent", "complete", "--success", "--agent", "$child").ok()
-                    f.finished(parent, "route-b-third-notice")
-                    assertEquals(3, f.commits(parent, "event_subagent_completed"))
+                    f.finished(parent, "route-b-fourth-notice")
+                    assertTrue(f.completed(child))
+                    assertEquals(4, f.commits(parent, "event_subagent_completed"))
+                    f.cli("agent", "reopen", "--agent", "$child").ok()
+                    assertFalse(f.completed(child))
                 }
             }
         }
@@ -950,7 +993,8 @@ private fun T21bBackendFixture.pending(id: Int, call: String, type: String, park
 private fun T21bBackendFixture.spawnChild(peer: ResponsesPeer, parent: Int, label: String): Int {
     peer.script("$label-parent-input", spawnTool("spawn-$label",
         "KODEX_BACKEND_URL=$baseUrl '$cliBin' agent spawn --name '$label' --message '$label-child-input'", 60),
-        final("$label-parent-ready"), final("$label-first-notice"), final("$label-second-notice"), final("$label-third-notice"))
+        final("$label-parent-ready"), final("$label-first-notice"), final("$label-second-notice"),
+        final("$label-third-notice"), final("$label-fourth-notice"))
     peer.script("$label-child-input", final("$label-child-ready"), awaitTool("park-$label-child", 120))
     submit(parent, "$label-parent-input")
     finished(parent, "$label-parent-ready")

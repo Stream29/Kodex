@@ -2,7 +2,6 @@ package io.github.stream29.kodex.rpc.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -25,7 +24,7 @@ val sessionCatalogValuesTest by testSuite {
     val providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))
     val locationFields = """"cwd":{"environmentId":"env-remote","path":"/work"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}"""
 
-    test("catalog entry preserves cwd, provider config, lifecycle, completion, error, and sampled flags") {
+    test("catalog entry preserves cwd, provider config, lifecycle, error, and sampled flags") {
         val archivedAt = Instant.parse("2026-01-02T03:04:05Z")
         val entry = SessionCatalogEntry(
             rootAgentId = AgentId(42),
@@ -35,14 +34,13 @@ val sessionCatalogValuesTest by testSuite {
             createdAt = Instant.parse("2026-01-01T00:00:00Z"),
             updatedAt = archivedAt,
             lifecycle = SessionLifecycle.Archived(archivedAt),
-            completionStatus = AgentCompletionOutcome.Success,
             hasError = true,
             running = true,
             isActive = true,
         )
         val encoded = json.encodeToJsonElement(serializer, entry)
         assertEquals(
-            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "lifecycle", "completionStatus", "hasError", "running", "isActive"),
+            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "lifecycle", "hasError", "running", "isActive"),
             encoded.jsonObject.keys,
         )
         assertEquals("Test session", encoded.jsonObject.getValue("name").jsonPrimitive.content)
@@ -50,7 +48,7 @@ val sessionCatalogValuesTest by testSuite {
         assertEquals(entry, json.decodeFromJsonElement(serializer, encoded))
     }
 
-    test("catalog business JSON rejects old name and sessionIndex fields") {
+    test("catalog business JSON rejects old name, sessionIndex, and root completionStatus fields") {
         for (oldField in listOf("threadName", "thread_name")) {
             assertFailsWith<SerializationException> {
                 json.decodeFromString(serializer, """{"rootAgentId":42,$locationFields,"$oldField":"Old name"}""")
@@ -58,6 +56,9 @@ val sessionCatalogValuesTest by testSuite {
         }
         assertFailsWith<SerializationException> {
             json.decodeFromString(serializer, """{"sessionIndex":1,"rootAgentId":42,$locationFields}""")
+        }
+        assertFailsWith<SerializationException> {
+            json.decodeFromString(serializer, """{"rootAgentId":42,$locationFields,"completionStatus":"success"}""")
         }
     }
 

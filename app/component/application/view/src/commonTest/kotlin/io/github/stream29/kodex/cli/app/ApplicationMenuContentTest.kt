@@ -13,85 +13,152 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 
 val applicationMenuContentTest by testSuite {
-    test("tab menu truth table covers root and child, session lifecycle, completion, binding availability and running") {
+    test("tab menu truth table strictly separates root archive from subagent completion and renders dot-free status header") {
         val lifecycles = listOf(
+            null,
             SessionLifecycle.Active,
             SessionLifecycle.Scheduled,
             SessionLifecycle.Archived(Instant.parse("2026-12-01T00:00:00Z")),
         )
-        for (root in listOf(true, false)) for (lifecycle in lifecycles) {
-            for (state in listOf("Open", "Success", "Failure", "Loading", "Failed")) {
-                for (running in listOf(true, false)) {
-                    val ready = state != "Loading" && state != "Failed"
-                    val outcome = AgentCompletionOutcome.entries.firstOrNull { it.name == state }
-                    val kind = if (root) "Session" else "Agent"
+        for (lifecycle in lifecycles) {
+            for (ready in listOf(false, true)) {
+                for (running in listOf(false, true)) {
                     val calls = mutableListOf<String>()
+                    val statusLabels = if (running) listOf("Running", "Error") else emptyList()
                     val entries = applicationTabMenuEntries(
                         agentId = AgentId(42),
                         title = "Build",
-                        isRoot = root,
+                        isRoot = true,
                         openReady = ready,
-                        completionStatus = outcome,
+                        completionStatus = null,
                         createdAt = "created",
                         updatedAt = "updated",
                         deleteEnabled = !running,
                         onCopyText = { text, toast -> calls += "copy:$text:$toast" },
                         onRename = { calls += "rename" },
                         onClose = { calls += "close" },
-                        onCompleteAndClose = { calls += "complete-close:${it.name}" },
+                        onComplete = { calls += "complete:${it.name}" },
                         onReopen = { calls += "reopen" },
                         onDelete = { calls += "delete" },
                         sessionLifecycle = lifecycle,
                         onSetArchived = { calls += "archive:$it" },
                         onArchiveAndClose = { calls += "archive-and-close" },
-                        onComplete = { calls += "complete:${it.name}" },
+                        statusLabels = statusLabels,
                     )
                     val expected = buildList {
-                        add("Copy ${kind.lowercase()} ID" to "copy:42:$kind ID copied")
-                        if (ready && root) add("Rename" to "rename")
+                        add("Copy session ID" to "copy:42:Session ID copied")
+                        if (ready) add("Rename" to "rename")
                         add("Close tab" to "close")
                         if (ready) {
-                            if (root) {
-                                when (lifecycle) {
-                                    SessionLifecycle.Active -> {
-                                        add("Archive" to "archive:true")
-                                        add("Archive and close" to "archive-and-close")
-                                    }
-                                    is SessionLifecycle.Archived -> add("Unarchive" to "archive:false")
-                                    SessionLifecycle.Scheduled -> add("Archive" to "")
+                            when (lifecycle) {
+                                SessionLifecycle.Active -> {
+                                    add("Archive" to "archive:true")
+                                    add("Archive and close" to "archive-and-close")
                                 }
-                                if (state == "Open") {
-                                    add("Complete as successful" to "complete:Success")
-                                    add("Complete as failed" to "complete:Failure")
-                                } else add("Reopen" to "reopen")
-                                add("Delete" to "delete")
-                            } else {
-                                if (state == "Open") {
-                                    add("Complete as successful and close" to "complete-close:Success")
-                                    add("Complete as failed and close" to "complete-close:Failure")
-                                } else add("Reopen" to "reopen")
+                                is SessionLifecycle.Archived -> add("Unarchive" to "archive:false")
+                                SessionLifecycle.Scheduled, null -> Unit
                             }
+                            add("Delete" to "delete")
                         }
                     }
-                    val info = listOf("Build", "$kind #42") + if (ready) listOf("Created at: created", "Updated at: updated") else emptyList()
-                    assertEquals(info, assertIs<ApplicationMenuEntry.Information>(entries.first()).lines)
+                    val lifecycleToken = when (lifecycle) {
+                        SessionLifecycle.Active -> "Active"
+                        SessionLifecycle.Scheduled -> "Scheduled"
+                        is SessionLifecycle.Archived -> "Archived"
+                        null -> null
+                    }
+                    val expectedStatusTokens = listOfNotNull(lifecycleToken) + statusLabels
+                    val info = buildList {
+                        add("Build")
+                        add("Session #42")
+                        if (expectedStatusTokens.isNotEmpty()) add("Status: ${expectedStatusTokens.joinToString(", ")}")
+                        if (ready) {
+                            add("Created at: created")
+                            add("Updated at: updated")
+                        }
+                    }
+                    val actualInfo = assertIs<ApplicationMenuEntry.Information>(entries.first()).lines
+                    assertEquals(info, actualInfo)
+                    assertTrue(actualInfo.none { '\u00B7' in it }, actualInfo.toString())
                     val actions = entries.filterIsInstance<ApplicationMenuEntry.Action>()
-                    assertEquals(expected.map { it.first }, actions.map { it.label }, "$kind/$lifecycle/$state/running=$running")
+                    assertEquals(expected.map { it.first }, actions.map { it.label }, "Root/$lifecycle/ready=$ready/running=$running")
+                    assertTrue(actions.none { it.label in setOf("Complete as successful", "Complete as failed", "Reopen", "Stop") })
                     for (action in actions) {
-                        val expectedDestructive = action.label == "Delete" ||
-                            action.label == "Complete as failed" ||
-                            action.label == "Complete as failed and close"
-                        assertEquals(expectedDestructive, action.destructive)
-                        val expectedDisabled = (action.label == "Delete" && running) ||
-                            (action.label == "Archive" && root && lifecycle == SessionLifecycle.Scheduled)
-                        assertEquals(!expectedDisabled, action.enabled)
+                        assertEquals(action.label == "Delete", action.destructive)
+                        assertEquals(!(action.label == "Delete" && running), action.enabled)
                         action.onClick()
                     }
                     assertEquals(
-                        expected.map { it.second }.filter { it.isNotEmpty() && !(running && it == "delete") },
+                        expected.map { it.second }.filterNot { running && it == "delete" },
                         calls,
                     )
                 }
+            }
+        }
+        for (state in listOf("Open", "Success", "Failure", "Loading", "Failed")) {
+            for (running in listOf(false, true)) {
+                val ready = state != "Loading" && state != "Failed"
+                val outcome = AgentCompletionOutcome.entries.firstOrNull { it.name == state }
+                val calls = mutableListOf<String>()
+                val statusLabels = if (running) listOf("Running", "Awaiting reply") else emptyList()
+                val entries = applicationTabMenuEntries(
+                    agentId = AgentId(77),
+                    title = "Worker",
+                    isRoot = false,
+                    openReady = ready,
+                    completionStatus = outcome,
+                    createdAt = "created",
+                    updatedAt = "updated",
+                    deleteEnabled = !running,
+                    onCopyText = { text, toast -> calls += "copy:$text:$toast" },
+                    onRename = { calls += "rename" },
+                    onClose = { calls += "close" },
+                    onComplete = { calls += "complete:${it.name}" },
+                    onReopen = { calls += "reopen" },
+                    onDelete = { calls += "delete" },
+                    sessionLifecycle = null,
+                    onSetArchived = { calls += "archive:$it" },
+                    onArchiveAndClose = { calls += "archive-and-close" },
+                    statusLabels = statusLabels,
+                )
+                val expected = buildList {
+                    add("Copy agent ID" to "copy:77:Agent ID copied")
+                    add("Close tab" to "close")
+                    if (ready) {
+                        if (outcome == null) {
+                            add("Complete as successful" to "complete:Success")
+                            add("Complete as failed" to "complete:Failure")
+                        } else {
+                            add("Reopen" to "reopen")
+                        }
+                    }
+                }
+                val completionToken = when (outcome) {
+                    AgentCompletionOutcome.Success -> "Completed"
+                    AgentCompletionOutcome.Failure -> "Failed"
+                    null -> "Open"
+                }
+                val info = buildList {
+                    add("Worker")
+                    add("Agent #77")
+                    add("Status: ${(listOf(completionToken) + statusLabels).joinToString(", ")}")
+                    if (ready) {
+                        add("Created at: created")
+                        add("Updated at: updated")
+                    }
+                }
+                val actualInfo = assertIs<ApplicationMenuEntry.Information>(entries.first()).lines
+                assertEquals(info, actualInfo)
+                assertTrue(actualInfo.none { '\u00B7' in it }, actualInfo.toString())
+                val actions = entries.filterIsInstance<ApplicationMenuEntry.Action>()
+                assertEquals(expected.map { it.first }, actions.map { it.label }, "Child/$state/running=$running")
+                assertTrue(actions.none { it.label in setOf("Rename", "Archive", "Archive and close", "Unarchive", "Delete", "Stop") })
+                for (action in actions) {
+                    assertEquals(action.label == "Complete as failed", action.destructive)
+                    assertTrue(action.enabled, "Child completion actions must not be disabled by running: ${action.label}")
+                    action.onClick()
+                }
+                assertEquals(expected.map { it.second }, calls)
             }
         }
     }

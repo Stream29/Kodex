@@ -969,18 +969,18 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                             assertEquals(listOf(ContentItem.OutputText("完成")), assertIs<StableAssistantMessage>(final.commit).content)
                             api.turns.completeAgent(parent, BusinessRequests.CompleteAgent())
                             peer.finish(parentPrompt)
-                            api.turns.observeTurnState(parent).first { it == TurnState.NotActive }
-                            peer.finish(rootPrompt)
-                            val drainRoot = launch {
+                            val drainPrompts = launch {
                                 while (true) {
                                     val req = peer.requests.receive()
                                     if (req.method == "session/prompt") peer.finish(req)
                                 }
                             }
                             try {
+                                api.turns.observeTurnState(parent).first { it == TurnState.NotActive }
+                                peer.finish(rootPrompt)
                                 api.turns.observeTurnState(root).first { it == TurnState.NotActive }
                             } finally {
-                                drainRoot.cancelAndJoin()
+                                drainPrompts.cancelAndJoin()
                             }
                         }
                     }
@@ -1608,13 +1608,19 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 assertTrue(fe2.global.isRootAgent(sessionId))
                                 val fe2CatalogAfterDrop = fe2.global.listTaskSessions().entries
                                 assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
-                                fe2.turns.completeAgent(sessionId, BusinessRequests.CompleteAgent())
+                                val rootComplete = assertFailsWith<BusinessCallException> {
+                                    fe2.turns.completeAgent(sessionId, BusinessRequests.CompleteAgent())
+                                }
+                                assertEquals(BusinessErrorCode.INVALID_REQUEST, rootComplete.reportedError?.code)
                                 assertTrue(fe2.global.listTaskSessions().entries.any { it.rootAgentId == sessionId })
                                 assertTrue(fe2.global.archiveSession(sessionId).lifecycle.isArchived)
                                 assertTrue(fe2.global.listTaskSessions().entries.none { it.rootAgentId == sessionId })
                                 assertTrue(fe2.global.listTaskSessions(UnifiedTasksQuery(includeArchived = true)).entries.any { it.rootAgentId == sessionId })
                                 assertFalse(fe2.global.unarchiveSession(sessionId).lifecycle.isArchived)
-                                fe2.turns.reopenAgent(sessionId)
+                                val rootReopen = assertFailsWith<BusinessCallException> {
+                                    fe2.turns.reopenAgent(sessionId)
+                                }
+                                assertEquals(BusinessErrorCode.INVALID_REQUEST, rootReopen.reportedError?.code)
                                 assertTrue(fe2.global.listTaskSessions().entries.any { it.rootAgentId == sessionId })
 
                                 // 5. BOTH ClientAgentDaemons remain 100% Online and execute commands cleanly!

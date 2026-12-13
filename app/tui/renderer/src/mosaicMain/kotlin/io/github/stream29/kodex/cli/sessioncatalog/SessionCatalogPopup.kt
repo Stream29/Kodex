@@ -74,7 +74,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
     createdAt: String? = null,
     updatedAt: String? = null,
@@ -89,11 +89,9 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     ) {
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
-                Text(entry.title.visiblePathText())
-                Text(if (entry.isChild) "Agent #${entry.displayId}" else "Index: ${entry.displayId}")
-                Text("Environment: ${entry.environmentDisplayLabel.visiblePathText()}")
-                if (createdAt != null) Text("Created at: $createdAt")
-                if (updatedAt != null) Text("Updated at: $updatedAt")
+                sessionCatalogMenuInformationLines(entry, createdAt, updatedAt).forEach { line ->
+                    Text(line.visiblePathText())
+                }
             }
         }
         // Exact menu admission clears its own request. Generic pre-action dismissal

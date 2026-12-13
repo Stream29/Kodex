@@ -21,7 +21,6 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
@@ -158,13 +157,9 @@ private class SchedulesRenderer(
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
                                         if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
+                                        if (session.awaitingEvent) ScheduleMetadata("Awaiting event")
                                         if (session.hasError) {
                                             EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
-                                        }
-                                        session.completionLabel?.let { label ->
-                                            if (session.completionStatus == AgentCompletionOutcome.Failure) {
-                                                EllipsizedText(label, color = colors.error, textStyle = TuiTheme.typography.supporting)
-                                            } else ScheduleMetadata(label)
                                         }
                                         if (!session.environmentOnline) {
                                             EllipsizedText("Offline", color = colors.error, textStyle = TuiTheme.typography.supporting)

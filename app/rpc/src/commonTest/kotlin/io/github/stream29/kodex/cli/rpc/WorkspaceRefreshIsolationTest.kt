@@ -33,7 +33,6 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
@@ -458,22 +457,22 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
 
                 val failure = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure
                 val archivedLifecycle = SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1_700_000_000_000L))
-                http.completions.value = mapOf(WorkspaceTestSessionId to failure, WorkspaceTestChildId to failure)
-                http.lifecycles.value = mapOf(WorkspaceTestSessionId to archivedLifecycle, WorkspaceTestChildId to archivedLifecycle)
+                http.completions.value = mapOf(WorkspaceTestChildId to failure)
+                http.lifecycles.value = mapOf(WorkspaceTestSessionId to archivedLifecycle)
                 http.errors.value = mapOf(WorkspaceTestSessionId to true, WorkspaceTestChildId to true)
                 http.catalogChanges.emit(2L)
                 withTimeout(5.seconds) {
                     first.name.first { it == "Generated title" }
                     second.name.first { it == "Generated title" }
                     child.parentNameFlow.first { it == "Generated title" }
-                    first.completionStatus.first { it == failure }
                     child.completionStatus.first { it == failure }
                     first.sessionLifecycle.first { it == archivedLifecycle }
-                    child.sessionLifecycle.first { it == archivedLifecycle }
                     first.hasError.first { it }
                     child.hasError.first { it }
                     settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.sessionName == "Generated title" }
                 }
+                assertNull(first.completionStatus.value)
+                assertNull(child.sessionLifecycle.value)
                 assertSame(agent, first.rootAgent.value)
                 assertEquals(1, http.catalogOpens.value)
 
@@ -616,9 +615,10 @@ private class WorkspaceFaultHttpClient(
                         name = if (child) "Worker" else sessionNames.value[target] ?: sessionNameRead(target),
                         cwd = initialWorkspace,
                         providerConfig = (settingsCommit.commit as KodexAgentSettings).runner.providerConfig,
-                        status = if (hasError) TaskSessionStatus.Error else TaskSessionStatus.Idle,
                         running = false,
-                        completionStatus = completions.value[target],
+                        hasPendingAsk = false,
+                        awaitingEvent = false,
+                        completionStatus = if (child) completions.value[target] else null,
                         updatedAt = ts,
                         online = true,
                         createdAt = ts,
@@ -630,7 +630,7 @@ private class WorkspaceFaultHttpClient(
                     children = emptyList(),
                     parent = if (isChild) summary(WorkspaceTestSessionId) else null,
                     selected = if (query.metadataOnly) summary(id) else null,
-                    selectedSessionLifecycle = lifecycles.value[id] ?: SessionLifecycle.Active,
+                    selectedSessionLifecycle = if (isChild) null else lifecycles.value[id] ?: SessionLifecycle.Active,
                 )
             }
             A.getSessionName.id -> {

@@ -79,7 +79,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             val input = vm.newSession.composer.state.value
             assertTrue(assertNotNull(vm.openDeleteSessionPopup(deleted.rootAgentId)).viewModel.delete())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            assertTrue(vm.archiveAndCloseSession(archived))
+            assertTrue(vm.archiveSession(archived, closeTab = true))
             assertTrue(vm.navigation.value.tabs.isEmpty())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertEquals(input, vm.newSession.composer.state.value)

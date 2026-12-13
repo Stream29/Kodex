@@ -14,7 +14,11 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
+import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -23,17 +27,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stateFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
@@ -41,6 +46,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -232,33 +238,83 @@ val agentStateHardCutoverTest by testSuite {
         assertEquals(listOf(tool), storage.getUnstableAtOrNull(errorAt))
     }
 
-    test("error predecessor distinguishes Resume(Error) canRequestLlm from Compact(Error) canCompact") {
-        val nonErrorTypes = AgentCommitType.StateHistoryTypes - AgentCommitType.Error
-        suspend fun predecessorKind(storage: InMemoryKodexAgentStorage): ExecutionFrontierKind {
-            val head = storage.currentHead()
-            val latest = storage.getLastCommitsIn(0..head.headIndex, nonErrorTypes, 1, head.revertClock).lastOrNull()
-            return stateFrontierKind(latest?.commit?.commitType)
+    test("errorPredecessorAt projects bounded O(1) non-Error predecessors at historical positions") {
+        val emptyError = InMemoryKodexAgentStorage(settings)
+        val emptyClock = emptyError.currentHead().revertClock
+        assertEquals(AgentState.Empty, emptyError.errorPredecessorAt(emptyClock, -1))
+        val emptyErrorAt = emptyError.append(StableError("empty error"))
+        emptyError.append(StableSubagentCreatedEvent(AgentId(77), "child", "work"))
+        val emptyPred = emptyError.errorPredecessorAt(emptyClock, emptyErrorAt)
+        assertEquals(AgentState.Empty, emptyPred)
+        assertFalse(emptyPred.canResumeFromErrorPredecessor)
+        assertFalse(emptyPred.canCompactFromErrorPredecessor)
+
+        // Historical AssistantFinal + Error remains AssistantFinal (canResume=false, canCompact=true)
+        // even after resumable messages and later errors are appended at the live head.
+        val timeline = InMemoryKodexAgentStorage(settings)
+        val clock = timeline.currentHead().revertClock
+        timeline.append(StableUserMessage(listOf(ContentItem.InputText("q1"))))
+        val finalAt = timeline.append(assistant(MessagePhase.FinalAnswer))
+        val finalError1At = timeline.append(StableError("after final 1"))
+        val finalError2At = timeline.append(StableError("after final 2"))
+        val laterUserAt = timeline.append(StableUserMessage(listOf(ContentItem.InputText("q2"))))
+        val laterUserErrorAt = timeline.append(StableError("after q2"))
+        val commentaryAt = timeline.append(assistant(MessagePhase.Commentary))
+        val commentaryErrorAt = timeline.append(StableError("after commentary"))
+        val toolAt = timeline.append(StablePlanUpdate("plan-err", arguments = plan))
+        val toolErrorAt = timeline.append(StableError("after tool"))
+        val summaryCompactAt = timeline.append(StableSummaryCompaction("summary"))
+        val summaryCompactErrorAt = timeline.append(StableError("after summary compaction"))
+        val nativeCompactAt = timeline.append(StableContextCompaction(encryptedContent = "opaque"))
+        val nativeCompactErrorAt = timeline.append(StableError("after native compaction"))
+        timeline.append(StableRetry(1, "obs"))
+
+        var observedMaxBound = -1
+        val boundedStorage = object : MutableKodexAgentStorage by timeline {
+            override suspend fun getLastCommitsIn(
+                range: IntRange,
+                types: Set<AgentCommitType>,
+                limit: Int,
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> {
+                assertEquals(1, limit)
+                assertFalse(AgentCommitType.Error in types)
+                assertEquals(0, range.first)
+                assertTrue(range.last <= observedMaxBound, "must stay bounded to requested position $observedMaxBound, got $range")
+                return timeline.getLastCommitsIn(range, types, limit, expectedRevertClock)
+            }
         }
 
-        val emptyError = InMemoryKodexAgentStorage(settings).apply { append(StableError("empty error")) }
-        assertFalse(predecessorKind(emptyError).canRequestLlm)
-        assertFalse(predecessorKind(emptyError).canCompact)
-
-        val finalError = InMemoryKodexAgentStorage(settings).apply {
-            append(StableUserMessage(listOf(ContentItem.InputText("q"))))
-            append(assistant(MessagePhase.FinalAnswer))
-            append(StableError("after final 1"))
-            append(StableError("after final 2"))
+        for (historicalPos in listOf(finalAt, finalError1At, finalError2At)) {
+            observedMaxBound = historicalPos
+            val pred = boundedStorage.errorPredecessorAt(clock, historicalPos)
+            assertEquals(AgentState.AssistantFinal, pred, "at historical position $historicalPos")
+            assertFalse(pred.canResumeFromErrorPredecessor)
+            assertTrue(pred.canCompactFromErrorPredecessor)
         }
-        assertFalse(predecessorKind(finalError).canRequestLlm)
-        assertTrue(predecessorKind(finalError).canCompact)
 
-        val userError = InMemoryKodexAgentStorage(settings).apply {
-            append(StableUserMessage(listOf(ContentItem.InputText("q"))))
-            append(StableError("mid-turn error"))
+        for ((pos, expected) in listOf(
+            laterUserAt to AgentState.UserMessage,
+            laterUserErrorAt to AgentState.UserMessage,
+            commentaryAt to AgentState.AssistantCommentary,
+            commentaryErrorAt to AgentState.AssistantCommentary,
+            toolAt to AgentState.ToolCompleted,
+            toolErrorAt to AgentState.ToolCompleted,
+            summaryCompactAt to AgentState.Compacted,
+            summaryCompactErrorAt to AgentState.Compacted,
+            nativeCompactAt to AgentState.Compacted,
+            nativeCompactErrorAt to AgentState.Compacted,
+        )) {
+            observedMaxBound = pos
+            val pred = boundedStorage.errorPredecessorAt(clock, pos)
+            assertEquals(expected, pred, "at historical position $pos")
+            assertTrue(pred.canResumeFromErrorPredecessor, "expected canResume=true for $expected at $pos")
+            assertTrue(pred.canCompactFromErrorPredecessor, "expected canCompact=true for $expected at $pos")
         }
-        assertTrue(predecessorKind(userError).canRequestLlm)
-        assertTrue(predecessorKind(userError).canCompact)
+
+        assertFailsWith<RevertClockMismatchException> {
+            timeline.errorPredecessorAt(RevertClock(clock.value + 1L), finalError2At)
+        }
     }
 }
 

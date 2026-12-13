@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.schedules.view
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
@@ -18,14 +17,22 @@ public actual fun scheduleSessionMenu(
     onCopyId: ((text: String, toast: String) -> Unit)?,
     onToggle: () -> Unit,
     onRename: () -> Unit,
-    onSetCompletion: (AgentCompletionOutcome?) -> Unit,
     onDelete: () -> Unit,
 ): ScheduleSessionMenu {
     val canDelete = !session.running && deleteEnabled
     return ScheduleSessionMenu(
         lines = buildList {
             add(session.title)
-            add("Index: ${session.rootAgentId.value}")
+            add("Session #${session.rootAgentId.value}")
+            val status = buildList {
+                add("Scheduled")
+                if (session.running) add("Running")
+                if (session.hasPendingAsk) add("Awaiting reply")
+                if (session.awaitingEvent) add("Awaiting event")
+                if (session.hasError) add("Error")
+                if (!session.environmentOnline) add("Offline")
+            }
+            add("Status: ${status.joinToString(", ")}")
             add("Environment: ${environmentName?.takeIf(String::isNotBlank) ?: "Unknown"}")
             val zone = TimeZone.currentSystemDefault()
             session.createdAt?.let { add("Created at: ${formatPopupTimestamp(it, zone)}") }
@@ -37,16 +44,6 @@ public actual fun scheduleSessionMenu(
                 onCopyId?.invoke(session.rootAgentId.value.toString(), "Session ID copied")
             })
             add(ScheduleSessionMenuAction("rename", "Rename", onClick = onRename))
-            if (session.completionStatus == null) {
-                add(ScheduleSessionMenuAction("complete-success", "Complete as successful") {
-                    onSetCompletion(AgentCompletionOutcome.Success)
-                })
-                add(ScheduleSessionMenuAction("complete-failure", "Complete as failed", destructive = true) {
-                    onSetCompletion(AgentCompletionOutcome.Failure)
-                })
-            } else {
-                add(ScheduleSessionMenuAction("reopen", "Reopen") { onSetCompletion(null) })
-            }
             add(ScheduleSessionMenuAction("delete", "Delete", enabled = canDelete, destructive = true) {
                 if (canDelete) onDelete()
             })
@@ -80,8 +77,6 @@ public actual fun SchedulesCatalogContent(
                 override fun toggleSession(rootAgentId: AgentId) = viewModel.toggleSession(rootAgentId)
                 override fun openSession(rootAgentId: AgentId) = command { viewModel.open(rootAgentId) }
                 override fun renameSession(rootAgentId: AgentId) = command { viewModel.rename(rootAgentId) }
-                override fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?) =
-                    command { viewModel.setCompletion(rootAgentId, outcome) }
                 override fun deleteSession(rootAgentId: AgentId) {
                     if (canDelete.value(rootAgentId)) command { viewModel.requestDelete(rootAgentId) }
                 }
@@ -92,7 +87,6 @@ public actual fun SchedulesCatalogContent(
                         onCopyId = copy.value?.let { { text, toast -> copy.value?.invoke(text, toast) } },
                         onToggle = { toggleSession(id) },
                         onRename = { renameSession(id) },
-                        onSetCompletion = { setCompletion(id, it) },
                         onDelete = { deleteSession(id) },
                     )
                 }

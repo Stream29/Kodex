@@ -28,6 +28,8 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.RedisCommandExecutionException
+import io.lettuce.core.ScanArgs
+import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.channels.BufferOverflow
@@ -301,6 +303,13 @@ internal class RedisTurnStoreImpl(
         sharedClient.cleanupLegacyStreamKeys()
     }
 
+    override suspend fun drainLegacyCompletionClearPending(
+        batchSize: Long,
+    ): LegacyCompletionClearPendingDrainResult {
+        checkOpen()
+        return drainLegacyCompletionClearPendingOnConnection(getConnection(), keys, batchSize)
+    }
+
     private fun clockOverride(): String = nowMs?.invoke()?.toString().orEmpty()
 
     private suspend fun <T : Any> runTurnScript(
@@ -318,6 +327,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
                 keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
                 keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
+                keys.legacyAdmissionKey(agentId, commandId),
             ),
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),
@@ -364,4 +374,66 @@ internal class RedisTurnStoreImpl(
             }
         }
     }
+}
+
+internal suspend fun drainLegacyCompletionClearPendingOnConnection(
+    connection: StatefulRedisConnection<String, String>,
+    keys: RedisTurnKeys,
+    batchSize: Long,
+): LegacyCompletionClearPendingDrainResult {
+    require(batchSize > 0L) { "batchSize must be positive, got $batchSize." }
+    val keyPrefixWithBrace = "${keys.prefix}:{"
+    val keySuffix = "}:controls"
+    val pattern = "$keyPrefixWithBrace*$keySuffix"
+    val seen = HashSet<String>()
+    var scannedKeys = 0
+    var modifiedKeys = 0
+    var removedCommands = 0
+    var cursor: ScanCursor = ScanCursor.INITIAL
+    val commands = connection.async()
+    while (!cursor.isFinished) {
+        currentCoroutineContext().ensureActive()
+        val page = commands.scan(
+            cursor,
+            ScanArgs.Builder.matches(pattern).limit(batchSize),
+        ).awaitRedisCancellable()
+        for (controlsKey in page.keys.orEmpty()) {
+            if (!seen.add(controlsKey)) continue
+            val agentId = parseControlsKeyAgentId(controlsKey, keyPrefixWithBrace, keySuffix) ?: continue
+            scannedKeys++
+            val removed = requireNotNull(
+                connection.evalLuaScript<String, String, Long>(
+                    LUA_DRAIN_LEGACY_COMPLETION_CLEAR_PENDING,
+                    ScriptOutputType.INTEGER,
+                    arrayOf(
+                        keys.controlsKey(agentId),
+                        keys.controlsVersionKey(agentId),
+                        keys.controlsChannel(agentId),
+                    ),
+                    emptyArray(),
+                ),
+            ).toInt()
+            if (removed > 0) {
+                modifiedKeys++
+                removedCommands += removed
+            }
+        }
+        cursor = page
+    }
+    return LegacyCompletionClearPendingDrainResult(
+        scannedControlsKeys = scannedKeys,
+        modifiedControlsKeys = modifiedKeys,
+        removedCommands = removedCommands,
+    )
+}
+
+private fun parseControlsKeyAgentId(
+    key: String,
+    prefixWithBrace: String,
+    suffix: String,
+): AgentId? {
+    if (!key.startsWith(prefixWithBrace) || !key.endsWith(suffix)) return null
+    val rawId = key.substring(prefixWithBrace.length, key.length - suffix.length)
+    if (rawId.isEmpty() || ':' in rawId || '}' in rawId) return null
+    return rawId.toIntOrNull()?.let(::AgentId)
 }

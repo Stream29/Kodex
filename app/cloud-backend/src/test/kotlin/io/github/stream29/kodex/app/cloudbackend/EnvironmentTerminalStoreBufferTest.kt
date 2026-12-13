@@ -133,6 +133,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
             val rolledBack: EnvironmentTerminalRef
             val disabledNotify: EnvironmentTerminalRef
             val expiredAfterKill: EnvironmentTerminalRef
+            val completed: EnvironmentTerminalRef
 
             EnvironmentTerminalStore(redis, keyPrefix, postTerminalRetention = 1.seconds).use { store ->
                 killedRefs = (1..10).map {
@@ -186,7 +187,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
                     command = "missing-agent",
                     cwd = "/work",
                 ).ref
-                val completed = store.createPendingRunning(
+                completed = store.createPendingRunning(
                     environmentId = env,
                     environmentName = "Device",
                     agentId = AgentId(8),
@@ -272,6 +273,14 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
                 assertTrue(received.filter { it.terminalId != asyncExit }.all {
                     it.status == StableTerminalExitedEvent.Status.Killed && it.exitCode == null
                 })
+                // Completed subagent still receives terminal exit notices; missing owners do not.
+                val completedControl = assertIs<TurnControl.Steer>(mailbox.listControlsWithVersion(AgentId(8)).commands.single())
+                assertEquals("terminal-exit:${completed.value}", completedControl.commandId)
+                val completedEvent = assertIs<StableTerminalExitedEvent>(completedControl.events.single())
+                assertEquals(completed, completedEvent.terminalId)
+                assertEquals(StableTerminalExitedEvent.Status.Exited, completedEvent.status)
+                assertEquals(13, completedEvent.exitCode)
+                assertTrue(mailbox.listControlsWithVersion(AgentId(404)).commands.isEmpty())
             }
         }
     }

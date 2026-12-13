@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -51,6 +50,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent
+import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -126,7 +126,10 @@ val globalBusinessLiveTest by testSuite(
                                     if (matches(snapshot)) return snapshot
                                 }
                             }
-                            assertEquals(SubagentsSnapshot(emptyList(), null), g.listSubagents(root))
+                            assertEquals(
+                                SubagentsSnapshot(emptyList(), null, selectedSessionLifecycle = SessionLifecycle.Active),
+                                g.listSubagents(root),
+                            )
                             reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.listSubagents(missing) }
                             business(restricted(root, A).plaintextToken) { cli ->
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.listSubagents(root) }
@@ -137,6 +140,7 @@ val globalBusinessLiveTest by testSuite(
                             assertFalse(idle.running || idle.completed)
                             assertTrue(idle.online)
                             assertEquals(root, g.listSubagents(child).parent?.agentId)
+                            assertNull(g.listSubagents(child).selectedSessionLifecycle)
                             assertFalse(child in sessions.openSessions.value)
                             val storage = checkNotNull(sessions.openAgentStorage(child) {})
                             storage.initialize(rootSettings.copy(name = "child settings name"))
@@ -345,18 +349,22 @@ val globalBusinessLiveTest by testSuite(
                         )))
                         val runningLease = TurnLeaseId("running-archived")
                         val scheduledLease = TurnLeaseId("running-scheduled")
-                        services.agent.completeAgent(running, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
                         assertTrue(g.archiveSession(running).lifecycle.isArchived)
                         createDelaySchedule(scheduled, 3_600, "scheduled future")
-                        services.agent.completeAgent(scheduled, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
+                        checkNotNull(sessions.openAgentStorage(scheduled) {}).seedCommits(UnstableSnapshot(listOf(
+                            PendingAwait(
+                                "wait-scheduled",
+                                arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(11)), name = "scheduled wait"),
+                            ),
+                        )))
                         sessions.turnStore.startTurn(running, runningLease)
                         sessions.turnStore.startTurn(scheduled, scheduledLease)
                         try {
                             db.suspendTransaction {
                                 val jdbc = connection.connection as java.sql.Connection
                                 jdbc.prepareStatement("""
-                                    INSERT INTO agents (agent_id, root_agent_id, completion_status, cwd_environment, cwd_path, provider_config)
-                                    SELECT ids.id, ids.id, 'success', a.cwd_environment, a.cwd_path, a.provider_config
+                                    INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config)
+                                    SELECT ids.id, ids.id, a.cwd_environment, a.cwd_path, a.provider_config
                                     FROM agents a CROSS JOIN generate_series(100000, 100509) ids(id)
                                     WHERE a.agent_id = ?
                                 """.trimIndent()).use {
@@ -398,10 +406,13 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(491, tasks.hiddenIdleCount)
                             assertEquals(5, g.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(A.value, shared, true)).entries.size)
                             with(g.listAllSchedules().single()) {
-                                assertEquals(AgentCompletionOutcome.Failure, sessionCompletionStatus)
+                                assertTrue(sessionRunning)
+                                assertTrue(sessionAwaitingEvent)
+                                assertFalse(sessionHasError)
                                 assertNotNull(createdAt)
                                 assertNotNull(updatedAt)
                             }
+                            assertEquals(SessionLifecycle.Scheduled, g.listSubagents(scheduled).selectedSessionLifecycle)
                             val child = sessions.createChild(root, settings.cwd, settings.runner.providerConfig).agentId
                             checkNotNull(sessions.openAgentStorage(child) {}).initialize(settings)
                             val childPage = g.listSubagents(root, SubagentsQuery(idleLimit = 1))
@@ -468,13 +479,23 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
-                            services.agent.completeAgent(rootA, CompleteAgent())
+                            assertEquals(
+                                BusinessErrorCode.INVALID_REQUEST,
+                                assertFailsWith<AgentOperationRejected> {
+                                    services.agent.completeAgent(rootA, CompleteAgent())
+                                }.code,
+                            )
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             assertTrue(g.archiveSession(rootA).lifecycle.isArchived)
                             assertEquals(listOf(rootB), sessionCatalogIds())
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds(includeArchived = true).toSet())
                             assertFalse(g.unarchiveSession(rootA).lifecycle.isArchived)
-                            services.agent.reopenAgent(rootA)
+                            assertEquals(
+                                BusinessErrorCode.INVALID_REQUEST,
+                                assertFailsWith<AgentOperationRejected> {
+                                    services.agent.reopenAgent(rootA)
+                                }.code,
+                            )
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
 
                             // The same value after EOF is still an invalidation; each frame rereads its own resource.

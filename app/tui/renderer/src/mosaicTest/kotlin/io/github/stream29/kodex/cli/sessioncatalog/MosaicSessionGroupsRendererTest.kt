@@ -17,7 +17,6 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
@@ -30,6 +29,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 val mosaicSessionGroupsRendererTest by testSuite {
     test("catalog disclosures underline on colored surfaces and the limit action inverts") {
@@ -231,7 +231,11 @@ val mosaicSessionGroupsRendererTest by testSuite {
         val opened = mutableListOf<AgentId>()
         val renamed = mutableListOf<AgentId>()
         val firstRow = sessionRow(4, "First", selected = true)
-        val secondRow = sessionRow(5, "Second", completionStatus = AgentCompletionOutcome.Success).let {
+        val secondRow = sessionRow(
+            5,
+            "Second",
+            lifecycle = SessionLifecycle.Archived(Instant.parse("2026-09-08T10:02:03Z")),
+        ).let {
             it.copy(entry = it.entry.copy(runnerKind = SessionRunnerKind.Acp))
         }
         runMosaicTest {
@@ -261,7 +265,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onDelete = { context = null },
                                 deleteEnabled = true, onCopyId = null, copyIdLabel = "Copy session ID",
                                 onSetArchived = { _, _ -> context = null },
-                                onSetCompletion = { _, _ -> context = null },
+                                onSetCompletion = null,
                             )
                         }
                     }
@@ -270,26 +274,28 @@ val mosaicSessionGroupsRendererTest by testSuite {
             }
             val lines = screen.lines()
             assertTrue(lines[2].startsWith("  [First]"), screen)
-            assertTrue(lines[3].startsWith("  [[Completed] Second]"), screen)
+            assertTrue(lines[3].startsWith("  [[Archived] Second]"), screen)
             assertTrue(lines[4].startsWith("  Show more (7)"), screen)
             assertTrue(lines[5].startsWith("  Show less"), screen)
 
             click(9, 3, MouseEvent.Button.Right)
-            val menu = awaitText("Reopen")
-            assertTrue("Index: 5" in menu && "Runner: ACP" !in menu && "Rename" in menu && "Delete" in menu, menu)
+            val menu = awaitText("Unarchive")
+            assertTrue("Session #5" in menu && "Status: Archived" in menu && "Runner: ACP" !in menu && "Rename" in menu && "Delete" in menu, menu)
+            assertFalse('\u00B7' in menu || "Reopen" in menu || "Complete as successful" in menu, menu)
             assertEquals(secondRow, context?.first)
             assertEquals(IntOffset(7, 0), (context?.second as MosaicCatalogOrigin).clickPosition)
             assertTrue(opened.isEmpty())
 
             // Rename is first actionable item; its callback closes this exact opening.
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitText("Show more (7)", absent = "Reopen")
+            awaitText("Show more (7)", absent = "Unarchive")
             assertEquals(listOf(secondRow.entry.rootAgentId), renamed)
 
             click(5, 2)
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
-            val keyboardMenu = awaitText("Index: 4")
-            assertFalse("Reopen" in keyboardMenu, keyboardMenu)
+            val keyboardMenu = awaitText("Session #4")
+            assertTrue("Status: Active" in keyboardMenu && "Archive" in keyboardMenu, keyboardMenu)
+            assertFalse('\u00B7' in keyboardMenu || "Reopen" in keyboardMenu || "Complete as successful" in keyboardMenu, keyboardMenu)
             assertEquals(listOf(firstRow.entry.rootAgentId), opened)
             assertEquals(firstRow, context?.first)
             assertNull((context?.second as MosaicCatalogOrigin).clickPosition)
@@ -575,7 +581,6 @@ private fun sessionRow(
     name: String,
     selected: Boolean = false,
     lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    completionStatus: AgentCompletionOutcome? = null,
     hasError: Boolean = false,
 ) = SessionGroupRow.Entry(
     null,
@@ -583,7 +588,6 @@ private fun sessionRow(
         AgentId(index),
         name = name,
         lifecycle = lifecycle,
-        completionStatus = completionStatus,
         hasError = hasError,
     ),
     selected,

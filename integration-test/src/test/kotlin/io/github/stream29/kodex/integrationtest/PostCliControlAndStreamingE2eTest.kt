@@ -208,8 +208,8 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
         assertEquals(parent, childReceipt.field("parent_agent_id").toInt())
         assertEquals(parent, childReceipt.field("root_agent_id").toInt())
         assertEquals("true", childReceipt.field("submitted"))
-        eventuallyGroup3("child initial message and both turns settle") {
-            commitCount(child, "t21b-child-input") == 1 && turnIdle(child) && turnIdle(parent)
+        eventuallyGroup3("child initial message is committed and parent turn settles") {
+            commitCount(child, "t21b-child-input") == 1 && turnIdle(parent)
         }
         assertEquals(first, submit(parent, id, epoch, prompt), "A retired lease must not reset command deduplication")
         assertEquals("1", sql("SELECT count(*) FROM agents WHERE parent_agent_id=$parent"))
@@ -223,9 +223,9 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
         assertEquals("success", complete.field("outcome"))
         // The receipt is synchronous: the completion row must already be visible.
         assertEquals("success", sql("SELECT completion_status FROM agents WHERE agent_id=$child"))
-        eventuallyGroup3("exactly one child-completion notice reaches the parent") {
+        eventuallyGroup3("exactly one child-completion notice reaches the parent and both turns settle") {
             sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "1" &&
-                turnIdle(parent)
+                turnIdle(parent) && turnIdle(child)
         }
 
         val rootCount = sql("SELECT count(*) FROM sessions").toInt()

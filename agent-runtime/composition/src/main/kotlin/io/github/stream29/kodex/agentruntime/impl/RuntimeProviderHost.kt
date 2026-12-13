@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -313,18 +312,6 @@ internal class RuntimeProviderHost(
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = false)
-
-    suspend fun settlePendingIfNotCompletedByTerminal(
-        pending: PendingSpawnTerminalAwait,
-        completed: AgentCommit.CompletedTool,
-        rejectIfCompleted: Boolean,
-    ): Int = writes.withLock {
-        val current = ownedFrontier()
-        mutableStorage.settlePendingIfNotCompletedByTerminal(
-            current.revertClock, turnClock, pending, completed, clock.now(),
-            rejectIfTerminalGuarded = pending.terminalId, rejectIfCompleted = rejectIfCompleted,
-        ).also { onCommit(listOf(completed)) }
-    }
 
     private suspend fun settleAt(
         pending: PendingRecord,

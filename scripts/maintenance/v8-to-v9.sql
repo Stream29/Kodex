@@ -140,6 +140,30 @@ BEGIN
 END;
 $fn$;
 
+-- NUL-safe predicate identifying retired v8 completion cleanup ClearPending rows in pg_wakeup_outbox.
+-- Never casts raw TEXT payloads directly to jsonb; always short-circuits on '"from_completion"' and
+-- escapes \u0000 on a temporary copy before ::json inspection.
+CREATE OR REPLACE FUNCTION pg_temp.kodex_v9_is_completion_clear_pending(payload text) RETURNS boolean
+LANGUAGE plpgsql IMMUTABLE AS $fn$
+DECLARE
+    safe json;
+BEGIN
+    IF payload IS NULL OR strpos(payload, '"from_completion"') = 0 THEN
+        RETURN FALSE;
+    END IF;
+    safe := pg_temp.kodex_v8_escape_nul(payload)::json;
+    IF json_typeof(safe) <> 'object' THEN
+        RETURN FALSE;
+    END IF;
+    RETURN COALESCE(
+        (safe->>'type') = 'clear_pending'
+        AND json_typeof(safe->'from_completion') = 'boolean'
+        AND (safe->>'from_completion') = 'true',
+        FALSE
+    );
+END;
+$fn$;
+
 -- Step 1: Capture D5-1 classification and initial execution frontier before repairing dirty error tails.
 CREATE TEMP TABLE v8_d5_classification ON COMMIT DROP AS
 SELECT
@@ -186,7 +210,7 @@ LEFT JOIN LATERAL (
 -- unstable_snapshot (covering both PendingTool and PendingAwait). Append ordinal=0 empty
 -- unstable_snapshot and ordinal=1 continuation_invalid in one commit index group so resuming
 -- cannot reuse a stale Responses previous_response_id (HTTP 400); legacy lost tool results are
--- intentionally not synthesized.
+-- intentionally not synthesized, and sessions.updated_at is intentionally left untouched.
 WITH dirty_error_agents AS (
     SELECT
         c.agent_id,
@@ -216,6 +240,16 @@ USING pg_temp.v8_d5_classification AS c
 WHERE o.agent_id = c.agent_id
   AND c.initial_frontier_kind = 'error'
   AND o.command_id LIKE 'await-timeout:%';
+
+-- Purge retired v8 completion guards and completion-triggered ClearPending outbox rows using a
+-- NUL-safe CASE short-circuit so ordinary Steer (even with \u0000) and user ClearPending survive.
+DELETE FROM :"target_schema".pg_wakeup_outbox AS o
+WHERE o.command_id LIKE 'completion-guard:%'
+   OR CASE
+          WHEN strpos(o.payload_json, '"from_completion"') > 0
+              THEN pg_temp.kodex_v9_is_completion_clear_pending(o.payload_json)
+          ELSE FALSE
+      END;
 
 -- Step 3: Recompute all v9 agent projection columns from final commit prefixes (last_error_turn_clock = NULL).
 WITH projected AS (
@@ -265,15 +299,15 @@ SET frontier_kind = p.frontier_kind,
 FROM projected AS p
 WHERE a.agent_id = p.agent_id;
 
--- Step 4: Apply D5-1 root session backfill (children preserve their original completion_status).
+-- Step 4: Apply revised D5-1 entity-scoped backfill (children preserve original completion_status).
 --   * v8 'success' root + schedule    -> Scheduled (archived_at = NULL, completion_status = NULL)
---   * v8 'success' root + no schedule -> Archived  (archived_at non-null, completion_status = NULL)
---   * v8 'failure' root               -> unarchived visible (archived_at = NULL); clear
---                                        completion_status = NULL iff initial frontier was 'error'
+--   * v8 'success' root + no schedule -> Archived  (archived_at = COALESCE(updated_at, created_at, statement_timestamp()), completion_status = NULL)
+--   * v8 'failure' root               -> unarchived visible (archived_at = NULL, completion_status = NULL)
+--   * ALL root sessions               -> completion_status = NULL, then enforce agents_root_no_completion_check
 UPDATE :"target_schema".sessions AS s
 SET archived_at = CASE
     WHEN c.orig_completion_status = 'success' AND NOT c.has_schedule
-        THEN COALESCE(s.updated_at, s.created_at, now())
+        THEN COALESCE(s.updated_at, s.created_at, statement_timestamp())
     ELSE NULL
 END
 FROM pg_temp.v8_d5_classification AS c
@@ -282,19 +316,21 @@ WHERE c.is_root
 
 UPDATE :"target_schema".agents AS a
 SET completion_status = NULL
-FROM pg_temp.v8_d5_classification AS c
-WHERE c.is_root
-  AND a.agent_id = c.agent_id
-  AND (
-      c.orig_completion_status = 'success'
-      OR (c.orig_completion_status = 'failure' AND c.initial_frontier_kind = 'error')
-  );
+WHERE a.parent_agent_id IS NULL
+  AND a.completion_status IS NOT NULL;
+
+SET CONSTRAINTS ALL IMMEDIATE;
+ALTER TABLE :"target_schema".agents
+    ADD CONSTRAINT agents_root_no_completion_check
+        CHECK (parent_agent_id IS NOT NULL OR completion_status IS NULL);
 
 -- Verify post-migration invariants before rebuilding views and indexes.
 DO $$
 DECLARE
     archived_with_schedule BIGINT;
     dirty_error_remaining BIGINT;
+    root_with_completion BIGINT;
+    retired_outbox_remaining BIGINT;
 BEGIN
     SELECT count(*) INTO archived_with_schedule
     FROM sessions s
@@ -302,6 +338,14 @@ BEGIN
       AND EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id);
     IF archived_with_schedule <> 0 THEN
         RAISE EXCEPTION 'Invariant violation after v8->v9 backfill: % archived sessions still have schedules', archived_with_schedule;
+    END IF;
+
+    SELECT count(*) INTO root_with_completion
+    FROM agents a
+    WHERE a.parent_agent_id IS NULL
+      AND a.completion_status IS NOT NULL;
+    IF root_with_completion <> 0 THEN
+        RAISE EXCEPTION 'Invariant violation after v8->v9 backfill: % root sessions still carry completion_status', root_with_completion;
     END IF;
 
     SELECT count(*) INTO dirty_error_remaining
@@ -319,9 +363,21 @@ BEGIN
     IF dirty_error_remaining <> 0 THEN
         RAISE EXCEPTION 'Invariant violation after v8->v9 cleanup: % error agents still have non-empty pending snapshots', dirty_error_remaining;
     END IF;
+
+    SELECT count(*) INTO retired_outbox_remaining
+    FROM pg_wakeup_outbox o
+    WHERE o.command_id LIKE 'completion-guard:%'
+       OR CASE
+              WHEN strpos(o.payload_json, '"from_completion"') > 0
+                  THEN pg_temp.kodex_v9_is_completion_clear_pending(o.payload_json)
+              ELSE FALSE
+          END;
+    IF retired_outbox_remaining <> 0 THEN
+        RAISE EXCEPTION 'Invariant violation after v8->v9 outbox purge: % retired completion rows remain', retired_outbox_remaining;
+    END IF;
 END $$;
 
--- Step 5: Rebuild session_catalog_view and restore read-only SELECT grant.
+-- Step 5: Rebuild session_catalog_view (without completion_status) and restore read-only SELECT grant.
 DROP VIEW :"target_schema".session_catalog_view;
 CREATE VIEW :"target_schema".session_catalog_view AS
 SELECT s.root_agent_id,
@@ -335,7 +391,6 @@ SELECT s.root_agent_id,
            WHEN EXISTS (SELECT 1 FROM :"target_schema".schedules AS sc WHERE sc.root_agent_id = s.root_agent_id) THEN 'scheduled'::text
            ELSE 'active'::text
        END AS session_lifecycle,
-       a.completion_status,
        (a.frontier_kind = 'error') AS frontier_is_error,
        s.created_at,
        s.updated_at

@@ -19,7 +19,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -33,13 +32,11 @@ public interface AgentReadService {
 /** Result of a committed child completion transaction. */
 public data class ChildCompletionResult(
     public val transitioned: Boolean,
-    public val askUsersCancelled: Boolean,
 )
 
 public data class AgentCompletionResult(
     public val outcome: AgentCompletionOutcome,
     public val transitioned: Boolean,
-    public val askUsersCancelled: Boolean,
 )
 
 /** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
@@ -59,7 +56,16 @@ public data class InteractiveControlAdmissionResult(
     public val admission: ControlAdmission,
     public val reopenedAgent: Boolean = false,
     public val unarchivedSession: Boolean = false,
-)
+) {
+    init {
+        require(!(reopenedAgent && unarchivedSession)) {
+            "Subagent reopen and root Session unarchive are mutually exclusive."
+        }
+    }
+
+    /** True iff this call performed the initial admission of the command ID within the dedup window. */
+    public val firstAdmission: Boolean get() = admission == ControlAdmission.Accepted
+}
 
 /** Entity operations return durable results, not Turn queue admission. */
 public interface SessionApplicationService : AgentReadService {
@@ -91,8 +97,9 @@ public interface SessionApplicationService : AgentReadService {
      * The [admit] callback must invoke only a bounded TurnStore admission bounded by [admitTimeout]
      * without borrowing a nested database connection. Only when [admit] returns
      * [ControlAdmission.Accepted] (first admission, never [ControlAdmission.AlreadyAccepted] or
-     * [ControlAdmission.PayloadConflict]) does this transaction reopen [agentId] and, if [agentId]
-     * is a root, clear `sessions.archived_at`.
+     * [ControlAdmission.PayloadConflict]) does this transaction perform the entity-scoped reversal:
+     * clearing `sessions.archived_at` when [agentId] is a root Session, or clearing
+     * `agents.completion_status` when [agentId] is a subagent.
      *
      * Returns `null` if [agentId] does not exist when the lock is acquired.
      */
@@ -119,17 +126,20 @@ public interface SessionApplicationService : AgentReadService {
     ): StoredAgent
 
     /**
-     * Marks an Agent completed with [outcome] (for a child, also recording its parent notification
-     * obligation). Does not alter root Session archive lifecycle.
-     * [callerTerminalId] is present only when the target Agent's own terminal made the request.
+     * Marks a subagent completed with [outcome] and, on `Open -> Success/Failure` transition,
+     * records its direct-parent notification obligation without runtime or AskUser cleanup.
+     * Rejects root Sessions (`parentAgentId == null`).
      */
     public suspend fun completeAgent(
         agentId: AgentId,
         outcome: AgentCompletionOutcome,
         reason: String?,
-        callerTerminalId: EnvironmentTerminalRef? = null,
     ): AgentCompletionResult
 
+    /**
+     * Clears the completion marker on a completed subagent (`Success/Failure -> Open`) and reports
+     * whether it changed. Rejects root Sessions (`parentAgentId == null`).
+     */
     public suspend fun reopenAgent(agentId: AgentId): Boolean
 
     public suspend fun completeAgent(agentId: AgentId): StoredAgent {
@@ -138,14 +148,13 @@ public interface SessionApplicationService : AgentReadService {
     }
 
     /**
-     * Marks a child completed, atomically settles its pending AskUsers and timeout obligations,
-     * and notifies an incomplete direct parent only on transition. Missing Agents and roots are no-ops.
-     * Publish a changed AskUser head only after this returns.
+     * Marks a subagent completed as [AgentCompletionOutcome.Success] and notifies its direct parent
+     * only on transition. Missing Agents and roots are no-ops.
      */
     public suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
-        if (getAgentRecord(agentId)?.parentAgentId == null) return ChildCompletionResult(false, false)
+        if (getAgentRecord(agentId)?.parentAgentId == null) return ChildCompletionResult(false)
         val result = completeAgent(agentId, AgentCompletionOutcome.Success, null)
-        return ChildCompletionResult(result.transitioned, result.askUsersCancelled)
+        return ChildCompletionResult(result.transitioned)
     }
 
     /** Clears the completion marker only on a completed child and reports whether it changed. */

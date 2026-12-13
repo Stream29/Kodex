@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runCurrent
@@ -106,6 +107,70 @@ class RpcSessionResumeTest {
         assertEquals(2, http.resumes.size)
         assertEquals(RevertClock(301L), http.resumes[1].targetEpoch)
     }
+
+    @Test fun forceCompactFollowsErrorPredecessorEligibility() = runTest {
+        val http = ResumeHttpClient()
+        val id = AgentId(42)
+        val oauth = httpOAuthAttemptBusiness(http)
+        val global = httpGlobalBusiness(http, oauth)
+        val runtime = httpAgentBusiness(http, httpAgentPreview(http))
+        val binding = RpcSessionBinding.createFromHttp(
+            global = global,
+            runtime = runtime,
+            client = http,
+            turnErrors = http.turnErrors,
+            scope = backgroundScope,
+            agentId = id,
+            invalidate = { throw it },
+        )
+        val agent = createRpcAgentViewModel(binding, backgroundScope, reportUnhandledError = { throw it })
+        suspend fun advanceState(next: AgentStateSnapshot) {
+            http.stateSnapshot = next
+            http.head.value = TimelineHead(http.head.value.revertClock, http.head.value.headIndex + 1)
+            runCurrent()
+            agent.state.first { it == next }
+            runCurrent()
+        }
+
+        // Empty and non-compactable Error snapshots must not dispatch compact.
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(0, http.compacts.size)
+
+        advanceState(AgentStateSnapshot.Error(canResume = false, canCompact = false))
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(0, http.compacts.size)
+
+        advanceState(AgentStateSnapshot.Error(canResume = true, canCompact = false))
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(0, http.compacts.size)
+
+        // AssistantFinal + Error -> canCompact = true -> dispatches compact.
+        advanceState(AgentStateSnapshot.Error(canResume = false, canCompact = true))
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(1, http.compacts.size)
+        http.controls.value = ControlsSnapshot(http.controls.value.version + 2, emptyList())
+        advanceState(AgentStateSnapshot.Error(canResume = true, canCompact = true))
+        agent.timelineCommandInProgress.first { !it }
+        assertFalse(agent.timelineCommandInProgress.value)
+
+        // Compacted + Error -> canCompact = true -> dispatches compact.
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(2, http.compacts.size)
+        http.controls.value = ControlsSnapshot(http.controls.value.version + 2, emptyList())
+        advanceState(AgentStateSnapshot.Compacted)
+        agent.timelineCommandInProgress.first { !it }
+        assertFalse(agent.timelineCommandInProgress.value)
+
+        // Plain Compacted does not dispatch compact.
+        agent.forceCompact()
+        runCurrent()
+        assertEquals(2, http.compacts.size)
+    }
 }
 
 private class ResumeHttpClient : BusinessHttpClient {
@@ -113,7 +178,9 @@ private class ResumeHttpClient : BusinessHttpClient {
     val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
     val errors = Channel<TurnError>()
+    var stateSnapshot: AgentStateSnapshot = AgentStateSnapshot.Empty
     val resumes = mutableListOf<TurnControlRequests.AtEpoch>()
+    val compacts = mutableListOf<TurnControlRequests.AtEpoch>()
     val turnErrors = TurnErrorSubscription { _, onReady ->
         flow {
             onReady()
@@ -137,7 +204,8 @@ private class ResumeHttpClient : BusinessHttpClient {
     ): R = when (route.id) {
         AgentBusinessRoutes.getWorkspace.id -> AgentCwd("local", "/fixture")
         AgentBusinessRoutes.getSessionName.id -> BusinessRequests.SessionName(null)
-        StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
+        StatelessAgentRoutes.stateAt.id -> stateSnapshot
+        AgentBusinessRoutes.countCommitsIn.id -> compacts.size
         AgentBusinessRoutes.getLastCommitsIn.id -> {
             val page = body as BusinessRequests.HistoryPage
             if (AgentCommitType.SettingsSnapshot in page.types) listOf(settings) else emptyList<IndexedAgentCommit>()
@@ -145,6 +213,11 @@ private class ResumeHttpClient : BusinessHttpClient {
         StatelessAgentRoutes.resume.id -> {
             val request = body as TurnControlRequests.AtEpoch
             resumes += request
+            TurnControlAccepted(request.commandId)
+        }
+        StatelessAgentRoutes.compact.id -> {
+            val request = body as TurnControlRequests.AtEpoch
+            compacts += request
             TurnControlAccepted(request.commandId)
         }
         else -> error("Unexpected HTTP unary route: ${route.id}")

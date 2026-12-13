@@ -119,11 +119,10 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
     }
 
     for (mode in AskUserDeliveryMode.entries) {
-        test("root $mode answer unarchives and soft-reopens; duplicate answer after re-archive is a no-op") {
+        test("root $mode answer unarchives without touching completion_status; duplicate answer after re-archive is a no-op") {
             withPostgresAgent { db, storage ->
                 val ask = storage.createAskUser(pgQuestions, deliveryMode = mode)
                 db.transaction {
-                    exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 17")
                     exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE root_agent_id = 17")
                 }
 
@@ -131,14 +130,13 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
                 assertEquals(pgResponse, transaction.answer(storage, ask.askId, pgResponse).answer?.response)
                 assertEquals(null to null, db.readRootStatus(AgentId(17)))
 
-                // Re-archive and re-complete; answering the same askId again must throw without mutating state.
+                // Re-archive; answering the same askId again must throw without mutating archived_at.
                 db.transaction {
-                    exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 17")
                     exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-02T00:00:00Z' WHERE root_agent_id = 17")
                 }
                 assertFailsWith<AskUserAlreadyAnswered> { transaction.answer(storage, ask.askId, pgResponse) }
                 val (statusAfterDup, archivedAfterDup) = db.readRootStatus(AgentId(17))
-                assertEquals("success", statusAfterDup)
+                assertNull(statusAfterDup)
                 assertNotNull(archivedAfterDup)
             }
         }

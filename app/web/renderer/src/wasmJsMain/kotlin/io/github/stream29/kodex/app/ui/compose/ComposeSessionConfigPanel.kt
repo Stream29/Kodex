@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -37,10 +38,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.cli.agent.idleControls
+import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
@@ -52,6 +55,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -66,6 +70,10 @@ internal fun ComposeBuiltInSessionConfigBody(
 ) {
     val coreSync by agent.coreSync.collectAsState()
     val coreReady = coreSync == AgentCoreSyncState.Ready
+    val turnState by agent.turnState.collectAsState()
+    val agentState by agent.state.collectAsState()
+    val timelineCommandInProgress by agent.timelineCommandInProgress.collectAsState()
+    val askState by agent.requestUserInput.state.collectAsState()
     val settings by agent.settings.collectAsState()
     val pendingWorkspace by agent.pendingWorkspace.collectAsState()
     val workspace = pendingWorkspace ?: settings.cwd
@@ -100,6 +108,33 @@ internal fun ComposeBuiltInSessionConfigBody(
             .semantics { contentDescription = "Session config panel" },
     ) {
         ConfigSection("Execution") {
+            SessionExecutionRuntimeField(
+                turnState = turnState,
+                agentState = agentState,
+                awaitingReply = askState is RequestUserInputState.Pending,
+                runner = settings.runner,
+                coreReady = coreReady,
+                timelineCommandInProgress = timelineCommandInProgress,
+                onStop = {
+                    val liveTurn = agent.turnState.value
+                    if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                        liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                    ) agent.cancel()
+                },
+                onIdleControl = { control ->
+                    if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                        agent.turnState.value == TurnState.NotActive &&
+                        !agent.timelineCommandInProgress.value &&
+                        control in agent.state.value.idleControls()
+                    ) {
+                        when (control) {
+                            AgentIdleControl.ClearPending -> agent.clearPending()
+                            AgentIdleControl.Resume -> agent.resume()
+                            AgentIdleControl.Compact -> agent.forceCompact()
+                        }
+                    }
+                },
+            )
             val stagingShape = RoundedCornerShape(8.dp)
             val stagingModifier = if (revertLabel != null) {
                 Modifier
@@ -164,6 +199,116 @@ internal fun ComposeBuiltInSessionConfigBody(
                 onOpen = onOpenSettings,
                 modifier = Modifier.semantics { contentDescription = "Session settings" },
                 label = "Session settings",
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionExecutionRuntimeField(
+    turnState: TurnState,
+    agentState: AgentStateSnapshot,
+    awaitingReply: Boolean,
+    runner: AgentRunnerSettings,
+    coreReady: Boolean,
+    timelineCommandInProgress: Boolean,
+    onStop: () -> Unit,
+    onIdleControl: (AgentIdleControl) -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val cancelling = turnState.isCancelling()
+    val active = turnState is TurnState.Active
+    val idleControls = if (active) emptyList() else agentState.idleControls()
+    ConfigField(label = "Status") {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                when {
+                    cancelling -> SessionStatusBadge("Cancelling", colors.surfaceContainerHighest, colors.onSurfaceVariant)
+                    active -> SessionStatusBadge("Running", colors.primaryContainer, colors.onPrimaryContainer, spinning = true)
+                    else -> SessionStatusBadge("Idle", colors.surfaceContainerHighest, colors.onSurfaceVariant)
+                }
+                if (awaitingReply) {
+                    SessionStatusBadge("Awaiting reply", colors.primaryContainer, colors.onPrimaryContainer)
+                }
+                when (agentState) {
+                    is AgentStateSnapshot.Error ->
+                        SessionStatusBadge("Error", colors.errorContainer, colors.onErrorContainer)
+                    is AgentStateSnapshot.AwaitPending ->
+                        SessionStatusBadge("Awaiting event", colors.primaryContainer, colors.onPrimaryContainer)
+                    is AgentStateSnapshot.ToolPending ->
+                        SessionStatusBadge("Pending tools", colors.secondaryContainer, colors.onSecondaryContainer)
+                    else -> Unit
+                }
+            }
+            if (active || idleControls.isNotEmpty()) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (active) {
+                        CompactTextButton(
+                            onClick = onStop,
+                            enabled = coreReady && !cancelling,
+                            modifier = Modifier.semantics { testTag = "session-config-stop" },
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = colors.error,
+                                containerColor = colors.errorContainer.copy(alpha = 0.45f),
+                            ),
+                        ) { Text("Stop", maxLines = 1) }
+                    } else {
+                        for (control in idleControls) {
+                            key(control) {
+                                val button: @Composable () -> Unit = {
+                                    CompactTextButton(
+                                        onClick = { onIdleControl(control) },
+                                        enabled = coreReady && !timelineCommandInProgress,
+                                        modifier = Modifier.semantics { testTag = "session-config-idle-${control.name}" },
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = colors.primary,
+                                            containerColor = colors.surfaceContainer,
+                                        ),
+                                    ) { Text(control.label(), maxLines = 1) }
+                                }
+                                if (control == AgentIdleControl.Compact && runner is AgentRunnerSettings.Acp) {
+                                    ToolWindowTooltip(AcpCompactHelp, content = button)
+                                } else button()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionStatusBadge(
+    label: String,
+    containerColor: Color,
+    contentColor: Color,
+    spinning: Boolean = false,
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+        contentColor = contentColor,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (spinning) RunningSpinner()
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -284,11 +429,12 @@ internal fun ComposeBuiltInSessionHeader(
     agent: AgentViewModel? = null,
     sessionConfigExpanded: Boolean = false,
 ) {
+    if (sessionConfigExpanded) return
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
-    val acpOptions = if (agent != null && !sessionConfigExpanded) agent.acpConfigOptions.collectAsState().value else acpConfigOptions
-    val unavailable = if (agent != null && !sessionConfigExpanded) agent.executionUnavailable.collectAsState().value else executionUnavailable
-    val runtime = if (agent != null && !sessionConfigExpanded) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
+    val acpOptions = if (agent != null) agent.acpConfigOptions.collectAsState().value else acpConfigOptions
+    val unavailable = if (agent != null) agent.executionUnavailable.collectAsState().value else executionUnavailable
+    val runtime = if (agent != null) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
     val cwd = inputs.settings.cwd
     val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == cwd.environmentId }
     val locationLabel = if (cwd.path.isNotBlank()) {
@@ -299,7 +445,7 @@ internal fun ComposeBuiltInSessionHeader(
 
     SessionHeaderFrame(
         left = {
-            if (!sessionConfigExpanded) Row(
+            Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -318,7 +464,7 @@ internal fun ComposeBuiltInSessionHeader(
             }
         },
         right = {
-            if (inputs.coreSync == AgentCoreSyncState.Ready && !sessionConfigExpanded) {
+            if (inputs.coreSync == AgentCoreSyncState.Ready) {
                 inputs.statusMetrics?.takeIf { it.tooltipText().isNotEmpty() }?.let { metrics ->
                     ToolWindowTooltip(metrics.tooltipText()) {
                         Text(
@@ -331,71 +477,40 @@ internal fun ComposeBuiltInSessionHeader(
                     }
                 }
             }
-            if (!sessionConfigExpanded) {
-                val modelSummary = remember(runner, acpOptions, runtime, inputs.providerSelectionRequired) {
-                    if (inputs.providerSelectionRequired) "Select provider"
-                    else sessionHeaderModelSummary(runner, acpOptions, runtime)
-                }
-                if (warningDetail != null) {
-                    val tooltip = rememberTooltipState(isPersistent = true)
-                    val scope = rememberCoroutineScope()
-                    TooltipBox(
-                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
-                        tooltip = { PlainTooltip { Text(warningDetail) } },
-                        state = tooltip,
-                        focusable = false,
-                    ) {
-                        CompactTextButton(
-                            onClick = {
-                                if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
-                            },
-                            modifier = Modifier.widthIn(max = 220.dp).semantics { stateDescription = warningDetail },
-                            colors = ButtonDefaults.textButtonColors(
-                                containerColor = colors.errorContainer,
-                                contentColor = colors.onErrorContainer,
-                            ),
-                        ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    }
-                } else {
-                    Text(
-                        modelSummary,
-                        modifier = Modifier.widthIn(max = 220.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = mono,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+            val modelSummary = remember(runner, acpOptions, runtime, inputs.providerSelectionRequired) {
+                if (inputs.providerSelectionRequired) "Select provider"
+                else sessionHeaderModelSummary(runner, acpOptions, runtime)
             }
-            if (agent != null) for (control in inputs.idleControls) {
-                key(control) {
-                    val button: @Composable () -> Unit = {
-                        CompactTextButton(
-                            onClick = onClick@{
-                                if (agent.coreSync.value != AgentCoreSyncState.Ready ||
-                                    agent.turnState.value != TurnState.NotActive ||
-                                    agent.timelineCommandInProgress.value ||
-                                    control !in agent.state.value.idleControls()
-                                ) return@onClick
-                                when (control) {
-                                    AgentIdleControl.ClearPending -> agent.clearPending()
-                                    AgentIdleControl.Resume -> agent.resume()
-                                    AgentIdleControl.Compact -> agent.forceCompact()
-                                }
-                            },
-                            enabled = inputs.coreSync == AgentCoreSyncState.Ready &&
-                                !inputs.timelineCommandInProgress,
-                            colors = ButtonDefaults.textButtonColors(
-                                contentColor = colors.primary,
-                                containerColor = colors.surfaceContainer,
-                            ),
-                        ) { Text(control.label(), maxLines = 1) }
-                    }
-                    if (control == AgentIdleControl.Compact && runner is AgentRunnerSettings.Acp) {
-                        ToolWindowTooltip(AcpCompactHelp, content = button)
-                    } else button()
+            if (warningDetail != null) {
+                val tooltip = rememberTooltipState(isPersistent = true)
+                val scope = rememberCoroutineScope()
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                    tooltip = { PlainTooltip { Text(warningDetail) } },
+                    state = tooltip,
+                    focusable = false,
+                ) {
+                    CompactTextButton(
+                        onClick = {
+                            if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
+                        },
+                        modifier = Modifier.widthIn(max = 220.dp).semantics { stateDescription = warningDetail },
+                        colors = ButtonDefaults.textButtonColors(
+                            containerColor = colors.errorContainer,
+                            contentColor = colors.onErrorContainer,
+                        ),
+                    ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
+            } else {
+                Text(
+                    modelSummary,
+                    modifier = Modifier.widthIn(max = 220.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = mono,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         },
     )

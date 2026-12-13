@@ -45,7 +45,7 @@ import kotlin.time.Instant
 import kotlin.time.Duration.Companion.milliseconds
 
 val offscreenApplicationMenusTest by testSuite {
-    test("whole-tab menus copy exact IDs, separate archive from completion, and disable subtree deletion live") { offscreenTest {
+    test("whole-tab menus copy exact IDs, enforce entity-scoped archive vs completion, and disable subtree deletion live") { offscreenTest {
         val root = NavigationSession(61, "Root fixture", NavigationAgent())
         val childAgent = NavigationAgent()
         val child = NavigationAgentTab(62, "Child fixture", childAgent)
@@ -54,12 +54,8 @@ val offscreenApplicationMenusTest by testSuite {
         val copied = mutableListOf<String>()
         val toastHost = FrontendToastHost(CoroutineScope(currentCoroutineContext()))
         val app = object : NavigationApplication(listOf(root, child)) {
-            override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean {
-                operations += "archive:${target.agentId.value}"
-                return true
-            }
-            override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean {
-                operations += "archive-and-close:${target.agentId.value}"
+            override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean {
+                operations += (if (closeTab) "archive-and-close" else "archive") + ":${target.agentId.value}"
                 return true
             }
             override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean {
@@ -68,10 +64,6 @@ val offscreenApplicationMenusTest by testSuite {
             }
             override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
                 operations += "complete:${target.agentId.value}:$outcome"
-                return true
-            }
-            override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
-                operations += "complete-close:${target.agentId.value}:$outcome"
                 return true
             }
             override suspend fun reopenAgent(target: AgentTabViewModel): Boolean {
@@ -101,12 +93,18 @@ val offscreenApplicationMenusTest by testSuite {
             }
             FrontendToastOverlay(toastHost.toasts.collectAsState().value, toastHost::dismissToast, Modifier.height(40.dp))
         }
+        fun assertNoMiddleDot() {
+            val texts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+            assertTrue(texts.none { '\u00B7' in it }, "Menus must not render U+00B7: $texts")
+        }
         try {
             scene.settle { scene.hasDescription("Close tab: Root fixture") && scene.hasDescription("Close tab: Child fixture") }
             scene.contextDescription("Close tab: Root fixture")
             scene.settle { scene.menuFocused("copy-id") }
+            assertTrue(scene.hasText("Session #61") && scene.hasText("Status: Active"))
             assertTrue(scene.hasText("Archive") && scene.hasText("Archive and close"))
-            assertTrue(scene.hasText("Complete as successful") && scene.hasText("Complete as failed"))
+            assertFalse(scene.hasText("Complete as successful") || scene.hasText("Complete as failed") || scene.hasText("Reopen") || scene.hasText("Stop"))
+            assertNoMiddleDot()
             assertTrue(closed.isEmpty())
             childAgent.turnState.value = activeTestTurnState()
             scene.settle(waitForIdle = false) {
@@ -118,7 +116,7 @@ val offscreenApplicationMenusTest by testSuite {
             scene.click("Delete")
             assertNotNull(opening)
             scene.key(Key.MoveEnd)
-            scene.settle(waitForIdle = false) { scene.menuFocused("complete-failure") }
+            scene.settle(waitForIdle = false) { scene.menuFocused("archive-and-close") }
             scene.key(Key.MoveHome)
             scene.settle(waitForIdle = false) { scene.menuFocused("copy-id") }
             scene.key(Key.Enter)
@@ -129,43 +127,63 @@ val offscreenApplicationMenusTest by testSuite {
             scene.click("Archive and close")
             scene.settle { operations == listOf("archive-and-close:61") }
             scene.contextDescription("Close tab: Root fixture")
-            scene.settle { scene.hasText("Complete as failed") }
-            scene.click("Complete as failed")
-            scene.settle { operations.lastOrNull() == "complete:61:Failure" }
+            scene.settle { scene.hasText("Archive") }
+            scene.click("Archive")
+            scene.settle { operations == listOf("archive-and-close:61", "archive:61") }
+
+            // Scheduled and unloaded (null) root lifecycles omit all archive items.
             root.sessionLifecycle.value = SessionLifecycle.Scheduled
             scene.contextDescription("Close tab: Root fixture")
-            scene.settle { scene.hasText("Archive") && !scene.hasText("Archive and close") }
-            assertTrue(scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Application menu action: archive") == true &&
-                    it.config.getOrNull(SemanticsProperties.Disabled) != null
-            })
+            scene.settle { scene.hasText("Status: Scheduled") && scene.hasText("Delete") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Archive and close") || scene.hasText("Unarchive"))
+            assertFalse(scene.hasText("Complete as successful") || scene.hasText("Reopen"))
+            assertNoMiddleDot()
             scene.escape()
             scene.settle { opening == null }
-            root.sessionLifecycle.value = SessionLifecycle.Archived(Instant.parse("2026-12-01T00:00:00Z"))
-            root.completionStatus.value = AgentCompletionOutcome.Failure
+
+            root.sessionLifecycle.value = null
             scene.contextDescription("Close tab: Root fixture")
-            scene.settle { scene.hasText("Unarchive") && scene.hasText("Reopen") }
+            scene.settle { scene.hasText("Session #61") && scene.hasText("Delete") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Archive and close") || scene.hasText("Unarchive"))
+            scene.escape()
+            scene.settle { opening == null }
+
+            root.sessionLifecycle.value = SessionLifecycle.Archived(Instant.parse("2026-12-01T00:00:00Z"))
+            scene.contextDescription("Close tab: Root fixture")
+            scene.settle { scene.hasText("Status: Archived") && scene.hasText("Unarchive") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Reopen") || scene.hasText("Complete as successful"))
             scene.click("Unarchive")
             scene.settle { operations.lastOrNull() == "unarchive:61" }
-            scene.contextDescription("Close tab: Root fixture")
-            scene.settle { scene.hasText("Reopen") }
-            scene.click("Reopen")
-            scene.settle { operations.size == 4 && operations.last() == "reopen:61" }
 
+            // Child tab allows completion while running and never closes the tab on completion.
+            childAgent.turnState.value = activeTestTurnState()
             scene.contextDescription("Close tab: Child fixture")
-            scene.settle { scene.menuFocused("copy-id") && scene.hasText("Copy agent ID") }
-            assertFalse(scene.hasText("Rename") || scene.hasText("Archive") || scene.hasText("Unarchive") || scene.hasText("Delete"))
+            scene.settle(waitForIdle = false) { scene.menuFocused("copy-id") && scene.hasText("Copy agent ID") }
+            assertTrue(scene.hasText("Agent #62") && scene.hasText("Status: Open, Running"))
+            assertTrue(scene.hasText("Complete as successful") && scene.hasText("Complete as failed"))
+            assertFalse(scene.hasText("Complete as successful and close") || scene.hasText("Rename") ||
+                scene.hasText("Archive") || scene.hasText("Unarchive") || scene.hasText("Delete") || scene.hasText("Stop"))
+            assertNoMiddleDot()
             scene.key(Key.Enter)
-            scene.settle { copied == listOf("61", "62") && scene.hasText("Agent ID copied") && opening == null }
+            scene.settle(waitForIdle = false) { copied == listOf("61", "62") && scene.hasText("Agent ID copied") && opening == null }
             scene.key(Key.F10, shift = true)
-            scene.settle { scene.hasText("Complete as successful and close") }
-            scene.click("Complete as successful and close")
-            scene.settle { operations.size == 5 && operations.last() == "complete-close:62:Success" }
+            scene.settle(waitForIdle = false) { scene.hasText("Complete as successful") }
+            scene.click("Complete as successful")
+            scene.settle(waitForIdle = false) { operations.size == 4 && operations.last() == "complete:62:Success" }
+            assertTrue(closed.isEmpty(), "Completing a child tab must not close the tab")
+
+            child.completionStatus.value = AgentCompletionOutcome.Failure
+            scene.contextDescription("Close tab: Child fixture")
+            scene.settle(waitForIdle = false) { scene.hasText("Status: Failed, Running") && scene.hasText("Reopen") }
+            scene.click("Reopen")
+            scene.settle(waitForIdle = false) { operations.size == 5 && operations.last() == "reopen:62" }
+            childAgent.turnState.value = TurnState.NotActive
+
             child.lifecycle.value = PersistedSessionLifecycleState.Failed("open failed")
             child.agent.value = null
             scene.contextDescription("Close tab: Child fixture")
             scene.settle { scene.hasText("Copy agent ID") && scene.hasText("Close tab") }
-            assertFalse(scene.hasText("Reopen") || scene.hasText("Complete as failed and close"))
+            assertFalse(scene.hasText("Reopen") || scene.hasText("Complete as successful") || scene.hasText("Complete as failed"))
             scene.click("Close tab")
             scene.settle { closed == listOf(child.agentId) }
         } finally { scene.close() }
@@ -404,7 +422,8 @@ val offscreenApplicationMenusTest by testSuite {
             val actions = scene.nodes().filter {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { text -> text.startsWith("Application menu action: ") } == true
             }
-            assertEquals(8, actions.size)
+            assertEquals(6, actions.size)
+            assertTrue(scene.hasText("Status: Active"))
             assertTrue(actions.all { it.boundsInRoot.height < baselineHeight })
             val first = assertNotNull(opening)
             assertEquals(1, reads)

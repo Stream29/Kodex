@@ -30,6 +30,7 @@ class BusinessWireGoldenTest {
         assertEquals(410, BusinessErrorCode.STREAM_NOT_RETAINED.status)
         assertEquals(416, BusinessErrorCode.OFFSET_OUT_OF_RANGE.status)
         assertFalse(BusinessErrorCode.entries.any { it.name == "AGENT_NOT_ACTIVE" })
+        assertFalse(BusinessErrorCode.entries.any { it.name == "AGENT_COMPLETED" })
     }
 
     @Test

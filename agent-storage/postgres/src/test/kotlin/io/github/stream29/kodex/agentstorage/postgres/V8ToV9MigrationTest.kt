@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
@@ -10,13 +9,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import kotlinx.serialization.json.JsonPrimitive
-import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -29,7 +29,7 @@ private fun PostgresDatabase.scalarLongV9(sql: String): Long =
     }
 
 val v8ToV9MigrationTest by testSuite {
-    test("v8 to v9 migrates D5-1 lifecycles, cleans dirty pending under error, handles \\u0000 payloads, and preserves read-only view grants") {
+    test("v8 to v9 migrates D5-1 lifecycles, clears all root completions, NUL-safely purges outbox, cleans dirty error tails without mutating updated_at, and matches sql schema") {
         withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
             db.transaction { createV6Layout() }
             db.migrate(v6ToV7Migration)
@@ -39,9 +39,14 @@ val v8ToV9MigrationTest by testSuite {
 
             val t1 = Instant.parse("2026-12-10T01:00:00Z")
             val t2 = Instant.parse("2026-12-10T02:00:00Z")
+            val t5 = Instant.parse("2026-12-10T05:00:00Z")
+            val steerNulWithMarker =
+                """{"type":"steer","commandId":"steer-nul:6","targetEpoch":1,"events":[{"type":"user_message","content":[{"type":"input_text","text":"raw \u0000 payload and \"from_completion\": true"}]}]}"""
+            val steerNulPlain =
+                """{"type":"steer","commandId":"steer-nul-plain:6","targetEpoch":1,"events":[{"type":"user_message","content":[{"type":"input_text","text":"plain \u0000 steer"}]}]}"""
 
             db.transaction {
-                for (root in listOf(1, 2, 3, 4, 5, 6, 9)) {
+                for (root in listOf(1, 2, 3, 4, 5, 6, 9, 10)) {
                     insertTestAgent(root)
                     insertTestSession(root)
                 }
@@ -50,6 +55,7 @@ val v8ToV9MigrationTest by testSuite {
 
                 exec("UPDATE sessions SET updated_at = '2026-12-10T01:00:00Z'::timestamptz WHERE root_agent_id = 1")
                 exec("UPDATE sessions SET updated_at = '2026-12-10T02:00:00Z'::timestamptz WHERE root_agent_id = 2")
+                exec("UPDATE sessions SET updated_at = '2026-12-10T05:00:00Z'::timestamptz WHERE root_agent_id = 5")
 
                 // 1: v8 'success' root WITH schedule -> Scheduled, completion_status cleared
                 exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 1")
@@ -67,7 +73,7 @@ val v8ToV9MigrationTest by testSuite {
                     (3, 1, 0, 'error', now(), '{"message":"provider timeout"}'),
                     (3, 2, 0, 'ask_user_snapshot', now(), '[{"ask_id":1,"questions":{"questions":[{"id":"q","header":"H","question":"Q?"}]},"created_at":"2026-12-10T00:00:00Z","cancelled":{"reason":"agent_completed","cancelled_at":"2026-12-10T00:01:00Z"}}]')""")
 
-                // 4: v8 'failure' root with non-error frontier -> unarchived, keeps completion_status = 'failure'
+                // 4: v8 'failure' root with non-error frontier -> unarchived, completion_status STILL cleared under v9 root check
                 exec("UPDATE agents SET completion_status = 'failure' WHERE agent_id = 4")
                 exec("""INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json) VALUES (4, 0, 0, 'assistant_message_final', now(), '{"type":"assistant_message","content":[{"type":"output_text","text":"manual fail"}],"phase":"final_answer"}')""")
 
@@ -86,7 +92,15 @@ val v8ToV9MigrationTest by testSuite {
                     """
                     INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at, deliver_after) VALUES
                     (5, 'await-timeout:1:call_await_5', '{}', now(), now() + interval '1 hour'),
-                    (5, 'unrelated-5', '{}', now(), now() + interval '1 hour')
+                    (5, 'unrelated-5', '{"type":"resume","commandId":"unrelated-5","targetEpoch":1}', now(), now() + interval '1 hour'),
+                    (6, 'completion-guard:pending:6', '{"allowed_pending_keys":["tool:c1"],"completion_head_index":1}', now(), now()),
+                    (6, 'completion-guard:term:6:AAAAAAAAAAAAAAAAAAAAAA', '{"allowed_pending_keys":[],"completion_head_index":1}', now(), now()),
+                    (6, 'complete-clear-pending:6:legacy-1', ${'$'}json${'$'}{"type":"clear_pending","commandId":"complete-clear-pending:6:legacy-1","targetEpoch":1,"include_awaits":true,"from_completion":true,"allowed_pending_keys":["search:json:{\"q\":\"a\u0000b\"}"],"completion_head_index":1}${'$'}json${'$'}, now(), now()),
+                    (6, 'user-clear-pending:6', '{"type":"clear_pending","commandId":"user-clear-pending:6","targetEpoch":1,"include_awaits":true}', now(), now()),
+                    (6, 'user-clear-pending-false:6', '{"type":"clear_pending","commandId":"user-clear-pending-false:6","targetEpoch":1,"from_completion":false}', now(), now()),
+                    (6, 'user-clear-pending-string:6', '{"type":"clear_pending","commandId":"user-clear-pending-string:6","targetEpoch":1,"from_completion":"true"}', now(), now()),
+                    (6, 'steer-nul:6', ${'$'}json${'$'}$steerNulWithMarker${'$'}json${'$'}, now(), now()),
+                    (6, 'steer-nul-plain:6', ${'$'}json${'$'}$steerNulPlain${'$'}json${'$'}, now(), now())
                     """.trimIndent(),
                 )
 
@@ -123,6 +137,9 @@ val v8ToV9MigrationTest by testSuite {
                     (9, 1, 0, 'unstable_snapshot', now(), '[{"type":"read_media","call_id":"call_media_9","arguments":{"path":"chart.png"}}]')
                     """.trimIndent(),
                 )
+
+                // 10: empty v8 'success' root with NULL created_at & NULL updated_at and no schedule -> Archived via statement_timestamp()
+                exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 10")
             }
 
             db.migrate(v8ToV9Migration)
@@ -134,35 +151,45 @@ val v8ToV9MigrationTest by testSuite {
             assertNotEquals(0, retryCode, retryOutput)
             assertTrue("Expected PostgreSQL schema_version = 8, found 9" in retryOutput, retryOutput)
 
-            // Verify catalog rows and D5-1 backfill.
+            // Verify agents_root_no_completion_check rejects any root completion_status after migration.
+            for (status in listOf("success", "failure")) {
+                assertEquals("23514", assertFailsWith<PostgresFailure> {
+                    db.transaction { exec("UPDATE agents SET completion_status = '$status' WHERE agent_id = 4") }
+                }.sqlState)
+            }
+
+            // Verify catalog rows and revised D5-1 backfill.
             val catalogByRoot = db.transaction {
                 SessionCatalogViewTable.selectAll().map { it.toPostgresSessionCatalogRow() }.associateBy { it.rootAgentId.value }
             }
             assertEquals(SessionLifecycle.Scheduled, catalogByRoot.getValue(1).lifecycle)
             assertEquals(t1, catalogByRoot.getValue(1).updatedAt)
-            assertNull(catalogByRoot.getValue(1).completionStatus)
             assertFalse(catalogByRoot.getValue(1).hasError)
 
             assertEquals(SessionLifecycle.Archived(t2), catalogByRoot.getValue(2).lifecycle)
             assertEquals(t2, catalogByRoot.getValue(2).updatedAt)
-            assertNull(catalogByRoot.getValue(2).completionStatus)
 
             assertEquals(SessionLifecycle.Active, catalogByRoot.getValue(3).lifecycle)
-            assertNull(catalogByRoot.getValue(3).completionStatus)
             assertTrue(catalogByRoot.getValue(3).hasError)
 
             assertEquals(SessionLifecycle.Active, catalogByRoot.getValue(4).lifecycle)
-            assertEquals(AgentCompletionOutcome.Failure, catalogByRoot.getValue(4).completionStatus)
             assertFalse(catalogByRoot.getValue(4).hasError)
 
+            // Dirty error repair on root 5 must NOT overwrite sessions.updated_at.
             assertEquals(SessionLifecycle.Active, catalogByRoot.getValue(5).lifecycle)
-            assertNull(catalogByRoot.getValue(5).completionStatus)
+            assertEquals(t5, catalogByRoot.getValue(5).updatedAt)
             assertTrue(catalogByRoot.getValue(5).hasError)
 
             assertEquals(SessionLifecycle.Active, catalogByRoot.getValue(6).lifecycle)
             assertFalse(catalogByRoot.getValue(6).hasError)
 
-            // Verify agent-level projection columns and child completion preservation.
+            // Empty session with NULL timestamps backfilled archived_at from statement_timestamp().
+            val archived10 = assertIs<SessionLifecycle.Archived>(catalogByRoot.getValue(10).lifecycle)
+            assertTrue(assertNotNull(archived10.archivedAt) > t5)
+            assertNull(catalogByRoot.getValue(10).createdAt)
+            assertNull(catalogByRoot.getValue(10).updatedAt)
+
+            // Verify agent-level projection columns, root completion clearing, and child completion preservation.
             data class AgentProjection(val completion: String?, val frontier: String, val errorClock: Long?, val pendingAsk: Boolean)
             val agents = db.transaction {
                 AgentsTable.select(
@@ -183,12 +210,13 @@ val v8ToV9MigrationTest by testSuite {
             assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[1])
             assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[2])
             assertEquals(AgentProjection(null, ExecutionFrontierKind.Error.wireName, null, false), agents[3])
-            assertEquals(AgentProjection("failure", ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[4])
+            assertEquals(AgentProjection(null, ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[4])
             assertEquals(AgentProjection(null, ExecutionFrontierKind.Error.wireName, null, false), agents[5])
             assertEquals(AgentProjection(null, ExecutionFrontierKind.AwaitPending.wireName, null, true), agents[6])
             assertEquals(AgentProjection("success", ExecutionFrontierKind.AssistantFinal.wireName, null, false), agents[7])
             assertEquals(AgentProjection("failure", ExecutionFrontierKind.Error.wireName, null, false), agents[8])
             assertEquals(AgentProjection(null, ExecutionFrontierKind.ToolPending.wireName, null, false), agents[9])
+            assertEquals(AgentProjection(null, ExecutionFrontierKind.Empty.wireName, null, false), agents[10])
 
             // Verify dirty pending repair on root 5 and child 8, continuation invalidation, and await-timeout cleanup.
             val storage5 = PostgresAgentStorage(db, AgentId(5))
@@ -212,18 +240,30 @@ val v8ToV9MigrationTest by testSuite {
             // Agent 9 (pIdx > sIdx) must NOT have repair commits appended.
             assertEquals(1, PostgresAgentStorage(db, AgentId(9)).latestIndex())
 
-            // Only await-timeout:* under error agents were removed; unrelated outbox survives.
+            // Only await-timeout:* under error agents, completion-guard:*, and JSON-boolean from_completion=true ClearPending were deleted.
             val remainingOutbox = db.transaction {
-                exec("SELECT agent_id, command_id FROM pg_wakeup_outbox ORDER BY id") { rs ->
-                    buildList { while (rs.next()) add(rs.getInt(1) to rs.getString(2)) }
+                exec("SELECT agent_id, command_id, payload_json FROM pg_wakeup_outbox ORDER BY id") { rs ->
+                    buildList { while (rs.next()) add(Triple(rs.getInt(1), rs.getString(2), rs.getString(3))) }
                 }
-            }
-            assertEquals(listOf(5 to "unrelated-5"), remainingOutbox)
+            }.orEmpty()
+            assertEquals(
+                listOf(
+                    5 to "unrelated-5",
+                    6 to "user-clear-pending:6",
+                    6 to "user-clear-pending-false:6",
+                    6 to "user-clear-pending-string:6",
+                    6 to "steer-nul:6",
+                    6 to "steer-nul-plain:6",
+                ),
+                remainingOutbox.map { it.first to it.second },
+            )
+            assertEquals(steerNulWithMarker, remainingOutbox.single { it.second == "steer-nul:6" }.third)
+            assertEquals(steerNulPlain, remainingOutbox.single { it.second == "steer-nul-plain:6" }.third)
 
-            // Verify kodex_sql_ro can still query the rebuilt session_catalog_view and new agents columns.
+            // Verify kodex_sql_ro can query the rebuilt session_catalog_view and schema metadata aligns with live catalogs.
             val sql = PostgresAgentSql(db)
             val roCatalog = sql.query(
-                "SELECT root_agent_id::text, session_lifecycle, frontier_is_error FROM session_catalog_view ORDER BY root_agent_id",
+                "SELECT root_agent_id::text AS root_id, session_lifecycle, frontier_is_error FROM session_catalog_view ORDER BY root_agent_id",
             )
             assertNull(roCatalog.error, roCatalog.toString())
             assertEquals(
@@ -235,9 +275,44 @@ val v8ToV9MigrationTest by testSuite {
                     listOf(JsonPrimitive("5"), JsonPrimitive("active"), JsonPrimitive(true)),
                     listOf(JsonPrimitive("6"), JsonPrimitive("active"), JsonPrimitive(false)),
                     listOf(JsonPrimitive("9"), JsonPrimitive("active"), JsonPrimitive(false)),
+                    listOf(JsonPrimitive("10"), JsonPrimitive("archived"), JsonPrimitive(false)),
                 ),
                 roCatalog.rows,
             )
+
+            val schema = sql.schema()
+            val declaredAgentsCols = schema.relations.single { it.name == "agents" }.columns.map { it.name }
+            val actualAgentsCols = db.transaction {
+                exec(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'agents'
+                    ORDER BY ordinal_position
+                    """.trimIndent(),
+                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+            }.orEmpty()
+            assertEquals(actualAgentsCols.size, declaredAgentsCols.size)
+            assertEquals(actualAgentsCols.toSet(), declaredAgentsCols.toSet())
+
+            val declaredViewCols = schema.relations.single { it.name == "session_catalog_view" }.columns.map { it.name }
+            val actualViewCols = db.transaction {
+                exec(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'session_catalog_view'
+                    ORDER BY ordinal_position
+                    """.trimIndent(),
+                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+            }.orEmpty()
+            assertEquals(actualViewCols, declaredViewCols)
+            assertFalse("completion_status" in declaredViewCols)
+
+            for (example in schema.examples) {
+                val res = sql.query(example.sql)
+                assertNull(res.error, "Migrated example '${example.title}' failed: ${res.error}")
+            }
         }
     }
 }

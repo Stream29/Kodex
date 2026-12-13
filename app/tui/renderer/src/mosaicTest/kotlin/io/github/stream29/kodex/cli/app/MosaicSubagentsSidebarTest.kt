@@ -35,12 +35,20 @@ import kotlin.test.assertTrue
 val mosaicSubagentsSidebarTest by testSuite {
     test("shares the task panel, admits only child rows, and routes menu, filters and pagination") {
         val root = AgentId(1)
-        val row = catalogRow(AgentId(2), "Child work", environmentId = "internal-host", hasError = true).copy(isChild = true)
+        val row = catalogRow(
+            AgentId(2),
+            "Child work",
+            environmentId = "internal-host",
+            isChild = true,
+            hasError = true,
+            running = true,
+        )
         val finished = catalogRow(
             AgentId(3),
             "Finished child",
+            isChild = true,
             completionStatus = AgentCompletionOutcome.Success,
-        ).copy(isChild = true)
+        )
         val ready = SubagentsSidebarState.Ready(
             root,
             catalogRow(root, "Parent sentinel"),
@@ -71,8 +79,9 @@ val mosaicSubagentsSidebarTest by testSuite {
             assertFalse("Parent sentinel" in screen || "internal-host" in screen || "[Archived]" in screen, screen)
             clickSubagent(screen, "Child work", MouseEvent.Button.Right)
             val menu = subagentsScreen("Copy agent ID")
-            assertTrue("Agent #2" in menu && "Complete as failed" in menu, menu)
-            assertFalse("Rename" in menu || "Delete" in menu || "Archive" in menu || "Unarchive" in menu, menu)
+            assertTrue("Agent #2" in menu && "Status: Open, Running, Error" in menu && "Complete as failed" in menu, menu)
+            assertFalse('\u00B7' in menu, menu)
+            assertFalse("Rename" in menu || "Delete" in menu || "Archive" in menu || "Unarchive" in menu || "Stop" in menu, menu)
             clickSubagent(menu, "Copy agent ID")
             subagentsScreen("Child work", absent = "Copy agent ID")
             assertEquals(listOf("\u001B]52;c;Mg==\u0007"), copies)
@@ -106,8 +115,40 @@ val mosaicSubagentsSidebarTest by testSuite {
         }
     }
 
+    test("renders independent Awaiting reply and Awaiting event badges on subagent rows") {
+        val waiting = catalogRow(
+            AgentId(4),
+            "Waiting child",
+            isChild = true,
+            hasPendingAsk = true,
+            awaitingEvent = true,
+        )
+        val model = SidebarFixture(
+            SubagentsSidebarState.Ready(
+                AgentId(1),
+                null,
+                listOf(TaskSessionGroup(TaskSessionStatus.AwaitingReply, listOf(waiting))),
+            ),
+        )
+        runMosaicTest {
+            state.size.value = Terminal.Size(96, 20)
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(96).height(20)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(56, collapseOnEscape = false)
+                    Box(Modifier.width(56).height(20)) {
+                        MosaicSubagentsSidebar(model, 56, renderer, {}, { throw it })
+                    }
+                    renderer.Overlays()
+                }
+            }
+            val screen = subagentsScreen("Waiting child")
+            assertTrue("[Awaiting reply] [Awaiting event] Waiting child" in screen, screen)
+            assertFalse("[Archived]" in screen || "[Scheduled]" in screen, screen)
+        }
+    }
+
     test("renders retry without losing rows and keeps keyboard menu navigation available") {
-        val row = catalogRow(AgentId(2), "Child work").copy(isChild = true)
+        val row = catalogRow(AgentId(2), "Child work", isChild = true)
         val model = SidebarFixture(SubagentsSidebarState.Ready(
             AgentId(1), null, listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row))),
             failure = SubagentsSidebarState.Failed("Read interrupted"),

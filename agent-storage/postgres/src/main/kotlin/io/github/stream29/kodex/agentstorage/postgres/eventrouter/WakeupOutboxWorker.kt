@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentstorage.postgres.eventrouter
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.postgres.COMPLETION_GUARD_PREFIX
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -242,7 +241,6 @@ private fun Connection.claimDueAfter(after: Long): ClaimedWakeup? =
         SELECT id, agent_id, command_id, payload_json
         FROM pg_wakeup_outbox
         WHERE deliver_after <= statement_timestamp() AND id > ?
-          AND command_id NOT LIKE '$COMPLETION_GUARD_PREFIX%'
         ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED
         """.trimIndent(),
     ).use { query ->
@@ -258,7 +256,6 @@ internal fun Connection.nextFutureDelay(): Duration? =
             """
             SELECT extract(epoch FROM (min(deliver_after) - clock_timestamp()))
             FROM pg_wakeup_outbox WHERE deliver_after > clock_timestamp()
-              AND command_id NOT LIKE '$COMPLETION_GUARD_PREFIX%'
             """.trimIndent(),
         ).use { rows ->
             check(rows.next())

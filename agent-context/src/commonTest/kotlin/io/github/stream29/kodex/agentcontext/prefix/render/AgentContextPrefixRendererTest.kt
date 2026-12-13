@@ -135,6 +135,10 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(spawn, "`--cwd <env_name>:<path>` with an absolute path or `~`")
             assertContains(spawn, "Omit `--request-user-input-mode` to inherit the parent's mode")
             assertContains(instructions, "`kodex agent reopen [--agent ID]`")
+            val complete = instructions.lineSequence().single { it.startsWith("- `kodex agent complete ") }
+            assertContains(complete, "subagents only; for root Sessions, use `kodex session archive`")
+            val reopen = instructions.lineSequence().single { it.startsWith("- `kodex agent reopen ") }
+            assertContains(reopen, "subagents only; for root Sessions, use `kodex session unarchive`")
             val sessionSpawn = instructions.lineSequence().single { it.startsWith("- `kodex session spawn ") }
             assertContains(sessionSpawn, "Create an independent Session only when the user explicitly requests")
             assertContains(sessionSpawn, "Never use this command to delegate a subtask.")

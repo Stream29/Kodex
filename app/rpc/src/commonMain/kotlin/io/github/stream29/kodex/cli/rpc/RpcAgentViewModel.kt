@@ -298,7 +298,7 @@ internal class RpcAgentViewModel(
     }
     override fun cancel(): Unit = operate { binding.stop() }
     override fun forceCompact() {
-        if (state.value == AgentStateSnapshot.Compacted || timelineCommandInProgress.value) return
+        if (!state.value.canForceCompact() || timelineCommandInProgress.value) return
         command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact() }
     }
 
@@ -690,6 +690,14 @@ internal class RpcAgentViewModel(
 }
 
 private val notExternallyWriting: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
+
+private fun AgentStateSnapshot.canForceCompact(): Boolean = when (this) {
+    AgentStateSnapshot.Empty, AgentStateSnapshot.Compacted,
+    is AgentStateSnapshot.ToolPending, is AgentStateSnapshot.AwaitPending -> false
+    AgentStateSnapshot.AssistantFinal, AgentStateSnapshot.UserMessage,
+    AgentStateSnapshot.AssistantCommentary, AgentStateSnapshot.ToolCompleted -> true
+    is AgentStateSnapshot.Error -> canCompact
+}
 
 private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>): List<AcpClientConfig> =
     clients.orEmpty().map { client ->

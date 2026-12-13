@@ -118,7 +118,10 @@ public sealed interface AgentStateSnapshot {
     public data object AssistantFinal : AgentStateSnapshot
 
     @Serializable @SerialName("error")
-    public data object Error : AgentStateSnapshot
+    public data class Error(
+        public val canResume: Boolean,
+        public val canCompact: Boolean,
+    ) : AgentStateSnapshot
 
     @Serializable @SerialName("tool_pending")
     public data class ToolPending(public val events: List<PendingRecord>) : AgentStateSnapshot {

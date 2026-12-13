@@ -251,7 +251,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             val initialNonceA = withTimeout(5.seconds) { nonceEventsA.receive() }
                             val initialNonceB = withTimeout(5.seconds) { nonceEventsB.receive() }
 
-                            services.agent.completeAgent(rootA, BusinessRequests.CompleteAgent())
+                            global.archiveSession(rootA)
                             val nextNonceA = withTimeout(5.seconds) {
                                 var v = nonceEventsA.receive()
                                 while (v == initialNonceA) v = nonceEventsA.receive()

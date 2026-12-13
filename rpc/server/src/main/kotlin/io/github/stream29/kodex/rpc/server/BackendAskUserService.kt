@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
@@ -21,7 +20,6 @@ import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
@@ -41,7 +39,7 @@ internal class BackendAskUserService(
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = mapRevertMismatch {
-        val record = access.incomplete(agentId)
+        val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
         val settings = storage.getLastCommitsIn(
@@ -50,11 +48,7 @@ internal class BackendAskUserService(
         if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
             throw AgentAskDisabled("Asking the user is disabled for this Agent.")
         }
-        val entry = try {
-            storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
-        } catch (_: AgentAlreadyCompletedException) {
-            throw AgentCompleted()
-        }
+        val entry = storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
         try {
             onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
         } catch (failure: Exception) {

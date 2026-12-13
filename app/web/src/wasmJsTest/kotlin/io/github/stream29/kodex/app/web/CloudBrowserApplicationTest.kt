@@ -185,7 +185,8 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertFalse(scene.has("Actions") || scene.has("fixture-internal-child"))
                 publishFixtureChild(wire, "Refreshed child")
                 scene.await { scene.count("Refreshed child") == 2 }
-                assertTrue(scene.has("Copy agent ID") && scene.has("Agent #38"))
+                assertTrue(scene.has("Copy agent ID") && scene.has("Agent #38") && scene.has("Status: Open"))
+                assertFalse(scene.has("Archive") || scene.has("Rename"))
                 assertEquals(0, subscriptionFixtureCount(wire, "reopens"))
                 assertEquals(0, subscriptionFixtureCount(wire, "legacyCatalogSubscriptions"))
             }
@@ -726,9 +727,10 @@ private class SubscriptionHost : CloudBrowserHost {
                     agentId: 38, parentAgentId: 37, rootAgentId: 37, name: state.childName,
                     cwd: { environmentId: 'fixture-internal-child', path: '/fixture-child' },
                     providerConfig: { type: 'responses', providerId: 'fixture', model: 'fixture-model' },
-                    status: 'Idle', running: false, completionStatus: null, updatedAt: null, online: true,
+                    running: false, completionStatus: null, updatedAt: null, online: true,
+                    hasPendingAsk: false, awaitingEvent: false, hasError: false,
                 }];
-                return json({ children, parent: null });
+                return json({ children, parent: null, selectedSessionLifecycle: { type: 'active' } });
             }
             case '/api/frontend-errors': return json('admitted');
             case '/api/sessions/37/unarchive': state.reopens++; return json({ rootAgentId: 37, lifecycle: { type: 'active' }, changed: false });

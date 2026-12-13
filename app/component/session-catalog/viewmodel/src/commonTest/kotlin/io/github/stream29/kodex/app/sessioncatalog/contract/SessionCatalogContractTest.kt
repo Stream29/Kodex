@@ -105,7 +105,6 @@ val sessionCatalogContractTest by testSuite {
             createdAt = Instant.parse("2026-01-01T00:00:00.123456789Z"),
             updatedAt = Instant.parse("2026-01-02T03:04:05.987654321Z"),
             lifecycle = SessionLifecycle.Archived(archivedAt),
-            completionStatus = AgentCompletionOutcome.Success,
             hasError = true,
             running = true,
             isActive = true,
@@ -115,7 +114,7 @@ val sessionCatalogContractTest by testSuite {
         assertEquals(
             setOf(
                 "rootAgentId", "name", "createdAt", "updatedAt",
-                "lifecycle", "completionStatus", "hasError", "running", "isActive", "cwd", "providerConfig",
+                "lifecycle", "hasError", "running", "isActive", "cwd", "providerConfig",
             ),
             encoded.jsonObject.keys,
         )
@@ -149,14 +148,12 @@ val sessionCatalogContractTest by testSuite {
         assertEquals(false, entry.running)
         assertEquals(false, entry.hasError)
         assertEquals(SessionLifecycle.Active, entry.lifecycle)
-        assertNull(entry.completionStatus)
         val decoded = json.decodeFromString(serializer, """{"rootAgentId":103,"cwd":{"environmentId":"fixture","path":"/work"},"providerConfig":{"type":"acp","clientConfigId":"fixture-acp"}}""")
         assertEquals(AgentId(103), decoded.rootAgentId)
         assertEquals(false, decoded.isActive)
         assertEquals(false, decoded.running)
         assertEquals(false, decoded.hasError)
         assertEquals(SessionLifecycle.Active, decoded.lifecycle)
-        assertNull(decoded.completionStatus)
     }
 
     test("catalogPreservesUnloadedIdleAndRunningSnapshotsRegardlessOfLifecycle") {
@@ -248,9 +245,10 @@ val sessionCatalogContractTest by testSuite {
             name = "Worker",
             cwd = "/repo",
             environmentId = "macbook",
-            lifecycle = SessionLifecycle.Archived(updatedAt),
+            lifecycle = null,
             running = false,
             hasPendingAsk = false,
+            awaitingEvent = true,
             hasError = true,
             offline = false,
             updatedAt = updatedAt,
@@ -258,9 +256,30 @@ val sessionCatalogContractTest by testSuite {
             completionStatus = AgentCompletionOutcome.Success,
             isChild = true,
         )
+        assertNull(child.lifecycle)
         assertFalse(child.archived)
         assertFalse(child.hasSchedule)
+        assertTrue(child.awaitingEvent)
         assertTrue(child.hasError)
         assertEquals(AgentCompletionOutcome.Success, child.completionStatus)
+        assertFailsWith<IllegalArgumentException> {
+            child.copy(lifecycle = SessionLifecycle.Active)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SessionCatalogRow(
+                rootAgentId = AgentId(12),
+                name = "Root",
+                cwd = "/repo",
+                environmentId = "macbook",
+                lifecycle = SessionLifecycle.Active,
+                running = false,
+                hasPendingAsk = false,
+                offline = false,
+                updatedAt = updatedAt,
+                createdAt = createdAt,
+                completionStatus = AgentCompletionOutcome.Success,
+                isChild = false,
+            )
+        }
     }
 }

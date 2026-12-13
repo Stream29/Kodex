@@ -152,7 +152,7 @@ internal class NavigationAgentTab(
     override val name = MutableStateFlow(name)
     override val agent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
-    override val sessionLifecycle = MutableStateFlow<SessionLifecycle>(SessionLifecycle.Active)
+    override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(null)
     override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
     override val hasError = MutableStateFlow(false)
     override fun close() { error("The renderer must not close a borrowed tab.") }
@@ -166,8 +166,7 @@ internal open class NavigationSession(
     override val name = MutableStateFlow(name)
     override val rootAgent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
-    override val sessionLifecycle = MutableStateFlow<SessionLifecycle>(SessionLifecycle.Active)
-    override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
+    override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(SessionLifecycle.Active)
     override val hasError = MutableStateFlow(false)
     var closeCount = 0
     override fun close() { closeCount++ }
@@ -212,11 +211,9 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     ): Unit = unused()
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit = unused()
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = unused()
-    override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean = unused()
-    override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean = unused()
+    override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean = unused()
     override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean = unused()
     override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean = unused()
-    override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean = unused()
     override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = unused()
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean = true
     override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? = unused()

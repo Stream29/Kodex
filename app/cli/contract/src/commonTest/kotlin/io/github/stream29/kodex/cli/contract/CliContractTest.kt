@@ -204,6 +204,13 @@ class CliContractTest {
         usage("session", "unarchive", "--session", "7")
         usage("session", "archive", "--agent", "-1")
         usage("session", "unarchive", "--agent", "not-an-id")
+
+        val completeHelp = assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "complete", "--help")))
+        assertContains(completeHelp.text, "subagent")
+        assertContains(completeHelp.text, "kodex session archive")
+        val reopenHelp = assertIs<CliParseResult.Help>(CliContract.parse(listOf("agent", "reopen", "--help")))
+        assertContains(reopenHelp.text, "subagent")
+        assertContains(reopenHelp.text, "kodex session unarchive")
     }
 
     private fun parsed(vararg args: String): CliParseResult.ParsedCommand =

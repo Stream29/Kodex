@@ -25,32 +25,72 @@ public actual fun sessionCatalogMenuActions(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
 ): List<SessionCatalogMenuAction> = buildList {
     val id = row.rootAgentId
     onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, { it(id) })) }
-    if (!row.isChild) onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
-    if (!row.isChild) onSetArchived?.let { archiveAction ->
-        when (row.lifecycle) {
-            SessionLifecycle.Active ->
-                add(SessionCatalogMenuAction("Archive", { archiveAction(id, true) }))
-            is SessionLifecycle.Archived ->
-                add(SessionCatalogMenuAction("Unarchive", { archiveAction(id, false) }))
-            SessionLifecycle.Scheduled ->
-                add(SessionCatalogMenuAction("Archive", {}, enabled = false))
+    if (!row.isChild) {
+        onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
+        onSetArchived?.let { archiveAction ->
+            when (row.lifecycle) {
+                SessionLifecycle.Active ->
+                    add(SessionCatalogMenuAction("Archive", { archiveAction(id, true) }))
+                is SessionLifecycle.Archived ->
+                    add(SessionCatalogMenuAction("Unarchive", { archiveAction(id, false) }))
+                SessionLifecycle.Scheduled, null -> Unit
+            }
+        }
+        onDelete?.let {
+            val enabled = deleteEnabled && !row.running
+            add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
+        }
+    } else {
+        onSetCompletion?.let { completionAction ->
+            if (row.completionStatus == null) {
+                add(SessionCatalogMenuAction("Complete as successful", { completionAction(id, AgentCompletionOutcome.Success) }))
+                add(SessionCatalogMenuAction("Complete as failed", { completionAction(id, AgentCompletionOutcome.Failure) }, destructive = true))
+            } else {
+                add(SessionCatalogMenuAction("Reopen", { completionAction(id, null) }))
+            }
         }
     }
-    if (row.completionStatus == null) {
-        add(SessionCatalogMenuAction("Complete as successful", { onSetCompletion(id, AgentCompletionOutcome.Success) }))
-        add(SessionCatalogMenuAction("Complete as failed", { onSetCompletion(id, AgentCompletionOutcome.Failure) }, destructive = true))
-    } else {
-        add(SessionCatalogMenuAction("Reopen", { onSetCompletion(id, null) }))
+}
+
+public actual fun sessionCatalogMenuInformationLines(
+    row: SessionCatalogRow,
+    createdAt: String?,
+    updatedAt: String?,
+): List<String> = buildList {
+    add(row.title)
+    add(if (row.isChild) "Agent #${row.displayId}" else "Session #${row.displayId}")
+    val status = buildList {
+        if (!row.isChild) {
+            when (row.lifecycle) {
+                SessionLifecycle.Active -> add("Active")
+                SessionLifecycle.Scheduled -> add("Scheduled")
+                is SessionLifecycle.Archived -> add("Archived")
+                null -> Unit
+            }
+        } else {
+            add(
+                when (row.completionStatus) {
+                    AgentCompletionOutcome.Success -> "Completed"
+                    AgentCompletionOutcome.Failure -> "Failed"
+                    null -> "Open"
+                },
+            )
+        }
+        if (row.running) add("Running")
+        if (row.hasPendingAsk) add("Awaiting reply")
+        if (row.awaitingEvent) add("Awaiting event")
+        if (row.hasError) add("Error")
+        if (row.offline) add("Offline")
     }
-    if (!row.isChild) onDelete?.let {
-        val enabled = deleteEnabled && !row.running
-        add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
-    }
+    if (status.isNotEmpty()) add("Status: ${status.joinToString(", ")}")
+    add("Environment: ${row.environmentDisplayLabel}")
+    createdAt?.let { add("Created at: $it") }
+    updatedAt?.let { add("Updated at: $it") }
 }
 
 internal fun SessionGroupsState.rows(
@@ -114,8 +154,9 @@ internal fun SessionGroupsState.rows(
                         environmentLabel = envLabel,
                     ))
                 }
-                val hidden = page.hiddenCount + (page.entries.count {
-                    isLifecycleVisible(it.lifecycle.kind)
+                val hidden = page.hiddenCount + (page.entries.count { entry ->
+                    val rowLifecycle = entry.lifecycle
+                    rowLifecycle != null && isLifecycleVisible(rowLifecycle.kind)
                 } - entries.size)
                 if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
                 if (pageLimit(key) > 5) add(SessionGroupRow.Limit(cwd, null, envId))

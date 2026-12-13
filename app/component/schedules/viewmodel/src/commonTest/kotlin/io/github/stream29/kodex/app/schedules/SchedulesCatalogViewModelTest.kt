@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CompletableDeferred
@@ -41,13 +40,13 @@ class SchedulesCatalogViewModelTest {
             environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true,
         )
         val second = root.copy(record = root.record.copy(scheduleId = 2))
-        val completed = entry(id = 1, root = 2).copy(
-            environmentId = "other", cwd = "/repo", sessionCompletionStatus = AgentCompletionOutcome.Failure,
+        val awaiting = entry(id = 1, root = 2).copy(
+            environmentId = "other", cwd = "/repo", sessionAwaitingEvent = true,
             sessionHasError = true,
             createdAt = Instant.parse("2029-01-01T00:00:00Z"), updatedAt = Instant.parse("2030-02-03T00:00:00Z"),
         )
         val other = entry(id = 10, root = 11, sessionName = null).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
-        port.snapshots.value = listOf(completed, other, root, second)
+        port.snapshots.value = listOf(awaiting, other, root, second)
         runCurrent()
         assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
         val environment = vm.state.value.groups.single { it.environmentId == "dev" }
@@ -62,28 +61,26 @@ class SchedulesCatalogViewModelTest {
         assertTrue(client.environmentOnline && client.expanded && !client.hasError)
         assertEquals(10L, client.items.single().scheduleId)
         vm.toggleSession(builtIn.rootAgentId)
-        val failed = vm.state.value.groups.single { it.environmentId == "other" }.directories.single().sessions.single()
-        assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
-        assertEquals("Failed", failed.completionLabel)
-        assertTrue(failed.hasError)
-        assertEquals(completed.createdAt, failed.createdAt)
-        assertEquals(completed.updatedAt, failed.updatedAt)
-        vm.open(completed.rootAgentId)
-        assertEquals(completed.sessionCompletionStatus, actions.opened.single().completionStatus)
+        val flagged = vm.state.value.groups.single { it.environmentId == "other" }.directories.single().sessions.single()
+        assertTrue(flagged.awaitingEvent)
+        assertTrue(flagged.hasError)
+        assertEquals(awaiting.createdAt, flagged.createdAt)
+        assertEquals(awaiting.updatedAt, flagged.updatedAt)
+        vm.open(awaiting.rootAgentId)
+        assertNull(actions.opened.single().completionStatus)
+        assertTrue(actions.opened.single().awaitingEvent)
         assertTrue(actions.opened.single().hasError)
-        assertEquals(completed.createdAt, actions.opened.single().createdAt)
-        assertEquals(completed.updatedAt, actions.opened.single().updatedAt)
-        vm.setCompletion(completed.rootAgentId, null)
+        assertEquals(awaiting.createdAt, actions.opened.single().createdAt)
+        assertEquals(awaiting.updatedAt, actions.opened.single().updatedAt)
         assertFalse(vm.state.value.groups.single { it.environmentId == "dev" }.directories.single().sessions.first().expanded)
         vm.open(root.rootAgentId)
         vm.open(other.rootAgentId)
         vm.rename(other.rootAgentId)
-        vm.setCompletion(root.rootAgentId, AgentCompletionOutcome.Failure)
         vm.requestDelete(root.rootAgentId) // Running rows cannot request deletion.
         vm.requestDelete(other.rootAgentId)
-        assertEquals(listOf("open" to completed.rootAgentId, "completion:null" to completed.rootAgentId,
+        assertEquals(listOf("open" to awaiting.rootAgentId,
             "open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
-            "completion:Failure" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
+            "delete" to other.rootAgentId), actions.calls)
         viewer.cancel()
         runCurrent()
         assertEquals(0, port.snapshots.subscriptionCount.value)
@@ -219,9 +216,6 @@ class SchedulesCatalogViewModelTest {
         override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
         override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
             calls += "archive:$archived" to rootAgentId
-        }
-        override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
-            calls += "completion:$outcome" to agentId
         }
         override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
         override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit

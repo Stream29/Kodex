@@ -100,7 +100,13 @@ val offscreenAgentStatusTest by testSuite {
             assertEquals(1, settings)
             agent.state.value = AgentStateSnapshot.Empty
             scene.settle { !scene.hasText("Compact") && !scene.hasText("Resume") }
-            agent.state.value = AgentStateSnapshot.Error
+            agent.state.value = AgentStateSnapshot.Error(canResume = false, canCompact = false)
+            scene.settle { !scene.hasText("Compact") && !scene.hasText("Resume") }
+            agent.state.value = AgentStateSnapshot.Error(canResume = false, canCompact = true)
+            scene.settle { scene.hasText("Compact") && !scene.hasText("Resume") }
+            agent.state.value = AgentStateSnapshot.Error(canResume = true, canCompact = false)
+            scene.settle { !scene.hasText("Compact") && scene.hasText("Resume") }
+            agent.state.value = AgentStateSnapshot.Error(canResume = true, canCompact = true)
             scene.settle { scene.hasText("Compact") && scene.hasText("Resume") }
             agent.state.value = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),

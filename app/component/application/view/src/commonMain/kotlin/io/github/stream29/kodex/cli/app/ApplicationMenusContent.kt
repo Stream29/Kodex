@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -62,11 +63,21 @@ public actual fun ApplicationMenusContent(
         tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
-        onCompleteAndClose = { request, outcome ->
-            if (consumeTab(request)) command { viewModel.completeAndCloseAgent(request.target, outcome) }
+        onComplete = { request, outcome ->
+            if (request.target !is PersistedSessionViewModel &&
+                request.target.completionStatus.value == null &&
+                consumeTab(request)
+            ) {
+                command { viewModel.completeAgent(request.target, outcome) }
+            }
         },
         onReopen = { request ->
-            if (consumeTab(request)) command { viewModel.reopenAgent(request.target) }
+            if (request.target !is PersistedSessionViewModel &&
+                request.target.completionStatus.value != null &&
+                consumeTab(request)
+            ) {
+                command { viewModel.reopenAgent(request.target) }
+            }
         },
         onRename = { request ->
             val root = request.target as? PersistedSessionViewModel
@@ -84,16 +95,20 @@ public actual fun ApplicationMenusContent(
         },
         onSetArchived = { request, archived ->
             val root = request.target as? PersistedSessionViewModel
-            if (root != null && consumeTab(request)) {
-                command { if (archived) viewModel.archiveSession(root) else viewModel.unarchiveSession(root) }
+            val live = root?.sessionLifecycle?.value
+            val validLifecycle = (archived && live == SessionLifecycle.Active) || (!archived && live?.isArchived == true)
+            if (root != null && validLifecycle && consumeTab(request)) {
+                command {
+                    if (archived) viewModel.archiveSession(root, closeTab = false)
+                    else viewModel.unarchiveSession(root)
+                }
             }
         },
         onArchiveAndClose = { request ->
             val root = request.target as? PersistedSessionViewModel
-            if (root != null && consumeTab(request)) command { viewModel.archiveAndCloseSession(root) }
-        },
-        onComplete = { request, outcome ->
-            if (consumeTab(request)) command { viewModel.completeAgent(request.target, outcome) }
+            if (root != null && root.sessionLifecycle.value == SessionLifecycle.Active && consumeTab(request)) {
+                command { viewModel.archiveSession(root, closeTab = true) }
+            }
         },
     )
     ApplicationHistoryMenuContent(

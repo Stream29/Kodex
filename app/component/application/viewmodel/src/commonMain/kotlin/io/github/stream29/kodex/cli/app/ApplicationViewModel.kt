@@ -163,7 +163,7 @@ internal class ApplicationViewModelImpl(
                 ensureOpen()
                 val tab = sessionGroups?.open(
                     row.rootAgentId, row.name, row.environmentId,
-                    row.completionStatus, row.lifecycle, row.hasError,
+                    row.lifecycle, row.hasError,
                 ) ?: sessions.open(row.rootAgentId)
                 ensureOpen()
                 selectOpened(tab)
@@ -197,14 +197,6 @@ internal class ApplicationViewModelImpl(
                 ensureOpen()
                 check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
                 if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
-            }
-        }
-
-        override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
-            commandMutex.withLock {
-                ensureOpen()
-                check(sessionGroups?.isCurrentRoot(agentId) != false) { "The original Session no longer exists." }
-                if (outcome == null) sessions.reopenAgent(agentId) else sessions.completeAgent(agentId, outcome)
             }
         }
 
@@ -472,21 +464,19 @@ internal class ApplicationViewModelImpl(
         closeTabLocked(target)
     }
 
-    override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean = commandMutex.withLock {
-        ensureOpen()
-        if (navigation.value.builtInTabs.none { it === target }) return@withLock false
-        sessions.archiveSession(target.rootAgentId)
-        true
-    }
-
-    override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean = commandMutex.withLock {
+    override suspend fun archiveSession(
+        target: PersistedSessionViewModel,
+        closeTab: Boolean,
+    ): Boolean = commandMutex.withLock {
         ensureOpen()
         if (mutableNavigation.value.builtInTabs.none { child -> child === target }) {
             return@withLock false
         }
         sessions.archiveSession(target.rootAgentId)
-        check(closeTabLocked(target)) {
-            "Session tab disappeared during a serialized archive-and-close command."
+        if (closeTab) {
+            check(closeTabLocked(target)) {
+                "Session tab disappeared during a serialized archive-and-close command."
+            }
         }
         true
     }
@@ -503,29 +493,18 @@ internal class ApplicationViewModelImpl(
         outcome: AgentCompletionOutcome,
     ): Boolean = commandMutex.withLock {
         ensureOpen()
-        if (navigation.value.builtInTabs.none { it === target }) return@withLock false
-        sessions.completeAgent(target.agentId, outcome)
-        true
-    }
-
-    override suspend fun completeAndCloseAgent(
-        target: AgentTabViewModel,
-        outcome: AgentCompletionOutcome,
-    ): Boolean = commandMutex.withLock {
-        ensureOpen()
-        if (mutableNavigation.value.builtInTabs.none { child -> child === target }) {
+        if (target is PersistedSessionViewModel || navigation.value.builtInTabs.none { it === target }) {
             return@withLock false
         }
         sessions.completeAgent(target.agentId, outcome)
-        check(closeTabLocked(target)) {
-            "Agent tab disappeared during a serialized complete-and-close command."
-        }
         true
     }
 
     override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = commandMutex.withLock {
         ensureOpen()
-        if (navigation.value.builtInTabs.none { it === target }) return@withLock false
+        if (target is PersistedSessionViewModel || navigation.value.builtInTabs.none { it === target }) {
+            return@withLock false
+        }
         sessions.reopenAgent(target.agentId)
         true
     }

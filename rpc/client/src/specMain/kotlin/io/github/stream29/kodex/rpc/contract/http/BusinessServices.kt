@@ -203,12 +203,14 @@ public interface GlobalBusiness {
  * roll back work accepted by the Agent owner; Stop is explicit and targets the current turn.
  */
 public interface AgentBusiness {
+    /** Subagent-only completion; root Sessions are rejected with `INVALID_REQUEST`. */
     public suspend fun completeAgent(
         agentId: AgentId,
         outcome: AgentCompletionOutcome = AgentCompletionOutcome.Success,
         reason: String? = null,
         expectedInvocationId: String? = null,
     )
+    /** Subagent-only reopen; root Sessions are rejected with `INVALID_REQUEST`. */
     public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     public suspend fun getCacheNonce(agentId: AgentId): Long
     public fun getCacheNonceFlow(agentId: AgentId): Flow<Long>

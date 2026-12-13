@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.*
@@ -84,16 +83,10 @@ private abstract class CatalogOwner(
 
     override suspend fun open(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.open(it) }; Unit }
     override suspend fun rename(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.rename(it) }; Unit }
-    override suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?): Unit = owned {
-        val row = row(rootAgentId)
-        if (row != null && (row.completionStatus == null) == (outcome != null)) {
-            actions.setCompletion(rootAgentId, outcome)
-        }
-    }
     protected suspend fun setArchivedRow(rootAgentId: AgentId, archived: Boolean): Unit = owned {
         val row = row(rootAgentId)
         if (row != null && !row.isChild &&
-            ((archived && row.lifecycle == SessionLifecycle.Active) || (!archived && row.lifecycle.isArchived))
+            ((archived && row.lifecycle == SessionLifecycle.Active) || (!archived && row.lifecycle?.isArchived == true))
         ) {
             actions.setArchived(rootAgentId, archived)
         }
@@ -235,13 +228,13 @@ private fun UnifiedSessionEntry.toCatalogRow() =
         lifecycle = lifecycle,
         running = running,
         hasPendingAsk = hasPendingAsk,
+        awaitingEvent = awaitingEvent,
         hasError = hasError,
         offline = !environmentOnline,
         updatedAt = updatedAt,
         createdAt = createdAt,
         runnerKind = runnerKind,
         clientConfigId = clientConfigId,
-        completionStatus = completionStatus,
     )
 
 private suspend inline fun report(onFailure: (Throwable) -> Unit, work: () -> Unit) {

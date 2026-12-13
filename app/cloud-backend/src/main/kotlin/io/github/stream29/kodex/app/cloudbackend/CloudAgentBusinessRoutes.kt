@@ -26,7 +26,6 @@ import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
@@ -135,7 +134,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
-        is AgentCompleted -> AGENT_COMPLETED to BusinessEffect.NotApplied
         is AgentAskDisabled -> ASK_DISABLED to BusinessEffect.NotApplied
         is AskAnswerRejected -> (if (alreadyAnswered) ASK_ALREADY_ANSWERED else ASK_NOT_FOUND) to BusinessEffect.NotApplied
         is CacheNonceMismatch -> CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied

@@ -31,8 +31,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -87,13 +90,10 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.emitAll
@@ -152,33 +152,59 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("A52 removes completion cleanup metadata without changing the internal queue or public fields") { runTest {
+    test("A52 exposes ClearPending public fields verbatim and getStateAt derives Error capabilities at requested position") { runTest {
         withAgentServices { f ->
             val epoch = f.agent.getHead(f.root).revertClock
             val compact = TurnControl.Compact("compact", epoch)
             val publicClear = TurnControl.ClearPending(
-                "completion-cleanup", epoch, traceparent = "trace", enqueuedAtEpochMs = 123, includeAwaits = false,
-            )
-            val internalClear = publicClear.copy(
-                completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-                fromCompletion = true,
-                allowedPendingKeys = listOf("pending_spawn:call"),
-                completionHeadIndex = 4,
+                "clear-pending", epoch, traceparent = "trace", enqueuedAtEpochMs = 123, includeAwaits = false,
             )
             f.store.enqueueControl(f.root, compact)
-            f.store.enqueueControl(f.root, internalClear)
+            f.store.enqueueControl(f.root, publicClear)
             val internalSnapshot = f.store.listControlsWithVersion(f.root)
-            assertEquals(listOf(compact, internalClear), internalSnapshot.commands)
+            assertEquals(listOf(compact, publicClear), internalSnapshot.commands)
 
             val public = f.agent.observeControlsSnapshot(f.root).first()
             val expected = ControlsSnapshot(internalSnapshot.version, listOf(compact, publicClear))
             assertEquals(expected, public)
             val wire = BusinessJson.encode(ControlsSnapshot.serializer(), public)
             assertEquals(BusinessJson.encode(ControlsSnapshot.serializer(), expected), wire)
-            for (key in listOf("completed_by_terminal_id", "from_completion", "allowed_pending_keys", "completion_head_index")) {
-                assertFalse(key in wire)
+
+            val storage = f.repository.storage(f.root)
+            suspend fun append(vararg commits: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit): Int {
+                val frontier = storage.currentMainTrackFrontier()
+                return storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
             }
-            assertEquals(internalSnapshot, f.store.listControlsWithVersion(f.root))
+            val emptyErr = append(StableError("empty err"))
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = false, canCompact = false),
+                f.agent.getStateAt(AgentStatePosition(f.root, epoch, emptyErr)),
+            )
+            val finalErr = append(
+                StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null),
+                StableError("final err"),
+            )
+            val userErr = append(
+                StableUserMessage(listOf(ContentItem.InputText("next"))),
+                StableError("user err"),
+            )
+            val compactedErr = append(
+                StableSummaryCompaction("summary"),
+                StableError("compacted err"),
+            )
+            // Historical query at finalErr stays (false, true) even after later resumable commits exist.
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = false, canCompact = true),
+                f.agent.getStateAt(AgentStatePosition(f.root, epoch, finalErr)),
+            )
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = true, canCompact = true),
+                f.agent.getStateAt(AgentStatePosition(f.root, epoch, userErr)),
+            )
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = true, canCompact = true),
+                f.agent.getStateAt(AgentStatePosition(f.root, epoch, compactedErr)),
+            )
         }
     } }
 
@@ -337,7 +363,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("parked child completion publishes cancellation without duplicating transaction cleanup") { runTest {
+    test("parked child completion performs zero runtime or AskUser cleanup and notifies parent once") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             val storage = f.repository.storage(child)
@@ -347,49 +373,55 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                     timeoutAt = f.now)))))
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
-            val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) } }
+            val waiter = async { f.agent.awaitAskUserAnswer(child, ask.askId) }
             runCurrent()
             assertFalse(waiter.isCompleted)
-            f.beforePublish = { id, head ->
-                assertEquals(child, id)
-                assertEquals(AskUserCancellationReason.AgentCompleted,
-                    storage.getAskUsersAt(head.headIndex).single().cancelled?.reason)
-            }
             repeat(2) { f.agent.completeAgent(child, BusinessRequests.CompleteAgent()) }
             runCurrent()
-            assertTrue(waiter.isCompleted)
-            assertFalse(waiter.await().alreadyAnswered)
-            assertEquals(listOf(child to storage.currentHead()), f.publishedHeads)
+            assertFalse(waiter.isCompleted)
+            assertTrue(storage.getAskUsersAt(storage.currentHead().headIndex).single().isPending)
+            assertTrue(f.publishedHeads.isEmpty())
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertEquals(listOf(StableSubagentCompletedEvent(child)),
                 assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
             assertTrue(f.acp.retired.isEmpty())
+            val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
+            f.agent.asks.answer(child, ask.askId, response)
+            runCurrent()
+            assertTrue(waiter.isCompleted)
+            assertEquals(response, waiter.await())
         }
     } }
 
-    test("an already completed Agent rejects createAskUser, still publishes newly cancelled asks, and keeps its receipt on notification failure") { runTest {
+    test("an already completed subagent allows createAskUser, spawnSubagent, and spawnSession without re-notifying parent") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             val receipt = f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
-            assertFailsWith<AgentCompleted> {
-                f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
-            }
-            val ask = f.repository.storage(child).createAskUser(args)
-            var attempts = 0
-            f.beforePublish = { _, _ ->
-                attempts++
-                throw CancellationException("Head publisher unavailable")
-            }
+            val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
+            assertTrue(ask.isPending)
+            val grandchild = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(
+                SubagentSpawnRequest(SessionSpawnSource(child, "live"), "grandchild", "do work"),
+            ))
+            assertEquals(child, grandchild.parentAgentId)
+            val spawnedSession = assertIs<SessionSpawnResult.Created>(f.sessions.spawnSession(
+                SessionSpawnRequest(source = SessionSpawnSource(child, "live")),
+            ))
+            assertTrue(spawnedSession.rootAgentId != f.root)
 
+            // Re-completing is idempotent, preserves the open ask, and does not duplicate the parent notice.
             assertEquals(receipt, f.agent.completeAgent(child, BusinessRequests.CompleteAgent()))
-            assertEquals(1, attempts)
             val storage = f.repository.storage(child)
-            val cancelled = storage.getAskUsersAt(storage.currentHead().headIndex).single()
-            assertEquals(ask.askId, cancelled.askId)
-            assertEquals(AskUserCancellationReason.AgentCompleted, cancelled.cancelled?.reason)
+            assertTrue(storage.getAskUsersAt(storage.currentHead().headIndex).single().isPending)
             assertEquals(1, f.store.listControlsWithVersion(f.root).commands.size)
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
+
+            // Completing the grandchild still notifies its already-completed direct parent.
+            f.agent.completeAgent(grandchild.agentId, BusinessRequests.CompleteAgent())
+            assertEquals(
+                listOf(StableSubagentCompletedEvent(grandchild.agentId)),
+                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(child).commands.single()).events,
+            )
         }
     } }
 
@@ -407,15 +439,12 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                 listOf(UnstableSnapshot(listOf(pending))))
-            val callerTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
             assertFailsWith<AgentNotActive> {
-                f.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"), callerTerminalId)
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"))
             }
-            assertTrue(f.repository.completionCallerTerminals.isEmpty())
-            f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live"), callerTerminalId)
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live"))
             val business: StatelessAgentBusiness = f.agent
             business.completeAgent(child, BusinessRequests.CompleteAgent("live"))
-            assertEquals(listOf(callerTerminalId, null), f.repository.completionCallerTerminals)
             assertEquals(active, f.store.getTurnState(child))
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertTrue(f.acp.retired.isEmpty())
@@ -481,15 +510,16 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("message commit rejects a missing Agent and a completed subagent") { runTest {
+    test("message commit rejects a missing Agent and allows a completed subagent") { runTest {
         withAgentServices { f ->
             assertFailsWith<AgentNotFound> { f.agent.appendMessageCommit(AgentId(99), "missing") }
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList()))
             f.repository.completeAgent(child.agentId)
             val head = f.agent.getHead(child.agentId)
-            assertFailsWith<AgentCompleted> { f.agent.appendMessageCommit(child.agentId, "completed") }
-            assertEquals(head, f.agent.getHead(child.agentId))
-            assertTrue(f.publishedHeads.isEmpty())
+            val commit = f.agent.appendMessageCommit(child.agentId, "completed")
+            assertEquals(head.headIndex + 1, commit.index)
+            assertEquals(StableMessageCommit("completed"), commit.commit)
+            assertEquals(listOf(child.agentId to f.agent.getHead(child.agentId)), f.publishedHeads)
         }
     } }
 
@@ -631,7 +661,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("ACP observation uses the persisted binding key and completion leaves bridge retirement to the Turn") { runTest {
+    test("ACP observation uses the persisted binding key, root rejects complete/reopen, and child completion leaves bridge intact") { runTest {
         val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("profile"))
         withAgentServices(runner = runner) { f ->
             val key = AcpBridgeKey(f.root, f.repository.initial.cwd, "profile")
@@ -639,14 +669,23 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 f.agent.observeAcpConfigOptions(f.root).first())
             assertEquals(listOf(key), f.acp.observed)
             assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
-            assertEquals(AgentCompletionReceipt(f.root), f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live")))
-            assertEquals(AgentCompletionOutcome.Success, f.repository.getEntry(f.root).completionStatus)
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live"))
+                }.code,
+            )
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    f.agent.reopenAgent(f.root)
+                }.code,
+            )
             assertEquals(SessionLifecycle.Active, f.repository.getEntry(f.root).lifecycle)
             assertTrue(f.sessions.archiveSession(f.root).lifecycle.isArchived)
             assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
             assertEquals(SessionLifecycle.Active, f.sessions.unarchiveSession(f.root).lifecycle)
             assertTrue(f.acp.retired.isEmpty())
-            f.agent.reopenAgent(f.root)
             val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(SubagentSpawnRequest(
                 SessionSpawnSource(f.root, "live"), "worker", "task", providerConfig = TestResponses.providerConfig.let {
                     (it as AgentProviderConfig.Responses).toSelection()
@@ -675,30 +714,44 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
 
     test("duplicate and conflicting interactive controls do not reopen, unarchive, or mutate state") { runTest {
         withAgentServices { f ->
-            val epoch = f.agent.getHead(f.root).revertClock
-            val submit = TurnControlRequests.Submit("cmd-dedup", listOf(ContentItem.InputText("hello")), epoch)
-            assertEquals(TurnControlAccepted("cmd-dedup"), f.agent.submit(f.root, submit))
+            val rootEpoch = f.agent.getHead(f.root).revertClock
+            val rootSubmit = TurnControlRequests.Submit("cmd-dedup-root", listOf(ContentItem.InputText("hello")), rootEpoch)
+            assertEquals(TurnControlAccepted("cmd-dedup-root"), f.agent.submit(f.root, rootSubmit))
 
-            f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live"))
             assertTrue(f.sessions.archiveSession(f.root).lifecycle.isArchived)
-            assertTrue(f.repository.records.getValue(f.root).completed)
 
-            // Same commandId + same payload -> AlreadyAccepted (202), no reopen or unarchive
-            assertEquals(TurnControlAccepted("cmd-dedup"), f.agent.submit(f.root, submit))
-            assertTrue(f.repository.records.getValue(f.root).completed)
+            // Same commandId + same payload -> AlreadyAccepted (202), no unarchive
+            assertEquals(TurnControlAccepted("cmd-dedup-root"), f.agent.submit(f.root, rootSubmit))
             assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
 
-            // Same commandId + different payload -> 409 conflict, no reopen or unarchive
+            // Same commandId + different payload -> 409 conflict, no unarchive
             assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, assertFailsWith<AgentOperationRejected> {
-                f.agent.submit(f.root, submit.copy(content = listOf(ContentItem.InputText("mutated"))))
+                f.agent.submit(f.root, rootSubmit.copy(content = listOf(ContentItem.InputText("mutated"))))
             }.code)
-            assertTrue(f.repository.records.getValue(f.root).completed)
             assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
 
-            // Fresh commandId -> Accepted (202), atomically reopens and unarchives root
-            assertEquals(TurnControlAccepted("cmd-fresh"), f.agent.submit(f.root, submit.copy(commandId = "cmd-fresh")))
-            assertFalse(f.repository.records.getValue(f.root).completed)
+            // Fresh commandId -> Accepted (202), atomically unarchives root
+            assertEquals(TurnControlAccepted("cmd-fresh-root"), f.agent.submit(f.root, rootSubmit.copy(commandId = "cmd-fresh-root")))
             assertEquals(SessionLifecycle.Active, f.repository.getEntry(f.root).lifecycle)
+
+            // Symmetric entity-scoped soft reopen for subagents without mutating root archive state
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            val childEpoch = f.agent.getHead(child).revertClock
+            val childSubmit = TurnControlRequests.Submit("cmd-dedup-child", listOf(ContentItem.InputText("work")), childEpoch)
+            assertEquals(TurnControlAccepted("cmd-dedup-child"), f.agent.submit(child, childSubmit))
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            assertTrue(f.sessions.archiveSession(f.root).lifecycle.isArchived)
+
+            assertEquals(TurnControlAccepted("cmd-dedup-child"), f.agent.submit(child, childSubmit))
+            assertTrue(f.repository.records.getValue(child).completed)
+            assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, assertFailsWith<AgentOperationRejected> {
+                f.agent.submit(child, childSubmit.copy(content = listOf(ContentItem.InputText("mutated"))))
+            }.code)
+            assertTrue(f.repository.records.getValue(child).completed)
+
+            assertEquals(TurnControlAccepted("cmd-fresh-child"), f.agent.submit(child, childSubmit.copy(commandId = "cmd-fresh-child")))
+            assertFalse(f.repository.records.getValue(child).completed)
+            assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
         }
     } }
 }
@@ -775,7 +828,6 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     private val archivedAt = mutableMapOf<AgentId, Instant>()
     val childInputs = mutableMapOf<AgentId, StableUserMessage>()
     val completedChildren = mutableListOf<AgentId>()
-    val completionCallerTerminals = mutableListOf<EnvironmentTerminalRef?>()
     private var next = root.value + 1
 
     fun storage(agentId: AgentId) = storages.getValue(agentId)
@@ -829,7 +881,7 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         if (admission != ControlAdmission.Accepted) {
             return InteractiveControlAdmissionResult(admission)
         }
-        val reopened = if (record.completed) {
+        val reopened = if (record.parentAgentId != null && record.completed) {
             records[agentId] = record.copy(completionStatus = null)
             true
         } else {
@@ -848,31 +900,28 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         agentId: AgentId,
         outcome: AgentCompletionOutcome,
         reason: String?,
-        callerTerminalId: EnvironmentTerminalRef?,
     ): AgentCompletionResult {
-        completionCallerTerminals += callerTerminalId
         val record = records.getValue(agentId)
-        val parentId = record.parentAgentId
+        val parentId = requireNotNull(record.parentAgentId) { "Root Session $agentId cannot be completed." }
         val transitioned = !record.completed
         if (transitioned) {
-            if (parentId != null) completedChildren += agentId
+            completedChildren += agentId
             records[agentId] = record.copy(completionStatus = outcome)
-            if (parentId != null && !records.getValue(parentId).completed) {
-                store.enqueueControl(
-                    parentId,
-                    TurnControl.Steer(
-                        "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
-                        listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
-                    ),
-                    ControlDeduplicationScope.System,
-                )
-            }
+            store.enqueueControl(
+                parentId,
+                TurnControl.Steer(
+                    "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
+                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
+                ),
+                ControlDeduplicationScope.System,
+            )
         }
-        val cancelled = storage(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
-        return AgentCompletionResult(record.completionStatus ?: outcome, transitioned, cancelled.isNotEmpty())
+        return AgentCompletionResult(record.completionStatus ?: outcome, transitioned)
     }
     override suspend fun reopenAgent(agentId: AgentId): Boolean {
-        val record = records[agentId]?.takeIf { it.completed } ?: return false
+        val record = records[agentId] ?: return false
+        require(record.parentAgentId != null) { "Root Session $agentId cannot be reopened." }
+        if (!record.completed) return false
         records[agentId] = record.copy(completionStatus = null)
         return true
     }
@@ -908,7 +957,6 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
             override val createdAt = null
             override val lastActivityAt = null
             override val lifecycle = entryLifecycle
-            override val completionStatus = records[rootAgentId]?.completionStatus
             override val hasError = entryHasError
             override val running = false
             override val cwd = settings.cwd

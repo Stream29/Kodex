@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -216,19 +215,6 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
     ): Int
 
-    /** For nonterminal output, lets a concurrent completion transaction claim settlement first. */
-    public suspend fun settlePendingIfNotCompletedByTerminal(
-        revertClock: RevertClock,
-        turnClock: TurnClock,
-        pending: PendingRecord,
-        completed: AgentCommit.CompletedTool?,
-        timestamp: Instant = Clock.System.now(),
-        trailingCommits: List<AgentCommit> = emptyList(),
-        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
-        rejectIfTerminalGuarded: EnvironmentTerminalRef,
-        rejectIfCompleted: Boolean = false,
-    ): Int = settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
-
     /**
      * Checks both clocks and replaces the exact [oldPending] record in the latest unstable
      * snapshot without changing the position of any pending record. Appends the updated
@@ -352,17 +338,8 @@ public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_u
 /** Thrown when answering a question that has been cancelled. */
 public class AskUserAlreadyCancelled(askId: AskId) : IllegalStateException("ask_user #$askId has been cancelled.")
 
-/** Thrown when creating an AskUser prompt or similar mutation on an already completed Agent. */
-public class AgentAlreadyCompletedException(public val agentId: AgentId? = null) : IllegalStateException(
-    if (agentId != null) "Agent $agentId is already completed." else "Agent is already completed.",
-)
-
 /** An attempted replacement or settlement did not match a record in the latest pending snapshot. */
 public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")
-
-/** The storage lock was released without writing; settlement must honor the completion. */
-public class TerminalCompletionPreemptedException(public val terminalId: EnvironmentTerminalRef) :
-    IllegalStateException("Completion preempted settlement of terminal ${terminalId.value}.")
 
 /** Validates a non-empty batch with at most one snapshot, checkpoint or continuation per role. */
 public fun validateCommitBatch(commits: List<AgentCommit>) {

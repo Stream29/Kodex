@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
-import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
@@ -202,16 +201,12 @@ public class PostgresScheduleRepository internal constructor(
             ?.takeIf { it.triggerAt <= now }
             ?: return@write null
 
-        // Upgrade to FOR NO KEY UPDATE SKIP LOCKED so reopening completion_status needs no
-        // mid-transaction lock upgrade and never blocks on an agent deletion cascading onto schedules.
-        val agentRow = AgentsTable.select(AgentsTable.agentId, AgentsTable.completionStatus)
+        // Skip locked root rows so firing never blocks on a concurrent root deletion cascading onto schedules.
+        AgentsTable.select(AgentsTable.agentId)
             .where { AgentsTable.agentId eq claimed.agentId.value }
             .forUpdate(PostgreSQL.ForNoKeyUpdate(mode = PostgreSQL.MODE.SKIP_LOCKED))
             .singleOrNull()
             ?: return@write null
-        if (agentRow[AgentsTable.completionStatus] != null) {
-            reopenAgentInTransaction(claimed.agentId)
-        }
 
         val currentTrigger = (SchedulesTable.scheduleId eq claimed.scheduleId) and
             (SchedulesTable.triggerAt eq claimed.triggerAt) and (SchedulesTable.cron eq claimed.cron)

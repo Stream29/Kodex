@@ -46,7 +46,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -71,53 +70,31 @@ import kotlin.time.Duration.Companion.seconds
 val environmentTerminalStoreUnitTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
-    test("short terminal wait observes exit, reports a running timeout, and falls back when subscription fails") {
+    test("terminal snapshot reads retained running timeout and exited status") {
         SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-            EnvironmentTerminalStore(redis, keyPrefix = "env-term-short-wait:${UUID.randomUUID()}").use { store ->
-                val environment = EnvironmentId("short-wait")
+            EnvironmentTerminalStore(redis, keyPrefix = "env-term-snapshot:${UUID.randomUUID()}").use { store ->
+                val environment = EnvironmentId("snapshot-read")
                 val summary = store.createPendingRunning(
                     environmentId = environment, environmentName = "fixture", command = "complete", cwd = "/work",
                 )
                 val startedAt = Clock.System.now()
-                val timeoutClient = RemoteSpawnTerminalClient(
+                val client = RemoteSpawnTerminalClient(
                     targetProvider = { error("Snapshots do not start terminals.") },
                     terminalStoreProvider = { store },
                 )
                 val running = assertNotNull(
-                    timeoutClient.awaitTerminalSnapshot(summary.ref, 100, startedAt, timedOut = true, timeoutMs = 10L),
+                    client.snapshotTerminal(summary.ref, 100, startedAt, timedOut = true),
                 )
                 assertEquals(TerminalExecutionStatus.Running, running.status)
                 assertTrue(running.timedOut)
-                val observedRunning = CompletableDeferred<Unit>()
-                val terminal = RemoteSpawnTerminalClient(
-                    targetProvider = { error("Snapshots do not start terminals.") },
-                    terminalStoreProvider = { store },
-                    observeTerminal = { source, id ->
-                        source.observe(id).onEach { if (it?.lifecycle == TerminalLifecycle.Running) observedRunning.complete(Unit) }
-                    },
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(summary.ref, environment, 0uL, "completed".encodeToByteArray(), exitCode = 0),
                 )
-                coroutineScope {
-                    val awaitingExit = async {
-                        terminal.awaitTerminalSnapshot(summary.ref, 100, startedAt, timedOut = true, timeoutMs = 1_500L)
-                    }
-                    withTimeout(1_000L) { observedRunning.await() }
-                    assertIs<TerminalHttpReportResult.Accepted>(
-                        store.acceptHttpReport(summary.ref, environment, 0uL, "completed".encodeToByteArray(), exitCode = 0),
-                    )
-                    val exited = assertNotNull(awaitingExit.await())
-                    assertEquals(TerminalExecutionStatus.Exited, exited.status)
-                    assertEquals(0, exited.exitCode)
-                    assertEquals(false, exited.timedOut)
-                    assertContains(exited.output, "completed")
-                }
-                val brokenSubscription = RemoteSpawnTerminalClient(
-                    targetProvider = { error("Snapshots do not start terminals.") },
-                    terminalStoreProvider = { store },
-                    observeTerminal = { _, _ -> flow { throw BusinessRejected(BusinessErrorCode.UNAVAILABLE) } },
-                )
-                val fallback = assertNotNull(brokenSubscription.awaitTerminalSnapshot(summary.ref, 100, startedAt, timeoutMs = 1_500L))
-                assertEquals(TerminalExecutionStatus.Exited, fallback.status)
-                assertEquals(0, fallback.exitCode)
+                val exited = assertNotNull(client.snapshotTerminal(summary.ref, 100, startedAt, timedOut = true))
+                assertEquals(TerminalExecutionStatus.Exited, exited.status)
+                assertEquals(0, exited.exitCode)
+                assertEquals(false, exited.timedOut)
+                assertContains(exited.output, "completed")
             }
         }
     }

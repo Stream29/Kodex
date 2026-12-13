@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.schedules
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
@@ -119,19 +118,16 @@ private class SchedulesCatalogViewModelImpl(
             lifecycle = SessionLifecycle.Scheduled,
             running = entry.sessionRunning,
             hasPendingAsk = entry.sessionHasPendingAsk,
+            awaitingEvent = entry.sessionAwaitingEvent,
             hasError = entry.sessionHasError,
             offline = !entry.environmentOnline,
             updatedAt = entry.updatedAt,
             createdAt = entry.createdAt,
-            completionStatus = entry.sessionCompletionStatus,
         )
     }
 
     override suspend fun open(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.open(it) } }
     override suspend fun rename(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.rename(it) } }
-    override suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?) {
-        if (row(rootAgentId) != null) actions.setCompletion(rootAgentId, outcome)
-    }
     override suspend fun requestDelete(rootAgentId: AgentId) {
         row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
     }
@@ -191,13 +187,13 @@ private class SchedulesCatalogViewModelImpl(
                             expanded = rootAgentId !in collapsed,
                             running = session.sessionRunning,
                             hasPendingAsk = session.sessionHasPendingAsk,
-                            completionStatus = session.sessionCompletionStatus,
                             environmentOnline = session.environmentOnline,
                             items = entries.map {
                                 ScheduleItem(it.record.scheduleId, it.record.description, it.record.cron, it.record.triggerAt)
                             },
                             createdAt = session.createdAt,
                             updatedAt = session.updatedAt,
+                            awaitingEvent = session.sessionAwaitingEvent,
                             hasError = session.sessionHasError,
                         )
                     })

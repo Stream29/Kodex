@@ -1,12 +1,23 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
@@ -180,7 +191,7 @@ val offscreenV015RendererTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("idle actions stay in the header and active Stop stays in the Composer") { runtimeScene { _, runtime, owner ->
+    test("Session Config Execution reflects live runtime state and controls, while active Stop also stays in the Composer") { runtimeScene { _, runtime, owner ->
         val base = pageAgent("eight-state", runtime, owner)
         val runtimeStateFlow = MutableStateFlow(
             RuntimeConfigurationState(
@@ -205,9 +216,9 @@ val offscreenV015RendererTest by testSuite {
             override fun forceCompact() { commands += "compact" }
         }
         val editor = OffscreenComposerEditorRenderer()
-        val scene = OffscreenScene.create(width = 420, height = 760) {
+        val scene = OffscreenScene.create(width = 900, height = 700) {
             UiTheme {
-                Column(Modifier.fillMaxSize()) {
+                Row(Modifier.fillMaxSize()) {
                     val graphical = rememberComposeAgentPageRenderer(
                         remember { ComposeHistoryViewState() },
                         runtimeConfiguration = runtimeStateFlow.value,
@@ -224,80 +235,164 @@ val offscreenV015RendererTest by testSuite {
                             }
                         }
                     }
-                    AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
-                    ComposeBuiltInSessionConfigBody(
-                        agent = agent,
-                        environments = null,
-                        onBrowseWorkingDirectory = {},
-                        onOpenSettings = {},
-                        onOperationFailure = { throw it },
-                        isCurrent = { true },
-                    )
+                    Box(Modifier.weight(1f).fillMaxHeight()) {
+                        AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
+                    }
+                    Box(Modifier.width(300.dp).fillMaxHeight()) {
+                        ComposeBuiltInSessionConfigBody(
+                            agent = agent,
+                            environments = null,
+                            onBrowseWorkingDirectory = {},
+                            onOpenSettings = {},
+                            onOperationFailure = { throw it },
+                            isCurrent = { true },
+                        )
+                    }
                 }
             }
         }
+        fun taggedNode(tag: String) = scene.nodes().singleOrNull {
+            it.config.getOrNull(SemanticsProperties.TestTag) == tag
+        }
+        fun taggedDisabled(tag: String): Boolean {
+            val node = taggedNode(tag) ?: return false
+            fun hasDisabled(current: SemanticsNode): Boolean =
+                current.config.getOrNull(SemanticsProperties.Disabled) != null || current.children.any(::hasDisabled)
+            return generateSequence(node) { it.parent }.any { it.config.getOrNull(SemanticsProperties.Disabled) != null } ||
+                hasDisabled(node)
+        }
+        fun clickTagged(tag: String) {
+            val node = assertNotNull(taggedNode(tag))
+            val position = node.boundsInWindow.center
+            scene.scene.sendPointerEvent(
+                PointerEventType.Press, position,
+                buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary,
+            )
+            scene.scene.sendPointerEvent(
+                PointerEventType.Release, position,
+                buttons = PointerButtons(), button = PointerButton.Primary,
+            )
+        }
         try {
-            // AssistantFinal -> Compact only
+            // AssistantFinal -> Idle + Compact only in Session Config; expanded skips the Session header bar.
             base.state.value = AgentStateSnapshot.AssistantFinal
             scene.settle {
-                scene.hasText("Compact") &&
+                scene.hasText("Idle") &&
+                    taggedNode("session-config-idle-Compact") != null &&
                     !scene.hasText("Resume") &&
                     !scene.hasText("Clear pending")
             }
-            scene.click("Compact")
+            assertFalse(scene.hasDescription("Session header"), "Expanded Session Config must skip the blank header bar")
+            clickTagged("session-config-idle-Compact")
 
-            // ToolPending -> Resume + Clear pending (no Compact)
+            // ToolPending -> Idle + Pending tools + Resume + Clear pending (no Compact)
             base.state.value = AgentStateSnapshot.ToolPending(
                 listOf(PendingReadMedia("call-media", arguments = ReadMediaToolArguments("img.png"))),
             )
-            scene.settle { scene.hasText("Resume") && scene.hasText("Clear pending") && !scene.hasText("Compact") }
-            scene.click("Resume")
-            scene.click("Clear pending")
+            scene.settle {
+                scene.hasText("Pending tools") &&
+                    taggedNode("session-config-idle-Resume") != null &&
+                    taggedNode("session-config-idle-ClearPending") != null &&
+                    taggedNode("session-config-idle-Compact") == null
+            }
+            clickTagged("session-config-idle-Resume")
+            clickTagged("session-config-idle-ClearPending")
             assertEquals(listOf("compact", "resume", "clear"), commands)
 
-            // AwaitPending -> Clear pending only
+            // AwaitPending -> Idle + Awaiting event + Clear pending only
             base.state.value = AgentStateSnapshot.AwaitPending(
                 listOf(PendingAwait(
                     "await-1", arguments = AwaitEventArguments(message = "Wait for user", timeoutSeconds = 30),
                     timeoutAt = Instant.fromEpochSeconds(30),
                 )),
             )
-            scene.settle { scene.hasText("Clear pending") && !scene.hasText("Resume") }
+            scene.settle {
+                scene.hasText("Awaiting event") &&
+                    taggedNode("session-config-idle-ClearPending") != null &&
+                    taggedNode("session-config-idle-Resume") == null
+            }
 
             val clearClick = assertNotNull(generateSequence(scene.text("Clear pending")) { it.parent }
                 .firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.action })
             base.timelineCommandInProgress.value = true
             clearClick()
             assertEquals(listOf("compact", "resume", "clear"), commands)
-            scene.settle {
-                generateSequence(scene.text("Clear pending")) { it.parent }
-                    .any { it.config.getOrNull(SemanticsProperties.Disabled) != null }
-            }
+            scene.settle { taggedDisabled("session-config-idle-ClearPending") }
             assertFalse(scene.hasText("Clear pending submitted."))
             assertFalse(scene.hasText("Clear pending outcome unknown."))
             base.timelineCommandInProgress.value = false
-            base.state.value = AgentStateSnapshot.Compacted
-            scene.settle { !scene.hasText("Clear pending") && !scene.hasText("Compact") }
 
-            // Active turn -> Stop only, even if a timeline command is still in progress.
+            // Error predecessor combinations: Empty+Error / Compacted+Error, AssistantFinal+Error, Resume-only, Both.
+            base.state.value = AgentStateSnapshot.Error(canResume = false, canCompact = false)
+            scene.settle {
+                scene.hasText("Error") &&
+                    taggedNode("session-config-idle-Resume") == null &&
+                    taggedNode("session-config-idle-Compact") == null &&
+                    taggedNode("session-config-idle-ClearPending") == null
+            }
+            base.state.value = AgentStateSnapshot.Error(canResume = false, canCompact = true)
+            scene.settle {
+                scene.hasText("Error") &&
+                    taggedNode("session-config-idle-Resume") == null &&
+                    taggedNode("session-config-idle-Compact") != null
+            }
+            base.state.value = AgentStateSnapshot.Error(canResume = true, canCompact = false)
+            scene.settle {
+                scene.hasText("Error") &&
+                    taggedNode("session-config-idle-Resume") != null &&
+                    taggedNode("session-config-idle-Compact") == null
+            }
+            base.state.value = AgentStateSnapshot.Error(canResume = true, canCompact = true)
+            scene.settle {
+                scene.hasText("Error") &&
+                    taggedNode("session-config-idle-Resume") != null &&
+                    taggedNode("session-config-idle-Compact") != null
+            }
+
+            // Compacted -> Idle without idle controls; independent requestUserInput surfaces Awaiting reply.
+            base.state.value = AgentStateSnapshot.Compacted
+            scene.settle {
+                !scene.hasText("Error") &&
+                    taggedNode("session-config-idle-ClearPending") == null &&
+                    taggedNode("session-config-idle-Compact") == null &&
+                    taggedNode("session-config-idle-Resume") == null
+            }
+            base.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(99))
+            scene.settle { scene.hasText("Awaiting reply") }
+            base.inputPorts.pending.value = null
+            scene.settle { !scene.hasText("Awaiting reply") }
+
+            // Active turn -> Running + Stop in both Session Config and Composer, even if a timeline command is in progress.
             base.composer.update("")
             base.timelineCommandInProgress.value = true
             base.turnState.value = activeTestTurnState(TurnPhase.ExecuteTool)
-            scene.settle { scene.hasComposerAction("Stop", enabled = true) && !scene.hasText("Clear pending") }
-            scene.assertOnlyComposerAction("Stop")
-            scene.click("Stop")
+            scene.settle(waitForIdle = false) {
+                scene.hasText("Running") &&
+                    scene.hasComposerAction("Stop", enabled = true) &&
+                    taggedNode("session-config-stop") != null &&
+                    !taggedDisabled("session-config-stop") &&
+                    taggedNode("session-config-idle-ClearPending") == null
+            }
+            val composerStop = scene.assertOnlyComposerAction("Stop")
+            clickTagged("session-config-stop")
+            assertTrue(assertNotNull(composerStop.config.getOrNull(SemanticsActions.OnClick)?.action)())
             base.turnState.value = activeTestTurnState(TurnPhase.Cancelling)
-            scene.settle { scene.hasComposerAction("Stop", enabled = false) }
-            scene.click("Stop")
-            assertEquals(listOf("compact", "resume", "clear", "cancel"), commands)
+            scene.settle {
+                scene.hasText("Cancelling") &&
+                    scene.hasComposerAction("Stop", enabled = false) &&
+                    taggedDisabled("session-config-stop")
+            }
+            clickTagged("session-config-stop")
+            assertEquals(listOf("compact", "resume", "clear", "cancel", "cancel"), commands)
             scene.assertNoHistoryMiddleDot()
         } finally {
             try { scene.close() } finally { base.closeFixture() }
         }
     } }
 
-    test("AgentPage header keeps a collapsed summary and reports unavailability on its warning button") { runtimeScene { _, runtime, owner ->
+    test("AgentPage header keeps a collapsed summary without idle buttons and skips rendering when Session Config expands") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("header-feedback", runtime, owner)
+        agent.state.value = AgentStateSnapshot.UserMessage
         var expanded by mutableStateOf(false)
         val unavailable = io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason.ProviderUnavailable("test-provider")
         val scene = OffscreenScene.create(width = 900, height = 500) {
@@ -330,7 +425,8 @@ val offscreenV015RendererTest by testSuite {
             }
         }
         try {
-            scene.settle { scene.hasText("test-model medium") && scene.hasText("Unknown:header-feedback") }
+            scene.settle { scene.hasDescription("Session header") && scene.hasText("test-model medium") && scene.hasText("Unknown:header-feedback") }
+            assertFalse(scene.hasText("Resume") || scene.hasText("Compact") || scene.hasText("Clear pending"))
             agent.executionUnavailable.value = unavailable
             scene.settle {
                 scene.hasText("test-model medium") && scene.hasText("Unknown:header-feedback") &&
@@ -346,7 +442,7 @@ val offscreenV015RendererTest by testSuite {
                 }
             }
             expanded = true
-            scene.settle { !scene.hasText("test-model medium") && !scene.hasText("Unknown:header-feedback") }
+            scene.settle { !scene.hasDescription("Session header") && !scene.hasText("test-model medium") && !scene.hasText("Unknown:header-feedback") }
             scene.assertNoHistoryMiddleDot()
         } finally {
             try { scene.close() } finally { agent.closeFixture() }

@@ -169,8 +169,7 @@ private fun DirectoryQueryFailure.toSpawnRejection(): Rejection = when (this) {
 }
 
 internal suspend fun readCreationSource(agents: AgentReadService, agentId: AgentId): KodexAgentSettings? {
-    val record = agents.getAgentRecord(agentId) ?: return null
-    if (record.completed) return null
+    agents.getAgentRecord(agentId) ?: return null
     return agents.getAgentStorage(agentId)?.getSettingsAtOrNull(Int.MAX_VALUE)
 }
 

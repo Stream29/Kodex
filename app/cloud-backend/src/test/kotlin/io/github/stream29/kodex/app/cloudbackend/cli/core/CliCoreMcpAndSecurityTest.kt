@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.cloudbackend.TestBusinessProtocolVersion
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.cloudbackend.AgentCliCredentialRegistry
@@ -336,10 +337,27 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
                 fixture.fake.lastSessionSpawn?.source,
             )
 
-            // agent complete (no --agent) targets identity.host with identity.host.invocationId
-            val completeResp = postAgentCli(listOf("agent", "complete", "--success"))
+            // agent complete (no --agent) targets identity.host (root #7, rejected as root — NEVER forged 999)
+            val rootCompleteResp = postAgentCli(listOf("agent", "complete", "--success"))
+            assertEquals(HttpStatusCode.OK, rootCompleteResp.status)
+            assertEquals("1", rootCompleteResp.headers[CliWireProtocol.ExitCodeHeader])
+            assertContains(rootCompleteResp.bodyAsText(), "kodex session archive")
+            assertNull(fixture.fake.lastCompleteCall)
+
+            // For a subagent host (#21), agent complete (no --agent) targets identity.host with identity.host.invocationId
+            val childHost = fixture.host.copy(agentId = AgentId(21), invocationId = "inv-host-21")
+            val childBearer = "Bearer ${fixture.registry.issue(childHost, 5.minutes).plaintextToken}"
+            val completeResp = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+                contentType(ContentType.Application.Json)
+                header(HttpHeaders.Authorization, childBearer)
+                header(CliWireProtocol.AgentIdHeader, "999")
+                header(CliWireProtocol.InvocationIdHeader, "spoofed-invocation")
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = listOf("agent", "complete", "--success"), tty = false)))
+            }
             assertEquals(HttpStatusCode.OK, completeResp.status)
-            assertEquals(fixture.host.agentId to fixture.host.invocationId, fixture.fake.lastCompleteCall)
+            assertEquals("0", completeResp.headers[CliWireProtocol.ExitCodeHeader])
+            assertEquals(childHost.agentId to childHost.invocationId, fixture.fake.lastCompleteCall)
 
             // ask create (no --agent) targets identity.host, NEVER forged 999
             val askResp = postAgentCli(

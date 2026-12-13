@@ -360,6 +360,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(0, listWithArchived.exitCode)
         val listedRow = Json.parseToJsonElement(listWithArchived.body).jsonObject["result"]!!.jsonObject["sessions"]!!.jsonArray.single().jsonObject
         assertEquals("archived", listedRow["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertFalse("completion_status" in listedRow)
         assertEquals(false, listedRow["has_error"]?.jsonPrimitive?.boolean)
         val unarchived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7"))))
         assertEquals(0, unarchived.exitCode)
@@ -399,8 +400,16 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(7, statusResult["agent_id"]?.jsonPrimitive?.int)
         assertEquals("workstation:/repo", statusResult["cwd"]?.jsonPrimitive?.content)
         assertEquals("active", statusResult["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertFalse("completion_status" in statusResult)
         assertEquals(false, statusResult["has_error"]?.jsonPrimitive?.boolean)
         assertEquals(950L, statusResult["context_window"]?.jsonObject?.get("effective_window_tokens")?.jsonPrimitive?.content?.toLong())
+
+        val subStatus = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "status", "--agent", "21"))))
+        assertEquals(0, subStatus.exitCode)
+        val subStatusResult = Json.parseToJsonElement(subStatus.body).jsonObject["result"]!!.jsonObject
+        assertEquals(21, subStatusResult["agent_id"]?.jsonPrimitive?.int)
+        assertFalse("lifecycle" in subStatusResult)
+        assertTrue("completion_status" in subStatusResult)
 
         val submit = assertIs<CliResult.Text>(
             engine.execute(operatorContext(listOf("agent", "submit", "--agent", "7", "--message", "next"))),
@@ -432,6 +441,18 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val reopened = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "reopen", "--agent", "21"))))
         assertEquals(0, reopened.exitCode)
 
+        val rootComplete = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "complete", "--agent", "7", "--success"))))
+        assertEquals(1, rootComplete.exitCode)
+        val rootCompleteError = Json.parseToJsonElement(rootComplete.body).jsonObject["error"]!!.jsonObject
+        assertEquals("invalid_request", rootCompleteError["code"]?.jsonPrimitive?.content)
+        assertContains(rootCompleteError["message"]?.jsonPrimitive?.content.orEmpty(), "kodex session archive")
+
+        val rootReopen = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "reopen", "--agent", "7"))))
+        assertEquals(1, rootReopen.exitCode)
+        val rootReopenError = Json.parseToJsonElement(rootReopen.body).jsonObject["error"]!!.jsonObject
+        assertEquals("invalid_request", rootReopenError["code"]?.jsonPrimitive?.content)
+        assertContains(rootReopenError["message"]?.jsonPrimitive?.content.orEmpty(), "kodex session unarchive")
+
         val fork = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "fork", "--agent", "7"))))
         assertEquals(0, fork.exitCode)
         assertEquals(HttpStatusCode.OK, fork.status)
@@ -455,28 +476,32 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertTrue(clearResult["accepted"]?.jsonPrimitive?.boolean == true)
     }
 
-    test("agent complete forwards the terminal only for its own Agent") {
+    test("agent complete rejects roots and forwards expected invocation only for its own subagent") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
-        val acp = FakeCliCoreBackend.SampleHost
-        val terminalId = FakeCliCoreBackend.SampleTerminalRef
-        val shell = acp.copy(connectionGeneration = null, terminalId = terminalId)
+        val rootHost = FakeCliCoreBackend.SampleHost
+        val childHost = rootHost.copy(agentId = AgentId(21), invocationId = "inv-host-21")
+        val shellChild = childHost.copy(connectionGeneration = null, terminalId = FakeCliCoreBackend.SampleTerminalRef)
         val command = listOf("agent", "complete", "--success")
 
-        suspend fun checkCompletion(context: CliContext, target: AgentId, invocation: String?, terminal: EnvironmentTerminalRef?) {
+        suspend fun checkCompletion(context: CliContext, target: AgentId, invocation: String?) {
             assertEquals(0, assertIs<CliResult.Text>(engine.execute(context)).exitCode)
             assertEquals(target to invocation, fake.lastCompleteCall)
-            assertEquals(terminal, fake.lastCompletionTerminal)
         }
 
-        checkCompletion(agentContext(shell, command), shell.agentId, shell.invocationId, terminalId)
+        val rootRejected = assertIs<CliResult.Text>(engine.execute(agentContext(rootHost, command)))
+        assertEquals(1, rootRejected.exitCode)
+        assertContains(rootRejected.body, "kodex session archive")
+        assertNull(fake.lastCompleteCall)
+
+        checkCompletion(agentContext(shellChild, command), shellChild.agentId, shellChild.invocationId)
         checkCompletion(
-            agentContext(shell, command + listOf("--agent", shell.agentId.value.toString())),
-            shell.agentId, shell.invocationId, terminalId,
+            agentContext(shellChild, command + listOf("--agent", shellChild.agentId.value.toString())),
+            shellChild.agentId, shellChild.invocationId,
         )
-        checkCompletion(agentContext(shell, command + listOf("--agent", "21")), AgentId(21), null, null)
-        checkCompletion(agentContext(acp, command), acp.agentId, acp.invocationId, null)
-        checkCompletion(operatorContext(command, agentHeader = "7", invocationHeader = "claimed"), AgentId(7), "claimed", null)
+        checkCompletion(agentContext(shellChild, command + listOf("--agent", "22")), AgentId(22), null)
+        checkCompletion(agentContext(childHost, command), childHost.agentId, childHost.invocationId)
+        checkCompletion(operatorContext(command, agentHeader = "21", invocationHeader = "claimed"), AgentId(21), "claimed")
     }
 
     test("acp, mcp non-oauth, provider non-oauth, settings, hook, and search commands execute end-to-end") {
@@ -1200,15 +1225,15 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = StopResult.Requested
 
     var lastCompletionReason: String? = null
-    var lastCompletionTerminal: EnvironmentTerminalRef? = null
 
     override suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
-        callerTerminalId: EnvironmentTerminalRef?,
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        expectedInvocationId: String?,
     ): AgentCompletionReceipt {
         lastCompleteCall = agentId to expectedInvocationId
         lastCompletionReason = reason
-        lastCompletionTerminal = callerTerminalId
         return AgentCompletionReceipt(agentId, outcome)
     }
 

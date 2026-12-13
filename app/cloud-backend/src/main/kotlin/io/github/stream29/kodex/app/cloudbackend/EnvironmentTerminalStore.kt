@@ -440,7 +440,7 @@ internal class EnvironmentTerminalStore(
                         check(admission == null || admission.isAccepted) {
                             "Conflicting terminal exit command ${event.terminalId.value}."
                         }
-                        // A missing or completed owner is acknowledged without entering its mailbox.
+                        // A missing owner is acknowledged without entering a mailbox; completed subagents still receive terminal exits.
                         async.hdel(pendingEventsKey(), ref).awaitRedisCancellable()
                         delivered++
                     } catch (cancelled: CancellationException) {

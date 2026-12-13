@@ -315,6 +315,24 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
+    test("legacy unscoped admission fallback is read-only without extending TTL or guessing prefixes") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        val legacyTtlMs = 2_000L
+        InMemoryTurnStore(nowMs = clock::now, dedupTtlMs = 60_000L, onWakeup = { wakes += it }).use { store ->
+            TurnStoreContractTests.testLegacyUnscopedAdmissionFallback(
+                store = store,
+                legacyTtlMs = legacyTtlMs,
+                seedLegacyUnscoped = { agent, control, ttlMs -> store.seedLegacyUnscopedAdmission(agent, control, ttlMs) },
+                readLegacyTtlMs = { agent, commandId -> store.legacyAdmissionRemainingTtlMs(agent, commandId) },
+                hasScopedAdmission = { agent, scope, commandId -> store.hasScopedAdmission(agent, scope, commandId) },
+                advanceMs = { ms -> clock.advance(ms) },
+            )
+            // Wakeups only happened after expiry when the 4 agents finally had fresh controls accepted.
+            assertEquals(setOf(AgentId(117), AgentId(118), AgentId(119), AgentId(120)), wakes.toSet())
+        }
+    }
+
     test("close ends all subscriptions, is idempotent, and rejects further operations") {
         coroutineScope {
             val store = InMemoryTurnStore()

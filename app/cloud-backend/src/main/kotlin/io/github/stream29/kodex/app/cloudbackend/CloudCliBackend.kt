@@ -139,17 +139,14 @@ internal class CloudCliBackend(
         val state = storage.getStateAt(head.revertClock, head.headIndex)
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         val record = services.sessionRepository.getAgentRecord(agentId)
-        val lifecycle = if (record != null && record.parentAgentId == null) {
-            services.sessionRepository.getEntry(agentId).lifecycle
-        } else {
-            null
-        }
+        val isRoot = record != null && record.parentAgentId == null
+        val lifecycle = if (isRoot) services.sessionRepository.getEntry(agentId).lifecycle else null
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
             settings = settings,
             running = turnStore.getTurnState(agentId) is TurnState.Active,
             tokenMeta = meta,
-            completionStatus = record?.completionStatus,
+            completionStatus = if (isRoot) null else record?.completionStatus,
             lifecycle = lifecycle,
             hasError = state == AgentState.Error,
         )
@@ -255,9 +252,11 @@ internal class CloudCliBackend(
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
     override suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
-        callerTerminalId: EnvironmentTerminalRef?,
-    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId), callerTerminalId)
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        expectedInvocationId: String?,
+    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
 
     override suspend fun reopenAgent(agentId: AgentId) = agent.reopenAgent(agentId)
     override suspend fun forkAgent(agentId: AgentId) = global.forkAgent(agentId)

@@ -26,11 +26,23 @@ public data class SubagentsSnapshot(
     public val hiddenIdleCount: Int = 0,
     /** Metadata for the selected Agent when requested without its children. */
     public val selected: SubagentSummary? = null,
-    /** Lifecycle state of the selected Agent's owning root Session. */
-    public val selectedSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
-)
+    /** Lifecycle state of the selected Agent when it is a root Session, or `null` for subagents. */
+    public val selectedSessionLifecycle: SessionLifecycle? = null,
+) {
+    init {
+        require(selectedSessionLifecycle == null || (parent == null && selected?.parentAgentId == null)) {
+            "selectedSessionLifecycle is only populated when the selected Agent is a root Session."
+        }
+    }
+}
 
-/** Completion is independent of activity: a completed Agent can still have an active status. */
+/**
+ * Summary of one Agent in a neighborhood snapshot (`children`, `parent`, or `selected`).
+ *
+ * Completion applies exclusively to subagents (`parentAgentId != null`); root entries always carry
+ * `completionStatus = null`. Activity facts ([hasPendingAsk], [running], [awaitingEvent], [hasError])
+ * are orthogonal to [completionStatus], and [status] is deterministically derived from them.
+ */
 @Serializable
 public data class SubagentSummary(
     public val agentId: AgentId,
@@ -39,22 +51,29 @@ public data class SubagentSummary(
     public val name: String?,
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
-    public val status: TaskSessionStatus,
     public val running: Boolean,
-    public val completionStatus: AgentCompletionOutcome?,
+    public val completionStatus: AgentCompletionOutcome? = null,
     public val updatedAt: Instant?,
     public val online: Boolean,
     public val createdAt: Instant? = null,
+    public val hasPendingAsk: Boolean = false,
+    public val awaitingEvent: Boolean = false,
     public val hasError: Boolean = false,
 ) {
-    public val completed: Boolean get() = completionStatus != null
+    init {
+        require(parentAgentId != null || completionStatus == null) {
+            "Root Agent $agentId cannot carry completionStatus."
+        }
+    }
 
-    public constructor(
-        agentId: AgentId, parentAgentId: AgentId?, rootAgentId: AgentId, name: String?, cwd: AgentCwd,
-        providerConfig: AgentProviderConfig, status: TaskSessionStatus, running: Boolean, completed: Boolean,
-        updatedAt: Instant?, online: Boolean,
-    ) : this(
-        agentId, parentAgentId, rootAgentId, name, cwd, providerConfig, status, running,
-        AgentCompletionOutcome.Success.takeIf { completed }, updatedAt, online,
-    )
+    /** First matching status bucket in priority order, derived strictly from independent activity facts. */
+    public val status: TaskSessionStatus
+        get() = TaskSessionStatus.fromFacts(
+            hasPendingAsk = hasPendingAsk,
+            running = running,
+            awaitingEvent = awaitingEvent,
+            hasError = hasError,
+        )
+
+    public val completed: Boolean get() = completionStatus != null
 }

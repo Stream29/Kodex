@@ -98,7 +98,6 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val name: Column<String?> = text("name").nullable()
     public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val sessionLifecycle: Column<String> = text("session_lifecycle")
-    public val completionStatus: Column<String?> = text("completion_status").nullable()
     public val frontierIsError: Column<Boolean> = bool("frontier_is_error")
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()

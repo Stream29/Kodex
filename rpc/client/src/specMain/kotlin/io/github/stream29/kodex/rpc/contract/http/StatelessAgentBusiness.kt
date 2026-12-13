@@ -67,7 +67,9 @@ public interface StatelessAgentBusiness {
     public suspend fun stop(agentId: AgentId, request: AgentControlStopRequest): StopResult
 
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
+    /** Subagent-only completion; root Sessions are rejected with `INVALID_REQUEST`. */
     public suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt
+    /** Subagent-only reopen; root Sessions are rejected with `INVALID_REQUEST`. */
     public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     public suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry
 

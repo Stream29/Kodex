@@ -64,9 +64,9 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnStage
+import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
@@ -82,6 +82,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -378,7 +379,6 @@ private fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
                     rootAgentId = entry.rootAgentId,
                     name = entry.name,
                     lifecycle = entry.lifecycle,
-                    completionStatus = entry.completionStatus,
                     hasError = entry.hasError,
                     running = entry.running,
                     isActive = entry.isActive,
@@ -524,7 +524,9 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
             val status = buildAgentStatus(backend, target)
-            CliJson.encodeToJsonElement(CliAgentStatusOutput.serializer(), status)
+            val encoded = CliJson.encodeToJsonElement(CliAgentStatusOutput.serializer(), status).jsonObject
+            val excludedKey = if (status.lifecycle != null) "completion_status" else "lifecycle"
+            JsonObject(encoded.filterKeys { it != excludedKey })
         }
     }
 
@@ -680,7 +682,13 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             else -> callerHost?.invocationId
         }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "complete") {
-            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation, callerHost?.terminalId)
+            if (backend.isRootAgent(target)) {
+                throw CliOperationRejected(
+                    "invalid_request",
+                    "Root Sessions cannot be completed; use `kodex session archive --agent ${target.value}` instead.",
+                )
+            }
+            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation)
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
                 put("outcome", receipt.outcome.wireName)
@@ -693,6 +701,12 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         val target = if (args.option("--agent") != null) args.requiredAgentId()
             else callerSourceOrNull()?.agentId ?: cliUsage("Reopen requires a calling Agent or --agent ID.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "reopen") {
+            if (backend.isRootAgent(target)) {
+                throw CliOperationRejected(
+                    "invalid_request",
+                    "Root Sessions cannot be reopened; use `kodex session unarchive --agent ${target.value}` instead.",
+                )
+            }
             val receipt = backend.reopenAgent(target)
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
@@ -1084,8 +1098,16 @@ private suspend fun executeSessionAgentEnvelope(
         operationFailure("target_not_found", "The target Agent does not exist.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
     } catch (_: SessionNotFound) {
         operationFailure("target_not_found", "The target Session does not exist.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
-    } catch (_: AgentCompleted) {
-        operationFailure("agent_completed", "The target Agent has already completed.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
+    } catch (rejected: AgentOperationRejected) {
+        operationFailure(
+            rejected.code.name.lowercase(),
+            rejected.message ?: "Operation rejected (${rejected.code.name}).",
+            phase,
+            CliOperationOutcome.Rejected,
+            agentId,
+            rootAgentId,
+            status = HttpStatusCode.fromValue(rejected.code.status),
+        )
     } catch (_: AgentNotActive) {
         operationFailure("agent_not_active", "The target Agent is not active.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
     } catch (_: SessionHasRunningSubagents) {

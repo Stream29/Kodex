@@ -38,16 +38,16 @@ public interface PersistedSessionViewModelRegistry {
      */
     public suspend fun release(rootAgentId: AgentId): Unit
 
-    /** Archives the exact persisted root Session without altering Agent completion or releasing its local tab. */
+    /** Archives the exact persisted root Session without releasing its local tab. */
     public suspend fun archiveSession(rootAgentId: AgentId): Unit
 
-    /** Unarchives the exact persisted root Session without altering Agent completion. */
+    /** Unarchives the exact persisted root Session. */
     public suspend fun unarchiveSession(rootAgentId: AgentId): Unit
 
-    /** Completes the exact persisted Agent without altering Session archive state or releasing its local tab. */
+    /** Completes the exact persisted subagent without releasing its local tab. */
     public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit
 
-    /** Explicitly returns the exact Agent to Open, independently of its local binding and Session archive state. */
+    /** Explicitly returns the exact subagent to Open, independently of its local binding. */
     public suspend fun reopenAgent(agentId: AgentId): Unit
 
     /**

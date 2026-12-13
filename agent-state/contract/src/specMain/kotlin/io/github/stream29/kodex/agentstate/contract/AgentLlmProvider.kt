@@ -70,16 +70,6 @@ public interface AgentLlmProvider {
         onCommitted: (Int) -> Unit = {},
     ): Int
 
-    public suspend fun clearPendingMatching(
-        host: ProviderHost,
-        message: String,
-        includeAwaits: Boolean = false,
-        shouldClear: (PendingRecord) -> Boolean = { true },
-        onCommitted: (Int) -> Unit = {},
-    ): Int = clearPendingUsingLegacy(host.storage, host.currentFrontier(), includeAwaits, shouldClear) {
-        clearPending(host, message, includeAwaits, onCommitted)
-    }
-
     /** Providers without dynamic configuration expose an empty snapshot. */
     public fun observeConfigOptions(): Flow<List<AcpConfigOption>> = flowOf(emptyList())
 

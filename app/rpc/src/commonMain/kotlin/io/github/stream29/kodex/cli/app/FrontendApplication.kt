@@ -100,12 +100,11 @@ public actual fun httpFrontendServices(
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
         val catalog = domains.sessionGroups(
-            open = { id, name, environmentId, completionStatus, lifecycle, hasError ->
+            open = { id, name, environmentId, lifecycle, hasError ->
                 views.openImmediate(
                     id,
                     initialName = name,
                     initialEnvironmentId = environmentId,
-                    initialCompletionStatus = completionStatus,
                     initialSessionLifecycle = lifecycle,
                     initialHasError = hasError,
                 )

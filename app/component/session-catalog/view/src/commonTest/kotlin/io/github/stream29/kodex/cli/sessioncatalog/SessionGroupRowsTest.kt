@@ -82,7 +82,6 @@ val sessionGroupRowsTest by testSuite {
         val archivedAt = kotlin.time.Instant.parse("2026-12-01T00:00:00Z")
         val archived = row(7).copy(
             lifecycle = SessionLifecycle.Archived(archivedAt),
-            completionStatus = AgentCompletionOutcome.Success,
             hasError = true,
         )
         val scheduled = row(8).copy(
@@ -320,67 +319,109 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(AgentId(1), rows.filterIsInstance<SessionGroupRow.Entry>().single().entry.rootAgentId)
     }
 
-    test("root and child context menus separate lifecycle archive from completion and running") {
+    test("root and child context menus strictly isolate archive vs completion and emit unified dot-free header lines") {
         val lifecycles = listOf(
+            null,
             SessionLifecycle.Active,
             SessionLifecycle.Scheduled,
             SessionLifecycle.Archived(kotlin.time.Instant.parse("2026-12-01T00:00:00Z")),
         )
-        for (child in listOf(false, true)) {
-            for (lifecycle in lifecycles) {
-                for (completion in listOf(null, AgentCompletionOutcome.Success, AgentCompletionOutcome.Failure)) {
-                    for (running in listOf(false, true)) {
-                        val calls = mutableListOf<String>()
-                        val label = if (child) "Copy agent ID" else "Copy session ID"
-                        val entry = row(7).copy(
-                            isChild = child,
-                            lifecycle = lifecycle,
-                            completionStatus = completion,
-                            running = running,
-                        )
-                        val actions = sessionCatalogMenuActions(
-                            row = entry,
-                            onRename = { calls += "rename" },
-                            onDelete = { calls += "delete" },
-                            deleteEnabled = !running,
-                            onCopyId = { calls += "copy:${it.value}" },
-                            copyIdLabel = label,
-                            onSetCompletion = { id, outcome -> calls += "${id.value}:$outcome" },
-                            onSetArchived = if (child) null else { id, archived -> calls += "archive:${id.value}:$archived" },
-                        )
-                        val expectedArchiveLabel = when {
-                            child -> emptyList()
-                            lifecycle.isArchived -> listOf("Unarchive")
-                            else -> listOf("Archive")
-                        }
-                        assertEquals(
-                            listOf(label) + (if (child) emptyList() else listOf("Rename")) +
-                                expectedArchiveLabel +
-                                (if (completion == null) listOf("Complete as successful", "Complete as failed") else listOf("Reopen")) +
-                                (if (child) emptyList() else listOf("Delete")),
-                            actions.map { it.label },
-                        )
-                        assertEquals(
-                            actions.filter { it.label == "Complete as failed" || it.label == "Delete" },
-                            actions.filter { it.destructive },
-                        )
-                        val expectedDisabled = buildList {
-                            if (!child && lifecycle == SessionLifecycle.Scheduled) add("Archive")
-                            if (!child && running) add("Delete")
-                        }
-                        assertEquals(expectedDisabled, actions.filterNot { it.enabled }.map { it.label })
-                        actions.forEach { it.invoke() }
-                        assertEquals("copy:7", calls.first())
-                        val expectedArchiveCall = when {
-                            child || lifecycle == SessionLifecycle.Scheduled -> emptyList()
-                            lifecycle == SessionLifecycle.Active -> listOf("archive:7:true")
-                            else -> listOf("archive:7:false")
-                        }
-                        assertEquals(expectedArchiveCall, calls.filter { it.startsWith("archive:") })
-                        assertEquals(if (completion == null) listOf("7:Success", "7:Failure") else listOf("7:null"), calls.filter { it.startsWith("7:") })
-                        assertEquals(!child && !running, "delete" in calls)
-                    }
+        for (lifecycle in lifecycles) {
+            for (running in listOf(false, true)) {
+                val calls = mutableListOf<String>()
+                val entry = row(7).copy(
+                    isChild = false,
+                    lifecycle = lifecycle,
+                    running = running,
+                    awaitingEvent = running,
+                    hasError = !running,
+                )
+                val actions = sessionCatalogMenuActions(
+                    row = entry,
+                    onRename = { calls += "rename" },
+                    onDelete = { calls += "delete" },
+                    deleteEnabled = !running,
+                    onCopyId = { calls += "copy:${it.value}" },
+                    copyIdLabel = "Copy session ID",
+                    onSetCompletion = { id, outcome -> calls += "${id.value}:$outcome" },
+                    onSetArchived = { id, archived -> calls += "archive:${id.value}:$archived" },
+                )
+                val expectedArchiveLabel = when (lifecycle) {
+                    SessionLifecycle.Active -> listOf("Archive")
+                    is SessionLifecycle.Archived -> listOf("Unarchive")
+                    SessionLifecycle.Scheduled, null -> emptyList()
                 }
+                assertEquals(
+                    listOf("Copy session ID", "Rename") + expectedArchiveLabel + listOf("Delete"),
+                    actions.map { it.label },
+                )
+                assertEquals(actions.filter { it.label == "Delete" }, actions.filter { it.destructive })
+                val expectedDisabled = if (running) listOf("Delete") else emptyList()
+                assertEquals(expectedDisabled, actions.filterNot { it.enabled }.map { it.label })
+                actions.forEach { it.invoke() }
+                assertEquals("copy:7", calls.first())
+                val expectedArchiveCall = when (lifecycle) {
+                    SessionLifecycle.Active -> listOf("archive:7:true")
+                    is SessionLifecycle.Archived -> listOf("archive:7:false")
+                    SessionLifecycle.Scheduled, null -> emptyList()
+                }
+                assertEquals(expectedArchiveCall, calls.filter { it.startsWith("archive:") })
+                assertTrue(calls.none { it.startsWith("7:") })
+                assertEquals(!running, "delete" in calls)
+
+                val info = sessionCatalogMenuInformationLines(entry, createdAt = "created", updatedAt = "updated")
+                assertEquals("Session #7", info[1])
+                assertTrue(info.none { '\u00B7' in it }, info.toString())
+                val statusLine = info.single { it.startsWith("Status: ") }
+                assertEquals(running, "Awaiting event" in statusLine)
+                assertEquals(!running, "Error" in statusLine)
+            }
+        }
+        for (completion in listOf(null, AgentCompletionOutcome.Success, AgentCompletionOutcome.Failure)) {
+            for (running in listOf(false, true)) {
+                val calls = mutableListOf<String>()
+                val entry = row(9).copy(
+                    isChild = true,
+                    lifecycle = null,
+                    completionStatus = completion,
+                    running = running,
+                    hasPendingAsk = running,
+                    awaitingEvent = true,
+                )
+                val actions = sessionCatalogMenuActions(
+                    row = entry,
+                    onRename = { calls += "rename" },
+                    onDelete = { calls += "delete" },
+                    deleteEnabled = !running,
+                    onCopyId = { calls += "copy:${it.value}" },
+                    copyIdLabel = "Copy agent ID",
+                    onSetCompletion = { id, outcome -> calls += "${id.value}:$outcome" },
+                    onSetArchived = { id, archived -> calls += "archive:${id.value}:$archived" },
+                )
+                assertEquals(
+                    listOf("Copy agent ID") +
+                        (if (completion == null) listOf("Complete as successful", "Complete as failed") else listOf("Reopen")),
+                    actions.map { it.label },
+                )
+                assertEquals(actions.filter { it.label == "Complete as failed" }, actions.filter { it.destructive })
+                assertTrue(actions.all { it.enabled }, "Child actions must not be disabled by running")
+                actions.forEach { it.invoke() }
+                assertEquals("copy:9", calls.first())
+                assertTrue(calls.none { it == "rename" || it == "delete" || it.startsWith("archive:") })
+                assertEquals(
+                    if (completion == null) listOf("9:Success", "9:Failure") else listOf("9:null"),
+                    calls.filter { it.startsWith("9:") },
+                )
+                val info = sessionCatalogMenuInformationLines(entry)
+                assertEquals("Agent #9", info[1])
+                assertTrue(info.none { '\u00B7' in it }, info.toString())
+                val expectedPrefix = when (completion) {
+                    AgentCompletionOutcome.Success -> "Status: Completed"
+                    AgentCompletionOutcome.Failure -> "Status: Failed"
+                    null -> "Status: Open"
+                }
+                assertTrue(info[2].startsWith(expectedPrefix), info[2])
+                assertTrue("Awaiting event" in info[2], info[2])
             }
         }
     }

@@ -9,8 +9,8 @@ import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -61,7 +61,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -78,6 +77,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -305,10 +305,22 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         stateless.observeTurnState(childId).first { it == TurnState.NotActive }
                         val subagents = global.listSubagents(rootId)
                         assertEquals(listOf(childId), subagents.children.map { it.agentId })
+                        assertEquals(SessionLifecycle.Active, subagents.selectedSessionLifecycle)
+                        assertNull(global.listSubagents(childId).selectedSessionLifecycle)
 
-                        val awaitedCancellation = async(start = CoroutineStart.UNDISPATCHED) {
-                            assertFailsWith<AskAnswerRejected> { backend.agent.awaitAskUserAnswer(childId, parkedAsk.askId) }
-                        }
+                        assertEquals(
+                            BusinessErrorCode.INVALID_REQUEST,
+                            assertFailsWith<BusinessCallException> {
+                                stateless.completeAgent(rootId, BusinessRequests.CompleteAgent())
+                            }.reportedError?.code,
+                        )
+                        assertEquals(
+                            BusinessErrorCode.INVALID_REQUEST,
+                            assertFailsWith<BusinessCallException> {
+                                stateless.reopenAgent(rootId)
+                            }.reportedError?.code,
+                        )
+
                         val frontier = storage.currentMainTrackFrontier()
                         val parkedIndex = storage.commitIfAt(
                             frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
@@ -316,19 +328,14 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                                 timeoutAt = kotlin.time.Clock.System.now() + 60.seconds)))),
                         )
                         stateless.completeAgent(childId, BusinessRequests.CompleteAgent())
-                        awaitedCancellation.await()
-                        assertEquals(AskUserCancellationReason.AgentCompleted,
-                            storage.getAskUsersAt(Int.MAX_VALUE).single().cancelled?.reason)
-                        val settled = stateless.observeHead(childId).first {
-                            it.headIndex > parkedIndex && storage.getUnstableAtOrNull(it.headIndex)?.isEmpty() == true
-                        }
-                        stateless.observeTurnState(childId).first { it == TurnState.NotActive }
-                        assertTrue(storage.getLastCommitsIn(
-                            (parkedIndex + 1)..storage.currentHead().headIndex,
-                            AgentCommitType.LlmRequestMetaTypes + AgentCommitType.AssistantMessageFinal, limit = 1,
-                            expectedRevertClock = settled.revertClock,
-                        ).isEmpty())
                         assertTrue(checkNotNull(backend.sessionRepository.getAgentRecord(childId)).completed)
+                        val storedAsk = storage.getAskUsersAt(Int.MAX_VALUE).single()
+                        assertEquals(parkedAsk.askId, storedAsk.askId)
+                        assertTrue(storedAsk.isPending)
+                        assertNull(storedAsk.cancelled)
+                        assertEquals(1, storage.getUnstableAtOrNull(storage.latestIndex())?.size)
+                        assertEquals(parkedIndex, storage.currentHead().headIndex)
+                        assertEquals(TurnState.NotActive, stateless.observeTurnState(childId).first())
 
                         // 3. Fork creates an independent root session.
                         stateless.observeTurnState(rootId).first { it == TurnState.NotActive }

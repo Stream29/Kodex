@@ -12,8 +12,15 @@ public data class AgentNeighborhood(
     public val parent: StoredAgentSummary?,
     public val hiddenIdleCount: Int = 0,
     public val selected: StoredAgentSummary? = null,
-    public val selectedSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
-)
+    /** Lifecycle state of the selected Agent when it is a root Session, or `null` for subagents. */
+    public val selectedSessionLifecycle: SessionLifecycle? = null,
+) {
+    init {
+        require(selectedSessionLifecycle == null || (parent == null && selected?.identity?.parentAgentId == null)) {
+            "selectedSessionLifecycle is only populated when the selected Agent is a root Session."
+        }
+    }
+}
 
 public data class StoredAgentSummary(
     public val identity: StoredAgent,

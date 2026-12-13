@@ -176,8 +176,10 @@ internal interface CliCoreBackend {
     suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
     suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
-        callerTerminalId: EnvironmentTerminalRef?,
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        expectedInvocationId: String?,
     ): AgentCompletionReceipt
     suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     suspend fun forkAgent(agentId: AgentId): AgentId
@@ -324,7 +326,6 @@ internal data class CliSessionCatalogRow(
     @SerialName("root_agent_id") val rootAgentId: AgentId,
     val name: String?,
     val lifecycle: SessionLifecycle = SessionLifecycle.Active,
-    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
     @SerialName("has_error") val hasError: Boolean = false,
     val running: Boolean,
     @SerialName("is_active") val isActive: Boolean,
@@ -347,7 +348,7 @@ internal data class CliAgentStatusOutput(
     val running: Boolean,
     @SerialName("latest_index") val latestIndex: Int,
     val lifecycle: SessionLifecycle? = null,
-    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
+    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome? = null,
     @SerialName("has_error") val hasError: Boolean = false,
     val now: String,
     @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,

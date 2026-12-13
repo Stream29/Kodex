@@ -21,9 +21,12 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     errorColor: Color = Color.Unspecified,
 ): AnnotatedString {
     val badges = buildList {
+        if (hasPendingAsk) add("[Awaiting reply]")
+        if (awaitingEvent) add("[Awaiting event]")
         if (hasError) add("[Error]")
         completionLabel?.let { add("[$it]") }
         if (archived) add("[Archived]")
+        if (hasSchedule) add("[Scheduled]")
     }
     val runningPrefix = if (running) runningFrame else ""
     val badgePrefix = if (badges.isEmpty()) "" else badges.joinToString(" ") + " "

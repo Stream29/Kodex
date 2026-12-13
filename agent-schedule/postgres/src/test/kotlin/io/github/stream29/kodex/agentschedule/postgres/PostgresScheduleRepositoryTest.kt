@@ -6,7 +6,6 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -20,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -690,7 +688,7 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("create atomically unarchives archived root, claimAndFireDue reopens completed root, notifyChangesInTransaction broadcasts, and small-pool polling tracks non-minimum changes") {
+    test("create atomically unarchives archived root, claimAndFireDue fires without touching root completion_status, notifyChangesInTransaction broadcasts, and small-pool polling tracks non-minimum changes") {
         openScheduleTestDatabase().use { fixture ->
             val db = fixture.database
             val archivedAt = Instant.parse("2026-12-10T00:00:00Z")
@@ -711,14 +709,13 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                     SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 7 }.single()[SessionsTable.archivedAt]
                 })
 
-                // Completing the scheduled root and then firing the due schedule atomically reopens completion_status.
-                db.transaction { markAgentCompletedInTransaction(AgentId(7), AgentCompletionOutcome.Success, null) }
-                assertEquals("success", db.transaction {
-                    AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq 7 }.single()[AgentsTable.completionStatus]
-                })
+                // Firing the due schedule enqueues the wakeup and leaves root completion_status NULL (roots have no completion axis).
                 assertTrue(writer.claimAndFireDue(due))
                 assertNull(db.transaction {
                     AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq 7 }.single()[AgentsTable.completionStatus]
+                })
+                assertNull(db.transaction {
+                    SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 7 }.single()[SessionsTable.archivedAt]
                 })
                 assertEquals(listOf(wakeupFor(first)), db.readWakeups())
 

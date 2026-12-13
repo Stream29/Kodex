@@ -206,7 +206,7 @@ private class ComposeSessionGroupsRenderer(
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
     ) = CatalogContextMenu(
         row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled && row.entry.rootAgentId !in runningRoots.value,
         onCopyId, copyIdLabel, onSetArchived, onSetCompletion,
@@ -511,6 +511,7 @@ internal fun SidebarFilterOptions(
     filters: List<SidebarFilter>,
     onOpen: () -> Unit = {},
 ) {
+    if (filters.isEmpty()) return
     var bounds by remember { mutableStateOf<Rect?>(null) }
     var opening by remember { mutableStateOf<Any?>(null) }
     DisposableEffect(Unit) {

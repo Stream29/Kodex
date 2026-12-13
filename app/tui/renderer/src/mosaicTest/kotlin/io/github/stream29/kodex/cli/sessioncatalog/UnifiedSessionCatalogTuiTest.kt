@@ -9,7 +9,6 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -27,7 +26,7 @@ import kotlin.time.Duration.Companion.minutes
 
 val unifiedSessionCatalogTuiTest by testSuite {
     for (tasks in listOf(false, true)) {
-        test("${if (tasks) "Tasks" else "Sessions"} uses 3-partition lifecycle rows and separates Archive from Complete") {
+        test("${if (tasks) "Tasks" else "Sessions"} uses 3-partition lifecycle rows, independent badges, and Root-only menu") {
             runMosaicTest {
                 val reads = SidebarReads()
                 val actions = SidebarActions()
@@ -37,7 +36,7 @@ val unifiedSessionCatalogTuiTest by testSuite {
                 try {
                     setContentAndSnapshot {
                         TuiPopupHost(Modifier.width(80).height(28)) {
-                            val renderer = rememberMosaicSessionGroupsRenderer(40)
+                            val renderer = rememberMosaicSessionGroupsRenderer(48)
                             if (tasks) TasksCatalogContent(taskCatalog, null, renderer, onFailure = { throw it })
                             else SessionGroupsContent(sessions, null, renderer, onFailure = { throw it })
                             renderer.Overlays()
@@ -46,7 +45,7 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     val first = screen { "Local draft" in it && "Review" in it && "Broken" in it }
                     assertFalse("[ACP]" in first, first)
                     val reply = first.lines().first { "Review" in it }
-                    assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
+                    assertTrue(Regex("[⠋-⠿]\\[Awaiting reply\\] Review \\(Offline\\)").containsMatchIn(reply), first)
                     assertFalse("5m ago" in reply, reply)
                     val localLine = first.lines().first { "Local draft" in it }
                     assertTrue("5m ago" in localLine, localLine)
@@ -87,16 +86,28 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     filters(false, false)
                     toggle("Show archived")
                     val archivedOnly = filters(true, false)
-                    assertTrue("[Completed] [Archived] Old draft" in archivedOnly, archivedOnly)
+                    assertTrue("[Awaiting event] [Archived] Old draft" in archivedOnly, archivedOnly)
+                    assertFalse("[Completed]" in archivedOnly, archivedOnly)
                     toggle("Show scheduled")
                     val all = filters(true, true)
+                    assertTrue("[Scheduled] Reminder" in all, all)
                     if (tasks) {
                         assertTrue(all.indexOf("Running") < all.indexOf("Reminder"), all)
                         assertTrue(all.indexOf("Reminder") < all.indexOf("Awaiting event"), all)
                         assertTrue(all.indexOf("Awaiting event") < all.indexOf("Old draft"), all)
-                        assertTrue(all.indexOf("Old draft") < all.indexOf("Error (1)"), all)
-                        assertTrue(all.indexOf("Error (1)") < all.indexOf("Idle"), all)
+                        assertTrue(all.indexOf("Old draft") < all.indexOf("Error (2)"), all)
+                        assertTrue(all.indexOf("Error (2)") < all.indexOf("Idle"), all)
                     }
+                    click(all, "Reminder", MouseEvent.Button.Right)
+                    val scheduledMenu = screen { "Session #6" in it && "Rename" in it }
+                    val scheduledMenuBody = scheduledMenu.substringAfter("Session #6")
+                    assertTrue("Status: Scheduled, Running" in scheduledMenuBody, scheduledMenu)
+                    assertFalse('\u00B7' in scheduledMenuBody, scheduledMenu)
+                    assertFalse("Archive" in scheduledMenuBody || "Unarchive" in scheduledMenuBody, scheduledMenu)
+                    assertFalse("Complete as successful" in scheduledMenuBody || "Reopen" in scheduledMenuBody || "Stop" in scheduledMenuBody, scheduledMenu)
+                    click(scheduledMenu, "Rename")
+                    screen { actions.renamed == listOf(AgentId(6)) && "Rename" !in it }
+
                     toggle("Show archived")
                     filters(false, true)
                     toggle("Show scheduled")
@@ -107,7 +118,10 @@ val unifiedSessionCatalogTuiTest by testSuite {
 
                     suspend fun rowAction(title: String, expectedIndex: Int, label: String, expectMenuDates: Boolean = false) {
                         click(screen { title in it }, title, MouseEvent.Button.Right)
-                        val menu = screen { "Index: $expectedIndex" in it && "Rename" in it }
+                        val menu = screen { "Session #$expectedIndex" in it && "Rename" in it }
+                        assertTrue("Status:" in menu, menu)
+                        assertFalse('\u00B7' in menu, menu)
+                        assertFalse("Complete as successful" in menu || "Complete as failed" in menu || "Reopen" in menu || "Stop" in menu, menu)
                         if (expectMenuDates) {
                             assertTrue("Created at:" in menu, menu)
                             assertTrue("Updated at:" in menu, menu)
@@ -115,15 +129,12 @@ val unifiedSessionCatalogTuiTest by testSuite {
                         click(menu, label)
                     }
                     rowAction("Review", 8, "Rename", expectMenuDates = true)
-                    screen { actions.renamed.isNotEmpty() && "Rename" !in it }
-                    rowAction("Review", 8, "Complete as successful")
-                    screen { actions.completions.isNotEmpty() && "Rename" !in it }
+                    screen { actions.renamed.size == 2 && "Rename" !in it }
                     rowAction("Local draft", 4, "Archive")
                     screen { actions.archived.isNotEmpty() && "Rename" !in it }
                     rowAction("Local draft", 4, "Delete")
                     screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
-                    assertEquals(listOf(reads.review.rootAgentId), actions.renamed)
-                    assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(reads.review.rootAgentId to AgentCompletionOutcome.Success), actions.completions)
+                    assertEquals(listOf(AgentId(6), reads.review.rootAgentId), actions.renamed)
                     assertEquals(listOf(reads.local.rootAgentId to true), actions.archived)
                     assertEquals(listOf(reads.local.rootAgentId), actions.deleteRequested)
                 } finally {
@@ -150,7 +161,6 @@ private class SidebarReads : SessionGroupReads {
         review, broken, local,
         entry(AgentId(5), "Old draft").copy(
             lifecycle = SessionLifecycle.Archived(tenMinutesAgo),
-            completionStatus = AgentCompletionOutcome.Success,
             awaitingEvent = true,
         ),
         entry(AgentId(6), "Reminder").copy(
@@ -159,7 +169,7 @@ private class SidebarReads : SessionGroupReads {
         ),
         entry(AgentId(7), "Failed job").copy(
             lifecycle = SessionLifecycle.Scheduled,
-            completionStatus = AgentCompletionOutcome.Failure,
+            hasError = true,
         ),
     )
     override fun unifiedSessionCatalogNonce() = nonce
@@ -169,7 +179,7 @@ private class SidebarReads : SessionGroupReads {
             cwd = "/workspace",
             partitions = mapOf(
                 SessionLifecycleKind.Active to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = fiveMinutesAgo),
-                SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(hasRunning = true, hasError = false, latestUpdatedAt = fiveMinutesAgo),
+                SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = fiveMinutesAgo),
                 SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = tenMinutesAgo),
             ),
         ),
@@ -200,7 +210,6 @@ private class SidebarReads : SessionGroupReads {
         cwd = "/workspace",
         environmentId = "host",
         lifecycle = SessionLifecycle.Active,
-        completionStatus = null,
         hasError = false,
         running = false,
         hasPendingAsk = false,
@@ -215,12 +224,10 @@ private class SidebarReads : SessionGroupReads {
 private class SidebarActions : SessionGroupActions {
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
-    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val archived = mutableListOf<Pair<AgentId, Boolean>>()
     val deleteRequested = mutableListOf<AgentId>()
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
-    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit

@@ -18,7 +18,6 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
@@ -46,10 +45,8 @@ public class KodexAgentDependencies(
     public val acpProviderFactory: AcpProviderFactory? = null,
     /** Reads the stored root-to-Agent ancestry for prompt projection. */
     public val loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
-    /** Reads the current completion outcome, for either a root or a child. */
+    /** Reads the current subagent completion outcome (always `null` for root Sessions). */
     public val readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
-    /** Fast lookup for a terminal's transactionally recorded cleanup obligation. */
-    public val hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

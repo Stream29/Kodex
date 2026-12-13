@@ -18,7 +18,6 @@ import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport.Response
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -152,7 +151,6 @@ private fun rejection(cause: Throwable, request: BusinessHttpRequest): BusinessE
         is FakeRouteRejection -> cause.code
         is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
         is SessionNotFound -> BusinessErrorCode.SESSION_NOT_FOUND
-        is AgentCompleted -> BusinessErrorCode.AGENT_COMPLETED
         is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS
         is SessionHasSchedules -> BusinessErrorCode.SESSION_HAS_SCHEDULES
         is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH

@@ -66,7 +66,6 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
         acpProviderFactory = acpProviderFactory,
         loadAgentPath = loadAgentPath,
         readCompletionStatus = readCompletionStatus,
-        hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
         toolSetFactory = { _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to TestExecClient },
     )
 }

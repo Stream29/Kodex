@@ -12,7 +12,6 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
@@ -60,9 +59,10 @@ val offscreenRunningSpinnerTest by testSuite {
             entry = entry.copy(
                 running = false,
                 lifecycle = SessionLifecycle.Archived(kotlin.time.Instant.DISTANT_PAST),
-                completionStatus = AgentCompletionOutcome.Failure,
+                hasError = true,
             )
-            scene.settle { scene.runningSpinners().isEmpty() && scene.hasText("Failed") && scene.hasText("Archived") }
+            scene.settle { scene.runningSpinners().isEmpty() && scene.hasText("Error") && scene.hasText("Archived") }
+            assertFalse(scene.hasText("Failed"))
             scene.assertIdleFrameIsStable()
         } finally { scene.close() }
     } }

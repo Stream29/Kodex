@@ -7,8 +7,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionReposi
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
@@ -44,7 +42,6 @@ private val turnPersistenceLogger = KotlinLogging.logger {}
 private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackTypes.map { it.wireName }.toTypedArray()
 
 private data class AgentOutboxPrecheckRow(
-    val completionStatus: String?,
     val cacheNonce: Long,
     val frontierKind: ExecutionFrontierKind,
 )
@@ -62,7 +59,7 @@ internal suspend fun deliverCloudEventWakeup(
     check(control.commandId == entry.commandId) { "Outbox control identity does not match its row." }
     val row = connection.prepareStatement(
         """
-        SELECT completion_status, cache_nonce, frontier_kind
+        SELECT cache_nonce, frontier_kind
         FROM agents
         WHERE agent_id = ?
         """.trimIndent(),
@@ -71,14 +68,12 @@ internal suspend fun deliverCloudEventWakeup(
         statement.executeQuery().use { rs ->
             if (!rs.next()) return
             AgentOutboxPrecheckRow(
-                completionStatus = rs.getString(1),
-                cacheNonce = rs.getLong(2),
-                frontierKind = ExecutionFrontierKind.fromWireName(rs.getString(3)),
+                cacheNonce = rs.getLong(1),
+                frontierKind = ExecutionFrontierKind.fromWireName(rs.getString(2)),
             )
         }
     }
     if (control is TurnControl.AwaitTimeout) {
-        if (row.completionStatus != null) return
         val epoch = control.targetEpoch
         if (row.cacheNonce != epoch.value) return
         if (row.frontierKind != ExecutionFrontierKind.AwaitPending &&
@@ -101,15 +96,6 @@ internal suspend fun deliverCloudEventWakeup(
         val hasTargetAwait = snapshot.events.any { it is PendingAwaitRecord && it.callId == control.callId }
         if (!hasTargetAwait) return
     }
-    val requiresOpenAgent = when (control) {
-        is TurnControl.ClearPending -> false // Completion cleanup must reach even an already completed Agent.
-        is TurnControl.AwaitTimeout -> true
-        is TurnControl.Steer -> control.events.any { event ->
-            event !is StableUserMessage && event !is StableScheduleEvent
-        }
-        else -> false
-    }
-    if (requiresOpenAgent && row.completionStatus != null) return
     val admission = turnStore.enqueueControl(entry.agentId, control, ControlDeduplicationScope.System)
     check(admission.isAccepted) {
         "Conflicting wakeup outbox command ${entry.commandId}."

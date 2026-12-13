@@ -180,14 +180,26 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             )
             assertFalse(global.getSessionCatalog(true).any { it.isActive })
             assertFailsWith<SessionNotFound> { global.deleteSession(AgentId(91)) }
-            agent.completeAgent(AgentId(90), BusinessRequests.CompleteAgent())
-            assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.completionStatus != null }.map { it.rootAgentId })
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    agent.completeAgent(AgentId(90), BusinessRequests.CompleteAgent())
+                }.code,
+            )
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    agent.reopenAgent(AgentId(90))
+                }.code,
+            )
             assertEquals(setOf(AgentId(90), AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId }.toSet())
             assertTrue(global.archiveSession(AgentId(90)).lifecycle.isArchived)
             assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.lifecycle.isArchived }.map { it.rootAgentId })
             assertEquals(listOf(AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId })
-            agent.reopenAgent(AgentId(90))
-            assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(90))!!.completed)
+            agent.completeAgent(AgentId(91), BusinessRequests.CompleteAgent())
+            assertTrue(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
+            assertTrue(agent.reopenAgent(AgentId(91)).reopened)
+            assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
             assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == AgentId(90) }.lifecycle.isArchived)
             assertFalse(global.unarchiveSession(AgentId(90)).lifecycle.isArchived)
             val delivered = async(start = CoroutineStart.UNDISPATCHED) {
@@ -437,13 +449,23 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             )) {
                 agent.getFirstCommitsIn(agentId, BusinessRequests.HistoryPage(head.revertClock.value, 0, 1, types))
             }
-            agent.completeAgent(agentId, BusinessRequests.CompleteAgent())
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    agent.completeAgent(agentId, BusinessRequests.CompleteAgent())
+                }.code,
+            )
             assertEquals(listOf(agentId), global.getSessionCatalog(false).map { it.rootAgentId })
             assertTrue(global.archiveSession(agentId).lifecycle.isArchived)
             assertTrue(global.getSessionCatalog(false).isEmpty())
             assertTrue(global.getSessionCatalog(true).single().lifecycle.isArchived)
             assertFalse(global.unarchiveSession(agentId).lifecycle.isArchived)
-            agent.reopenAgent(agentId)
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<AgentOperationRejected> {
+                    agent.reopenAgent(agentId)
+                }.code,
+            )
             val copy = global.forkAgent(agentId)
             assertNotEquals(agentId, copy)
             assertTrue(global.deleteSession(copy))
@@ -468,11 +490,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val agentId = global.spawnTestSession()
             agent.submit(agentId, TurnControlRequests.Submit("cmd-1", listOf(ContentItem.InputText("Persistence mutation"))))
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
-            agent.completeAgent(agentId, BusinessRequests.CompleteAgent())
             assertFalse(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.lifecycle.isArchived)
             assertTrue(global.archiveSession(agentId).lifecycle.isArchived)
-            assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.lifecycle.isArchived)
-            agent.reopenAgent(agentId)
             assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.lifecycle.isArchived)
             assertFalse(global.unarchiveSession(agentId).lifecycle.isArchived)
             assertFalse(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.lifecycle.isArchived)

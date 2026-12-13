@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.withQueueObservation
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -144,7 +145,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("a completed agent ignores non-exempt steers before reading its epoch, but accepts user and schedule input") {
+    test("a completed subagent still receives subagent completion, schedule, and user steers") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -158,24 +159,22 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
-                submission.submitSteer(childId, StableSubagentCompletedEvent(AgentId(3)))
-                assertEquals(0, storageReads)
-                assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
-                assertTrue(wakeups.isEmpty())
-
+                val childNotice = StableSubagentCompletedEvent(AgentId(3))
+                submission.submitSteer(childId, childNotice)
                 val schedule = StableScheduleEvent(7L, "scheduled trigger")
                 submission.submitSteer(childId, schedule)
                 val message = userMessage("explicit input")
                 submission.submitSteer(childId, message)
+                assertEquals(3, storageReads)
                 val steers = store.listControlsWithVersion(childId).commands.map { assertIs<TurnControl.Steer>(it) }
-                assertEquals(listOf(listOf(schedule), listOf(message)), steers.map { it.events })
+                assertEquals(listOf(listOf(childNotice), listOf(schedule), listOf(message)), steers.map { it.events })
                 assertTrue(steers.all { it.targetEpoch == storage.currentHead().revertClock })
                 assertEquals(listOf(childId), wakeups)
             }
         }
     }
 
-    test("a child that completes during the epoch lookup is not queued or woken for non-exempt events") {
+    test("a child that completes during the epoch lookup still receives background steers, while deletion rejects them") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -191,8 +190,9 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
+                val notice = StableSubagentCompletedEvent(AgentId(3))
                 val dispatch = async(start = CoroutineStart.UNDISPATCHED) {
-                    submission.submitSteer(childId, StableSubagentCompletedEvent(AgentId(3)))
+                    submission.submitSteer(childId, notice)
                 }
                 runCurrent()
                 assertTrue(readingStorage.isCompleted)
@@ -200,8 +200,9 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 agents.completeChild(childId)
                 finishRead.complete(Unit)
                 dispatch.await()
-                assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
-                assertTrue(wakeups.isEmpty())
+                val steer = assertIs<TurnControl.Steer>(store.listControlsWithVersion(childId).commands.single())
+                assertEquals(listOf(notice), steer.events)
+                assertEquals(listOf(childId), wakeups)
             }
         }
     }
@@ -240,20 +241,80 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("terminal delivery can drop entries for missing owners and completed children") {
+    test("terminal delivery reaches completed children and drops entries only for missing owners") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
             val missingId = AgentId(3)
             val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = true))
-            InMemoryTurnStore(onWakeup = { error("Unexpected wakeup for $it") }).use { store ->
+            val wakeups = mutableListOf<AgentId>()
+            InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
                 val event = terminalEvent(Status.Disconnected)
                 val commandId = "terminal-exit:${event.terminalId?.value}"
-                assertNull(submission.submitTerminalExited(childId, commandId, event))
+                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(childId, commandId, event))
                 assertNull(submission.submitTerminalExited(missingId, commandId, event))
-                assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
+                assertEquals(
+                    listOf(TurnControl.Steer(commandId, events = listOf(event))),
+                    store.listControlsWithVersion(childId).commands,
+                )
+                assertEquals(listOf(childId), wakeups)
                 assertTrue(store.listControlsWithVersion(missingId).commands.isEmpty())
+            }
+        }
+    }
+
+    test("admitVerifiedControl skips getAgentRecord while preserving checkAdmission, observation stripping, and observeEnqueue") {
+        runTest {
+            val agentId = AgentId(9)
+            var admissionChecks = 0
+            var allowAdmission = true
+            val agents = object : AgentReadService {
+                override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
+                    error("admitVerifiedControl must not call getAgentRecord for $agentId")
+
+                override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = error("Unexpected CWD read")
+                override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? = error("Unexpected storage read")
+            }
+            InMemoryTurnStore().use { store ->
+                val submission = AgentControlSubmission(agents, store) {
+                    admissionChecks++
+                    check(allowAdmission) { "admission blocked" }
+                }
+                val observed = mutableListOf<TurnControl>()
+                submission.observeEnqueue = ControlEnqueueObserver { command, write ->
+                    observed += command
+                    write(command.withQueueObservation("server-trace", 42L))
+                }
+
+                val dirty = TurnControl.Resume(
+                    commandId = "verified-1",
+                    targetEpoch = RevertClock(3L),
+                    traceparent = "untrusted-caller-trace",
+                    enqueuedAtEpochMs = 999L,
+                )
+                assertEquals(ControlAdmission.Accepted, submission.admitVerifiedControl(agentId, dirty))
+                assertEquals(1, admissionChecks)
+                val seenByObserver = assertIs<TurnControl.Resume>(observed.single())
+                assertNull(seenByObserver.traceparent)
+                assertNull(seenByObserver.enqueuedAtEpochMs)
+                val stored = assertIs<TurnControl.Resume>(store.listControlsWithVersion(agentId).commands.single())
+                assertEquals("server-trace", stored.traceparent)
+                assertEquals(42L, stored.enqueuedAtEpochMs)
+
+                // System scope is isolated from Client scope even with the same commandId.
+                assertEquals(
+                    ControlAdmission.Accepted,
+                    submission.admitVerifiedControl(agentId, TurnControl.Compact("verified-1", RevertClock(3L)), ControlDeduplicationScope.System),
+                )
+                assertEquals(2, admissionChecks)
+
+                allowAdmission = false
+                assertFailsWith<IllegalStateException> {
+                    submission.admitVerifiedControl(agentId, TurnControl.Resume("blocked"))
+                }
+                assertEquals(3, admissionChecks)
+                assertEquals(2, store.listControlsWithVersion(agentId).commands.size)
             }
         }
     }

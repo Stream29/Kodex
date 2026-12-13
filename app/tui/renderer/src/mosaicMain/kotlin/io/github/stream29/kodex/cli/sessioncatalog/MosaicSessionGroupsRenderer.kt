@@ -445,7 +445,7 @@ private class MosaicSessionGroupsRendererImpl(
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)?,
     ) {
         val native = origin as MosaicCatalogOrigin
         entryMenu.Publish {

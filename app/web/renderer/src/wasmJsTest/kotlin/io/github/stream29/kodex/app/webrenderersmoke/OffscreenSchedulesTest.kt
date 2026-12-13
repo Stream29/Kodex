@@ -15,7 +15,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
@@ -64,20 +63,20 @@ val offscreenSchedulesTest by testSuite {
         } finally { scene.close(); model.close() }
     } }
 
-    test("Schedules uses the same four levels for one and many children, renders error independently, and has no showArchived filter") { offscreenTest {
+    test("Schedules uses the same four levels for one and many children, renders error and awaiting event independently, and omits archive and completion") { offscreenTest {
         val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(
             sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true,
         )
         val hourly = daily.copy(record = daily.record.copy(scheduleId = 2, description = "Hourly check", cron = "0 * * * *"))
         val single = webSchedule(3, "Friday review", cron = "0 18 * * Fri", acp = true, sessionId = 18)
-        val completed = webSchedule(4, "Retired reminder", sessionId = 9).copy(
-            sessionName = "Failed schedule owner",
-            sessionCompletionStatus = AgentCompletionOutcome.Failure,
+        val waiting = webSchedule(4, "Retired reminder", sessionId = 9).copy(
+            sessionName = "Waiting schedule owner",
+            sessionAwaitingEvent = true,
             sessionHasError = true,
             createdAt = Instant.parse("2026-12-10T01:01:01Z"),
             updatedAt = Instant.parse("2026-12-11T02:02:02Z"),
         )
-        val port = WebSchedulesPort(listOf(daily, hourly, single, completed))
+        val port = WebSchedulesPort(listOf(daily, hourly, single, waiting))
         val actions = UnifiedCatalogFixture(emptyList())
         val scope = CoroutineScope(currentCoroutineContext())
         val model = createSchedulesCatalogViewModel(scope, port, actions)
@@ -157,26 +156,26 @@ val offscreenSchedulesTest by testSuite {
             scene.click("Unknown")
             scene.settle { scene.hasText("project") && !scene.hasText("Review session") }
             scene.click("project")
-            scene.settle { scene.hasText("Friday review") && !scene.hasText("Daily build") && scene.hasText("Retired reminder") && scene.hasText("Failed") }
+            scene.settle { scene.hasText("Friday review") && !scene.hasText("Daily build") && scene.hasText("Retired reminder") && scene.hasText("Awaiting event") }
+            assertFalse(scene.hasText("Failed") || scene.hasText("Completed"))
             val layouts = mutableListOf<TextLayoutResult>()
-            assertTrue(assertNotNull(scene.text("Failed").config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+            assertTrue(assertNotNull(scene.text("Error").config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
             assertEquals(errorColor, layouts.single().layoutInput.style.color)
-            scene.contextText("Failed schedule owner")
-            scene.settle { scene.hasText("Reopen") && scene.hasText("Copy session ID") }
-            assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive"))
-            assertTrue(scene.hasText("Index: 9") && scene.hasText("Environment: Unknown"))
+            scene.contextText("Waiting schedule owner")
+            scene.settle { scene.hasText("Session #9") && scene.hasText("Copy session ID") }
+            assertTrue(scene.hasText("Status: Scheduled, Awaiting event, Error") && scene.hasText("Environment: Unknown"))
+            assertFalse(scene.hasText("Index: 9") || scene.hasText("Archive") || scene.hasText("Unarchive") ||
+                scene.hasText("Complete as successful") || scene.hasText("Complete as failed") || scene.hasText("Reopen") || scene.hasText("Stop"))
             assertFalse(scene.hasText("mac") || scene.hasText("Environment: mac"))
+            val menuTexts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+            assertTrue(menuTexts.none { '\u00B7' in it }, "Schedules menu must not render U+00B7: $menuTexts")
             for (label in listOf("Created at: ", "Updated at: ")) {
                 assertTrue(scene.nodes().any { node ->
                     node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.startsWith(label) }
                 })
             }
             scene.click("Copy session ID")
-            scene.settle { clipboard == listOf("9") && scene.hasText("Session ID copied") && scene.overlayTextFocused("Failed schedule owner") }
-            scene.contextText("Review session")
-            scene.settle { scene.hasText("Complete as failed") }
-            scene.click("Complete as failed")
-            scene.settle { actions.completions == listOf(single.rootAgentId to AgentCompletionOutcome.Failure) }
+            scene.settle { clipboard == listOf("9") && scene.hasText("Session ID copied") && scene.overlayTextFocused("Waiting schedule owner") }
         } finally { scene.close(); model.close() }
     } }
 

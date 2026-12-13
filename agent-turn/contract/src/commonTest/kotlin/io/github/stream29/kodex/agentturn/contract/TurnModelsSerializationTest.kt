@@ -10,9 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -92,50 +90,6 @@ val turnModelsSerializationTest by testSuite {
         assertEquals(JsonPrimitive(false), encoded.jsonObject["include_awaits"])
         assertEquals(toolsOnly, TurnControlJson.decodeFromJsonElement(serializer, encoded))
         assertNotEquals(default.canonicalIdentity(), toolsOnly.canonicalIdentity())
-    }
-
-    test("ClearPending completion fields round-trip and distinguish canonical identities") {
-        val serializer = TurnControl.serializer()
-        val command = TurnControl.ClearPending(
-            commandId = "complete-clear",
-            targetEpoch = RevertClock(2),
-            completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-            fromCompletion = true,
-            allowedPendingKeys = listOf("await_terminal:AAAAAAAAAAAAAAAAAAAAAA", "tool:call"),
-            completionHeadIndex = 17,
-        )
-        val observed = command.withQueueObservation(
-            "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01", 123L,
-        )
-        val encoded = TurnControlJson.encodeToJsonElement(serializer, observed)
-        assertEquals(observed, TurnControlJson.decodeFromJsonElement(serializer, encoded))
-        val fields = encoded.jsonObject
-        assertEquals(JsonPrimitive("AAAAAAAAAAAAAAAAAAAAAA"), fields["completed_by_terminal_id"])
-        assertEquals(JsonPrimitive(true), fields["from_completion"])
-        assertEquals(
-            JsonArray(listOf(JsonPrimitive("await_terminal:AAAAAAAAAAAAAAAAAAAAAA"), JsonPrimitive("tool:call"))),
-            fields["allowed_pending_keys"],
-        )
-        assertEquals(JsonPrimitive(17), fields["completion_head_index"])
-        assertEquals(command.canonicalIdentity(), observed.canonicalIdentity())
-        assertEquals(
-            """{"allowed_pending_keys":["await_terminal:AAAAAAAAAAAAAAAAAAAAAA","tool:call"],"commandId":"complete-clear","completed_by_terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","completion_head_index":17,"from_completion":true,"targetEpoch":2,"type":"clear_pending"}""",
-            observed.canonicalIdentity(),
-        )
-        for (changed in listOf(
-            command.copy(completedByTerminalId = null),
-            command.copy(fromCompletion = false),
-            command.copy(allowedPendingKeys = null),
-            command.copy(allowedPendingKeys = emptyList()),
-            command.copy(completionHeadIndex = null),
-        )) {
-            assertNotEquals(command.canonicalIdentity(), changed.canonicalIdentity())
-        }
-        val emptyScope = command.copy(allowedPendingKeys = emptyList())
-        val encodedEmpty = TurnControlJson.encodeToJsonElement(serializer, emptyScope)
-        assertEquals(JsonArray(emptyList()), encodedEmpty.jsonObject["allowed_pending_keys"])
-        assertEquals(emptyScope, TurnControlJson.decodeFromJsonElement(serializer, encodedEmpty))
-        assertNotEquals(emptyScope.canonicalIdentity(), command.copy(allowedPendingKeys = null).canonicalIdentity())
     }
 
     test("traceparent queue compatibility, identity, and wakeups") {

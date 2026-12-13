@@ -99,10 +99,17 @@ val postgresSessionGroupReadsTest by testSuite {
                 assertFalse(groupA.partitions.getValue(SessionLifecycleKind.Active).hasRunning)
                 assertTrue(groupA.partitions.getValue(SessionLifecycleKind.Archived).hasRunning)
 
-                // Archiving session 15 flips hasUnarchived to false; completing without archiving does NOT.
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = "success" }
+                // Archiving session 15 flips hasUnarchived to false; completing a child does NOT.
+                AgentsTable.insert {
+                    it[agentId] = 150
+                    it[rootAgentId] = 15
+                    it[parentAgentId] = 15
+                    it[completionStatus] = "success"
+                    it[cwdEnvironment] = TestDaemonId
+                    it[cwdPath] = "~"
+                    it[providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test"))
+                }
                 assertTrue(readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = null }
                 SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archivedAt] = archivedStamp }
                 assertFalse(readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
                 SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archivedAt] = null }

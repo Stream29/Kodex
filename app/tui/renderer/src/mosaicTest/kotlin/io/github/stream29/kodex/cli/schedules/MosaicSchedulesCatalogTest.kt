@@ -16,7 +16,6 @@ import com.jakewharton.mosaic.ui.Color
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.ScheduleDirectoryGroup
 import io.github.stream29.kodex.app.schedules.ScheduleEnvironmentGroup
 import io.github.stream29.kodex.app.schedules.ScheduleItem
@@ -66,26 +65,27 @@ val mosaicSchedulesCatalogTest by testSuite {
         }
     }
 
-    test("renders ordered groups and entries, collapses, shows error and failed sessions without showArchived, and opens the exact target") {
+    test("renders ordered groups and entries, collapses, shows error and awaiting event without showArchived or completion, and opens the exact target") {
         val first = schedule(10, "Earlier trigger")
         val second = schedule(11, "Later trigger", cron = "0 9 * * *")
         val other = schedule(12, "Other trigger")
         val release = group(1, "Release", first, second).copy(
             running = true, hasPendingAsk = true, hasError = true, environmentOnline = false,
         )
-        val failedSession = group(2, "Old project", other).copy(completionStatus = AgentCompletionOutcome.Failure)
-        val catalog = RecordingSchedulesCatalog(release, failedSession)
+        val waitingSession = group(2, "Old project", other).copy(awaitingEvent = true)
+        val catalog = RecordingSchedulesCatalog(release, waitingSession)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
             for (label in listOf(
                 "Schedules", "Unknown", "/workspace", "Release", "Once", "Daily 09:00",
-                "Awaiting reply", "Error", "Offline", "Old project", "Failed", "Other trigger",
+                "Awaiting reply", "Error", "Offline", "Old project", "Awaiting event", "Other trigger",
             )) {
                 assertTrue(label in screen, screen)
             }
             assertFalse("[…]" in screen, screen)
             assertFalse("Show archived" in screen, screen)
+            assertFalse("Failed" in screen || "Completed" in screen, screen)
             val lines = screen.lines()
             val titleRow = lines.indexOfFirst { "Earlier trigger" in it }
             assertTrue(titleRow >= 0 && titleRow < lines.indexOfFirst { "Later trigger" in it }, screen)
@@ -107,10 +107,12 @@ val mosaicSchedulesCatalogTest by testSuite {
             assertEquals(listOf(release.rootAgentId), catalog.opened)
 
             clickText(awaitText("Old project"), "Old project", MouseEvent.Button.Right)
-            val failed = awaitText("Reopen")
-            assertTrue("Environment: Unknown" in failed, failed)
-            assertFalse("Complete as successful" in failed, failed)
-            assertFalse("Archive" in failed || "Unarchive" in failed, failed)
+            val menu = awaitText("Session #2")
+            assertTrue("Status: Scheduled, Awaiting event" in menu, menu)
+            assertTrue("Environment: Unknown" in menu, menu)
+            assertFalse('\u00B7' in menu, menu)
+            assertFalse("Complete as successful" in menu || "Complete as failed" in menu || "Reopen" in menu, menu)
+            assertFalse("Archive" in menu || "Unarchive" in menu || "Stop" in menu, menu)
         }
     }
 
@@ -128,15 +130,13 @@ val mosaicSchedulesCatalogTest by testSuite {
             assertTrue("Evening check" in collapsed)
             clickText(collapsed, "Evening check")
             clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
-            clickText(awaitText("Rename"), "Rename")
+            val reviewMenu = awaitText("Rename")
+            assertFalse("Archive" in reviewMenu || "Complete as successful" in reviewMenu, reviewMenu)
+            clickText(reviewMenu, "Rename")
             awaitText("Review", absent = "Rename", ready = { catalog.renamed.isNotEmpty() })
             assertEquals(listOf(profile.rootAgentId), catalog.opened)
             assertEquals(listOf(profile.rootAgentId), catalog.renamed)
 
-            clickText(awaitText("Planning"), "Planning", MouseEvent.Button.Right)
-            clickText(awaitText("Rename"), "Complete as successful")
-            awaitText("Planning", absent = "Rename", ready = { catalog.completions.isNotEmpty() })
-            assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(builtIn.rootAgentId to AgentCompletionOutcome.Success), catalog.completions)
             clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
             clickText(awaitText("Rename"), "Delete")
             awaitText("Review", absent = "Rename", ready = { catalog.requestedDelete.isNotEmpty() })
@@ -295,7 +295,7 @@ private fun schedule(
 
 private fun group(id: Int, title: String, vararg items: ScheduleItem): ScheduleSessionGroup = ScheduleSessionGroup(
     AgentId(id), title, expanded = true, running = false, hasPendingAsk = false,
-    hasError = false, completionStatus = null, environmentOnline = true, items = items.toList(),
+    hasError = false, awaitingEvent = false, environmentOnline = true, items = items.toList(),
 )
 
 private data class ScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec?, val description: String?)
@@ -305,7 +305,6 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     private var groups = initial.toList()
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
-    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val requestedDelete = mutableListOf<AgentId>()
     val deleted = mutableListOf<Long>()
     val updated = mutableListOf<ScheduleUpdate>()
@@ -329,7 +328,6 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     }
     override suspend fun open(rootAgentId: AgentId) { opened += rootAgentId }
     override suspend fun rename(rootAgentId: AgentId) { renamed += rootAgentId }
-    override suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?) { completions += rootAgentId to outcome }
     override suspend fun requestDelete(rootAgentId: AgentId) { requestedDelete += rootAgentId }
     override fun clearActionError() { state.value = state.value.copy(actionError = null) }
     override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation) =

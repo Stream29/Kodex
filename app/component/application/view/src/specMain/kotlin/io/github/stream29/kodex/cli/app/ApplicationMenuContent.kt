@@ -82,13 +82,13 @@ public expect fun applicationTabMenuEntries(
     onCopyText: ((text: String, toast: String) -> Unit)?,
     onRename: () -> Unit,
     onClose: () -> Unit,
-    onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
+    onComplete: (AgentCompletionOutcome) -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
-    sessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+    sessionLifecycle: SessionLifecycle? = null,
     onSetArchived: (Boolean) -> Unit = {},
     onArchiveAndClose: () -> Unit = {},
-    onComplete: (AgentCompletionOutcome) -> Unit = onCompleteAndClose,
+    statusLabels: List<String> = emptyList(),
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
@@ -107,7 +107,7 @@ public expect fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onCompleteAndClose: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
+    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
     onReopen: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
@@ -115,7 +115,6 @@ public expect fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)? = null,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit = { _, _ -> },
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit = {},
-    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit = onCompleteAndClose,
 ): Unit
 
 @Composable

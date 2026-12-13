@@ -632,8 +632,8 @@ internal open class SidebarTestAgent(
     override val composer: ComposerViewModel get() = unused()
     override val history: AgentHistoryViewModel get() = unused()
     override val runtimeConfiguration: RuntimeConfigurationViewModel get() = unused()
-    override val requestUserInput: RequestUserInputViewModel get() = unused()
-    override val state: StateFlow<AgentStateSnapshot> get() = unused()
+    override val requestUserInput: RequestUserInputViewModel = IdleSidebarRequestUserInputViewModel
+    override val state: StateFlow<AgentStateSnapshot> = MutableStateFlow(AgentStateSnapshot.Empty)
     override val turnState: StateFlow<TurnState> = MutableStateFlow(TurnState.NotActive)
     override val head: StateFlow<TimelineHead> = MutableStateFlow(TimelineHead(RevertClock(0), -1))
     override val timelineCommandInProgress: StateFlow<Boolean> = MutableStateFlow(false)
@@ -659,6 +659,15 @@ internal open class SidebarTestAgent(
     override fun dismissHistoryRevert(requestId: Long): Unit = unused()
     override fun confirmHistoryRevert(requestId: Long): Unit = unused()
     private fun unused(): Nothing = error("Unexpected Agent API in Sidebar fixture")
+}
+
+private object IdleSidebarRequestUserInputViewModel : RequestUserInputViewModel {
+    override val state: StateFlow<RequestUserInputState> = MutableStateFlow(RequestUserInputState.Idle)
+    override fun selectOption(askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId, questionId: String, label: String) = false
+    override fun selectOther(askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId, questionId: String) = false
+    override fun updateFreeForm(askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId, questionId: String, text: String) = false
+    override suspend fun submit(askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId, expectedRevision: Long) = Unit
+    override fun close() = Unit
 }
 
 private fun OffscreenScene.shellNodes(index: Int) = nodes().filter {

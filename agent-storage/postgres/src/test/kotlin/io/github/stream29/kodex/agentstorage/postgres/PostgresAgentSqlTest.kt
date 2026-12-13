@@ -31,9 +31,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.jetbrains.exposed.v1.core.VarCharColumnType
-import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.SQLException
 import java.sql.SQLTransientConnectionException
 import javax.net.ssl.SSLException
@@ -136,7 +134,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val catalog = schema.relations.single { it.name == "session_catalog_view" }
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("archived_at", "TIMESTAMPTZ", true)))
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("session_lifecycle", "TEXT", false)))
-            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("completion_status", "TEXT", true)))
+            assertFalse(catalog.columns.any { it.name == "completion_status" })
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("frontier_is_error", "BOOLEAN", false)))
             assertTrue(schema.payloadPaths.keys.containsAll(listOf("continuation", "continuation_invalid", "retry", "error")))
             assertEquals(listOf("$.message"), schema.payloadPaths["message_commit"])

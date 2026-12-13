@@ -28,7 +28,8 @@ public actual fun SessionGroupsContent(
     LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
     SessionCatalogPanel(
         "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
-        state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open, viewModel::setCompletion,
+        state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open,
+        onSetCompletion = null,
         onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
         onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
@@ -53,7 +54,7 @@ public actual fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onSetCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: (suspend (AgentId, AgentCompletionOutcome?) -> Unit)?,
     showArchivedLabel: String,
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)?,
     showScheduled: Boolean,
@@ -113,8 +114,8 @@ public actual fun SessionCatalogPanel(
                 onSetArchived = onSetArchived?.let { action ->
                     { id, archived -> if (id == row.entry.rootAgentId) consume { action(it, archived) } }
                 },
-                onSetCompletion = { id, outcome ->
-                    if (id == row.entry.rootAgentId) consume { onSetCompletion(it, outcome) }
+                onSetCompletion = onSetCompletion?.let { action ->
+                    { id, outcome -> if (id == row.entry.rootAgentId) consume { action(it, outcome) } }
                 },
             )
         }

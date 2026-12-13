@@ -52,9 +52,6 @@ public interface KodexSessionEntry {
     /** Mutually exclusive root Session container lifecycle (`Active | Scheduled | Archived`). */
     public val lifecycle: SessionLifecycle
 
-    /** Persisted manual work completion outcome, orthogonal to [lifecycle]. */
-    public val completionStatus: AgentCompletionOutcome?
-
     /** Whether the root Agent's current durable execution frontier is `Error`. */
     public val hasError: Boolean
 
@@ -78,6 +75,12 @@ public data class StoredAgent(
     public val parentAgentId: AgentId?,
     public val completionStatus: AgentCompletionOutcome?,
 ) {
+    init {
+        require(parentAgentId != null || completionStatus == null) {
+            "Root Agent $agentId cannot carry completionStatus."
+        }
+    }
+
     public val completed: Boolean get() = completionStatus != null
 
     public constructor(agentId: AgentId, rootAgentId: AgentId, parentAgentId: AgentId?, completed: Boolean) :

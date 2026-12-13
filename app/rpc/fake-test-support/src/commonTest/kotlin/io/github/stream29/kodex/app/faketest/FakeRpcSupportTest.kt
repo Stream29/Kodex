@@ -6,8 +6,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -27,9 +30,12 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -60,6 +66,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -140,6 +147,81 @@ class FakeRpcSupportTest {
             val unarchived = backend.session.unarchiveSession(id)
             assertTrue(unarchived.changed)
             assertEquals(SessionLifecycle.Active, unarchived.lifecycle)
+        }
+    }
+
+    @Test
+    fun fakeBackendComputesErrorCapabilitiesAtHistoricalPositionAndEnforcesEntityDomains() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val root = backend.seedHistory(Path("."), "Root", emptyMap())
+            val storage = backend.kernel.requireAgent(root).storage
+            val epoch = storage.currentHead().revertClock
+            suspend fun append(vararg commits: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit): Int {
+                val frontier = storage.currentMainTrackFrontier()
+                return storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+            }
+            val emptyErr = append(StableError("empty err"))
+            val finalErr = append(
+                StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null),
+                StableError("final err"),
+            )
+            val compactedErr = append(
+                StableSummaryCompaction("summary"),
+                StableError("compacted err"),
+            )
+            append(StableUserMessage(listOf(ContentItem.InputText("later"))))
+
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = false, canCompact = false),
+                backend.agent.getStateAt(AgentStatePosition(root, epoch, emptyErr)),
+            )
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = false, canCompact = true),
+                backend.agent.getStateAt(AgentStatePosition(root, epoch, finalErr)),
+            )
+            assertEquals(
+                AgentStateSnapshot.Error(canResume = true, canCompact = true),
+                backend.agent.getStateAt(AgentStatePosition(root, epoch, compactedErr)),
+            )
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<BusinessCallException> {
+                    backend.agent.completeAgent(root, BusinessRequests.CompleteAgent())
+                }.reportedError?.code,
+            )
+            assertEquals(
+                BusinessErrorCode.INVALID_REQUEST,
+                assertFailsWith<BusinessCallException> {
+                    backend.agent.reopenAgent(root)
+                }.reportedError?.code,
+            )
+            assertEquals(SessionLifecycle.Active, backend.global.listSubagents(root).selectedSessionLifecycle)
+            val child = assertIs<io.github.stream29.kodex.rpc.models.SubagentSpawnResult.Created>(
+                backend.kernel.spawnSubagent(
+                    io.github.stream29.kodex.rpc.models.SubagentSpawnRequest(
+                        io.github.stream29.kodex.rpc.models.SessionSpawnSource(root, backend.kernel.requireAgent(root).invocationId),
+                        "worker",
+                        "work",
+                    ),
+                ),
+            ).agentId
+            runCurrent()
+            backend.agent.observeTurnState(child).first { it == TurnState.NotActive }
+            assertNull(backend.global.listSubagents(child).selectedSessionLifecycle)
+            backend.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val childStorage = backend.kernel.requireAgent(child).storage
+            val childFrontier = childStorage.currentMainTrackFrontier()
+            childStorage.commitIfAt(
+                childFrontier.revertClock, childFrontier.turnClock, childFrontier.mainTrackIndex, listOf(StableError("child err")),
+            )
+            // Exact Idle tail truncation: completed child with Error is NOT truncated even when idleLimit = 0.
+            val page = backend.global.listSubagents(
+                root,
+                io.github.stream29.kodex.rpc.models.SubagentsQuery(includeCompleted = true, idleLimit = 0),
+            )
+            assertEquals(listOf(child), page.children.map { it.agentId })
+            assertTrue(page.children.single().hasError)
+            assertEquals(0, page.hiddenIdleCount)
         }
     }
 

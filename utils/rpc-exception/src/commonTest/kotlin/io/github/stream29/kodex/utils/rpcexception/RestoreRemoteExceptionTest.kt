@@ -176,13 +176,16 @@ val restoreRemoteExceptionTest by testSuite {
         assertEquals(1, attempts)
     }
 
-    test("the removed generation exception name is not a compatibility alias") {
-        val original = Throwable(
-            """{"type":"io.github.stream29.kodex.utils.rpcexception.GenerationMismatch"}""",
-        )
-        assertSame(original, assertFailsWith<Throwable> {
-            restoreRemoteException { throw original }
-        })
+    test("retired remote exception names are not compatibility aliases") {
+        for (retiredType in listOf(
+            "io.github.stream29.kodex.utils.rpcexception.GenerationMismatch",
+            "io.github.stream29.kodex.utils.rpcexception.AgentCompleted",
+        )) {
+            val original = Throwable("""{"type":"$retiredType"}""")
+            assertSame(original, assertFailsWith<Throwable> {
+                restoreRemoteException { throw original }
+            })
+        }
     }
 
     test("malformed unknown and incomplete JSON preserve the original failure") {

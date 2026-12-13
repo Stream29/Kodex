@@ -424,8 +424,6 @@ public object TurnStoreContractTests {
         advanceMs(5_000L)
         val stopped = store.claimExpiredWatchdog().single()
         assertEquals(TurnPhase.Cancelling, stopped.expiredTurn?.phase)
-        val before = store.listControlsWithVersion(agent)
-        val initialWakeups = wakeupCount()
         val resume = TurnControl.Resume("recover", epoch, interruptedAtIndex = 3)
         val clear = TurnControl.ClearPending("clear-tools", epoch, includeAwaits = false)
         val failTurn = TurnControl.FailTurn("fail-turn", epoch, "Turn cancelled.")
@@ -452,5 +450,66 @@ public object TurnStoreContractTests {
         // Settled stop (recovery = null) pops all leading FailTurn commands and wakes remaining queued controls.
         assertTrue(store.wakeWatchdogWorkIfClaimed(stopped))
         assertEquals(beforeWithSys.commands, store.listControlsWithVersion(agent).commands)
+    }
+
+    public suspend fun testLegacyUnscopedAdmissionFallback(
+        store: TurnStore,
+        legacyTtlMs: Long,
+        seedLegacyUnscoped: suspend (AgentId, TurnControl, Long) -> Unit,
+        readLegacyTtlMs: suspend (AgentId, String) -> Long?,
+        hasScopedAdmission: suspend (AgentId, ControlDeduplicationScope, String) -> Boolean,
+        advanceMs: suspend (Long) -> Unit,
+    ) {
+        val cases = listOf(
+            Triple(AgentId(117), ControlDeduplicationScope.Client, steer("client-retry-id", RevertClock(2), "client")),
+            Triple(AgentId(118), ControlDeduplicationScope.Client, steer("outbox:client-same-id", RevertClock(2), "no-prefix-guess")),
+            Triple(AgentId(119), ControlDeduplicationScope.System, steer("outbox:42", RevertClock(2), "outbox-redelivery")),
+            Triple(AgentId(120), ControlDeduplicationScope.System, steer("plain-system-id", RevertClock(2), "system-plain")),
+        )
+        for ((agent, _, command) in cases) {
+            seedLegacyUnscoped(agent, command, legacyTtlMs)
+        }
+        advanceMs(legacyTtlMs / 4L)
+        for ((agent, scope, command) in cases) {
+            val beforeSnapshot = store.listControlsWithVersion(agent)
+            val ttlBefore = assertNotNull(readLegacyTtlMs(agent, command.commandId))
+            assertTrue(ttlBefore in 1L..legacyTtlMs, "expected bounded legacy TTL before fallback, got $ttlBefore")
+
+            val retry = command.copy(traceparent = "retry-trace", enqueuedAtEpochMs = 99L)
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry, scope))
+            val ttlAfterDup = assertNotNull(readLegacyTtlMs(agent, command.commandId))
+            assertTrue(ttlAfterDup in 1L..ttlBefore, "read-only fallback must not extend legacy TTL: $ttlAfterDup vs $ttlBefore")
+            assertFalse(hasScopedAdmission(agent, scope, command.commandId))
+            assertEquals(beforeSnapshot, store.listControlsWithVersion(agent))
+
+            val conflict = steer(command.commandId, command.targetEpoch, text = "conflicting-payload")
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, conflict, scope))
+            val ttlAfterConflict = assertNotNull(readLegacyTtlMs(agent, command.commandId))
+            assertTrue(
+                ttlAfterConflict in 1L..ttlAfterDup,
+                "conflict fallback must not extend legacy TTL: $ttlAfterConflict vs $ttlAfterDup",
+            )
+            assertFalse(hasScopedAdmission(agent, scope, command.commandId))
+            assertEquals(beforeSnapshot, store.listControlsWithVersion(agent))
+        }
+
+        // Once the legacy unscoped key expires, admission succeeds under the scoped key and isolates scopes.
+        advanceMs(legacyTtlMs)
+        for ((agent, scope, command) in cases) {
+            assertNull(readLegacyTtlMs(agent, command.commandId))
+            val replacement = steer(command.commandId, command.targetEpoch, text = "after-expiry")
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, replacement, scope))
+            assertTrue(hasScopedAdmission(agent, scope, command.commandId))
+            assertNull(readLegacyTtlMs(agent, command.commandId))
+
+            val otherScope = if (scope == ControlDeduplicationScope.Client) {
+                ControlDeduplicationScope.System
+            } else {
+                ControlDeduplicationScope.Client
+            }
+            val otherScopeCmd = TurnControl.Resume(command.commandId, command.targetEpoch)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, otherScopeCmd, otherScope))
+            assertEquals(listOf(replacement, otherScopeCmd), store.listControlsWithVersion(agent).commands)
+        }
     }
 }

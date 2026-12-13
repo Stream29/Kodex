@@ -115,9 +115,16 @@ public expect fun sessionCatalogMenuActions(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
-    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
 ): List<SessionCatalogMenuAction>
+
+/** Read-only header lines shared across Web and TUI catalog context menus. */
+public expect fun sessionCatalogMenuInformationLines(
+    row: SessionCatalogRow,
+    createdAt: String? = null,
+    updatedAt: String? = null,
+): List<String>
 
 public interface SessionGroupsRenderer {
     @Composable
@@ -154,7 +161,7 @@ public interface SessionGroupsRenderer {
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+        onSetCompletion: ((AgentId, AgentCompletionOutcome?) -> Unit)? = null,
     )
 
 }

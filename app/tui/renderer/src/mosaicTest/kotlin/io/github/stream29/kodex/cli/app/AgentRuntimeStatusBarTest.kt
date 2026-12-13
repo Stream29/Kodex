@@ -133,7 +133,10 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                 Triple(await, idle, listOf(clear)),
                 Triple(AgentStateSnapshot.ToolCompleted, idle, listOf(resume, compact)),
                 Triple(AgentStateSnapshot.Compacted, idle, emptyList()),
-                Triple(AgentStateSnapshot.Error, idle, listOf(resume, compact)),
+                Triple(AgentStateSnapshot.Error(canResume = false, canCompact = false), idle, emptyList()),
+                Triple(AgentStateSnapshot.Error(canResume = false, canCompact = true), idle, listOf(compact)),
+                Triple(AgentStateSnapshot.Error(canResume = true, canCompact = false), idle, listOf(resume)),
+                Triple(AgentStateSnapshot.Error(canResume = true, canCompact = true), idle, listOf(resume, compact)),
                 Triple(AgentStateSnapshot.UserMessage, active, listOf("Stop" to "stop")),
                 Triple(AgentStateSnapshot.UserMessage, active.copy(phase = TurnPhase.Cancelling), listOf("Stop" to null)),
             ).forEach { (state, turn, actions) ->

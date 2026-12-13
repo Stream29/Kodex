@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewMode
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
@@ -31,14 +30,14 @@ public class FrontendGlobalDomains internal constructor(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     private val catalog: (
-        suspend (AgentId, String?, String, AgentCompletionOutcome?, SessionLifecycle, Boolean) -> PersistedSessionViewModel,
+        suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> PersistedSessionViewModel,
         suspend (AgentId, String) -> Unit,
     ) -> ApplicationSessionCatalog,
     public val catalogChanges: Flow<Long>,
 ) {
     /** Opens a local tab using the row's last observed display metadata as initial values. */
     public fun sessionGroups(
-        open: suspend (AgentId, String?, String, AgentCompletionOutcome?, SessionLifecycle, Boolean) -> PersistedSessionViewModel,
+        open: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> PersistedSessionViewModel,
         rename: suspend (AgentId, String) -> Unit,
     ): ApplicationSessionCatalog = catalog(open, rename)
 }

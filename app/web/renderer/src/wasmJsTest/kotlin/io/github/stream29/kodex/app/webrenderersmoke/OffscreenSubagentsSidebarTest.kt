@@ -45,9 +45,15 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         val root = AgentId(1)
         val child = AgentId(2)
         val rawEnvironment = "opaque-subagent-environment"
-        val row = catalogFixtureRow(child, "Work #2", rawEnvironment).copy(cwd = "/repo", isChild = true)
-        val failed = catalogFixtureRow(AgentId(3), "Previous work", rawEnvironment)
-            .copy(isChild = true, completionStatus = AgentCompletionOutcome.Failure, hasError = true)
+        val row = catalogFixtureRow(child, "Work #2", rawEnvironment, isChild = true).copy(cwd = "/repo")
+        val failed = catalogFixtureRow(
+            AgentId(3),
+            "Previous work",
+            rawEnvironment,
+            isChild = true,
+            completionStatus = AgentCompletionOutcome.Failure,
+            hasError = true,
+        )
         val initial = SubagentsSidebarState.Ready(root, null, listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row, failed))),
             hiddenIdleCount = 30)
         val clipboard = mutableListOf<String>()
@@ -146,9 +152,11 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
 
             scene.contextText("Work #2")
             scene.settle { scene.overlayTextFocused("Copy agent ID") && scene.hasText("Editor obscured") }
-            assertTrue(scene.hasText("Agent #2") && scene.hasText("Environment: Unknown"))
+            assertTrue(scene.hasText("Agent #2") && scene.hasText("Status: Open") && scene.hasText("Environment: Unknown"))
+            val openMenuTexts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+            assertTrue(openMenuTexts.none { '\u00B7' in it }, "Subagents menu must not render U+00B7: $openMenuTexts")
             assertFalse(scene.hasText("Rename") || scene.hasText("Archive") || scene.hasText("Unarchive") ||
-                scene.hasText("Delete") || scene.hasText(rawEnvironment))
+                scene.hasText("Delete") || scene.hasText("Stop") || scene.hasText(rawEnvironment))
             scene.key(Key.MoveEnd)
             scene.settle { scene.overlayTextFocused("Complete as failed") }
             scene.key(Key.DirectionUp)
@@ -192,5 +200,62 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
             assertTrue(collapsed)
         } finally { scene.close() }
         assertEquals(false, vm.visible)
+    } }
+
+    test("renders independent subagent badges and allows completing a running child without archive or stop") { offscreenTest {
+        val runningChild = catalogFixtureRow(
+            AgentId(21),
+            "Running worker",
+            "host",
+            isChild = true,
+            running = true,
+            hasPendingAsk = true,
+            awaitingEvent = true,
+            hasError = true,
+        )
+        val ready = SubagentsSidebarState.Ready(
+            AgentId(1),
+            null,
+            listOf(TaskSessionGroup(TaskSessionStatus.AwaitingReply, listOf(runningChild))),
+        )
+        val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
+        val vm = object : SubagentsSidebarViewModel {
+            override val state = MutableStateFlow<SubagentsSidebarState>(ready)
+            override val environments = emptyFlow<List<EnvironmentDescriptor>>()
+            override val includeCompleted = MutableStateFlow(true)
+            override fun setVisible(visible: Boolean) = Unit
+            override fun retry() = Unit
+            override fun setIncludeCompleted(enabled: Boolean) = Unit
+            override fun showMoreIdle() = Unit
+            override fun showLessIdle() = Unit
+            override fun toggleEnvironment(key: TaskEnvironmentKey) = Unit
+            override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId) = true
+            override suspend fun setCompletion(from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?) {
+                completions += target to outcome
+            }
+        }
+        val scene = OffscreenScene.create(width = 420, height = 360) {
+            MaterialTheme {
+                SubagentsSidebarContent(vm, rememberComposeSessionGroupsRenderer(), { throw it })
+            }
+        }
+        try {
+            scene.settle(waitForIdle = false) {
+                scene.hasText("Running worker") &&
+                    scene.hasText("Awaiting reply") &&
+                    scene.hasText("Awaiting event") &&
+                    scene.hasText("Error")
+            }
+            assertFalse(scene.hasText("Archived") || scene.hasText("Scheduled"))
+            scene.contextText("Running worker")
+            scene.settle(waitForIdle = false) { scene.hasText("Agent #21") && scene.hasText("Complete as successful") }
+            assertTrue(scene.hasText("Status: Open, Running, Awaiting reply, Awaiting event, Error"))
+            assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive") || scene.hasText("Rename") ||
+                scene.hasText("Delete") || scene.hasText("Stop"))
+            val texts = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { t -> t.text } }
+            assertTrue(texts.none { '\u00B7' in it }, "Subagent UI must not render U+00B7: $texts")
+            scene.click("Complete as failed")
+            scene.settle(waitForIdle = false) { completions == listOf(AgentId(21) to AgentCompletionOutcome.Failure) }
+        } finally { scene.close() }
     } }
 }

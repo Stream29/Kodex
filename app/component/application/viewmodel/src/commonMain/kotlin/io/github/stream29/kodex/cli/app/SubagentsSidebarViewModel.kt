@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
@@ -200,7 +199,7 @@ internal class SubagentsSidebarViewModelImpl(
         val current = observed ?: return
         if (!isCurrent(current) || state.value !== from) return
         val row = from.visibleRow(target) ?: return
-        if ((row.completionStatus == null) != (outcome != null)) return
+        if (!row.isChild || (row.completionStatus == null) != (outcome != null)) return
         changeCompletion(target, outcome)
     }
 }
@@ -240,9 +239,10 @@ private fun SubagentSummary.toRow(title: String) = SessionCatalogRow(
     name = title,
     cwd = cwd.path.takeIf(String::isNotBlank),
     environmentId = cwd.environmentId,
-    lifecycle = SessionLifecycle.Active,
+    lifecycle = null,
     running = running,
-    hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
+    hasPendingAsk = hasPendingAsk,
+    awaitingEvent = awaitingEvent,
     hasError = hasError,
     offline = !online,
     updatedAt = updatedAt,

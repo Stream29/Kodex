@@ -4,7 +4,6 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
@@ -86,19 +85,18 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
 internal fun rpcApplicationSessionCatalog(
     global: GlobalBusiness,
     reads: SessionGroupReads,
-    openEntry: suspend (AgentId, String?, String, AgentCompletionOutcome?, SessionLifecycle, Boolean) -> PersistedSessionViewModel,
+    openEntry: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> PersistedSessionViewModel,
     renameEntry: suspend (AgentId, String) -> Unit,
 ): ApplicationSessionCatalog = object : ApplicationSessionCatalog, SessionGroupReads by reads {
     override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
     override suspend fun open(id: AgentId, name: String?, environmentId: String) =
-        openEntry(id, name, environmentId, null, SessionLifecycle.Active, false)
+        openEntry(id, name, environmentId, null, false)
     override suspend fun open(
         id: AgentId,
         name: String?,
         environmentId: String,
-        completionStatus: AgentCompletionOutcome?,
-        lifecycle: SessionLifecycle,
+        lifecycle: SessionLifecycle?,
         hasError: Boolean,
-    ) = openEntry(id, name, environmentId, completionStatus, lifecycle, hasError)
+    ) = openEntry(id, name, environmentId, lifecycle, hasError)
     override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
 }

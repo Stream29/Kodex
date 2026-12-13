@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import kotlinx.serialization.SerialName
@@ -49,7 +48,6 @@ public data class UnifiedSessionEntry(
     public val cwd: String?,
     public val environmentId: String,
     public val lifecycle: SessionLifecycle,
-    public val completionStatus: AgentCompletionOutcome?,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
     public val awaitingEvent: Boolean,

@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -351,29 +350,20 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("catalog dates use the snapshot while archive and completion are independent backend commands") {
+    test("catalog dates use the snapshot while archive and unarchive manage root session lifecycle") {
         frontend {
             val index = services.global.spawnFixtureSession(home.toString())
             val entry = services.global.getSessionCatalog(false).single()
             assertNotNull(entry.createdAt)
             assertNotNull(entry.updatedAt)
             assertEquals(SessionLifecycle.Active, entry.lifecycle)
-            assertNull(entry.completionStatus)
-            services.agent.completeAgent(index, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
-            val completed = services.global.getSessionCatalog(false).single()
-            assertEquals(AgentCompletionOutcome.Success, completed.completionStatus)
-            assertEquals(SessionLifecycle.Active, completed.lifecycle)
             services.global.archiveSession(index)
             assertTrue(services.global.getSessionCatalog(false).isEmpty())
             val archived = services.global.getSessionCatalog(true).single()
             assertTrue(archived.lifecycle.isArchived)
-            assertEquals(AgentCompletionOutcome.Success, archived.completionStatus)
             services.global.unarchiveSession(index)
             val unarchived = services.global.getSessionCatalog(false).single()
             assertEquals(SessionLifecycle.Active, unarchived.lifecycle)
-            assertEquals(AgentCompletionOutcome.Success, unarchived.completionStatus)
-            services.agent.reopenAgent(index)
-            assertNull(services.global.getSessionCatalog(false).single().completionStatus)
             val otherIndex = services.global.spawnFixtureSession(home.toString())
             assertTrue(services.global.deleteSession(otherIndex))
             assertEquals(index, services.global.getSessionCatalog(false).single().rootAgentId)
@@ -926,7 +916,9 @@ internal class FrontendFixture(
             this,
             sessionGroups = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
                 services.global, RpcCatalogReads(catalogScope, services.global, global.environments),
-                { id, name, environment, outcome -> views.openImmediate(id, name, environment, outcome) },
+                { id, name, environment, lifecycle, hasError ->
+                    views.openImmediate(id, name, environment, lifecycle, hasError)
+                },
                 services.agent::renameSession,
             ),
         )

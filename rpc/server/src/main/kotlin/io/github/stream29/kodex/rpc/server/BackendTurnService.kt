@@ -10,17 +10,19 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.withQueueObservation
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 
+internal data class InteractiveTurnSubmission(
+    val accepted: TurnControlAccepted,
+    val firstAdmission: Boolean,
+)
+
 internal class BackendTurnService(
     private val access: AgentAccess,
     private val sessions: SessionApplicationService,
-    private val turnStore: TurnStore,
     private val controls: AgentControlSubmission,
     private val invocations: AgentInvocationVerifier,
 ) : TurnApplicationService {
@@ -30,7 +32,7 @@ internal class BackendTurnService(
         deduplicationScope: ControlDeduplicationScope,
     ): ControlAdmission {
         access.record(agentId)
-        return admitTurnStoreOnly(agentId, control, deduplicationScope)
+        return controls.admitVerifiedControl(agentId, control, deduplicationScope)
     }
 
     override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult {
@@ -39,12 +41,12 @@ internal class BackendTurnService(
     }
 
     suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted =
-        submitWithAdmission(agentId, request).first
+        submitWithAdmission(agentId, request).accepted
 
     suspend fun submitWithAdmission(
         agentId: AgentId,
         request: TurnControlRequests.Submit,
-    ): Pair<TurnControlAccepted, ControlAdmission> {
+    ): InteractiveTurnSubmission {
         invocations.requireLive(agentId, request.expectedInvocationId)
         val events = if (request.content.isEmpty()) emptyList() else
             listOf(StableUserMessage(request.content).withVerifiedAuthor(access, invocations))
@@ -52,7 +54,7 @@ internal class BackendTurnService(
     }
 
     suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
-        acceptInteractive(agentId, TurnControl.Resume(request.commandId, request.targetEpoch)).first
+        acceptInteractive(agentId, TurnControl.Resume(request.commandId, request.targetEpoch)).accepted
 
     suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted =
         acceptNonInteractive(agentId, TurnControl.Compact(request.commandId, request.targetEpoch))
@@ -69,33 +71,20 @@ internal class BackendTurnService(
     private suspend fun acceptInteractive(
         agentId: AgentId,
         control: TurnControl,
-    ): Pair<TurnControlAccepted, ControlAdmission> {
+    ): InteractiveTurnSubmission {
         access.record(agentId)
         require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
         require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
         val result = sessions.admitInteractiveControl(agentId) {
-            admitTurnStoreOnly(agentId, control, ControlDeduplicationScope.Client)
+            controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
-        return toAccepted(control, result.admission) to result.admission
+        return InteractiveTurnSubmission(toAccepted(control, result.admission), result.firstAdmission)
     }
 
     private suspend fun acceptNonInteractive(agentId: AgentId, control: TurnControl): TurnControlAccepted {
         access.record(agentId)
         require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
-        return toAccepted(control, admitTurnStoreOnly(agentId, control, ControlDeduplicationScope.Client))
-    }
-
-    private suspend fun admitTurnStoreOnly(
-        agentId: AgentId,
-        control: TurnControl,
-        deduplicationScope: ControlDeduplicationScope,
-    ): ControlAdmission {
-        // Caller-supplied propagation metadata is never trusted.
-        val clean = control.withQueueObservation(null, null)
-        val write: suspend (TurnControl) -> ControlAdmission = {
-            turnStore.enqueueControl(agentId, it, deduplicationScope)
-        }
-        return controls.observeEnqueue?.enqueue(clean, write) ?: write(clean)
+        return toAccepted(control, controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client))
     }
 
     private fun toAccepted(control: TurnControl, admission: ControlAdmission): TurnControlAccepted = when (admission) {

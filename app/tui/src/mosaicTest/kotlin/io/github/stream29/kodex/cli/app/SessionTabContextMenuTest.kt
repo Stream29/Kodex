@@ -35,7 +35,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val sessionTabContextMenuTest by testSuite {
-    test("persistedTabOffersAndRoutesArchiveAndCloseSeparatelyFromCompletion") {
+    test("persistedTabOffersAndRoutesArchiveAndCloseWithoutCompletion") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val target = fixture.persistedSession("Persisted")
@@ -45,31 +45,31 @@ val sessionTabContextMenuTest by testSuite {
             runMosaicTest {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    val anchor = rememberTuiPopupAnchor()
-                    TuiPopupHost(modifier = Modifier.width(48).height(20)) {
-                        Column(modifier = Modifier.width(48).height(20)) {
-                            Text("session tab", modifier = Modifier.tuiPopupAnchor(anchor))
-                            Text("selection=$selection")
+                        val anchor = rememberTuiPopupAnchor()
+                        TuiPopupHost(modifier = Modifier.width(48).height(20)) {
+                            Column(modifier = Modifier.width(48).height(20)) {
+                                Text("session tab", modifier = Modifier.tuiPopupAnchor(anchor))
+                                Text("selection=$selection")
+                            }
+                            SessionTabContextMenuPopup(
+                                target = target,
+                                statusLabels = listOf("Active"),
+                                createdAt = "2026-09-08 09:02:03 UTC+08:00",
+                                updatedAt = "2026-09-08 10:02:03 UTC+08:00",
+                                anchor = anchor,
+                                clickPosition = null,
+                                onDismiss = {},
+                                onClose = { selection = "close" },
+                                onSetArchived = { archived -> selection = if (archived) "archive" else "unarchive" },
+                                onArchiveAndClose = { selected ->
+                                    assertSame(target, selected)
+                                    selection = "archive-and-close"
+                                },
+                                onRename = { selection = "rename" },
+                                onDelete = { selection = "delete" },
+                            )
                         }
-                        SessionTabContextMenuPopup(
-                            target = target,
-                            createdAt = "2026-09-08 09:02:03 UTC+08:00",
-                            updatedAt = "2026-09-08 10:02:03 UTC+08:00",
-                            anchor = anchor,
-                            clickPosition = null,
-                            onDismiss = {},
-                            onClose = { selection = "close" },
-                            onSetArchived = { archived -> selection = if (archived) "archive" else "unarchive" },
-                            onArchiveAndClose = { selected ->
-                                assertSame(target, selected)
-                                selection = "archive-and-close"
-                            },
-                            onComplete = { outcome -> selection = "complete-${outcome.name}" },
-                            onRename = { selection = "rename" },
-                            onDelete = { selection = "delete" },
-                        )
                     }
-                }
                 }
 
                 menuSnapshot = awaitSnapshotContaining("Archive and close")
@@ -83,21 +83,25 @@ val sessionTabContextMenuTest by testSuite {
 
             assertEquals("archive-and-close", selection)
             assertTrue("Session #${target.rootAgentId.value}" in menuSnapshot, menuSnapshot)
+            assertTrue("Status: Active" in menuSnapshot, menuSnapshot)
+            assertFalse('\u00B7' in menuSnapshot, menuSnapshot)
             assertTrue("Created at: 2026-09-08 09:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Updated at: 2026-09-08 10:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Rename" in menuSnapshot, menuSnapshot)
             assertTrue("Close tab" in menuSnapshot, menuSnapshot)
             assertTrue("Archive" in menuSnapshot, menuSnapshot)
             assertTrue("Archive and close" in menuSnapshot, menuSnapshot)
-            assertTrue("Complete as successful" in menuSnapshot, menuSnapshot)
-            assertTrue("Complete as failed" in menuSnapshot, menuSnapshot)
             assertTrue("Delete" in menuSnapshot, menuSnapshot)
+            assertFalse("Complete as successful" in menuSnapshot, menuSnapshot)
+            assertFalse("Complete as failed" in menuSnapshot, menuSnapshot)
+            assertFalse("Reopen" in menuSnapshot, menuSnapshot)
+            assertFalse("Stop" in menuSnapshot, menuSnapshot)
         } finally {
             fixture.close()
         }
     }
 
-    test("disabled Delete is red, scheduled root disables Archive, and keyboard selection skips disabled items") {
+    test("disabled Delete is red, scheduled root omits Archive and completion, and keyboard selection skips disabled items") {
         var action = ""
         runMosaicTest {
             setContentAndSnapshot {
@@ -110,12 +114,13 @@ val sessionTabContextMenuTest by testSuite {
                             applicationTabMenuEntries(
                                 AgentId(17), "Running root", isRoot = true, openReady = true,
                                 completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
-                                onCopyText = null, onRename = {}, onClose = {},
-                                onCompleteAndClose = { action = it.name }, onReopen = {}, onDelete = { action = "delete" },
+                                onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
+                                onReopen = {}, onDelete = { action = "delete" },
                                 sessionLifecycle = SessionLifecycle.Scheduled,
                                 onSetArchived = { action = "archive" },
                                 onArchiveAndClose = { action = "archive-and-close" },
                                 onComplete = { action = it.name },
+                                statusLabels = listOf("Scheduled", "Running"),
                             ),
                             onDismiss = {},
                         )
@@ -123,15 +128,54 @@ val sessionTabContextMenuTest by testSuite {
                 }
             }
             val menu = awaitSnapshotContaining("Delete")
-            assertTrue("Archive" in menu, menu)
+            assertTrue("Session #17" in menu, menu)
+            assertTrue("Status: Scheduled, Running" in menu, menu)
+            assertFalse('\u00B7' in menu, menu)
+            assertFalse("Archive" in menu, menu)
             assertFalse("Archive and close" in menu, menu)
+            assertFalse("Complete as successful" in menu || "Complete as failed" in menu || "Reopen" in menu || "Stop" in menu, menu)
             val colored = draw().render(AnsiLevel.TRUECOLOR, false)
             assertTrue(colored.lines().any { "38;2;171;31;47" in it && "Delete" in it }, colored)
             sendKeyEvent(KeyboardEvent(KeyboardEvent.End))
             withTimeoutOrNull(100) { awaitSnapshot() }
             sendKeyEvent(KeyboardEvent(13))
             withTimeoutOrNull(100) { awaitSnapshot() }
-            assertEquals("Failure", action)
+            assertEquals("close", action)
+        }
+    }
+
+    test("child tab completes without closing even while running and omits archive rename and delete") {
+        var action = ""
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(52).height(18)) {
+                    val anchor = rememberTuiPopupAnchor()
+                    Text("Child tab", Modifier.tuiPopupAnchor(anchor))
+                    MosaicApplicationMenuRenderer(this).Tab(
+                        io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
+                        applicationTabMenuEntries(
+                            AgentId(21), "Child worker", isRoot = false, openReady = true,
+                            completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
+                            onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
+                            onReopen = { action = "reopen" }, onDelete = { action = "delete" },
+                            onComplete = { action = "complete-${it.name}" },
+                            statusLabels = listOf("Open", "Running"),
+                        ),
+                        onDismiss = {},
+                    )
+                }
+            }
+            val menu = awaitSnapshotContaining("Complete as successful")
+            assertTrue("Agent #21" in menu, menu)
+            assertTrue("Status: Open, Running" in menu, menu)
+            assertFalse('\u00B7' in menu, menu)
+            assertTrue("Close tab" in menu && "Complete as failed" in menu, menu)
+            assertFalse("Rename" in menu || "Delete" in menu || "Archive" in menu || "Unarchive" in menu || "Stop" in menu, menu)
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            sendKeyEvent(KeyboardEvent(13))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            assertEquals("complete-Success", action)
         }
     }
 

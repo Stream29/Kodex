@@ -6,7 +6,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -164,7 +163,6 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
     test("selects loading tab before first HTTP reply, overlaps core reads, enforces dependencies, and isolates slow/failed auxiliaries") {
         val archivedAt = Instant.fromEpochMilliseconds(1_700_000_000_000L)
         val http = GatedSessionHttp(
-            completionStatus = AgentCompletionOutcome.Success,
             sessionLifecycle = SessionLifecycle.Archived(archivedAt),
             hasError = true,
         )
@@ -331,7 +329,6 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
     test("switching away while loading does not steal focus; closing cancels in-flight reads/streams and reopening creates a clean binding") {
         val http = GatedSessionHttp(
-            completionStatus = AgentCompletionOutcome.Success,
             sessionLifecycle = SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1_700_000_000_000L)),
         )
         val firstHead = http.gate(S.headChanges.id)
@@ -425,9 +422,10 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("completed tabs open read-only; explicit Reopen failures retain the ready binding") {
-        for (outcome in AgentCompletionOutcome.entries) {
-            val http = GatedSessionHttp(completionStatus = outcome)
+    test("archived root tabs open read-only and direct open exposes null sessionLifecycle until first metadata read") {
+        val archivedAt = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        run {
+            val http = GatedSessionHttp(sessionLifecycle = SessionLifecycle.Archived(archivedAt))
             http.failRoute("A66", BusinessCallException(BusinessCallFailure.Unconfirmed, S.reopenAgent.id))
             lateinit var registry: PersistedSessionViewModelRegistry
             val services = httpFrontendServices(http)
@@ -449,7 +447,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
                     val ready = assertNotNull(tab.rootAgent.value)
-                    assertEquals(outcome, tab.completionStatus.value)
+                    assertEquals(SessionLifecycle.Archived(archivedAt), tab.sessionLifecycle.value)
+                    assertNull(tab.completionStatus.value)
                     assertEquals(0, http.count("A66"))
                     assertFailsWith<BusinessCallException> { registry.reopenAgent(tab.agentId) }
                     assertEquals(1, http.count("A66"))
@@ -467,9 +466,26 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
             }
         }
 
+        // Direct openSession before first metadata read exposes null sessionLifecycle, then populates Scheduled.
+        run {
+            val http = GatedSessionHttp(sessionLifecycle = SessionLifecycle.Scheduled)
+            val metadataGate = http.gate(G.listSubagents.id)
+            withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
+                val tab = app.viewModel.openSession(SessionAId)
+                withTimeout(5.seconds) { metadataGate.entered.await() }
+                assertNull(tab.sessionLifecycle.value)
+                assertNull(tab.completionStatus.value)
+                metadataGate.release.complete(Unit)
+                withTimeout(5.seconds) {
+                    tab.sessionLifecycle.first { it == SessionLifecycle.Scheduled }
+                }
+                assertNull(tab.completionStatus.value)
+            }
+        }
+
         // A bounded metadata read reports that the target no longer exists.
         run {
-            val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
+            val http = GatedSessionHttp()
             http.failRoute(
                 G.listSubagents.id,
                 BusinessCallException(
@@ -587,7 +603,6 @@ private class Gate {
 
 private class GatedSessionHttp(
     private val includeSecondSession: Boolean = false,
-    private val completionStatus: AgentCompletionOutcome? = null,
     private val sessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
     private val hasError: Boolean = false,
 ) : BusinessHttpClient {
@@ -749,7 +764,6 @@ private class GatedSessionHttp(
                     hasError = hasError,
                     environmentOnline = true,
                     environmentId = "local",
-                    completionStatus = completionStatus,
                 ).let { entry ->
                     if (includeSecondSession) listOf(entry, entry.copy(rootAgentId = SessionBId, name = "Beta Session"))
                     else listOf(entry)
@@ -777,9 +791,9 @@ private class GatedSessionHttp(
                             name = if (id == SessionAId) "Alpha Session" else "Beta Session",
                             cwd = settings.cwd,
                             providerConfig = settings.runner.providerConfig,
-                            status = if (hasError) TaskSessionStatus.Error else TaskSessionStatus.Idle,
                             running = false,
-                            completionStatus = completionStatus,
+                            hasPendingAsk = false,
+                            awaitingEvent = false,
                             updatedAt = null,
                             online = true,
                             hasError = hasError,

@@ -246,7 +246,6 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
         val parent = lockAgentForChildInsert(parentAgentId)
             ?: throw IllegalArgumentException("Parent Agent $parentAgentId does not exist.")
-        check(!parent.completed) { "Parent Agent $parentAgentId is complete." }
         return insertChildWithRevertClock(parent.agentId, parent.rootAgentId, cwd, providerConfig).first
     }
 

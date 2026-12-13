@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CancellationException
@@ -192,7 +191,7 @@ val schedulesDraftAndLabelTruthTableTest by testSuite(compartment = { TestCompar
 val schedulesTruthTableTest by testSuite {
     val baseInstant = truthBaseInstant
 
-    test("four-level grouping sorts items by (triggerAt, scheduleId), preserves completed/error rows, and guards unknown/running actions") {
+    test("four-level grouping sorts items by (triggerAt, scheduleId), preserves awaiting/error rows, and guards unknown/running actions") {
         runTest {
             val port = TruthSchedulesPort()
             val actions = TruthSessionActions()
@@ -209,12 +208,12 @@ val schedulesTruthTableTest by testSuite {
                     .copy(sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true)
                 val s2BlankName = managedEntry(id = 20, root = 2, env = "mac", cwd = "/repo/a", at = t1, name = "   ")
                 val s3OtherDir = managedEntry(id = 21, root = 3, env = "mac", cwd = "/repo/b", at = t1, name = "Docs")
-                val s4Completed = managedEntry(id = 22, root = 4, env = "linux", cwd = "/srv", at = t1, name = "Retired")
-                    .copy(sessionCompletionStatus = AgentCompletionOutcome.Failure, sessionHasError = true, createdAt = t1, updatedAt = t2)
-                port.snapshots.value = listOf(s1Late, s1EarlyB, s1EarlyA, s2BlankName, s3OtherDir, s4Completed)
+                val s4Awaiting = managedEntry(id = 22, root = 4, env = "linux", cwd = "/srv", at = t1, name = "Watcher")
+                    .copy(sessionAwaitingEvent = true, sessionHasError = true, createdAt = t1, updatedAt = t2)
+                port.snapshots.value = listOf(s1Late, s1EarlyB, s1EarlyA, s2BlankName, s3OtherDir, s4Awaiting)
                 runCurrent()
 
-                // Scheduled sessions are never archived; completed scheduled sessions remain visible immediately.
+                // Scheduled sessions are never archived and propagate independent awaitingEvent/hasError facts.
                 assertEquals(listOf("mac", "linux"), vm.state.value.groups.map { it.environmentId })
                 val macDirs = vm.state.value.groups.first().directories
                 assertEquals(listOf("/repo/a", "/repo/b"), macDirs.map { it.cwd })
@@ -232,7 +231,6 @@ val schedulesTruthTableTest by testSuite {
                 vm.toggleSession(AgentId(999))
                 vm.open(AgentId(999))
                 vm.rename(AgentId(999))
-                vm.setCompletion(AgentId(999), null)
                 vm.requestDelete(AgentId(999))
                 assertTrue(actions.calls.isEmpty())
 
@@ -241,18 +239,15 @@ val schedulesTruthTableTest by testSuite {
                 vm.requestDelete(AgentId(2))
                 assertEquals(listOf("delete" to AgentId(2)), actions.calls)
 
-                // Completed scheduled session carries completionStatus + hasError and accepts actions.
+                // Scheduled session carries awaitingEvent + hasError and accepts open/rename/delete.
                 vm.open(AgentId(4))
-                val failed = vm.state.value.groups.last().directories.single().sessions.single()
-                assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
-                assertTrue(failed.hasError)
-                assertEquals(t1, failed.createdAt)
-                assertEquals(t2, failed.updatedAt)
-                vm.setCompletion(AgentId(4), null)
-                vm.setCompletion(AgentId(2), AgentCompletionOutcome.Success)
+                val watcher = vm.state.value.groups.last().directories.single().sessions.single()
+                assertTrue(watcher.awaitingEvent)
+                assertTrue(watcher.hasError)
+                assertEquals(t1, watcher.createdAt)
+                assertEquals(t2, watcher.updatedAt)
                 assertEquals(
-                    listOf("delete" to AgentId(2), "open" to AgentId(4), "completion:null" to AgentId(4),
-                        "completion:Success" to AgentId(2)),
+                    listOf("delete" to AgentId(2), "open" to AgentId(4)),
                     actions.calls,
                 )
 
@@ -273,7 +268,6 @@ val schedulesTruthTableTest by testSuite {
             // Closed ViewModel rejects suspended session actions with CancellationException.
             assertFailsWith<CancellationException> { vm.open(AgentId(2)) }
             assertFailsWith<CancellationException> { vm.rename(AgentId(2)) }
-            assertFailsWith<CancellationException> { vm.setCompletion(AgentId(2), AgentCompletionOutcome.Success) }
             assertFailsWith<CancellationException> { vm.requestDelete(AgentId(2)) }
         }
     }
@@ -403,7 +397,6 @@ private class TruthSessionActions : SessionGroupActions {
     override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive:$archived" to rootAgentId }
-    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { calls += "completion:$outcome" to agentId }
     override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
 }

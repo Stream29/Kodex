@@ -53,7 +53,6 @@ public class BackendSessionManagement internal constructor(
                 createdAt = it.createdAt,
                 updatedAt = it.lastActivityAt,
                 lifecycle = it.lifecycle,
-                completionStatus = it.completionStatus,
                 hasError = it.hasError,
                 running = it.running,
             )

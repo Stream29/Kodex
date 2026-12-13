@@ -33,12 +33,10 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDe
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
-import io.github.stream29.kodex.agentstorage.postgres.hasTerminalCompletionGuard
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
 import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -56,7 +54,6 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -282,9 +279,14 @@ public class PostgresKodexSessionRepository internal constructor(
                 }
                 var committed = false
                 try {
-                    val isRoot = try {
+                    // parent_agent_id is immutable for the lifetime of an agent row. Reading it
+                    // first lets roots take FOR KEY SHARE on agents (blocking deleteSession's
+                    // FOR UPDATE without contending with beginTurn/commitIfAt's FOR NO KEY UPDATE
+                    // across the Redis admission call) while subagents take FOR NO KEY UPDATE to
+                    // serialize completion_status updates.
+                    val observedRoot = try {
                         jdbc.prepareStatement(
-                            "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR NO KEY UPDATE",
+                            "SELECT parent_agent_id FROM agents WHERE agent_id = ?",
                         ).use { stmt ->
                             stmt.setInt(1, agentId.value)
                             stmt.executeQuery().use { rs ->
@@ -294,6 +296,25 @@ public class PostgresKodexSessionRepository internal constructor(
                     } catch (error: SQLException) {
                         throw database.mapJdbcFailure(error)
                     } ?: return@withContext null
+
+                    val lockSql = if (observedRoot) {
+                        "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR KEY SHARE"
+                    } else {
+                        "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR NO KEY UPDATE"
+                    }
+                    val isRoot = try {
+                        jdbc.prepareStatement(lockSql).use { stmt ->
+                            stmt.setInt(1, agentId.value)
+                            stmt.executeQuery().use { rs ->
+                                if (!rs.next()) null else rs.getObject(1) == null
+                            }
+                        }
+                    } catch (error: SQLException) {
+                        throw database.mapJdbcFailure(error)
+                    } ?: return@withContext null
+                    check(isRoot == observedRoot) {
+                        "Agent $agentId root status changed unexpectedly during interactive control admission."
+                    }
 
                     if (isRoot) {
                         try {
@@ -319,7 +340,6 @@ public class PostgresKodexSessionRepository internal constructor(
                     var unarchived = false
                     try {
                         if (admission == ControlAdmission.Accepted) {
-                            reopened = jdbc.reopenAgentInTransaction(agentId)
                             if (isRoot) {
                                 unarchived = jdbc.prepareStatement(
                                     "UPDATE sessions SET archived_at = NULL WHERE root_agent_id = ? AND archived_at IS NOT NULL",
@@ -327,6 +347,8 @@ public class PostgresKodexSessionRepository internal constructor(
                                     stmt.setInt(1, agentId.value)
                                     stmt.executeUpdate() != 0
                                 }
+                            } else {
+                                reopened = jdbc.reopenAgentInTransaction(agentId)
                             }
                         }
                         jdbc.commit()
@@ -355,20 +377,24 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     public override suspend fun reopenAgent(agentId: AgentId): Boolean =
-        dbTransaction { reopenAgentInTransaction(agentId) }
-            .also { if (it) publishCatalogChange() }
+        dbTransaction {
+            val record = get(agentId) ?: return@dbTransaction false
+            require(record.parentAgentId != null) {
+                "Root Session $agentId cannot be reopened; use session unarchive instead."
+            }
+            reopenAgentInTransaction(agentId)
+        }.also { if (it) publishCatalogChange() }
 
     public override suspend fun completeAgent(
-        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?,
-        callerTerminalId: EnvironmentTerminalRef?,
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
     ): AgentCompletionResult = dbTransaction {
-        val result = checkNotNull(markAgentCompletedInTransaction(
-            agentId, outcome, reason, dependencies.agent.clock.now(), callerTerminalId,
-        )) {
+        val result = checkNotNull(markAgentCompletedInTransaction(agentId, outcome, reason)) {
             "Agent $agentId does not exist."
         }
-        AgentCompletionResult(result.outcome, result.transitioned, result.askUsersCancelled)
-    }.also { if (it.transitioned || it.askUsersCancelled) publishCatalogChange() }
+        AgentCompletionResult(result.outcome, result.transitioned)
+    }.also { if (it.transitioned) publishCatalogChange() }
 
     public override suspend fun spawnSubagent(
         parentAgentId: AgentId,
@@ -377,7 +403,6 @@ public class PostgresKodexSessionRepository internal constructor(
     ): StoredAgent = dbTransaction {
         val parent = lockAgentForChildInsert(parentAgentId)
             ?: throw IllegalStateException("Parent Agent $parentAgentId does not exist.")
-        check(!parent.completed) { "Parent Agent $parentAgentId is complete." }
         val (agent, childRevertClock) = insertChildWithRevertClock(
             parent.agentId,
             parent.rootAgentId,
@@ -512,7 +537,7 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     private val runtimeDependencies = dependencies.agent.let { base ->
-        if (base.readCompletionStatus != null && base.hasPendingCompletionForTerminal != null) base
+        if (base.readCompletionStatus != null) base
         else KodexAgentDependencies(
             client = base.client,
             modelCatalog = base.modelCatalog,
@@ -527,10 +552,7 @@ public class PostgresKodexSessionRepository internal constructor(
             modelResolver = base.modelResolver,
             acpProviderFactory = base.acpProviderFactory,
             loadAgentPath = base.loadAgentPath,
-            readCompletionStatus = base.readCompletionStatus ?: { id -> getAgentRecord(id)?.completionStatus },
-            hasPendingCompletionForTerminal = base.hasPendingCompletionForTerminal ?: { id, terminal ->
-                dbTransaction { hasTerminalCompletionGuard(id, terminal) }
-            },
+            readCompletionStatus = { id -> getAgentRecord(id)?.completionStatus },
         )
     }
 

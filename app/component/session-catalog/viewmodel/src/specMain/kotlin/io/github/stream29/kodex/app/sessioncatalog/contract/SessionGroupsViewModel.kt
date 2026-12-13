@@ -1,27 +1,24 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-/** Application-owned actions. Row metadata supplies display/initial tab values only. */
+/** Application-owned actions for root Session catalogs. Row metadata supplies display/initial tab values only. */
 public interface SessionGroupActions {
     public suspend fun open(row: SessionCatalogRow)
     public suspend fun rename(row: SessionCatalogRow)
     public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
-    public suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?)
     public suspend fun requestDelete(row: SessionCatalogRow)
     public suspend fun requestNewSession(environmentId: String?, cwd: String?)
 }
 
-/** Resolve the current row by typed identity before invoking the shared actions. */
+/** Resolve the current root Session row by typed identity before invoking the shared actions. */
 public interface SessionRowActions {
     public suspend fun open(rootAgentId: AgentId)
     public suspend fun rename(rootAgentId: AgentId)
-    public suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?)
     public suspend fun requestDelete(rootAgentId: AgentId)
 }
 

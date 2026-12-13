@@ -52,7 +52,10 @@ private val matrix = mapOf(
     AgentStateSnapshot.UserMessage to listOf(Resume, Compact),
     AgentStateSnapshot.AssistantCommentary to listOf(Resume, Compact),
     AgentStateSnapshot.AssistantFinal to listOf(Compact),
-    AgentStateSnapshot.Error to listOf(Resume, Compact),
+    AgentStateSnapshot.Error(canResume = false, canCompact = false) to emptyList(),
+    AgentStateSnapshot.Error(canResume = false, canCompact = true) to listOf(Compact),
+    AgentStateSnapshot.Error(canResume = true, canCompact = false) to listOf(Resume),
+    AgentStateSnapshot.Error(canResume = true, canCompact = true) to listOf(Resume, Compact),
     AgentStateSnapshot.ToolCompleted to listOf(Resume, Compact),
     AgentStateSnapshot.Compacted to emptyList(),
     AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
@@ -64,6 +67,7 @@ val agentRuntimeControlTest by testSuite {
     matrix.forEach { (state, expected) ->
         val phase = when (state) {
             is AgentStateSnapshot.AwaitPending -> "AwaitPending (${state.events.single().toolName})"
+            is AgentStateSnapshot.Error -> "Error(canResume=${state.canResume}, canCompact=${state.canCompact})"
             else -> state::class.simpleName
         }
         test("idle $phase projects $expected") {

@@ -145,15 +145,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentStop, "Request cancellation of only the currently running turn.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentComplete, "Complete an Agent with a success or failure outcome.", listOf(
-        agent, flag("success", "Mark the Agent successful."), flag("failure", "Mark the Agent failed."),
-        opt("reason", "TEXT", "Explain why the Agent failed."), stdin,
+    CliLeaf(AgentComplete, "Complete a subagent with a success or failure outcome (use `kodex session archive` for root Sessions).", listOf(
+        agent, flag("success", "Mark the subagent successful."), flag("failure", "Mark the subagent failed."),
+        opt("reason", "TEXT", "Explain why the subagent failed."), stdin,
     ), stdin = textStdin) {
         either("--success", "--failure")
         exclusive("--reason", "--stdin")
         requireSyntax(flag("--failure") || !(flag("--reason") || flag("--stdin"))) { "--reason and --stdin require --failure." }
     },
-    CliLeaf(AgentReopen, "Reopen a completed Agent without starting a turn.", listOf(agent)),
+    CliLeaf(AgentReopen, "Reopen a completed subagent without starting a turn (use `kodex session unarchive` for root Sessions).", listOf(agent)),
     CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentCompact, "Enqueue context compaction and return its accepted command receipt.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(agent)) {

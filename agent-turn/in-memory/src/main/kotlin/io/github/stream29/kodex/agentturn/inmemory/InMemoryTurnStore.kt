@@ -130,7 +130,8 @@ private class AgentSlot {
 
 private data class AdmissionKey(
     val agentId: AgentId,
-    val scope: ControlDeduplicationScope,
+    /** `null` represents a legacy unscoped cutover deduplication entry. */
+    val scope: ControlDeduplicationScope?,
     val commandId: String,
 )
 private data class Admission(val key: AdmissionKey, val fingerprint: String, val expiresAt: Long)
@@ -323,8 +324,9 @@ public class InMemoryTurnStore(
     ): AdmissionResult {
         expireAdmissions(now)
         val key = AdmissionKey(agentId, deduplicationScope, control.commandId)
-        admissions[key]?.let {
-            return if (it.fingerprint == fingerprint) AdmissionResult.Duplicate else AdmissionResult.Conflict
+        val existing = admissions[key] ?: admissions[AdmissionKey(agentId, null, control.commandId)]
+        if (existing != null) {
+            return if (existing.fingerprint == fingerprint) AdmissionResult.Duplicate else AdmissionResult.Conflict
         }
         // As in Redis, capture a serialized value rather than keeping references to caller data.
         val wire = TurnControlJson.encodeToString(TurnControl.serializer(), control)
@@ -336,9 +338,43 @@ public class InMemoryTurnStore(
         return AdmissionResult.Appended
     }
 
+    /** Seeds a legacy unscoped admission entry to mirror v8 -> v9 cutover read-only fallback in tests. */
+    internal fun seedLegacyUnscopedAdmission(
+        agentId: AgentId,
+        control: TurnControl,
+        ttlMs: Long = dedupTtlMs,
+    ) {
+        require(ttlMs > 0L) { "ttlMs must be positive." }
+        val fingerprint = fingerprint(control)
+        access {
+            val now = nowMs()
+            expireAdmissions(now)
+            val key = AdmissionKey(agentId, null, control.commandId)
+            val admitted = Admission(key, fingerprint, now + ttlMs)
+            admissions[key] = admitted
+            expirations.add(admitted)
+        }
+    }
+
+    internal fun legacyAdmissionRemainingTtlMs(agentId: AgentId, commandId: String): Long? = access {
+        val now = nowMs()
+        expireAdmissions(now)
+        admissions[AdmissionKey(agentId, null, commandId)]?.let { (it.expiresAt - now).coerceAtLeast(0L) }
+    }
+
+    internal fun hasScopedAdmission(
+        agentId: AgentId,
+        scope: ControlDeduplicationScope,
+        commandId: String,
+    ): Boolean = access {
+        expireAdmissions(nowMs())
+        AdmissionKey(agentId, scope, commandId) in admissions
+    }
+
     private fun expireAdmissions(now: Long) {
         while (expirations.peek()?.let { it.expiresAt <= now } == true) {
-            admissions.remove(expirations.remove().key)
+            val expired = expirations.remove()
+            admissions.remove(expired.key, expired)
         }
     }
 

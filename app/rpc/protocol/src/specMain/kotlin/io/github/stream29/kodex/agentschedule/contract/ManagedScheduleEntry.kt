@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentschedule.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -18,9 +17,9 @@ public data class ManagedScheduleEntry(
     public val environmentId: String = "",
     public val sessionRunning: Boolean = false,
     public val sessionHasPendingAsk: Boolean = false,
+    public val sessionAwaitingEvent: Boolean = false,
     public val sessionHasError: Boolean = false,
     public val environmentOnline: Boolean = false,
-    public val sessionCompletionStatus: AgentCompletionOutcome? = null,
     public val createdAt: Instant? = null,
     public val updatedAt: Instant? = null,
 ) {
