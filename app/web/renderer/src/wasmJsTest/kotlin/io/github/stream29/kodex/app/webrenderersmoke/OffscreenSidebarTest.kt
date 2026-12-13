@@ -3,9 +3,6 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -64,26 +61,24 @@ val offscreenSidebarTest by testSuite {
             var visible by mutableStateOf(true)
             var overlays: ApplicationOverlayState? = null
             val scene = OffscreenScene.create(width = width, height = height) {
-                MaterialTheme(colorScheme = if (narrow) darkColorScheme() else lightColorScheme()) {
-                    val state = rememberApplicationOverlays(
-                        agent, SidebarContent.TerminalSessions, SidebarContent.TerminalSessions, ApplicationPopupState.Closed,
-                    )
-                    overlays = state
-                    val renderer = rememberComposeSessionSidebarRenderer(
-                        onOpenShellMenu = { state.openMenu(ApplicationOverlayMenu.Shell(side, it)) },
-                    )
-                    Box(Modifier.fillMaxWidth().height(120.dp)) {
-                        Box(Modifier.width((width / 2).dp).align(
-                            if (side == SessionSidebarSide.Left) androidx.compose.ui.Alignment.TopStart
-                            else androidx.compose.ui.Alignment.TopEnd,
-                        )) {
-                            if (visible) SessionSidebarContent(side, SidebarContent.TerminalSessions, agent, renderer, {})
-                        }
+                val state = rememberApplicationOverlays(
+                    agent, SidebarContent.TerminalSessions, SidebarContent.TerminalSessions, ApplicationPopupState.Closed,
+                )
+                overlays = state
+                val renderer = rememberComposeSessionSidebarRenderer(
+                    onOpenShellMenu = { state.openMenu(ApplicationOverlayMenu.Shell(side, it)) },
+                )
+                Box(Modifier.fillMaxWidth().height(120.dp)) {
+                    Box(Modifier.width((width / 2).dp).align(
+                        if (side == SessionSidebarSide.Left) androidx.compose.ui.Alignment.TopStart
+                        else androidx.compose.ui.Alignment.TopEnd,
+                    )) {
+                        if (visible) SessionSidebarContent(side, SidebarContent.TerminalSessions, agent, renderer, {})
                     }
-                    ApplicationSidebarOverlaysContent(
-                        state, agent, renderer, rememberComposeHistoryIndexRenderer(), isSideVisible = { visible },
-                    )
                 }
+                ApplicationSidebarOverlaysContent(
+                    state, agent, renderer, rememberComposeHistoryIndexRenderer(), isSideVisible = { visible },
+                )
             }
             try {
                 scene.settle { scene.hasDescription(shell.description) }
@@ -207,26 +202,31 @@ val offscreenSidebarTest by testSuite {
         } finally { scene.close() }
     } }
 
-    for (side in SessionSidebarSide.entries) {
-        test("sidebar header naturally tabs through exact side collapse side=$side") { offscreenTest {
-            var collapsed = false
-            val scene = OffscreenScene.create(width = 320, height = 120) {
-                rememberComposeSessionSidebarRenderer().Header(side, SidebarContent.None, "None") { collapsed = true }
+    test("sidebar headers naturally tab through exact left and right side collapse") { offscreenTest {
+        val collapsed = mutableListOf<SessionSidebarSide>()
+        val scene = OffscreenScene.create(width = 320, height = 160) {
+            val renderer = rememberComposeSessionSidebarRenderer()
+            Column {
+                for (side in SessionSidebarSide.entries) {
+                    renderer.Header(side, SidebarContent.None, "None") { collapsed += side }
+                }
             }
-            fun focused(description: String) = scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true &&
-                    it.config.getOrNull(SemanticsProperties.Focused) == true
-            }
-            try {
+        }
+        fun focused(description: String) = scene.nodes().any {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true &&
+                it.config.getOrNull(SemanticsProperties.Focused) == true
+        }
+        try {
+            for (side in SessionSidebarSide.entries) {
                 val collapse = "Collapse ${side.name.lowercase()} sidebar"
                 scene.settle { scene.hasDescription(collapse) }
                 scene.key(Key.Tab)
                 scene.settle { focused(collapse) }
                 scene.key(Key.Enter)
-                assertTrue(collapsed)
-            } finally { scene.close() }
-        } }
-    }
+            }
+            assertEquals(SessionSidebarSide.entries.toList(), collapsed)
+        } finally { scene.close() }
+    } }
 
     test("shell summary preserves a name's own status-like character") { offscreenTest {
         val shell = SidebarTestShell(23, "private command", "● user intent")

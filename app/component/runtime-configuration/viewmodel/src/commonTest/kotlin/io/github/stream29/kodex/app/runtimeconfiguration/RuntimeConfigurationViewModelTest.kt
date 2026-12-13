@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
@@ -37,11 +38,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
-val runtimeConfigurationViewModelTest by testSuite {
+val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("model selection preserves the original structured rejection and only invokes the port once") {
         runTest {
             val dependencies = RuntimePorts()
@@ -677,6 +679,234 @@ val runtimeConfigurationViewModelTest by testSuite {
             assertEquals(listOf("low", "medium", "high", "xhigh", "max", "auto"), modelBranch.children().map { it.label })
             vm.close()
         }
+    }
+
+    test("label formatting omits only default tier, preserves custom effort, and adapts picker options") {
+        val model = OpenAiModelId("gpt-5.6-sol")
+        assertEquals("gpt-5.6-sol max", formatResponsesTriggerLabel(null, false, model, ReasoningEffort.Max, ServiceTier.Default))
+        assertEquals("gpt-5.6-sol max fast", formatResponsesTriggerLabel("Relay", false, model, ReasoningEffort.Max, ServiceTier.Fast))
+        assertEquals("Relay / gpt-5.6-sol custom flex", formatResponsesTriggerLabel("Relay", true, model, ReasoningEffort.Custom("custom"), ServiceTier.Flex))
+        assertEquals("gpt-5.6-sol max ultrafast", formatResponsesTriggerLabel("   ", true, model, ReasoningEffort.Max, ServiceTier.Ultrafast))
+        assertEquals(
+            "Provider unavailable / gpt-5.6-sol max fast",
+            formatResponsesTriggerLabel(
+                "Relay",
+                true,
+                model,
+                ReasoningEffort.Max,
+                ServiceTier.Fast,
+                ExecutionUnavailableReason.ProviderUnavailable("deleted"),
+            ),
+        )
+        assertEquals("ask user", formatRequestUserInputModeLabel(RequestUserInputMode.AskUser))
+        assertEquals("no question", formatRequestUserInputModeLabel(RequestUserInputMode.NoQuestion))
+        val picker = RuntimeMenuControl.Picker(
+            id = "questions_mode",
+            fieldLabel = "Questions",
+            triggerLabel = "ask user",
+            choices = listOf(
+                RuntimePickerChoice("AskUser", "ask user", true, RuntimeMenuSelection.QuestionsMode(RequestUserInputMode.AskUser)),
+                RuntimePickerChoice("NoQuestion", "no question", false, RuntimeMenuSelection.QuestionsMode(RequestUserInputMode.NoQuestion), description = "Silent"),
+            ),
+        )
+        val leaves = picker.toMenuOptions()
+        assertEquals(listOf("ask user", "no question"), leaves.map { it.label })
+        assertEquals(listOf(true, false), leaves.map { it.selected })
+        assertEquals(listOf(null, "Silent"), leaves.map { it.description })
+    }
+
+    test("cascade evaluates descendants lazily, tracks selected initialChildKey, and keeps Ultrafast name-only") {
+        var effortReads = 0
+        var tierReads = 0
+        val efforts = object : AbstractList<ReasoningEffort>() {
+            private val values = listOf(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.Max)
+            override val size = values.size
+            override fun get(index: Int): ReasoningEffort {
+                effortReads++
+                return values[index]
+            }
+        }
+        val tiers = object : AbstractList<ServiceTier>() {
+            override val size = ServiceTier.entries.size
+            override fun get(index: Int): ServiceTier {
+                tierReads++
+                return ServiceTier.entries[index]
+            }
+        }
+        val runner = RuntimeRunnerConfiguration.Responses(
+            providerId = "default",
+            model = OpenAiModelId("model1"),
+            reasoning = ReasoningEffort.Max,
+            tier = ServiceTier.Fast,
+            requestUserInputMode = RequestUserInputMode.AskUser,
+        )
+        val models = List(1_000) { RuntimeConfigurationModelOption(OpenAiModelId("model$it"), efforts, tiers) }
+        val state = RuntimeConfigurationState(
+            runner = runner,
+            providerOptions = listOf(RuntimeConfigurationProviderOption("default", "Default", ProviderProtocol.CodexApi, models)),
+            modelOptions = models,
+        )
+        val cascade = assertIs<RuntimeMenuControl.Cascade>(projectRuntimeMenuControls(state).first())
+        val providerRoot = assertIs<RuntimeMenuOption.Branch>(cascade.roots.single())
+        assertEquals(OpenAiModelId("model1"), providerRoot.initialChildKey)
+        val modelBranches = providerRoot.children()
+        assertEquals(1_000, modelBranches.size)
+        assertTrue(effortReads < 1_010)
+        assertEquals(0, tierReads)
+
+        val selectedModel = assertIs<RuntimeMenuOption.Branch>(modelBranches[1])
+        assertTrue(selectedModel.selected)
+        assertEquals(ReasoningEffort.Max, selectedModel.initialChildKey)
+        val selectedEffort = assertIs<RuntimeMenuOption.Branch>(selectedModel.children().last())
+        assertTrue(selectedEffort.selected)
+        assertEquals(ServiceTier.Fast, selectedEffort.initialChildKey)
+
+        val lastModel = assertIs<RuntimeMenuOption.Branch>(modelBranches.last())
+        assertEquals(ReasoningEffort.Low, lastModel.initialChildKey)
+        val tierReadsBeforeLastModel = tierReads
+        val effortBranches = lastModel.children()
+        val tierReadsBeforeOpen = tierReads
+        assertEquals(effortBranches.size, tierReadsBeforeOpen - tierReadsBeforeLastModel)
+        val tierLeaves = assertIs<RuntimeMenuOption.Branch>(effortBranches.first()).children()
+        assertEquals(tierReadsBeforeOpen + ServiceTier.entries.size, tierReads)
+        val ultrafastLeaf = assertIs<RuntimeMenuOption.Leaf>(tierLeaves.last())
+        assertEquals("ultrafast", ultrafastLeaf.label)
+        assertNull(ultrafastLeaf.description)
+        assertEquals(
+            RuntimeMenuSelection.ResponsesModel("default", OpenAiModelId("model999"), ReasoningEffort.Low, ServiceTier.Ultrafast),
+            ultrafastLeaf.selection,
+        )
+        assertTrue(projectRuntimeMenuControls(state.copy(closed = true)).isEmpty())
+    }
+
+    test("missing catalog model retains custom effort and saved tier while offering default tier without auto-correcting") {
+        runTest {
+            val deps = RuntimePorts()
+            val custom = ReasoningEffort.Custom("provider-effort")
+            deps.runner.value = RuntimeRunnerConfiguration.Responses(
+                providerId = "default-provider",
+                model = OpenAiModelId("missing"),
+                reasoning = custom,
+                tier = ServiceTier.Flex,
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            )
+            deps.providerCatalog.value = listOf(
+                providerEntry("default-provider", "Default", models = listOf(info("other", emptyList()))),
+            )
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            runCurrent()
+
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
+            assertEquals("missing provider-effort flex", cascade.triggerLabel)
+            val provider = assertIs<RuntimeMenuOption.Branch>(cascade.roots.single())
+            val missingModel = assertIs<RuntimeMenuOption.Branch>(provider.children().last())
+            assertEquals("missing", missingModel.label)
+            assertTrue(missingModel.selected)
+            val effortBranch = assertIs<RuntimeMenuOption.Branch>(missingModel.children().single())
+            assertEquals("provider-effort", effortBranch.label)
+            val tierLeaves = effortBranch.children()
+            assertEquals(listOf("default"), tierLeaves.map { it.label })
+            val defaultLeaf = assertIs<RuntimeMenuOption.Leaf>(tierLeaves.single())
+            assertFalse(defaultLeaf.selected)
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(defaultLeaf.selection))
+            assertEquals(
+                listOf(ModelTuple("default-provider", OpenAiModelId("missing"), custom, ServiceTier.Default)),
+                deps.tuples,
+            )
+            assertEquals(ServiceTier.Flex, vm.state.value.responsesConfiguration?.tier)
+            vm.close()
+        }
+    }
+
+    test("submit reports rejected and unexpected failures once, ignores cancellation, and stops after close") {
+        runTest {
+            val ports = RuntimePorts()
+            val errors = mutableListOf<Throwable>()
+            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope) { errors += it }
+            val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend busy")
+            ports.result = RuntimeConfigurationResult.Rejected(rejection, "Backend busy")
+            vm.submit(nextModel)
+            runCurrent()
+            assertEquals(listOf("Backend busy"), errors.map { it.message })
+
+            val unexpected = IllegalArgumentException("Unexpected failure")
+            ports.failure = unexpected
+            vm.submit(nextModel)
+            runCurrent()
+            assertEquals(2, errors.size)
+            assertEquals(unexpected.message, assertIs<IllegalArgumentException>(errors.last()).message)
+
+            ports.failure = CancellationException("cancelled")
+            vm.submit(nextModel)
+            runCurrent()
+            assertEquals(2, errors.size)
+
+            ports.failure = null
+            ports.result = RuntimeConfigurationResult.Applied
+            vm.submit(nextModel)
+            runCurrent()
+            assertEquals(2, errors.size)
+            assertEquals(2, ports.tuples.size)
+
+            ports.gate = CompletableDeferred()
+            ports.result = RuntimeConfigurationResult.Rejected(rejection, "Late rejection")
+            vm.submit(nextModel)
+            runCurrent()
+            vm.close()
+            ports.gate?.complete(Unit)
+            runCurrent()
+            assertEquals(2, errors.size)
+
+            vm.submit(nextModel)
+            runCurrent()
+            assertEquals(3, ports.tuples.size)
+        }
+    }
+
+    test("catalog capability updates refresh projected controls live without invoking ports") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.runner.value = RuntimeRunnerConfiguration.Responses(
+                providerId = "p-1",
+                model = OpenAiModelId("test-model"),
+                reasoning = ReasoningEffort.Max,
+                tier = ServiceTier.Default,
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            )
+            deps.providerCatalog.value = listOf(
+                providerEntry("p-1", "Default", models = listOf(info("test-model", listOf(ReasoningEffort.Max)))),
+            )
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            runCurrent()
+
+            deps.providerCatalog.value = listOf(
+                providerEntry("p-1", "Default", models = listOf(info("test-model", listOf(ReasoningEffort.Low, ReasoningEffort.High), ServiceTier.Fast))),
+            )
+            runCurrent()
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
+            val modelBranch = assertIs<RuntimeMenuOption.Branch>(
+                assertIs<RuntimeMenuOption.Branch>(cascade.roots.single()).children().single(),
+            )
+            assertEquals(listOf("low", "high"), modelBranch.children().map { it.label })
+            assertEquals(listOf("default", "fast"), assertIs<RuntimeMenuOption.Branch>(modelBranch.children().first()).children().map { it.label })
+            assertTrue(deps.tuples.isEmpty())
+            assertEquals(ReasoningEffort.Max, vm.state.value.responsesConfiguration?.reasoning)
+            vm.close()
+        }
+    }
+
+    test("configuration rejection messages cover all variants and avoid duplicating matching TurnError headlines") {
+        ReconfigureAgentExecutionRejection.entries.forEach { reason ->
+            assertTrue(reason.configurationMessage().isNotBlank(), reason.name)
+        }
+        val duplicate = TurnError(
+            "command", "reconfigure_execution", "CANCELLED", "The configuration change was cancelled.",
+        )
+        assertEquals("The configuration change was cancelled.", duplicate.configurationRejectionMessage())
+        val blankDetail = TurnError("command", "reconfigure_execution", "StaleEpoch", "")
+        assertEquals(ReconfigureAgentExecutionRejection.BaselineMismatch.configurationMessage(), blankDetail.configurationRejectionMessage())
+        val unknownBlank = TurnError("command", "reconfigure_execution", "CUSTOM_CODE", "")
+        assertEquals("Configuration change rejected (CUSTOM_CODE).", unknownBlank.configurationRejectionMessage())
     }
 }
 

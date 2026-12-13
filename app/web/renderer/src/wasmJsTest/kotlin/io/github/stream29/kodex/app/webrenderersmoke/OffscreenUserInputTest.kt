@@ -126,57 +126,54 @@ val offscreenUserInputTest by testSuite {
             assertEquals(1, calls)
         } finally { scene.close() }
     } }
-    test("compact option has radio semantics, full description and less height than the original button") { offscreenTest {
+    test("compact option has radio semantics, full description, compact height, keyboard activation and disabled admission") { offscreenTest {
         val description = "Only this module"
+        val enabled = mutableStateOf(true)
+        val selected = mutableStateOf(false)
+        var calls = 0
         val scene = OffscreenScene.create(width = 480) {
-            rememberComposeUserInputRenderer().Frame(AskId(2), 1, null) { controls ->
-                controls.question(0, "density").Option("Compact", description, false, true, false, true) {}
+            rememberComposeUserInputRenderer().Frame(AskId(2), 1, UserInputFocusTarget.Option(0)) { controls ->
+                controls.question(0, "density").Option("Compact", description, selected.value, enabled.value, false, true) {
+                    calls++; selected.value = true
+                }
                 OutlinedButton({}, Modifier.fillMaxWidth()) {
                     Column(Modifier.fillMaxWidth()) { Text("Baseline"); Text(description) }
                 }
             }
         }
         try {
-            scene.settle { scene.hasText("Compact") && scene.hasText("Baseline") }
+            scene.settle {
+                scene.hasText("Compact") && scene.hasText("Baseline") &&
+                    scene.nodes().any {
+                        it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton &&
+                            it.config.getOrNull(SemanticsProperties.Focused) == true
+                    }
+            }
             assertFalse(scene.hasText("○ Compact"))
             val compact = scene.nodes().single { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
             val baseline = scene.nodes().first { node ->
                 node.config.getOrNull(SemanticsActions.OnClick) != null &&
                     node.inputNodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "Baseline" } == true }
             }
+            assertEquals(true, compact.config.getOrNull(SemanticsProperties.Focused))
             assertEquals(false, compact.config.getOrNull(SemanticsProperties.Selected))
             assertTrue(compact.boundsInRoot.height < baseline.boundsInRoot.height)
             assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == description } == true })
-        } finally { scene.close() }
-    } }
-
-    test("compact option is keyboard actionable and a retained semantics action obeys current disabled") { offscreenTest {
-        val enabled = mutableStateOf(true)
-        val selected = mutableStateOf(false)
-        var calls = 0
-        val scene = OffscreenScene.create {
-            rememberComposeUserInputRenderer().Frame(AskId(3), 1, UserInputFocusTarget.Option(0)) { controls ->
-                controls.question(0, "keyboard").Option("Choose", "Complete description", selected.value, enabled.value, false, true) {
-                    calls++; selected.value = true
-                }
-            }
-        }
-        try {
-            scene.settle { scene.nodes().any { it.config.getOrNull(SemanticsProperties.Focused) == true } }
-            val row = scene.nodes().single { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
-            assertEquals(true, row.config.getOrNull(SemanticsProperties.Focused))
-            assertEquals(false, row.config.getOrNull(SemanticsProperties.Selected))
             assertEquals(0, calls)
-            val retained = assertNotNull(row.config.getOrNull(SemanticsActions.OnClick)?.action)
+            val retained = assertNotNull(compact.config.getOrNull(SemanticsActions.OnClick)?.action)
             scene.key(Key.Spacebar)
             scene.settle { scene.nodes().any {
                 it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton &&
                     it.config.getOrNull(SemanticsProperties.Selected) == true
             } }
-            assertFalse(scene.hasText("● Choose"))
+            assertFalse(scene.hasText("● Compact"))
             assertEquals(1, calls)
             enabled.value = false
-            scene.settle { scene.nodes().any { SemanticsProperties.Disabled in it.config } }
+            scene.settle {
+                SemanticsProperties.Disabled in scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton
+                }.config
+            }
             retained()
             scene.key(Key.Enter)
             scene.settle { true }

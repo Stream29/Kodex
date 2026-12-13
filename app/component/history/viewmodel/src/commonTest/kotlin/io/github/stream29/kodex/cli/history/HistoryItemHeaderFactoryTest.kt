@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
@@ -9,23 +10,24 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.SpawnTerminalHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -51,7 +53,7 @@ import kotlin.test.assertSame
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
-val historyItemHeaderFactoryTest by testSuite {
+val historyItemHeaderFactoryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("spawn terminal calls retain their specialized read-only headings and legacy archived names remain readable") {
         val output = SpawnTerminalOutput("chunk", 0.1, originalTokenCount = 0, output = "")
         val spawn = StableSpawnTerminal(
@@ -361,5 +363,134 @@ val historyItemHeaderFactoryTest by testSuite {
         assertEquals(PatchHistoryItemTarget.FileCount(2), multiple.target)
         assertEquals(PatchHistoryItemStatus.Failed, single.status)
         assertEquals(PatchHistoryItemStatus.Failed, multiple.status)
+    }
+
+    test("server tool search, invalid tool calls, spawn outcomes, and utility headers follow domain truth table") {
+        val elapsed = 5.milliseconds
+        val failedSearch = assertIs<ToolHistoryItemHeader.Summary>(
+            StableServerToolSearch(
+                call = ResponseItem.ServerToolSearchCall(arguments = JsonObject(emptyMap())),
+                output = ResponseItem.ServerToolSearchOutput(status = "failed", tools = emptyList()),
+            ).toHistoryHeader(elapsed),
+        )
+        assertEquals("Failed to search available tools", failedSearch.summary)
+        assertEquals("failed", failedSearch.status)
+
+        val blankStatusSearch = assertIs<ToolHistoryItemHeader.Summary>(
+            StableServerToolSearch(
+                call = ResponseItem.ServerToolSearchCall(arguments = JsonObject(emptyMap())),
+                output = ResponseItem.ServerToolSearchOutput(status = "", tools = emptyList()),
+            ).toHistoryHeader(elapsed),
+        )
+        assertEquals("Search available tools", blankStatusSearch.summary)
+        assertEquals("completed", blankStatusSearch.status)
+
+        for ((invocation, expectedTitle) in listOf(
+            InvalidToolInvocation.Function("exec_command", arguments = "{") to "Run a command",
+            InvalidToolInvocation.Function("spawn_terminal", arguments = "{") to "Run a command",
+            InvalidToolInvocation.Function("await_event", arguments = "{") to "Wait for events",
+            InvalidToolInvocation.Function("tool_search", arguments = "{}") to "Model emitted an invalid tool call",
+            InvalidToolInvocation.Function("external_fn", arguments = "{}") to "Model emitted an invalid tool call",
+            InvalidToolInvocation.Custom("apply_patch", input = "RAW") to "Model emitted an invalid tool call",
+            InvalidToolInvocation.Custom("external_custom", input = "RAW") to "Model emitted an invalid tool call",
+        )) {
+            val header = assertIs<ToolHistoryItemHeader.Summary>(
+                StableInvalidToolCall("inv", invocation = invocation, message = "bad").toHistoryHeader(elapsed),
+            )
+            assertEquals(expectedTitle, header.summary)
+            assertEquals("failed", header.status)
+        }
+
+        val spawnArgs = SpawnTerminalArguments("tail -f build.log", name = "Follow log", timeout = 0)
+        for ((result, expectedResult) in listOf(
+            StableSpawnTerminalResult.Output(SpawnTerminalOutput("c", 0.0, exitCode = 0, originalTokenCount = 0, output = "")) to
+                SpawnTerminalHistoryResult.Output(0),
+            StableSpawnTerminalResult.Output(SpawnTerminalOutput("c", 0.0, exitCode = 42, originalTokenCount = 1, output = "err")) to
+                SpawnTerminalHistoryResult.Output(42),
+            StableSpawnTerminalResult.Output(SpawnTerminalOutput("c", 0.0, exitCode = null, originalTokenCount = 0, output = "")) to
+                SpawnTerminalHistoryResult.Output(null),
+            StableSpawnTerminalResult.Output(SpawnTerminalOutput("c", 0.0, status = TerminalExecutionStatus.Killed, originalTokenCount = 0, output = "")) to
+                SpawnTerminalHistoryResult.Failure,
+            StableSpawnTerminalResult.Failure("No receipt") to SpawnTerminalHistoryResult.Failure,
+        )) {
+            val header = assertIs<ToolHistoryItemHeader.SpawnTerminal>(
+                StableSpawnTerminal("sp", arguments = spawnArgs, result = result).toHistoryHeader(elapsed),
+            )
+            assertEquals("Follow log", header.intentName)
+            assertEquals(expectedResult, header.result)
+        }
+
+        val imageHeader = assertIs<ToolHistoryItemHeader.Summary>(
+            StableImageGenerationCall(
+                ResponseItem.ImageGenerationCall(status = "completed", result = "BASE64", revisedPrompt = "prompt"),
+            ).toHistoryHeader(elapsed),
+        )
+        assertEquals("Generate image", imageHeader.summary)
+        assertEquals("completed", imageHeader.status)
+
+        val contextUtility = assertIs<ToolHistoryItemHeader.Summary>(
+            StableFallbackJsonTool(
+                callId = "ctx",
+                name = "get_context_remaining",
+                arguments = JsonObject(emptyMap()),
+                result = JsonPrimitive("ok"),
+                success = true,
+            ).toHistoryHeader(elapsed),
+        )
+        assertEquals("Check remaining context", contextUtility.summary)
+        assertEquals("completed", contextUtility.status)
+    }
+
+    test("tool and patch item view models enforce generation currency, release, and invalid event failure") {
+        coroutineScope {
+            val storage = object : KodexAgentStorage {
+                override suspend fun currentHead() = error("unused")
+                override suspend fun currentMainTrackFrontier() = error("unused")
+                override suspend fun latestIndex() = error("unused")
+                override suspend fun cacheNonce() = error("unused")
+                override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?) = error("unused")
+                override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?) = error("unused")
+                override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?) = error("unused")
+            }
+            var current = false
+            val cleared = mutableListOf<String>()
+            val context = HistoryItemLoadContext(
+                AgentHistorySource(storage, MutableStateFlow(1), MutableStateFlow(false)),
+                this,
+                isGenerationCurrent = { current },
+                clearAcpExpansion = { cleared += it },
+            )
+            val toolEvent = StableFallbackJsonTool("call-1", name = "demo", arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"), success = true)
+            val toolVm = ToolHistoryItemViewModelImpl(1, toolEvent.toHistoryItemDescriptor(1, HistoryItemSource.Work, 2.milliseconds), context)
+            toolVm.expand()
+            assertIs<ToolHistoryItemState.Collapsed>(toolVm.state.value)
+            current = true
+            toolVm.expand()
+            assertIs<ToolHistoryItemState.Expanded>(toolVm.state.value)
+            toolVm.collapse()
+            assertIs<ToolHistoryItemState.Collapsed>(toolVm.state.value)
+            assertEquals(listOf("call-1"), cleared)
+
+            val patchEvent = StablePatch(
+                callId = "patch-1",
+                diff = Patch(patch = "", hunks = listOf(UpdateFileHunk(path = "a.kt", chunks = emptyList()))),
+                result = StablePatchToolExecutionResult.Failure("conflict"),
+            )
+            current = false
+            val patchVm = PatchHistoryItemViewModelImpl(2, patchEvent.toHistoryItemDescriptor(2, HistoryItemSource.Work, 3.milliseconds), context)
+            patchVm.expand()
+            assertIs<PatchHistoryItemState.Collapsed>(patchVm.state.value)
+            current = true
+            patchVm.expand()
+            assertIs<PatchHistoryItemState.Expanded>(patchVm.state.value)
+            patchVm.collapse()
+            assertIs<PatchHistoryItemState.Collapsed>(patchVm.state.value)
+            assertEquals(listOf("call-1", "patch-1"), cleared)
+
+            val wrongDescriptor = StableUserMessage(listOf(ContentItem.InputText("not a tool")))
+                .toHistoryItemDescriptor(3, HistoryItemSource.Work, 1.milliseconds)
+            assertIs<ToolHistoryItemState.Failed>(ToolHistoryItemViewModelImpl(3, wrongDescriptor, context).state.value)
+            assertIs<PatchHistoryItemState.Failed>(PatchHistoryItemViewModelImpl(3, wrongDescriptor, context).state.value)
+        }
     }
 }

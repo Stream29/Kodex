@@ -39,24 +39,30 @@ val offscreenAccountUsageTest by testSuite {
         } finally { scene.close() }
     } }
 
-    val snapshot = usageSnapshot(0)
-    val cases = listOf(
-        SettingsAccountUsageState.Unavailable to "Sign in to view Codex usage.",
-        SettingsAccountUsageState.Loading() to "Loading usage…",
-        SettingsAccountUsageState.Loading(snapshot) to "Refreshing usage…",
-        SettingsAccountUsageState.Available(snapshot) to "Lifetime tokens: 0",
-        SettingsAccountUsageState.Failed("Safe failure") to "Safe failure",
-        SettingsAccountUsageState.Failed("Safe failure", snapshot) to "Safe failure",
-        SettingsAccountUsageState.Redeeming(snapshot) to "Using a reset…",
-    )
-    for ((index, case) in cases.withIndex()) {
-        val (usage, expected) = case
-        test("shared graphical usage branch $index $expected") { offscreenTest {
-            val state = AccountUsageState(usage)
-            var refreshes = 0
-            var resets = 0
-            val scene = OffscreenScene.create { AccountUsageContent(state, { refreshes++ }, { resets++ }) }
-            try {
+    test("usage states project exact action visibility and gate refresh and reset while loading") { offscreenTest {
+        val snapshot = usageSnapshot(0)
+        val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
+        var refreshes = 0
+        var resets = 0
+        val scene = OffscreenScene.create {
+            val current = usage.collectAsState().value
+            AccountUsageContent(AccountUsageState(current), { refreshes++ }, { resets++ })
+        }
+        val cases = listOf(
+            SettingsAccountUsageState.Unavailable to "Sign in to view Codex usage.",
+            SettingsAccountUsageState.Loading() to "Loading usage…",
+            SettingsAccountUsageState.Loading(snapshot) to "Refreshing usage…",
+            SettingsAccountUsageState.Available(snapshot) to "Lifetime tokens: 0",
+            SettingsAccountUsageState.Failed("Safe failure") to "Safe failure",
+            SettingsAccountUsageState.Failed("Safe failure", snapshot) to "Safe failure",
+            SettingsAccountUsageState.Redeeming(snapshot) to "Using a reset…",
+        )
+        try {
+            for ((nextUsage, expected) in cases) {
+                usage.value = nextUsage
+                val state = AccountUsageState(nextUsage)
+                val beforeRefreshes = refreshes
+                val beforeResets = resets
                 scene.settle { scene.hasText(expected) }
                 assertTrue(scene.hasText("Codex usage"))
                 assertEquals(state.actionsVisible, scene.hasText("Refresh"))
@@ -64,30 +70,20 @@ val offscreenAccountUsageTest by testSuite {
                 if (state.actionsVisible) {
                     scene.click("Refresh")
                     scene.click("Use reset")
-                    assertEquals(if (state.refreshEnabled) 1 else 0, refreshes)
-                    assertEquals(if (state.resetEnabled) 1 else 0, resets)
+                    assertEquals(beforeRefreshes + if (state.refreshEnabled) 1 else 0, refreshes)
+                    assertEquals(beforeResets + if (state.resetEnabled) 1 else 0, resets)
                 }
                 assertFalse(scene.hasText("Use this reset?"))
-                scene.frame()
-            } finally { scene.close() }
-        } }
-    }
-    test("usage loading prevents refresh and reset without moving focus") { offscreenTest {
-        val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Available(usageSnapshot(2)))
-        var refreshes = 0
-        var resets = 0
-        val scene = OffscreenScene.create {
-            val current = usage.collectAsState().value
-            AccountUsageContent(AccountUsageState(current), { refreshes++ }, { resets++ })
-        }
-        try {
+            }
+
+            refreshes = 0
+            resets = 0
+            usage.value = SettingsAccountUsageState.Available(usageSnapshot(2))
             scene.settle { scene.hasText("Usage limit resets: 2 available") }
-            assertEquals(0, refreshes)
             scene.click("Refresh")
-            scene.settle { refreshes == 1 }
             scene.click("Refresh")
-            scene.settle { refreshes == 2 }
             scene.click("Use reset")
+            assertEquals(2, refreshes)
             assertEquals(1, resets)
             usage.value = SettingsAccountUsageState.Loading(usageSnapshot(2))
             scene.settle { scene.hasText("Refreshing usage…") }
@@ -95,10 +91,7 @@ val offscreenAccountUsageTest by testSuite {
             scene.click("Use reset")
             assertEquals(2, refreshes)
             assertEquals(1, resets)
-            assertIs<SettingsAccountUsageState.Loading>(usage.value)
-        } finally {
-            scene.close()
-        }
+        } finally { scene.close() }
     } }
 }
 

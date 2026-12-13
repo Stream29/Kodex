@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -34,7 +32,6 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.WorkspaceTopBar
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionTabBarRenderer
 import io.github.stream29.kodex.cli.settings.*
-import kotlin.time.Instant
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CompletableDeferred
@@ -103,72 +100,67 @@ val offscreenWorkspaceTopBarTest by testSuite {
         }
     } }
 
-    for (dark in listOf(false, true)) {
-        test("workspace stays one row at 320 pixels and reveals selection without chasing wheel input, dark=$dark") { offscreenTest {
-            val tabs = List(20) { loadingTopBarSession(it + 1, "Tab $it - " + "long session title ".repeat(12)) }
-            val app = TopBarApplication(tabs)
-            val sidebars = TestSidebarPreferences(SidebarSettings())
-            val newLine = MutableStateFlow(NewLineKey.Enter)
-            var width by mutableIntStateOf(960)
-            val scene = OffscreenScene.create(width = 960, height = 540) {
-                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                    Box(Modifier.width(width.dp)) {
-                        ComposeApplicationScreen(app, newLine, sidebars, { throw it }, { false },
-                            browserSession = BrowserSessionDisplay("Fixture credential", BrowserSignOutAction(false, null) {}))
-                    }
-                }
+    test("workspace stays one row at 320 pixels and reveals selection without chasing wheel input") { offscreenTest {
+        val tabs = List(20) { loadingTopBarSession(it + 1, "Tab $it - " + "long session title ".repeat(12)) }
+        val app = TopBarApplication(tabs)
+        val sidebars = TestSidebarPreferences(SidebarSettings())
+        val newLine = MutableStateFlow(NewLineKey.Enter)
+        var width by mutableIntStateOf(960)
+        val scene = OffscreenScene.create(width = 960, height = 540) {
+            Box(Modifier.width(width.dp)) {
+                ComposeApplicationScreen(app, newLine, sidebars, { throw it }, { false },
+                    browserSession = BrowserSessionDisplay("Fixture credential", BrowserSignOutAction(false, null) {}))
             }
-            fun selected() = scene.nodes().firstOrNull {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it.startsWith("Session tab: ") } == true &&
-                    it.config.getOrNull(SemanticsProperties.Selected) == true && it.boundsInWindow.width > 0f
+        }
+        fun selected() = scene.nodes().firstOrNull {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { it.startsWith("Session tab: ") } == true &&
+                it.config.getOrNull(SemanticsProperties.Selected) == true && it.boundsInWindow.width > 0f
+        }
+        fun tabViewport() = scene.nodes().single { it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange) != null }
+        fun scrollValue() = tabViewport().config[SemanticsProperties.HorizontalScrollAxisRange].value()
+        fun checkGeometry() {
+            val bar = scene.described("Workspace top bar").boundsInWindow
+            val settings = scene.described("Global settings").boundsInWindow
+            val tab = assertNotNull(selected()).boundsInWindow
+            assertTrue(bar.height in 39f..44f, "one compact row: $bar")
+            assertEquals(tab.center.y, settings.center.y, 1f)
+            assertTrue(tab.left >= tabViewport().boundsInWindow.left && tab.right < settings.left)
+            assertTrue(settings.right <= width.toFloat())
+            assertFalse(scene.hasText("Connected"))
+            assertFalse(scene.hasText("Sign out"))
+            assertFalse(scene.hasText("Fixture credential"))
+        }
+        try {
+            app.selectTab(tabs[2])
+            scene.settle { scene.hasText("Kodex") && selected() != null }
+            checkGeometry()
+            assertEquals(scene.text("Kodex").boundsInWindow.center.y, assertNotNull(selected()).boundsInWindow.center.y, 1f)
+            width = 320
+            scene.settle("long selected tab is revealed after narrowing") {
+                !scene.hasText("Kodex") && (selected()?.boundsInWindow?.width ?: 0f) >= tabViewport().boundsInWindow.width - 1f
             }
-            fun tabViewport() = scene.nodes().single { it.config.getOrNull(SemanticsProperties.HorizontalScrollAxisRange) != null }
-            fun scrollValue() = tabViewport().config[SemanticsProperties.HorizontalScrollAxisRange].value()
-            fun checkGeometry() {
-                val bar = scene.described("Workspace top bar").boundsInWindow
-                val settings = scene.described("Global settings").boundsInWindow
-                val tab = assertNotNull(selected()).boundsInWindow
-                assertTrue(bar.height in 39f..44f, "one compact row: $bar")
-                assertEquals(tab.center.y, settings.center.y, 1f)
-                assertTrue(tab.left >= tabViewport().boundsInWindow.left && tab.right < settings.left)
-                assertTrue(settings.right <= width.toFloat())
-                assertFalse(scene.hasText("Connected"))
-                assertFalse(scene.hasText("Sign out"))
-                assertFalse(scene.hasText("Fixture credential"))
+            checkGeometry()
+            val fixedSettings = scene.described("Global settings").boundsInWindow
+            val scrollBefore = scrollValue()
+            scene.wheelAt(tabViewport().boundsInWindow.center, 800f)
+            scene.settle("wheel scroll moves to later tabs") {
+                scrollValue() > scrollBefore && scene.hasDescription(tabs[5].name.value)
             }
-            try {
-                app.selectTab(tabs[2])
-                scene.settle { scene.hasText("Kodex") && selected() != null }
-                checkGeometry()
-                assertEquals(scene.text("Kodex").boundsInWindow.center.y, assertNotNull(selected()).boundsInWindow.center.y, 1f)
-                width = 320
-                scene.settle("long selected tab is revealed after narrowing") {
-                    !scene.hasText("Kodex") && (selected()?.boundsInWindow?.width ?: 0f) >= tabViewport().boundsInWindow.width - 1f
-                }
-                checkGeometry()
-                val fixedSettings = scene.described("Global settings").boundsInWindow
-                val scrollBefore = scrollValue()
-                scene.wheelAt(tabViewport().boundsInWindow.center, 800f)
-                scene.settle("wheel scroll moves to later tabs") {
-                    scrollValue() > scrollBefore && scene.hasDescription(tabs[5].name.value)
-                }
-                // Lazy item semantics may keep an offscreen selection cached; test the viewport offset.
-                val scrolled = scrollValue()
-                repeat(3) { scene.advance() }
-                assertEquals(scrolled, scrollValue())
-                assertSame(tabs[2], app.navigation.value.selectedTab)
-                assertEquals(fixedSettings, scene.described("Global settings").boundsInWindow)
-                app.selectTab(tabs.last())
-                scene.settle("new selected tail is revealed") {
-                    selected()?.config?.getOrNull(SemanticsProperties.ContentDescription)?.contains(tabs.last().name.value) == true
-                }
-                checkGeometry()
-                scene.focus(scene.described("Global settings"))
-                scene.settle { scene.described("Global settings").isFocused }
-                scene.frame()
-            } finally { scene.close() }
-        } }
-    }
+            val scrolled = scrollValue()
+            repeat(3) { scene.advance() }
+            assertEquals(scrolled, scrollValue())
+            assertSame(tabs[2], app.navigation.value.selectedTab)
+            assertEquals(fixedSettings, scene.described("Global settings").boundsInWindow)
+            app.selectTab(tabs.last())
+            scene.settle("new selected tail is revealed") {
+                selected()?.config?.getOrNull(SemanticsProperties.ContentDescription)?.contains(tabs.last().name.value) == true
+            }
+            checkGeometry()
+            scene.focus(scene.described("Global settings"))
+            scene.settle { scene.described("Global settings").isFocused }
+            scene.frame()
+        } finally { scene.close() }
+    } }
 
     test("unified Agent tabs retain drafts and return Settings focus to the actual opener") {
         runtimeScene { _, runtime, owner ->

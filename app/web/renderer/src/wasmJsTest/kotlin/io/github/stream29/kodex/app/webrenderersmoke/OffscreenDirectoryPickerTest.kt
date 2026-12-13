@@ -98,28 +98,31 @@ val offscreenDirectoryPickerTest by testSuite {
             "Not a directory: /fixture",
         DirectoryPickerState(loadState = DirectoryPickerLoadState.Failed(1, directory, DirectoryPickerFailure.FileSystem("Safe failure"))) to "Safe failure",
     )
-    for ((index, branch) in branches.withIndex()) {
-        test("shared picker branch $index remains dismissible and closes only an owned child") { offscreenTest {
-            val picker = ControlledPicker(branch.first)
-            var dismissals = 0
-            val scene = OffscreenScene.create {
-                DirectoryPickerContent(picker, rememberComposeDirectoryPickerRenderer(), { dismissals++ }, {})
-            }
-            try {
+    test("shared picker empty and failure branches remain dismissible and close an owned child once") { offscreenTest {
+        val picker = ControlledPicker(branches.first().first)
+        var dismissals = 0
+        var expectedRetries = 0
+        val scene = OffscreenScene.create {
+            DirectoryPickerContent(picker, rememberComposeDirectoryPickerRenderer(), { dismissals++ }, {})
+        }
+        try {
+            for ((index, branch) in branches.withIndex()) {
+                picker.state.value = branch.first
                 scene.settle { scene.hasText(branch.second) }
                 assertTrue(scene.hasText("/fixture"))
                 assertTrue(scene.hasText("Select"))
                 if (branch.first.loadState is DirectoryPickerLoadState.Failed) {
                     scene.click("Retry")
-                    assertEquals(1, picker.retries)
+                    expectedRetries++
+                    assertEquals(expectedRetries, picker.retries)
                 }
                 scene.click("Cancel")
-                assertEquals(1, dismissals)
-                scene.frame()
-            } finally { scene.close() }
-            assertEquals(1, picker.closeCalls)
-        } }
-    }
+                assertEquals(index + 1, dismissals)
+            }
+            scene.frame()
+        } finally { scene.close() }
+        assertEquals(1, picker.closeCalls)
+    } }
     test("outside click dismisses rather than clearing a nonempty filter and releases the back handler") { offscreenTest {
         val picker = ControlledPicker(DirectoryPickerState(
             "alpha", fixtureReady(directory, listOf("alpha")),

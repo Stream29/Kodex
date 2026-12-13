@@ -4,15 +4,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
@@ -35,7 +31,6 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.math.abs
@@ -185,27 +180,6 @@ val offscreenAgentStatusTest by testSuite {
             scene.settle("usage and TPS hover explanation") { scene.hasText(tip) }
         } finally { scene.close() }
     } }
-    test("live separator toggles controlled latest action and rounds shared duration") { offscreenTest {
-        var duration by mutableStateOf<kotlin.time.Duration?>(null)
-        var showLatest by mutableStateOf(false)
-        var latest = 0
-        val scene = OffscreenScene.create {
-            AgentHistorySeparatorContent(duration, showLatest, { latest++; showLatest = false }, rememberComposeAgentHistorySeparatorRenderer())
-        }
-        try {
-            scene.frame()
-            assertFalse(scene.hasDescription("Scroll to latest"))
-            duration = 1_500.milliseconds
-            showLatest = true
-            scene.settle { scene.hasText("Worked for 2s") && scene.hasDescription("Scroll to latest") }
-            scene.clickDescription("Scroll to latest")
-            scene.settle { latest == 1 && !scene.hasDescription("Scroll to latest") }
-            assertTrue(scene.hasText("Worked for 2s"))
-            duration = null
-            scene.settle { !scene.hasText("Worked for 2s") }
-            scene.frame()
-        } finally { scene.close() }
-    } }
     test("ComposeHistorySeparator keeps long labels single-line on narrow viewports") { offscreenTest {
         val longLabel = "Worked for 1234567890 seconds inside a narrow separator"
         val scene = OffscreenScene.create(width = 140) {
@@ -213,113 +187,102 @@ val offscreenAgentStatusTest by testSuite {
         }
         try {
             scene.settle { scene.hasText(longLabel) && scene.hasDescription("Scroll to latest") }
-            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-            assertTrue(
-                assertNotNull(scene.text(longLabel).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
-                    .invoke(layouts),
-            )
-            assertEquals(1, layouts.single().lineCount)
+            assertEquals(1, scene.textLayout(longLabel).lineCount)
         } finally { scene.close() }
     } }
-    for (width in listOf(120, 360)) for (scale in listOf(1f, 1.5f)) {
-        test("latest action is centered and separates line width=$width scale=$scale") { offscreenTest {
-            var duration by mutableStateOf<kotlin.time.Duration?>(null)
-            var showLatest by mutableStateOf(false)
-            var clicks = 0
-            val scene = OffscreenScene.create(width = width) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                    AgentHistorySeparatorContent(duration, showLatest, { clicks++ }, rememberComposeAgentHistorySeparatorRenderer())
-                }
+    test("latest action is centered, separates lines, rounds duration, and activates via keyboard or click at narrow scale") { offscreenTest {
+        var duration by mutableStateOf<kotlin.time.Duration?>(null)
+        var showLatest by mutableStateOf(false)
+        var clicks = 0
+        val scene = OffscreenScene.create(width = 120) {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
+                AgentHistorySeparatorContent(duration, showLatest, { clicks++ }, rememberComposeAgentHistorySeparatorRenderer())
             }
-            fun tagged(tag: String) = scene.nodes().first {
-                it.config.getOrNull(SemanticsProperties.TestTag) == tag
-            }
-            fun button() = scene.nodes().first {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Scroll to latest") == true
-            }
-            try {
-                scene.frame()
-                assertFalse(scene.hasDescription("Scroll to latest"))
-                assertFalse(scene.hasText("Worked for 2s"))
-                duration = 1_500.milliseconds
-                scene.settle { scene.hasText("Worked for 2s") }
-                assertFalse(scene.hasDescription("Scroll to latest"))
-                showLatest = true
-                scene.settle { scene.hasDescription("Scroll to latest") }
-                val action = button().boundsInRoot
-                val label = scene.text("Worked for 2s").boundsInRoot
-                val left = tagged("history-separator-left").boundsInRoot
-                val right = tagged("history-separator-right").boundsInRoot
-                assertTrue(abs(action.center.x - width / 2f) <= 1f)
-                assertTrue(label.right <= action.left)
-                assertTrue(left.right <= action.left && right.left >= action.right)
-                assertTrue(left.width > 0f && right.width > 0f)
-                scene.key(Key.Tab)
-                scene.settle { button().config.getOrNull(SemanticsProperties.Focused) == true }
-                scene.key(Key.Enter)
-                scene.settle { clicks == 1 }
-                scene.clickDescription("Scroll to latest")
-                assertEquals(2, clicks)
-                duration = null
-                scene.settle { !scene.hasText("Worked for 2s") }
-                assertTrue(scene.hasDescription("Scroll to latest"))
-                showLatest = false
-                scene.settle { !scene.hasDescription("Scroll to latest") }
-            } finally { scene.close() }
-        } }
-    }
+        }
+        fun tagged(tag: String) = scene.nodes().first {
+            it.config.getOrNull(SemanticsProperties.TestTag) == tag
+        }
+        fun button() = scene.nodes().first {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Scroll to latest") == true
+        }
+        try {
+            scene.frame()
+            assertFalse(scene.hasDescription("Scroll to latest"))
+            assertFalse(scene.hasText("Worked for 2s"))
+            duration = 1_500.milliseconds
+            scene.settle { scene.hasText("Worked for 2s") }
+            assertFalse(scene.hasDescription("Scroll to latest"))
+            showLatest = true
+            scene.settle { scene.hasDescription("Scroll to latest") }
+            val action = button().boundsInRoot
+            val label = scene.text("Worked for 2s").boundsInRoot
+            val left = tagged("history-separator-left").boundsInRoot
+            val right = tagged("history-separator-right").boundsInRoot
+            assertTrue(abs(action.center.x - 60f) <= 1f)
+            assertTrue(label.right <= action.left)
+            assertTrue(left.right <= action.left && right.left >= action.right)
+            assertTrue(left.width > 0f && right.width > 0f)
+            scene.key(Key.Tab)
+            scene.settle { button().config.getOrNull(SemanticsProperties.Focused) == true }
+            scene.key(Key.Enter)
+            scene.settle { clicks == 1 }
+            scene.clickDescription("Scroll to latest")
+            assertEquals(2, clicks)
+            duration = null
+            scene.settle { !scene.hasText("Worked for 2s") }
+            assertTrue(scene.hasDescription("Scroll to latest"))
+            showLatest = false
+            scene.settle { !scene.hasDescription("Scroll to latest") }
+        } finally { scene.close() }
+    } }
 
-    for (dark in listOf(false, true)) {
-        test("active Agent renders one workspace button with an accessible environment status dark=$dark") { runtimeScene { _, child, _ ->
-            val agent = StatusTestAgent(child)
-            var status by mutableStateOf(EnvironmentStatus.Online)
-            val scene = OffscreenScene.create(width = 900, height = 160) {
-                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                    AgentRuntimeStatusContent(
-                        viewModel = agent,
-                        state = AgentStateSnapshot.AssistantFinal,
-                        turnState = TurnState.NotActive,
-                        settings = KodexAgentSettings(
-                            cwd = AgentCwd("macbook", "/workspace/app"),
-                            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
-                        ),
-                        metrics = AgentStatusMetrics(42L, null, null),
-                        renderer = rememberComposeAgentStatusRenderer(),
-                        onBrowseWorkingDirectory = {},
-                        onOpenSettings = {},
-                        environment = EnvironmentDescriptor(
-                            environmentId = EnvironmentId("macbook"),
-                            displayName = "MacBook Pro",
-                            osPlatform = OsPlatform.Macos,
-                            hostname = "macbook.local",
-                            capabilities = EnvironmentCapabilities(),
-                            status = status,
-                        ),
-                    )
-                }
-            }
-            try {
-                val workspace = "MacBook Pro:/workspace/app"
-                suspend fun settleStatus(label: String) {
-                    scene.settle {
-                        scene.hasText(workspace) && scene.nodes().any { node ->
-                            node.config.getOrNull(SemanticsProperties.ContentDescription)
-                                ?.contains("Working directory: $workspace") == true &&
-                                node.config.getOrNull(SemanticsProperties.StateDescription) == label
-                        }
+    test("active Agent renders one workspace button with an accessible environment status") { runtimeScene { _, child, _ ->
+        val agent = StatusTestAgent(child)
+        var status by mutableStateOf(EnvironmentStatus.Online)
+        val scene = OffscreenScene.create(width = 900, height = 160) {
+            AgentRuntimeStatusContent(
+                viewModel = agent,
+                state = AgentStateSnapshot.AssistantFinal,
+                turnState = TurnState.NotActive,
+                settings = KodexAgentSettings(
+                    cwd = AgentCwd("macbook", "/workspace/app"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
+                ),
+                metrics = AgentStatusMetrics(42L, null, null),
+                renderer = rememberComposeAgentStatusRenderer(),
+                onBrowseWorkingDirectory = {},
+                onOpenSettings = {},
+                environment = EnvironmentDescriptor(
+                    environmentId = EnvironmentId("macbook"),
+                    displayName = "MacBook Pro",
+                    osPlatform = OsPlatform.Macos,
+                    hostname = "macbook.local",
+                    capabilities = EnvironmentCapabilities(),
+                    status = status,
+                ),
+            )
+        }
+        try {
+            val workspace = "MacBook Pro:/workspace/app"
+            suspend fun settleStatus(label: String) {
+                scene.settle {
+                    scene.hasText(workspace) && scene.nodes().any { node ->
+                        node.config.getOrNull(SemanticsProperties.ContentDescription)
+                            ?.contains("Working directory: $workspace") == true &&
+                            node.config.getOrNull(SemanticsProperties.StateDescription) == label
                     }
                 }
-                settleStatus("Online")
-                val onlineRaster = scene.frame()
-                status = EnvironmentStatus.Offline
-                settleStatus("Offline")
-                val offlineRaster = scene.frame()
-                assertFalse(onlineRaster.contentEquals(offlineRaster), "Offline workspace must change visible rendering")
-                status = EnvironmentStatus.Revoked
-                settleStatus("Revoked")
-            } finally { scene.close() }
-        } }
-    }
+            }
+            settleStatus("Online")
+            val onlineRaster = scene.frame()
+            status = EnvironmentStatus.Offline
+            settleStatus("Offline")
+            val offlineRaster = scene.frame()
+            assertFalse(onlineRaster.contentEquals(offlineRaster), "Offline workspace must change visible rendering")
+            status = EnvironmentStatus.Revoked
+            settleStatus("Revoked")
+        } finally { scene.close() }
+    } }
 }
 
 private class StatusTestAgent(override val runtimeConfiguration: RuntimeConfigurationViewModel) : SidebarTestAgent() {

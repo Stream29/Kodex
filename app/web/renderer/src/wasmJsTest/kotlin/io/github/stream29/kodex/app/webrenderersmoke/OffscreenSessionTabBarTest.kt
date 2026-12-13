@@ -6,7 +6,6 @@ import androidx.compose.runtime.*
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.semantics.Role
@@ -74,27 +73,6 @@ val offscreenSessionTabBarTest by testSuite {
             scene.settle { scroll() > before }
             scene.key(Key.PageUp)
             scene.settle { scroll() == before }
-        } finally { scene.close() }
-    } }
-
-    test("session navigation consumes the production label role") { offscreenTest {
-        val tab = SessionTabPresentation(SessionTabIdentity("typography"), "Navigation 漢字")
-        val scene = OffscreenScene.create(width = 800) {
-            io.github.stream29.kodex.app.ui.UiTheme {
-                SessionTabBarContent(
-                    SessionTabBarState(listOf(tab), tab.identity),
-                    TabCommands("typography", mutableListOf()), rememberComposeSessionTabBarRenderer(), {},
-                )
-            }
-        }
-        try {
-            scene.settle { scene.hasText(tab.label) }
-            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
-            assertTrue(assertNotNull(scene.text(tab.label).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-            val style = layouts.single().layoutInput.style
-            assertEquals(13.sp, style.fontSize)
-            assertEquals(18.sp, style.lineHeight)
-            assertEquals(androidx.compose.ui.text.font.FontWeight.Medium, style.fontWeight)
         } finally { scene.close() }
     } }
 

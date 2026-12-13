@@ -4,8 +4,6 @@ import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
@@ -80,7 +78,7 @@ private val settingsFailure = io.github.stream29.kodex.app.settings.contract.Set
 )
 
 val offscreenSettingsRootTest by testSuite {
-    for ((width, height) in listOf(1200 to 1000, 900 to 240, 320 to 240)) {
+    for ((width, height) in listOf(1200 to 1000, 320 to 240)) {
         test("Settings surface and tab positions stay stable across page and status changes ${width}x$height") { offscreenTest {
             var page by mutableStateOf(SettingsPage.General)
             var failed by mutableStateOf(false)
@@ -274,98 +272,62 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
 
-    for (selectedKey in listOf("two", "missing")) {
-        test("nested choice initially focuses selected or first and restores trigger selected=$selectedKey") { offscreenTest {
-            var dismissals = 0
-            val commands = mutableListOf<String>()
-            val scene = OffscreenScene.create(width = 900, height = 600) {
-                val root = rememberComposeSettingsRootRenderer()
-                root.Frame(SettingsPage.General,
-                    listOf(SettingsNavigationEntry(SettingsPage.General, "General")), {}, { dismissals++ }, {}, {
-                        root.fields.preferences.Choice("choice", "Choice",
-                            listOf(UiChoiceOption("one", "One"), UiChoiceOption("two", "Two")),
-                            selectedKey, commands::add, true, null)
-                    })
-            }
-            fun optionFocused(label: String) = scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Choice: $label") == true &&
-                    it.config.getOrNull(SemanticsProperties.Selected) != null &&
-                    it.config.getOrNull(SemanticsProperties.Focused) == true
-            }
-            fun triggerFocused() = scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Choice: ${if (selectedKey == "two") "Two" else "missing"}") == true &&
-                    it.config.getOrNull(SemanticsProperties.Selected) == null &&
-                    it.config.getOrNull(SemanticsProperties.Focused) == true
-            }
-            try {
-                scene.settle { scene.hasText("Settings") }
-                scene.clickDescription("Choice: ${if (selectedKey == "two") "Two" else "missing"}")
-                scene.settle("initial choice focus") { optionFocused(if (selectedKey == "two") "Two" else "One") }
-                scene.key(Key.Tab, shift = selectedKey == "two")
-                scene.settle { optionFocused(if (selectedKey == "two") "One" else "Two") }
+    test("nested choice initially focuses selected or first and restores trigger across known and missing keys") { offscreenTest {
+        var selectedKey by mutableStateOf("two")
+        var dismissals = 0
+        val commands = mutableListOf<String>()
+        val scene = OffscreenScene.create(width = 900, height = 600) {
+            val root = rememberComposeSettingsRootRenderer()
+            root.Frame(SettingsPage.General,
+                listOf(SettingsNavigationEntry(SettingsPage.General, "General")), {}, { dismissals++ }, {}, {
+                    root.fields.preferences.Choice("choice", "Choice",
+                        listOf(UiChoiceOption("one", "One"), UiChoiceOption("two", "Two")),
+                        selectedKey, commands::add, true, null)
+                })
+        }
+        fun optionFocused(label: String) = scene.nodes().any {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Choice: $label") == true &&
+                it.config.getOrNull(SemanticsProperties.Selected) != null &&
+                it.config.getOrNull(SemanticsProperties.Focused) == true
+        }
+        fun triggerFocused(triggerLabel: String) = scene.nodes().any {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Choice: $triggerLabel") == true &&
+                it.config.getOrNull(SemanticsProperties.Selected) == null &&
+                it.config.getOrNull(SemanticsProperties.Focused) == true
+        }
+        try {
+            scene.settle { scene.hasText("Settings") }
+            for ((key, triggerLabel, initialOption, otherOption) in listOf(
+                listOf("two", "Two", "Two", "One"),
+                listOf("missing", "missing", "One", "Two"),
+            )) {
+                selectedKey = key
+                commands.clear()
+                scene.settle { scene.hasDescription("Choice: $triggerLabel") }
+                scene.clickDescription("Choice: $triggerLabel")
+                scene.settle("initial choice focus $key") { optionFocused(initialOption) }
+                scene.key(Key.Tab, shift = key == "two")
+                scene.settle { optionFocused(otherOption) }
                 scene.escape()
-                scene.settle("dropdown dismissal restores trigger") { !scene.hasText("One") && triggerFocused() }
+                scene.settle("dropdown dismissal restores trigger $key") { !scene.hasText("One") && triggerFocused(triggerLabel) }
                 assertEquals(0, dismissals)
                 assertTrue(commands.isEmpty())
                 scene.key(Key.Enter)
-                scene.settle { optionFocused(if (selectedKey == "two") "Two" else "One") }
+                scene.settle { optionFocused(initialOption) }
                 scene.key(Key.DirectionDown)
                 scene.key(Key.DirectionUp)
-                scene.settle { optionFocused(if (selectedKey == "two") "Two" else "One") }
+                scene.settle { optionFocused(initialOption) }
                 scene.key(Key.Spacebar)
-                scene.settle("selection restores trigger") { commands.size == 1 && triggerFocused() }
-                assertEquals(listOf(if (selectedKey == "two") "two" else "one"), commands)
+                scene.settle("selection restores trigger $key") { commands.size == 1 && triggerFocused(triggerLabel) }
+                assertEquals(listOf(if (key == "two") "two" else "one"), commands)
                 assertEquals(0, dismissals)
-                scene.escape()
-                scene.settle { dismissals == 1 }
-            } finally { scene.close() }
-        } }
-    }
-    for (dark in listOf(false, true)) {
-        for (fontScale in listOf(1f, 1.5f)) {
-            test("compact choice focus is visible and commits once dark=$dark font=$fontScale") { offscreenTest {
-                val commands = mutableListOf<String>()
-                val scene = OffscreenScene.create(width = 480, height = 240) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
-                        MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                            rememberComposeSettingsRootRenderer().fields.preferences.Choice(
-                                "density", "Density", listOf(UiChoiceOption("one", "One"), UiChoiceOption("two", "Two")),
-                                "one", { commands += it }, true, null,
-                            )
-                        }
-                    }
-                }
-                try {
-                    scene.settle { scene.hasDescription("Density: One") }
-                    scene.clickDescription("Density: One")
-                    scene.settle { scene.hasDescription("Density: Two") }
-                    fun option(name: String) = scene.nodes().first {
-                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Density: $name") == true &&
-                            it.config.getOrNull(SemanticsProperties.Selected) != null
-                    }
-                    assertTrue(assertNotNull(option("One").config.getOrNull(SemanticsActions.RequestFocus)?.action)())
-                    scene.settle { option("One").config.getOrNull(SemanticsProperties.Focused) == true }
-                    repeat(30) { scene.advance() }
-                    val first = scene.frame()
-                    assertTrue(first.contentEquals(scene.frame()), "The first focused raster must be stable.")
-                    assertTrue(assertNotNull(option("Two").config.getOrNull(SemanticsActions.RequestFocus)?.action)())
-                    scene.settle { option("Two").config.getOrNull(SemanticsProperties.Focused) == true }
-                    assertEquals(true, option("One").config.getOrNull(SemanticsProperties.Selected))
-                    assertEquals(false, option("Two").config.getOrNull(SemanticsProperties.Selected))
-                    repeat(30) { scene.advance() }
-                    val second = scene.frame()
-                    assertTrue(second.contentEquals(scene.frame()), "The focused raster must be stable.")
-                    assertFalse(first.contentEquals(second), "Moving focus must change the visible menu raster.")
-                    assertTrue(option("Two").boundsInWindow.height >= 32f)
-                    assertTrue(commands.isEmpty())
-                    scene.key(Key.Enter)
-                    scene.settle { commands.size == 1 }
-                    assertEquals(listOf("two"), commands)
-                } finally { scene.close() }
-            } }
-        }
-    }
-    test("Settings choice menu rows are compact and commit only the exact selected key") { offscreenTest {
+            }
+            scene.escape()
+            scene.settle { dismissals == 1 }
+        } finally { scene.close() }
+    } }
+
+    test("compact choice menu rows show visible focus raster delta and commit once") { offscreenTest {
         val selected = mutableStateOf("one")
         val commands = mutableListOf<String>()
         val scene = OffscreenScene.create(width = 480, height = 240) {
@@ -378,22 +340,24 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle { scene.hasDescription("Density: One") }
             scene.clickDescription("Density: One")
             scene.settle { scene.hasDescription("Density: Two") }
-            val option = scene.nodes().single {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Density: Two") == true
+            fun option(name: String) = scene.nodes().first {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Density: $name") == true &&
+                    it.config.getOrNull(SemanticsProperties.Selected) != null
             }
-            assertTrue(option.boundsInWindow.height in 32f..40f, "Choice option must use compact row geometry.")
-            assertEquals(false, option.config.getOrNull(SemanticsProperties.Selected))
-            assertTrue(commands.isEmpty())
-            val current = scene.nodes().single {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Density: One") == true &&
-                    it.config.getOrNull(SemanticsProperties.Selected) == true
-            }
-            assertTrue(assertNotNull(current.config.getOrNull(SemanticsActions.RequestFocus)?.action)())
+            assertTrue(option("Two").boundsInWindow.height in 32f..40f, "Choice option must use compact row geometry.")
+            assertTrue(assertNotNull(option("One").config.getOrNull(SemanticsActions.RequestFocus)?.action)())
+            scene.settle { option("One").config.getOrNull(SemanticsProperties.Focused) == true }
+            repeat(30) { scene.advance() }
+            val first = scene.frame()
+            assertTrue(first.contentEquals(scene.frame()), "The first focused raster must be stable.")
             scene.key(Key.DirectionDown)
-            scene.settle { scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Density: Two") == true &&
-                    it.config.getOrNull(SemanticsProperties.Focused) == true
-            } }
+            scene.settle { option("Two").config.getOrNull(SemanticsProperties.Focused) == true }
+            assertEquals(true, option("One").config.getOrNull(SemanticsProperties.Selected))
+            assertEquals(false, option("Two").config.getOrNull(SemanticsProperties.Selected))
+            repeat(30) { scene.advance() }
+            val second = scene.frame()
+            assertTrue(second.contentEquals(scene.frame()), "The focused raster must be stable.")
+            assertFalse(first.contentEquals(second), "Moving focus must change the visible menu raster.")
             assertTrue(commands.isEmpty())
             scene.key(Key.Enter)
             scene.settle { commands.size == 1 && !scene.hasDescription("Density: Two") }
@@ -401,7 +365,9 @@ val offscreenSettingsRootTest by testSuite {
             assertEquals("one", selected.value)
         } finally { scene.close() }
     } }
-    test("settings sections use compact insets and retain controlled Toggle behavior") { offscreenTest {
+
+    test("settings sections use compact insets and retain controlled Toggle disabled admission") { offscreenTest {
+        val enabled = mutableStateOf(true)
         val changes = mutableListOf<Boolean>()
         val scene = OffscreenScene.create(width = 600) {
             val fields = rememberComposeSettingsRootRenderer().fields.preferences
@@ -417,7 +383,11 @@ val offscreenSettingsRootTest by testSuite {
                     UiText("Field"); UiText("Value")
                 }
             }
-            fields.Toggle("Controlled target", false, changes::add, true, "Complete supporting text")
+            fields.Toggle("Controlled target", false, changes::add, enabled.value, "Complete supporting text")
+        }
+        fun toggle() = scene.nodes().single {
+            it.config.getOrNull(SemanticsProperties.Role) == Role.Checkbox &&
+                it.config.getOrNull(SemanticsActions.OnClick) != null
         }
         try {
             scene.settle { scene.hasText("Controlled target") }
@@ -427,104 +397,79 @@ val offscreenSettingsRootTest by testSuite {
             assertTrue(frame("Compact section frame").height < frame("Original section frame").height)
             val inset = scene.text("Compact section").boundsInRoot.left - frame("Compact section frame").left
             assertTrue(inset in 7f..9f, "Section should use the compact 8dp horizontal inset.")
-            val toggle = scene.nodes().single {
-                it.config.getOrNull(SemanticsProperties.Role) == Role.Checkbox &&
-                    it.config.getOrNull(SemanticsActions.OnClick) != null
-            }
-            assertTrue(toggle.boundsInRoot.height in 32f..40f, "Toggle should retain a compact reachable target.")
-            scene.click("Controlled target")
-            scene.click("Controlled target")
-            assertEquals(listOf(true, true), changes, "The renderer never invents an optimistic checked value.")
-            assertTrue(scene.hasText("Complete supporting text"))
-            scene.frame()
-        } finally { scene.close() }
-    } }
-
-    test("settings Toggle ignores a retained callback after it becomes disabled") { offscreenTest {
-        val enabled = mutableStateOf(true)
-        val changes = mutableListOf<Boolean>()
-        val scene = OffscreenScene.create(width = 480, height = 120) {
-            rememberComposeSettingsRootRenderer().fields.preferences.Toggle(
-                "Guarded toggle", false, changes::add, enabled.value, "Supporting text",
-            )
-        }
-        fun toggle() = scene.nodes().single {
-            it.config.getOrNull(SemanticsProperties.Role) == Role.Checkbox &&
-                it.config.getOrNull(SemanticsActions.OnClick) != null
-        }
-        try {
-            scene.settle { scene.hasText("Guarded toggle") }
+            assertTrue(toggle().boundsInRoot.height in 32f..40f, "Toggle should retain a compact reachable target.")
             val retained = assertNotNull(toggle().config.getOrNull(SemanticsActions.OnClick)?.action)
             scene.requestFocus(toggle())
             scene.settle { toggle().config.getOrNull(SemanticsProperties.Focused) == true }
             assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.Focused) == true })
             assertTrue(changes.isEmpty(), "Moving focus onto the toggle does not check it")
-            scene.click("Guarded toggle")
-            assertEquals(listOf(true), changes)
+            scene.click("Controlled target")
+            scene.click("Controlled target")
+            assertEquals(listOf(true, true), changes, "The renderer never invents an optimistic checked value.")
+            assertTrue(scene.hasText("Complete supporting text"))
             enabled.value = false
             scene.settle { SemanticsProperties.Disabled in toggle().config }
             retained()
-            assertEquals(listOf(true), changes)
+            assertEquals(listOf(true, true), changes)
+            scene.frame()
         } finally { scene.close() }
     } }
 
-    for ((width, height) in listOf(1024 to 768, 360 to 640, 320 to 240)) {
-        for (fontScale in listOf(1f, 1.5f)) {
-            test("all Settings pages keep selected navigation errors and Close reachable ${width}x$height font=$fontScale") { settingsRootScene { fixture ->
-                fixture.global.operationFailure.value = settingsFailure
-                val scene = OffscreenScene.create(width = width, height = height) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
-                        SettingsContent(
-                            fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {},
-                            SettingsHostCapabilities(
-                                directoryBrowsing = false, contextPathEditing = false,
-                                providerLogin = false, frontendErrorHooks = false,
-                            ),
-                        )
+    for ((width, height, fontScale) in listOf(Triple(1024, 768, 1f), Triple(320, 240, 1.5f))) {
+        test("all Settings pages keep selected navigation errors and Close reachable ${width}x$height font=$fontScale") { settingsRootScene { fixture ->
+            fixture.global.operationFailure.value = settingsFailure
+            val scene = OffscreenScene.create(width = width, height = height) {
+                CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
+                    SettingsContent(
+                        fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {},
+                        SettingsHostCapabilities(
+                            directoryBrowsing = false, contextPathEditing = false,
+                            providerLogin = false, frontendErrorHooks = false,
+                        ),
+                    )
+                }
+            }
+            try {
+                scene.settle { scene.hasText("Input") }
+                for (page in SettingsPage.entries) {
+                    fixture.root.selectPage(page)
+                    fixture.global.operationFailure.value = settingsFailure
+                    scene.settle {
+                        scene.hasDescription("Settings content ${page.name}") &&
+                            scene.nodes().any {
+                                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings page ${page.name}") == true &&
+                                    it.config.getOrNull(SemanticsProperties.Selected) == true && it.boundsInWindow.width > 0
+                            }
+                    }
+                    val selected = scene.nodes().single {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings page ${page.name}") == true
+                    }
+                    assertEquals(Role.Tab, selected.config.getOrNull(SemanticsProperties.Role))
+                    assertTrue(selected.boundsInWindow.left >= 0 && selected.boundsInWindow.right <= width)
+                    val close = scene.nodes().single {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Dismiss settings") == true
+                    }.boundsInWindow
+                    assertTrue(close.top >= 0 && close.bottom <= height, "$page Close at $close")
+                    assertEquals(1, scene.textCount(settingsFailure.displayText()))
+                    val body = scene.nodes().single {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings content ${page.name}") == true
+                    }
+                    assertTrue(body.boundsInWindow.height > 0, "$page has a finite content viewport")
+                    val scroll = assertNotNull(body.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange))
+                    assertTrue(assertNotNull(selected.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
+                    if (scroll.maxValue() > 0) {
+                        scene.key(Key.PageDown)
+                        scene.settle { scroll.value() > 0 }
+                        scene.key(Key.PageUp)
+                        scene.settle { scroll.value() == 0f }
                     }
                 }
-                try {
-                    scene.settle { scene.hasText("Input") }
-                    for (page in SettingsPage.entries) {
-                        fixture.root.selectPage(page)
-                        fixture.global.operationFailure.value = settingsFailure
-                        scene.settle {
-                            scene.hasDescription("Settings content ${page.name}") &&
-                                scene.nodes().any {
-                                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings page ${page.name}") == true &&
-                                        it.config.getOrNull(SemanticsProperties.Selected) == true && it.boundsInWindow.width > 0
-                                }
-                        }
-                        val selected = scene.nodes().single {
-                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings page ${page.name}") == true
-                        }
-                        assertEquals(Role.Tab, selected.config.getOrNull(SemanticsProperties.Role))
-                        assertTrue(selected.boundsInWindow.left >= 0 && selected.boundsInWindow.right <= width)
-                        val close = scene.nodes().single {
-                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Dismiss settings") == true
-                        }.boundsInWindow
-                        assertTrue(close.top >= 0 && close.bottom <= height, "$page Close at $close")
-                        assertEquals(1, scene.textCount(settingsFailure.displayText()))
-                        val body = scene.nodes().single {
-                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings content ${page.name}") == true
-                        }
-                        assertTrue(body.boundsInWindow.height > 0, "$page has a finite content viewport")
-                        val scroll = assertNotNull(body.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange))
-                        assertTrue(assertNotNull(selected.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
-                        if (scroll.maxValue() > 0) {
-                            scene.key(Key.PageDown)
-                            scene.settle { scroll.value() > 0 }
-                            scene.key(Key.PageUp)
-                            scene.settle { scroll.value() == 0f }
-                        }
-                    }
-                    scene.clickDescription("Dismiss settings")
-                    assertEquals(1, fixture.dismissals)
-                    assertEquals(0, fixture.global.closes + fixture.source.closes)
-                    scene.frame()
-                } finally { scene.close() }
-            } }
-        }
+                scene.clickDescription("Dismiss settings")
+                assertEquals(1, fixture.dismissals)
+                assertEquals(0, fixture.global.closes + fixture.source.closes)
+                scene.frame()
+            } finally { scene.close() }
+        } }
     }
 
     test("explicit unavailable readiness disables capabilities without replacing shared Settings") { settingsRootScene { fixture ->

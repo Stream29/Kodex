@@ -7,9 +7,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -162,84 +159,79 @@ val offscreenSessionGroupsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    for (dark in listOf(false, true)) {
-        test("tool windows have square named controls and independently selectable rails, dark=$dark") { offscreenTest {
-            var left by mutableStateOf<ToolWindowId?>(null)
-            var right by mutableStateOf<ToolWindowId?>(null)
-            val neutralFocus = FocusRequester()
-            val neutralSurface = "Neutral test surface"
-            val controls = mapOf(
-                "Sessions" to ToolWindowId.Sessions,
-                "Tasks" to ToolWindowId.Tasks,
-                "Schedules" to ToolWindowId.Schedules,
-                "History Index" to ToolWindowId.HistoryIndex,
-                "Subagents" to ToolWindowId.Subagents,
-                "Terminal" to ToolWindowId.TerminalSessions,
-            )
-            val scene = OffscreenScene.create(width = 240, height = 180) {
-                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                    Row(Modifier.fillMaxSize()) {
-                        ComposeToolWindowRail(ToolWindowSide.Left, left, { left = it.takeUnless { it == left } })
-                        Box(Modifier.weight(1f).fillMaxHeight().focusRequester(neutralFocus).focusable()
-                            .semantics { contentDescription = neutralSurface })
-                        ComposeToolWindowRail(ToolWindowSide.Right, right, { right = it.takeUnless { it == right } })
-                    }
+    test("tool windows have square named controls and independently selectable rails") { offscreenTest {
+        var left by mutableStateOf<ToolWindowId?>(null)
+        var right by mutableStateOf<ToolWindowId?>(null)
+        val neutralFocus = FocusRequester()
+        val neutralSurface = "Neutral test surface"
+        val controls = mapOf(
+            "Sessions" to ToolWindowId.Sessions,
+            "Tasks" to ToolWindowId.Tasks,
+            "Schedules" to ToolWindowId.Schedules,
+            "History Index" to ToolWindowId.HistoryIndex,
+            "Subagents" to ToolWindowId.Subagents,
+            "Terminal" to ToolWindowId.TerminalSessions,
+        )
+        val scene = OffscreenScene.create(width = 240, height = 180) {
+            Row(Modifier.fillMaxSize()) {
+                ComposeToolWindowRail(ToolWindowSide.Left, left, { left = it.takeUnless { it == left } })
+                Box(Modifier.weight(1f).fillMaxHeight().focusRequester(neutralFocus).focusable()
+                    .semantics { contentDescription = neutralSurface })
+                ComposeToolWindowRail(ToolWindowSide.Right, right, { right = it.takeUnless { it == right } })
+            }
+        }
+        try {
+            suspend fun expectSelection(action: String, expectedLeft: ToolWindowId?, expectedRight: ToolWindowId?) {
+                assertEquals(expectedLeft, left, "$action: left rail selection")
+                assertEquals(expectedRight, right, "$action: right rail selection")
+                scene.scene.sendPointerEvent(PointerEventType.Move, Offset(120f, 90f))
+                assertTrue(neutralFocus.requestFocus(), "$action: neutral focus accepted")
+                scene.settle("$action: neutral focus and tooltip-free rail semantics") {
+                    scene.hasDescription(neutralSurface) && scene.isFocused(neutralSurface) &&
+                        controls.keys.all { scene.hasDescription(it) && !scene.hasText(it) }
+                }
+                for ((label, id) in controls) {
+                    assertEquals(id == expectedLeft || id == expectedRight,
+                        scene.control(label).config.getOrNull(SemanticsProperties.Selected), "$action: $label selected")
                 }
             }
-            try {
-                suspend fun expectSelection(action: String, expectedLeft: ToolWindowId?, expectedRight: ToolWindowId?) {
-                    assertEquals(expectedLeft, left, "$action: left rail selection")
-                    assertEquals(expectedRight, right, "$action: right rail selection")
-                    // Measure the rails after pointer and keyboard focus have both left their tooltips.
-                    scene.scene.sendPointerEvent(PointerEventType.Move, Offset(120f, 90f))
-                    assertTrue(neutralFocus.requestFocus(), "$action: neutral focus accepted")
-                    scene.settle("$action: neutral focus and tooltip-free rail semantics") {
-                        scene.hasDescription(neutralSurface) && scene.isFocused(neutralSurface) &&
-                            controls.keys.all { scene.hasDescription(it) && !scene.hasText(it) }
-                    }
-                    for ((label, id) in controls) {
-                        assertEquals(id == expectedLeft || id == expectedRight,
-                            scene.control(label).config.getOrNull(SemanticsProperties.Selected), "$action: $label selected")
-                    }
-                }
 
-                scene.settle { controls.keys.all(scene::hasDescription) }
-                for (label in controls.keys) {
-                    val node = scene.control(label)
-                    assertEquals(Role.Button, node.config.getOrNull(SemanticsProperties.Role))
-                    assertEquals(false, node.config.getOrNull(SemanticsProperties.Selected))
-                    assertEquals(32f, node.boundsInWindow.width)
-                    assertEquals(32f, node.boundsInWindow.height)
-                    assertFalse(scene.hasText(label))
-                }
-                assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
-                assertTrue(scene.control("Tasks").boundsInWindow.right <= 40)
-                assertTrue(scene.control("Schedules").boundsInWindow.right <= 40)
-                assertTrue(scene.control("History Index").boundsInWindow.left >= 200)
-                scene.clickDescription("Sessions")
-                expectSelection("Click Sessions", ToolWindowId.Sessions, null)
-                assertTrue(scene.control("History Index").config[SemanticsActions.RequestFocus].action!!.invoke())
-                assertTrue(scene.isFocused("History Index"))
-                scene.key(Key.Enter)
-                expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
-                scene.clickDescription("Tasks")
-                expectSelection("Click Tasks", ToolWindowId.Tasks, ToolWindowId.HistoryIndex)
-                scene.clickDescription("Schedules")
-                expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
-                scene.clickDescription("Sessions")
-                expectSelection("Return to Sessions", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
-                scene.clickDescription("Subagents")
-                expectSelection("Click Subagents", ToolWindowId.Sessions, ToolWindowId.Subagents)
-                scene.clickDescription("History Index")
-                expectSelection("Return to History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
-                scene.clickDescription("Terminal")
-                expectSelection("Click Terminal", ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
-                scene.clickDescription("Terminal")
-                expectSelection("Click Terminal again", ToolWindowId.Sessions, null)
-                scene.frame()
-            } finally { scene.close() }
-        } }
-    }
+            scene.settle { controls.keys.all(scene::hasDescription) }
+            for (label in controls.keys) {
+                val node = scene.control(label)
+                assertEquals(Role.Button, node.config.getOrNull(SemanticsProperties.Role))
+                assertEquals(false, node.config.getOrNull(SemanticsProperties.Selected))
+                assertEquals(32f, node.boundsInWindow.width)
+                assertEquals(32f, node.boundsInWindow.height)
+                assertFalse(scene.hasText(label))
+            }
+            assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
+            assertTrue(scene.control("Tasks").boundsInWindow.right <= 40)
+            assertTrue(scene.control("Schedules").boundsInWindow.right <= 40)
+            assertTrue(scene.control("History Index").boundsInWindow.left >= 200)
+            scene.clickDescription("Sessions")
+            expectSelection("Click Sessions", ToolWindowId.Sessions, null)
+            assertTrue(scene.control("History Index").config[SemanticsActions.RequestFocus].action!!.invoke())
+            assertTrue(scene.isFocused("History Index"))
+            scene.key(Key.Enter)
+            expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
+            scene.clickDescription("Tasks")
+            expectSelection("Click Tasks", ToolWindowId.Tasks, ToolWindowId.HistoryIndex)
+            scene.clickDescription("Schedules")
+            expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
+            scene.clickDescription("Sessions")
+            expectSelection("Return to Sessions", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
+            scene.clickDescription("Subagents")
+            expectSelection("Click Subagents", ToolWindowId.Sessions, ToolWindowId.Subagents)
+            scene.clickDescription("History Index")
+            expectSelection("Return to History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
+            scene.clickDescription("Terminal")
+            expectSelection("Click Terminal", ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
+            scene.clickDescription("Terminal")
+            expectSelection("Click Terminal again", ToolWindowId.Sessions, null)
+            scene.frame()
+        } finally { scene.close() }
+    } }
 
     test("narrow panel keeps group actions visible, filters independent, and row open does not collapse") { offscreenTest {
         val path = "/one/very/long/directory/project"

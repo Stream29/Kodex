@@ -19,7 +19,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeSidebarMenuPlacement
 import io.github.stream29.kodex.app.ui.compose.PointerPopupPosition
@@ -477,37 +476,39 @@ val offscreenHistoryIndexTest by testSuite {
         } finally { scene.close(); model.close() }
     } }
 
-    for ((branch, timestamp) in listOf(null, Instant.fromEpochMilliseconds(0)).withIndex()) {
-        test("menu renders optional timestamp and scroll-only Go to branch=$branch") { offscreenTest {
-            val model = IndexRenderFixture(listOf(1))
+    test("menu renders optional timestamp and scroll-only Go to") { offscreenTest {
+        val model = IndexRenderFixture(listOf(1))
+        var opening by mutableStateOf<HistoryIndexMenuOpening?>(null)
+        val scene = OffscreenScene.create {
+            val renderer = rememberComposeHistoryIndexRenderer(onOpenMenu = { opening = it })
+            Box(Modifier.width(320.dp).height(160.dp)) { HistoryIndexContent(model, HistoryIndexSide.Left, renderer) }
+            val current = opening
+            HistoryIndexMenuContent(current, renderer) { if (opening === current) opening = null }
+        }
+        try {
+            scene.settle { scene.hasDescription("History index 1") }
+            scene.secondaryIndex(1)
+            scene.settle { scene.hasText("Go to") }
+            assertTrue(scene.hasText("Index: 1"))
+            assertFalse(scene.indexTexts().any { it.startsWith("Timestamp: ") })
+            assertFalse(scene.hasText("Revert to here"))
+            assertFalse(scene.hasText("Fork from here"))
+            scene.escape()
+            scene.settle { opening == null }
+
+            val timestamp = Instant.fromEpochMilliseconds(0)
             model.setTimestamp(1, timestamp)
-            var opening by mutableStateOf<HistoryIndexMenuOpening?>(null)
-            val scene = OffscreenScene.create {
-                val renderer = rememberComposeHistoryIndexRenderer(onOpenMenu = { opening = it })
-                Box(Modifier.width(320.dp).height(160.dp)) { HistoryIndexContent(model, HistoryIndexSide.Left, renderer) }
-                val current = opening
-                HistoryIndexMenuContent(current, renderer) { if (opening === current) opening = null }
-            }
-            try {
-                scene.settle { scene.hasDescription("History index 1") }
-                scene.secondaryIndex(1)
-                scene.settle { scene.hasText("Go to") }
-                assertTrue(scene.hasText("Index: 1"))
-                assertEquals(timestamp != null, scene.indexTexts().any { it.startsWith("Timestamp: ") })
-                if (timestamp != null) {
-                    assertTrue(scene.hasText("Timestamp: ${formatPopupTimestamp(timestamp, TimeZone.currentSystemDefault())}"))
-                }
-                assertFalse(scene.hasText("Revert to here"))
-                assertFalse(scene.hasText("Fork from here"))
-                val bounds = scene.text("Index: 1").boundsInWindow
-                assertTrue(bounds.left >= 0 && bounds.right <= 800 && bounds.top >= 0 && bounds.bottom <= 900)
-                scene.click("Go to")
-                scene.settle { opening == null }
-                assertEquals(listOf(7L to 1), model.scrolled)
-                scene.frame()
-            } finally { scene.close(); model.close() }
-        } }
-    }
+            scene.secondaryIndex(1)
+            scene.settle { scene.hasText("Go to") }
+            assertTrue(scene.hasText("Timestamp: ${formatPopupTimestamp(timestamp, TimeZone.currentSystemDefault())}"))
+            val bounds = scene.text("Index: 1").boundsInWindow
+            assertTrue(bounds.left >= 0 && bounds.right <= 800 && bounds.top >= 0 && bounds.bottom <= 900)
+            scene.click("Go to")
+            scene.settle { opening == null }
+            assertEquals(listOf(7L to 1), model.scrolled)
+            scene.frame()
+        } finally { scene.close(); model.close() }
+    } }
 
     test("editable Index menu shows only applicable actions and delegates dismissal to its owner") { offscreenTest {
         val model = IndexRenderFixture(listOf(1))

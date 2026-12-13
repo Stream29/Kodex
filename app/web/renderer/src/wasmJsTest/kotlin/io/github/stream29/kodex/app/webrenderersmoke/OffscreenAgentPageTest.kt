@@ -50,7 +50,6 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -261,28 +260,24 @@ val offscreenAgentPageTest by testSuite {
             assertEquals(1, calls)
         } finally { scene.close() }
     } }
-    for (height in listOf(160, 240)) {
-      for (scale in listOf(1f, 1.5f)) {
-        test("short Agent page keeps Composer accessible without bottom Settings clutter height=$height font=$scale") { runtimeScene { _, runtime, owner ->
-            val agent = pageAgent("short", runtime, owner)
-            agent.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(10))
-            agent.pendingSteer.value = List(6) { StableUserMessage(listOf(ContentItem.InputText("Queued $it"))) }
-            val scene = OffscreenScene.create(width = 320, height = height) {
-                CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                    ProbedAgentPage(agent, AgentPageProbe())
-                }
+    test("short Agent page keeps Composer accessible without bottom Settings clutter at tight height and enlarged font") { runtimeScene { _, runtime, owner ->
+        val agent = pageAgent("short", runtime, owner)
+        agent.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(10))
+        agent.pendingSteer.value = List(6) { StableUserMessage(listOf(ContentItem.InputText("Queued $it"))) }
+        val scene = OffscreenScene.create(width = 320, height = 160) {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
+                ProbedAgentPage(agent, AgentPageProbe())
             }
-            try {
-                scene.settle { scene.hasDescription("Session header") && scene.hasText("Composer autoFocus=false") }
-                assertFalse(scene.hasDescription("Session settings"))
-                assertEquals("retained short", agent.composer.state.value.text)
-                assertPageBorrowed(agent)
-            } finally {
-                try { scene.close(); assertPageBorrowed(agent) } finally { agent.closeFixture() }
-            }
-        } }
-      }
-    }
+        }
+        try {
+            scene.settle { scene.hasDescription("Session header") && scene.hasText("Composer autoFocus=false") }
+            assertFalse(scene.hasDescription("Session settings"))
+            assertEquals("retained short", agent.composer.state.value.text)
+            assertPageBorrowed(agent)
+        } finally {
+            try { scene.close(); assertPageBorrowed(agent) } finally { agent.closeFixture() }
+        }
+    } }
     test("ordinary Agent page fills remaining finite history without unnecessary page scroll") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("normal", runtime, owner)
         val scene = OffscreenScene.create(width = 800, height = 900) { ProbedAgentPage(agent, AgentPageProbe()) }

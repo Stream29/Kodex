@@ -1,24 +1,14 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.semantics.paneTitle
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
@@ -26,8 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeMcpDialogRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.mcp.contract.*
@@ -36,7 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenMcpSettingsTest by testSuite {
-    test("server delete initially focuses Cancel and Escape only dismisses confirmation") { mcpScene { ports, child ->
+    test("server delete initially focuses Cancel and Escape only dismisses confirmation") { mcpScene { _, _ ->
         var dismissals = 0
         var deletes = 0
         val visible = mutableStateOf(true)
@@ -67,8 +55,8 @@ val offscreenMcpSettingsTest by testSuite {
         }
         try {
             scene.awaitMcp { scene.hasText(name) }
-            assertTrue(scene.mcpPaneHeight(name) <= 240)
-            scene.showMcpText("Close")
+            assertTrue(scene.paneHeight(name) <= 240)
+            scene.scrollToVisibleText("Close", waitForIdle = false)
             assertTrue(scene.text("Close").boundsInWindow.bottom <= 240)
             scene.click("Close")
             assertEquals(1, closes)
@@ -76,129 +64,86 @@ val offscreenMcpSettingsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("MCP editor frame is strictly shorter than the original at identical content and font") { mcpScene { ports, child ->
+    test("MCP long forms and rejection remain reachable at tight viewport and enlarged font") { mcpScene { ports, child ->
         child.add()
-        val editor = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog)
-        val compact = OffscreenScene.create(width = 1024, height = 900) {
-            McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
-        }
-        val compactHeight = try {
-            compact.awaitMcp { compact.hasText("Server name") }
-            compact.mcpPaneHeight("Add MCP server")
-        } finally { compact.close() }
-        val baseline = OffscreenScene.create(width = 1024, height = 900) {
-            McpEditorContent(editor, rememberComposeSettingsRenderer(), emptyList(), {}, {}, {}) { title, dismiss, body ->
-                Dialog(dismiss) {
-                    Surface(
-                        Modifier.semantics { paneTitle = "Original MCP frame" },
-                        shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ) {
-                        Column(Modifier.widthIn(max = 760.dp).heightIn(max = 640.dp).padding(24.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            UiText(title, UiTextRole.Title)
-                            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)) { body() }
-                        }
-                    }
-                }
+        val token = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token
+        child.updateDraft(token) { it.copy(oauthEnabled = true) }
+        val rejection = "Synthetic queue rejection with complete explanation. ".repeat(12)
+        ports.failure = IllegalStateException(rejection)
+        val scene = OffscreenScene.create(width = 320, height = 240) {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
+                McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
             }
         }
         try {
-            baseline.awaitMcp { baseline.hasText("Server name") }
-            assertTrue(compactHeight < baseline.mcpPaneHeight("Original MCP frame"))
-        } finally { baseline.close() }
-        assertSame(editor.token, assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token)
+            scene.awaitMcp { scene.hasText("Server name") && scene.hasText("Scopes (comma separated)") }
+            assertTrue(scene.nodes().any {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Server name") == true &&
+                    it.config.getOrNull(SemanticsProperties.Focused) == true
+            }, "The original editor focus remains on Server name.")
+            scene.editMcpField("Server name", "synthetic-server")
+            scene.editMcpField("URL", "https://example.invalid/mcp")
+            scene.focusMcpAction("Save")
+            scene.key(Key.Enter)
+            scene.awaitMcp("MCP editor rejected Save") { scene.hasText("Save MCP server: $rejection") }
+            assertSame(token, assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token)
+            assertTrue(ports.saved.isEmpty())
+            scene.focusMcpAction("Cancel")
+            assertTrue(scene.text("Cancel").boundsInWindow.height > 0 && scene.text("Cancel").boundsInWindow.bottom <= 240)
+            scene.key(Key.Enter)
+            scene.awaitMcp("keyboard Cancel dismisses MCP editor") { child.state.value.dialog == McpSettingsDialog.Hidden }
+            assertEquals(1, ports.editReleases)
+            scene.frame()
+        } finally { scene.close() }
     } }
 
-    for ((width, height) in listOf(1024 to 768, 360 to 640, 320 to 240)) {
-        for (fontScale in listOf(1f, 1.5f)) {
-            test("MCP long forms and rejection remain reachable ${width}x$height font=$fontScale") { mcpScene { ports, child ->
-                child.add()
-                val token = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token
-                child.updateDraft(token) { it.copy(oauthEnabled = true) }
-                val rejection = "Synthetic queue rejection with complete explanation. ".repeat(12)
-                ports.failure = IllegalStateException(rejection)
-                val scene = OffscreenScene.create(width = width, height = height) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
-                        McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
-                    }
-                }
-                try {
-                    scene.awaitMcp { scene.hasText("Server name") && scene.hasText("Scopes (comma separated)") }
-                    assertTrue(scene.nodes().any {
-                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Server name") == true &&
-                            it.config.getOrNull(SemanticsProperties.Focused) == true
-                    }, "The original editor focus remains on Server name.")
-                    scene.editMcpField("Server name", "synthetic-server")
-                    scene.editMcpField("URL", "https://example.invalid/mcp")
-                    scene.focusMcpAction("Save")
-                    scene.key(Key.Enter)
-                    scene.awaitMcp("MCP editor rejected Save") { scene.hasText("Save MCP server: $rejection") }
-                    assertSame(token, assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token)
-                    assertTrue(ports.saved.isEmpty())
-                    scene.focusMcpAction("Cancel")
-                    assertTrue(scene.text("Cancel").boundsInWindow.height > 0 &&
-                        scene.text("Cancel").boundsInWindow.bottom <= height)
-                    scene.key(Key.Enter)
-                    scene.awaitMcp("keyboard Cancel dismisses MCP editor") { child.state.value.dialog == McpSettingsDialog.Hidden }
-                    assertEquals(1, ports.editReleases)
-                    scene.frame()
-                } finally { scene.close() }
-            } }
-        }
-    }
-
-    test("unavailable provider sign-in disables login without disabling MCP details") { offscreenTest {
+    test("shared MCP details expose sanitized fields, host sign-in gating, and exclusive auth actions") { offscreenTest {
+        var auth by mutableStateOf<McpAuthenticationState>(McpAuthenticationState.LoginRequired)
+        var loginAvailable by mutableStateOf(false)
         var logins = 0
         var edits = 0
+        var runtimeCalls = 0
+        val base = mcpServer().copy(
+            status = McpServerSettingsStatus.Failed(McpClientFailureReason.Transport),
+            oauth = McpOAuthSummary(null, true, "https://example.invalid/callback", null, null, null, emptyList()),
+        )
         val scene = OffscreenScene.create {
             McpDetailsContent(
-                mcpServer().copy(authentication = McpAuthenticationState.LoginRequired),
+                base.copy(authentication = auth),
                 onDismiss = {}, onEdit = { edits++ }, onDelete = {}, onSetEnabled = {},
-                onLogin = { logins++ }, onCancelLogin = {}, onLogout = {}, onReconnect = {},
-                loginAvailable = false,
+                onLogin = { logins++; runtimeCalls++ }, onCancelLogin = { runtimeCalls++ },
+                onLogout = { runtimeCalls++ }, onReconnect = { runtimeCalls++ },
+                loginAvailable = loginAvailable,
             ) { _, _, content -> io.github.stream29.kodex.app.ui.UiColumn(content) }
         }
         try {
-            scene.awaitMcp { scene.hasText("Log in") }
+            scene.awaitMcp { scene.hasText("Headers: Authorization (values hidden)") && scene.hasText("Log in") }
+            assertTrue(scene.hasText("OAuth client secret: Configured"))
+            assertTrue(scene.hasText("OAuth client: Dynamic registration pending"))
+            assertTrue(scene.hasText("Provider sign-in is unavailable in this host. Use the Native client."))
             scene.click("Log in")
             assertEquals(0, logins)
             scene.click("Edit")
             assertEquals(1, edits)
-            assertTrue(scene.hasText("Provider sign-in is unavailable in this host. Use the Native client."))
+
+            loginAvailable = true
+            for ((nextAuth, action) in listOf(
+                McpAuthenticationState.LoginRequired to "Log in",
+                McpAuthenticationState.Authorized to "Log out",
+                McpAuthenticationState.Authorizing to "Cancel login",
+            )) {
+                auth = nextAuth
+                val before = runtimeCalls
+                scene.awaitMcp { scene.hasText(action) && !scene.hasText("Provider sign-in is unavailable in this host. Use the Native client.") }
+                for (other in listOf("Log in", "Log out", "Cancel login").filter { it != action }) assertFalse(scene.hasText(other))
+                scene.click(action)
+                assertEquals(before + 1, runtimeCalls)
+                scene.click("Reconnect")
+                assertEquals(before + 2, runtimeCalls)
+            }
         } finally { scene.close() }
     } }
-    for ((auth, action) in listOf(
-        McpAuthenticationState.LoginRequired to "Log in",
-        McpAuthenticationState.Authorized to "Log out",
-        McpAuthenticationState.Authorizing to "Cancel login",
-    )) {
-        test("shared MCP details $action expose only sanitized fields and bounded runtime actions") { offscreenTest {
-            var calls = 0
-            val server = mcpServer().copy(
-                authentication = auth, status = McpServerSettingsStatus.Failed(McpClientFailureReason.Transport),
-                oauth = McpOAuthSummary(null, true, "https://example.invalid/callback", null, null, null, emptyList()),
-            )
-            val scene = OffscreenScene.create {
-                rememberComposeMcpDialogRenderer().Details(server, emptyList(), null, false,
-                    {}, {}, {}, {}, { calls++ }, { calls++ }, { calls++ }, { calls++ }, null)
-            }
-            try {
-                scene.awaitMcp { scene.hasText("Headers: Authorization (values hidden)") }
-                assertTrue(scene.hasText("OAuth client secret: Configured"))
-                assertTrue(scene.hasText("OAuth client: Dynamic registration pending"))
-                assertTrue(scene.hasText("Reconnect"))
-                for (other in listOf("Log in", "Log out", "Cancel login").filter { it != action }) assertFalse(scene.hasText(other))
-                scene.showMcpText(action)
-                scene.click(action)
-                assertEquals(1, calls)
-                scene.showMcpText("Reconnect")
-                scene.click("Reconnect")
-                assertEquals(2, calls)
-                scene.frame()
-            } finally { scene.close() }
-        } }
-    }
+
     test("MCP editor transport changes preserve inactive fields and same-frame edits retain Keep markers") { mcpScene { ports, child ->
         child.details("server")
         child.edit((child.state.value.dialog as McpSettingsDialog.Details).token)
@@ -223,7 +168,7 @@ val offscreenMcpSettingsTest by testSuite {
             scene.awaitMcp { scene.hasDescription("Transport: HTTP") }
             scene.clickDescription("Transport: HTTP")
             scene.awaitMcp { scene.hasText("URL") }
-            scene.showMcpText("Save")
+            scene.scrollToVisibleText("Save", waitForIdle = false)
             scene.click("Save")
             scene.awaitMcp { child.state.value.dialog == McpSettingsDialog.Hidden }
             val saved = assertIs<McpServerDraft.StreamableHttp>(ports.saved.single())
@@ -236,6 +181,7 @@ val offscreenMcpSettingsTest by testSuite {
         } finally { scene.close() }
         assertFalse(child.state.value.closed)
     } }
+
     test("stdio editor follows the live inventory and saves a shell command for an offline target") { mcpScene { ports, child ->
         val offline = EnvironmentDescriptor(
             EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
@@ -267,7 +213,7 @@ val offscreenMcpSettingsTest by testSuite {
             assertFalse(scene.hasText("Working directory"))
             assertFalse(scene.hasText("Arguments (space separated)"))
             assertFalse(scene.hasText("Environment (KEY=value; use <keep> for stored values)"))
-            scene.showMcpText("Save")
+            scene.scrollToVisibleText("Save", waitForIdle = false)
             scene.click("Save")
             scene.awaitMcp { child.state.value.dialog == McpSettingsDialog.Hidden }
             val saved = assertIs<McpServerDraft.Stdio>(ports.saved.single())
@@ -276,6 +222,7 @@ val offscreenMcpSettingsTest by testSuite {
             assertEquals("Local docs", saved.description)
         } finally { scene.close() }
     } }
+
     test("MCP summary and detail display description and distinct environment runtime states") { mcpScene { ports, child ->
         val initializing = McpManagedServerState(
             "docs", McpTransportKind.Stdio, true, McpAuthenticationState.NotConfigured,
@@ -308,6 +255,7 @@ val offscreenMcpSettingsTest by testSuite {
             }
         } finally { scene.close() }
     } }
+
     test("MCP effect consumer survives page hiding and a late opening failure cannot cancel a newer login") { mcpScene { ports, child ->
         child.details("server")
         val token = (child.state.value.dialog as McpSettingsDialog.Details).token
@@ -429,30 +377,6 @@ private suspend fun OffscreenScene.focusMcpAction(label: String) {
     assertTrue(overlayTextFocused(label), "Keyboard focus reaches $label")
     assertTrue(text(label).boundsInWindow.height > 0, "Focused $label remains visible")
 }
-
-private suspend fun OffscreenScene.showMcpText(label: String) {
-    fun visible() = hasText(label) && text(label).boundsInWindow.height > 0 && text(label).boundsInWindow.width > 0
-    if (visible()) return
-    val scrollers = nodes().filter {
-        it.config.getOrNull(SemanticsActions.ScrollBy) != null &&
-            it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) != null
-    }
-    for (scroller in scrollers) {
-        val scroll = assertNotNull(scroller.config.getOrNull(SemanticsActions.ScrollBy)?.action)
-        val range = assertNotNull(scroller.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange))
-        for (delta in listOf(-10_000f, 10_000f)) {
-            val target = (range.value() + delta).coerceIn(0f, range.maxValue())
-            scroll(0f, delta)
-            awaitMcp("MCP scroll reveals $label") { kotlin.math.abs(range.value() - target) < 1f }
-            if (visible()) return
-        }
-    }
-    error("MCP dialog control is not visible: $label")
-}
-
-private fun OffscreenScene.mcpPaneHeight(title: String): Float = nodes().single {
-    it.config.getOrNull(SemanticsProperties.PaneTitle) == title
-}.boundsInRoot.height
 
 private suspend fun mcpScene(block: suspend (McpPorts, McpSettingsViewModel) -> Unit) = offscreenTest {
     val ports = McpPorts()

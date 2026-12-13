@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.utils.applypatch.Patch
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -13,7 +14,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
-val expandableHistoryItemContractTest by testSuite {
+val expandableHistoryItemContractTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("reasoningDisclosesReadableSummaryOnly") {
         val readable = ReasoningHistoryItemViewModel(0, Duration.ZERO, "Summary\n\nMore detail")
         assertFalse(readable.expanded.value)

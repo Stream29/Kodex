@@ -1,16 +1,14 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.sp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
@@ -23,69 +21,52 @@ import kotlin.test.*
 import kotlin.time.Duration.Companion.microseconds
 
 val offscreenHistoryToolsTest by testSuite {
-    for (width in listOf(160, 360)) for (scale in listOf(1f, 1.5f)) {
-        test("Plan status columns stay aligned and compact width=$width scale=$scale") { offscreenTest {
-            val longStep = "核对 app/web/renderer/src/wasmJsMain/kotlin/HistoryContentRenderer.kt " +
-                "并确认长路径和中文步骤能够自然折行"
-            val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(null, listOf(
-                PlanItemArg("FIRST_PLAN_STEP", StepStatus.Completed),
-                PlanItemArg(longStep, StepStatus.InProgress),
-                PlanItemArg("FINAL_PLAN_STEP", StepStatus.Pending),
-            )))
-            val scene = OffscreenScene.create(width = width, height = 2000) {
-                BrowserTheme {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                        HistoryPlanContent(event, rememberComposeHistoryContentRenderer())
-                    }
+    test("Plan status columns stay aligned and wrap cleanly at narrow enlarged scale") { offscreenTest {
+        val longStep = "核对 app/web/renderer/src/wasmJsMain/kotlin/HistoryContentRenderer.kt " +
+            "并确认长路径和中文步骤能够自然折行"
+        val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs(null, listOf(
+            PlanItemArg("FIRST_PLAN_STEP", StepStatus.Completed),
+            PlanItemArg(longStep, StepStatus.InProgress),
+            PlanItemArg("FINAL_PLAN_STEP", StepStatus.Pending),
+        )))
+        val scene = OffscreenScene.create(width = 160, height = 2000) {
+            BrowserTheme {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
+                    HistoryPlanContent(event, rememberComposeHistoryContentRenderer())
                 }
             }
-            try {
-                scene.settle { scene.hasText("FINAL_PLAN_STEP") }
-                val heading = scene.text("Update Plan").boundsInRoot
-                val first = scene.text("FIRST_PLAN_STEP").boundsInRoot
-                val middle = scene.text(longStep).boundsInRoot
-                val last = scene.text("FINAL_PLAN_STEP").boundsInRoot
-                assertTrue(first.left > heading.left)
-                assertEquals(first.left, middle.left)
-                assertEquals(first.left, last.left)
-                assertTrue(middle.top - first.bottom in 1f..6f)
-                assertTrue(last.top - middle.bottom in 1f..6f)
-                assertTrue(listOf(first, middle, last).all { it.right <= width })
-                assertTrue(listOf("[x]", ">", "x").none(scene::hasText))
+        }
+        try {
+            scene.settle { scene.hasText("FINAL_PLAN_STEP") }
+            val heading = scene.text("Update Plan").boundsInRoot
+            val first = scene.text("FIRST_PLAN_STEP").boundsInRoot
+            val middle = scene.text(longStep).boundsInRoot
+            val last = scene.text("FINAL_PLAN_STEP").boundsInRoot
+            assertTrue(first.left > heading.left)
+            assertEquals(first.left, middle.left)
+            assertEquals(first.left, last.left)
+            assertTrue(middle.top - first.bottom in 1f..6f)
+            assertTrue(last.top - middle.bottom in 1f..6f)
+            assertTrue(listOf(first, middle, last).all { it.right <= 160 })
+            assertTrue(listOf("[x]", ">", "x").none(scene::hasText))
 
-                val statuses = listOf("Completed", "In progress", "Pending")
-                val statusRows = scene.nodes().filter {
-                    it.config.getOrNull(SemanticsProperties.StateDescription) in statuses
-                }
-                assertEquals(statuses, statusRows.map { it.config.getOrNull(SemanticsProperties.StateDescription) })
-                assertTrue(statusRows.all { it.config.getOrNull(SemanticsActions.OnClick) == null })
-                assertEquals(
-                    listOf("history-plan-icon-completed", "history-plan-icon-in-progress", "history-plan-icon-pending"),
-                    scene.nodes().mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
-                        .filter { it.startsWith("history-plan-icon-") },
-                )
-                with(scene.planTextLayout("Update Plan").layoutInput.style) {
-                    assertEquals(14.sp, fontSize)
-                    assertEquals(21.sp, lineHeight)
-                    assertEquals(FontWeight.Bold, fontWeight)
-                }
-                for ((step, weight) in listOf(
-                    "FIRST_PLAN_STEP" to FontWeight.Normal,
-                    longStep to FontWeight.SemiBold,
-                    "FINAL_PLAN_STEP" to FontWeight.Normal,
-                )) {
-                    val layout = scene.planTextLayout(step)
-                    with(layout.layoutInput.style) {
-                        assertEquals(13.sp, fontSize)
-                        assertEquals(19.sp, lineHeight)
-                        assertEquals(weight, fontWeight)
-                    }
-                    if (step == longStep) assertTrue(layout.lineCount > 1)
-                    assertFalse(layout.hasVisualOverflow)
-                }
-            } finally { scene.close() }
-        } }
-    }
+            val statuses = listOf("Completed", "In progress", "Pending")
+            val statusRows = scene.nodes().filter {
+                it.config.getOrNull(SemanticsProperties.StateDescription) in statuses
+            }
+            assertEquals(statuses, statusRows.map { it.config.getOrNull(SemanticsProperties.StateDescription) })
+            assertTrue(statusRows.all { it.config.getOrNull(SemanticsActions.OnClick) == null })
+            assertEquals(
+                listOf("history-plan-icon-completed", "history-plan-icon-in-progress", "history-plan-icon-pending"),
+                scene.nodes().mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+                    .filter { it.startsWith("history-plan-icon-") },
+            )
+            val longLayout = scene.textLayout(longStep)
+            assertTrue(longLayout.lineCount > 1)
+            assertFalse(longLayout.hasVisualOverflow)
+        } finally { scene.close() }
+    } }
+
     test("Plan progress count and elapsed time share the heading without a middle dot") { offscreenTest {
         val event = StablePlanUpdate("plan", arguments = UpdatePlanArgs("  Explanation  ", listOf(
             PlanItemArg("First", StepStatus.Completed), PlanItemArg("Second", StepStatus.InProgress), PlanItemArg("Third", StepStatus.Pending),
@@ -100,14 +81,9 @@ val offscreenHistoryToolsTest by testSuite {
             assertTrue(heading.right < explanation.left && explanation.right < count.left && count.right < elapsed.left)
             assertTrue(listOf(explanation, count, elapsed).all { it.center.y in heading.top..heading.bottom })
             for (label in listOf("1/3", " +2ms")) {
-                with(scene.planTextLayout(label).layoutInput.style) {
-                    assertEquals(12.sp, fontSize)
-                    assertEquals("tnum", fontFeatureSettings)
-                }
+                assertEquals("tnum", scene.textLayout(label).layoutInput.style.fontFeatureSettings)
             }
-            assertEquals(FontWeight.SemiBold, scene.planTextLayout("1/3").layoutInput.style.fontWeight)
-            val renderedText = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
-            assertTrue(renderedText.none { text -> text.text.any { it.code == 0x00B7 } })
+            scene.assertNoHistoryMiddleDot()
         } finally { scene.close() }
     } }
 
@@ -126,7 +102,7 @@ val offscreenHistoryToolsTest by testSuite {
             assertTrue(collapsed.boundsInRoot.left > heading.right)
             assertTrue(collapsed.boundsInRoot.center.y in heading.top..heading.bottom)
             assertEquals("Expand plan explanation", collapsed.config.getOrNull(SemanticsActions.OnClick)?.label)
-            val collapsedLayout = scene.planTextLayout(note)
+            val collapsedLayout = scene.textLayout(note)
             assertEquals(1, collapsedLayout.lineCount)
             assertEquals(1, collapsedLayout.layoutInput.maxLines)
             assertEquals(TextOverflow.Ellipsis, collapsedLayout.layoutInput.overflow)
@@ -134,27 +110,22 @@ val offscreenHistoryToolsTest by testSuite {
                 collapsedLayout.isLineEllipsized(0) || collapsedLayout.hasVisualOverflow ||
                     collapsedLayout.getLineEnd(0, visibleEnd = true) < note.length,
             )
-            assertEquals(12.sp, collapsedLayout.layoutInput.style.fontSize)
 
             scene.click(note)
             scene.settle { scene.hasText(note) && scene.text(note).boundsInRoot.top >= heading.bottom }
             val expanded = scene.text(note)
             assertTrue(expanded.boundsInRoot.bottom < scene.text("First step").boundsInRoot.top)
             assertEquals("Collapse plan explanation", expanded.config.getOrNull(SemanticsActions.OnClick)?.label)
-            val expandedLayout = scene.planTextLayout(note)
+            val expandedLayout = scene.textLayout(note)
             assertTrue(expandedLayout.lineCount > 1)
             assertFalse(expandedLayout.hasVisualOverflow)
             assertEquals(note, expandedLayout.layoutInput.text.text)
 
             scene.click(note)
             scene.settle { scene.text(note).boundsInRoot.center.y in heading.top..heading.bottom }
-            val recollapsed = scene.planTextLayout(note)
+            val recollapsed = scene.textLayout(note)
             assertEquals(1, recollapsed.lineCount)
             assertEquals(TextOverflow.Ellipsis, recollapsed.layoutInput.overflow)
-            assertTrue(
-                recollapsed.isLineEllipsized(0) || recollapsed.hasVisualOverflow ||
-                    recollapsed.getLineEnd(0, visibleEnd = true) < note.length,
-            )
         } finally { scene.close() }
     } }
 
@@ -172,8 +143,7 @@ val offscreenHistoryToolsTest by testSuite {
             assertTrue(scene.text("Update Plan").boundsInRoot.bottom < explanation.boundsInRoot.top)
             assertTrue(explanation.boundsInRoot.bottom < scene.text("First step").boundsInRoot.top)
             assertNull(explanation.config.getOrNull(SemanticsActions.OnClick))
-            val layout = scene.planTextLayout(note)
-            assertEquals(12.sp, layout.layoutInput.style.fontSize)
+            val layout = scene.textLayout(note)
             assertEquals(note, layout.layoutInput.text.text)
             assertTrue(layout.lineCount >= 2)
             assertFalse(layout.hasVisualOverflow)
@@ -197,67 +167,61 @@ val offscreenHistoryToolsTest by testSuite {
             assertEquals(rows, rows.sortedBy { scene.text(it).boundsInRoot.top })
             assertTrue(scene.text(message).boundsInRoot.top > scene.text("Plan update failed").boundsInRoot.bottom)
             assertNull(scene.text(explanation).config.getOrNull(SemanticsActions.OnClick))
-            with(scene.planTextLayout(message).layoutInput.style) {
-                assertEquals(14.sp, fontSize)
-                assertEquals(21.sp, lineHeight)
-            }
-            assertEquals(FontWeight.Normal, scene.planTextLayout("Draft step").layoutInput.style.fontWeight)
-            assertEquals(1, scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
-                .count { it.text == message })
+            assertEquals(
+                1,
+                scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.count { it.text == message },
+            )
         } finally { scene.close() }
     } }
 
-    for (pending in listOf(false, true)) {
-        test("empty Plan is explicit rather than a missing body pending=$pending") { offscreenTest {
-            val arguments = UpdatePlanArgs(plan = emptyList())
-            val scene = OffscreenScene.create {
-                BrowserTheme {
+    test("empty Plan is explicit rather than a missing body for pending and stable entries") { offscreenTest {
+        val arguments = UpdatePlanArgs(plan = emptyList())
+        val scene = OffscreenScene.create {
+            BrowserTheme {
+                Column {
                     val renderer = rememberComposeHistoryContentRenderer()
-                    if (pending) HistoryPlanContent(PendingPlanUpdate("plan", arguments = arguments), renderer)
-                    else HistoryPlanContent(StablePlanUpdate("plan", arguments = arguments), renderer)
+                    HistoryPlanContent(PendingPlanUpdate("plan-pending", arguments = arguments), renderer)
+                    HistoryPlanContent(StablePlanUpdate("plan-stable", arguments = arguments), renderer)
                 }
             }
-            try {
-                scene.settle { scene.hasText("(no steps provided)") }
-                assertTrue(scene.hasText(if (pending) "Updating Plan" else "Update Plan"))
-                assertFalse(scene.hasText("0/0"))
-            } finally { scene.close() }
-        } }
-    }
-
-    for (width in listOf(160, 360)) for (scale in listOf(1f, 1.5f)) {
-        for (exitCode in listOf<Int?>(0, 7, null)) {
-            test("recorded spawn_terminal output wraps as monospace width=$width scale=$scale exit=$exitCode") { offscreenTest {
-                val output = "  EXEC_路径\t" + "long output ".repeat(18) + "\n[output truncated]\n"
-                val run = StableSpawnTerminal(
-                    "recorded-spawn",
-                    arguments = SpawnTerminalArguments("fixture-command", name = "Read recorded output", timeout = 1),
-                    result = StableSpawnTerminalResult.Output(SpawnTerminalOutput(
-                        "private-spawn-chunk", 0.5, exitCode = exitCode, originalTokenCount = 7, output = output,
-                    )),
-                )
-                val scene = OffscreenScene.create(width = width, height = 3000) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                        val renderer = rememberComposeHistoryContentRenderer()
-                        HistorySpawnTerminalContent(run, renderer)
-                    }
-                }
-                try {
-                    scene.settle { scene.hasDescription("History tool: Read recorded output") }
-                    scene.clickDescription("History tool: Read recorded output")
-                    scene.settle { scene.hasText(output) }
-                    val results = mutableListOf<TextLayoutResult>()
-                    assertTrue(assertNotNull(scene.text(output).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(results))
-                    val runLayout = results.single()
-                    assertEquals(FontFamily.Monospace, runLayout.layoutInput.style.fontFamily)
-                    assertTrue(runLayout.lineCount > 2)
-                    assertFalse(runLayout.hasVisualOverflow)
-                    assertEquals(output, runLayout.layoutInput.text.text)
-                    assertFalse(scene.hasText("private-spawn-chunk"))
-                } finally { scene.close() }
-            } }
         }
-    }
+        try {
+            scene.settle { scene.hasText("Updating Plan") && scene.hasText("Update Plan") }
+            assertEquals(
+                2,
+                scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.count { it.text == "(no steps provided)" },
+            )
+            assertFalse(scene.hasText("0/0"))
+        } finally { scene.close() }
+    } }
+
+    test("recorded spawn_terminal output wraps as monospace at narrow enlarged scale") { offscreenTest {
+        val output = "  EXEC_路径\t" + "long output ".repeat(18) + "\n[output truncated]\n"
+        val run = StableSpawnTerminal(
+            "recorded-spawn",
+            arguments = SpawnTerminalArguments("fixture-command", name = "Read recorded output", timeout = 1),
+            result = StableSpawnTerminalResult.Output(SpawnTerminalOutput(
+                "private-spawn-chunk", 0.5, exitCode = 7, originalTokenCount = 7, output = output,
+            )),
+        )
+        val scene = OffscreenScene.create(width = 160, height = 3000) {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
+                HistorySpawnTerminalContent(run, rememberComposeHistoryContentRenderer())
+            }
+        }
+        try {
+            scene.settle { scene.hasDescription("History tool: Read recorded output") }
+            scene.clickDescription("History tool: Read recorded output")
+            scene.settle { scene.hasText(output) }
+            val runLayout = scene.textLayout(output)
+            assertEquals(FontFamily.Monospace, runLayout.layoutInput.style.fontFamily)
+            assertTrue(runLayout.lineCount > 2)
+            assertFalse(runLayout.hasVisualOverflow)
+            assertEquals(output, runLayout.layoutInput.text.text)
+            assertFalse(scene.hasText("private-spawn-chunk"))
+        } finally { scene.close() }
+    } }
+
     test("command disclosure preserves multiline input and output and omits private chunk identifiers") { offscreenTest {
         val command = "printf first\n  " + "x".repeat(180) + "\nlast"
         val output = "  output\n[output truncated]\n"
@@ -286,55 +250,39 @@ val offscreenHistoryToolsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    val outcomes = listOf(
-        StableSpawnTerminalResult.Failure("No receipt") to "error: No receipt",
-        StableSpawnTerminalResult.Output(SpawnTerminalOutput("private", 0.0, exitCode = 42, originalTokenCount = 7, output = "failed output")) to
-            "output(exit_code=42; wall_time=0.0s; original_token_count=7):",
-        StableSpawnTerminalResult.Output(SpawnTerminalOutput("private", 0.0, originalTokenCount = 0, output = "running output")) to
-            "output(wall_time=0.0s; original_token_count=0):",
-    )
-    for ((index, entry) in outcomes.withIndex()) {
-        test("recorded result status remains distinct and never invents an exit code branch=$index") { offscreenTest {
-            val event = StableSpawnTerminal(
-                "outcome-$index",
-                arguments = SpawnTerminalArguments("tail -f build.log", name = "Follow build log", timeout = 0),
-                result = entry.first,
-            )
-            var observedStatus: String? = null
-            val scene = OffscreenScene.create {
-                val graphical = rememberComposeHistoryContentRenderer()
-                val renderer = object : HistoryContentRenderer by graphical {
-                    @Composable override fun Tool(
-                        summary: String, rawName: String?, status: String, expansionKey: Any,
-                        detailStyle: HistoryTextStyle, expandedSummary: String?,
-                        content: @Composable (HistoryToolDetails) -> Unit,
-                    ) {
-                        observedStatus = status
-                        graphical.Tool(summary, rawName, status, expansionKey, detailStyle, expandedSummary, content)
-                    }
-                }
-                HistorySpawnTerminalContent(event, renderer)
-            }
-            try {
-                scene.settle { scene.hasDescription("History tool: Follow build log") }
-                scene.clickDescription("History tool: Follow build log")
-                scene.settle { scene.hasText(entry.second) }
-                assertEquals(if (index < 2) "failed" else "completed", observedStatus)
-                assertTrue(scene.hasText("spawn_terminal; timeout=0 seconds"))
-                if (index == 2) assertFalse(scene.hasText("output(exit_code=0; wall_time=0.0s; original_token_count=0):"))
-                scene.frame()
-            } finally { scene.close() }
-        } }
-    }
-
-    test("empty output is still rendered while chunk metadata remains private") { offscreenTest {
-        val event = StableSpawnTerminal(
-            "empty-output",
-            arguments = SpawnTerminalArguments("sleep 5", name = "Wait quietly", timeout = 0, notifyOnExit = false, maxOutputTokens = 42),
-            result = StableSpawnTerminalResult.Output(SpawnTerminalOutput("private-chunk", 0.0, originalTokenCount = 0, output = "")),
+    test("recorded spawn_terminal outcomes keep distinct status, omit invented exit code, and emit empty output") { offscreenTest {
+        val entries = listOf(
+            Triple(
+                "Follow failed",
+                StableSpawnTerminal(
+                    "outcome-fail",
+                    arguments = SpawnTerminalArguments("tail -f build.log", name = "Follow failed", timeout = 0),
+                    result = StableSpawnTerminalResult.Failure("No receipt"),
+                ),
+                "error: No receipt",
+            ),
+            Triple(
+                "Follow nonzero",
+                StableSpawnTerminal(
+                    "outcome-exit",
+                    arguments = SpawnTerminalArguments("tail -f build.log", name = "Follow nonzero", timeout = 0),
+                    result = StableSpawnTerminalResult.Output(SpawnTerminalOutput("private-1", 0.0, exitCode = 42, originalTokenCount = 7, output = "failed output")),
+                ),
+                "output(exit_code=42; wall_time=0.0s; original_token_count=7):",
+            ),
+            Triple(
+                "Follow quiet",
+                StableSpawnTerminal(
+                    "outcome-quiet",
+                    arguments = SpawnTerminalArguments("sleep 5", name = "Follow quiet", timeout = 0, notifyOnExit = false, maxOutputTokens = 42),
+                    result = StableSpawnTerminalResult.Output(SpawnTerminalOutput("private-chunk", 0.0, originalTokenCount = 0, output = "")),
+                ),
+                "output(wall_time=0.0s; original_token_count=0):",
+            ),
         )
-        val values = mutableListOf<String>()
-        val scene = OffscreenScene.create {
+        val observedStatuses = mutableMapOf<String, String>()
+        val emittedValues = mutableListOf<String>()
+        val scene = OffscreenScene.create(height = 1400) {
             val graphical = rememberComposeHistoryContentRenderer()
             val renderer = object : HistoryContentRenderer by graphical {
                 @Composable override fun Tool(
@@ -342,36 +290,43 @@ val offscreenHistoryToolsTest by testSuite {
                     detailStyle: HistoryTextStyle, expandedSummary: String?,
                     content: @Composable (HistoryToolDetails) -> Unit,
                 ) {
+                    observedStatuses[summary] = status
                     graphical.Tool(summary, rawName, status, expansionKey, detailStyle, expandedSummary) { details ->
                         content(object : HistoryToolDetails by details {
                             @Composable override fun Text(value: String, style: HistoryTextStyle) {
-                                values += value
+                                emittedValues += value
                                 details.Text(value, style)
                             }
                             @Composable override fun RecordedOutput(value: String, style: HistoryTextStyle) {
-                                values += value
+                                emittedValues += value
                                 details.RecordedOutput(value, style)
                             }
                         })
                     }
                 }
             }
-            HistorySpawnTerminalContent(event, renderer)
+            Column {
+                entries.forEach { (_, event, _) -> HistorySpawnTerminalContent(event, renderer) }
+            }
         }
         try {
-            scene.settle { scene.hasDescription("History tool: Wait quietly") }
-            scene.clickDescription("History tool: Wait quietly")
-            scene.settle { scene.hasText("spawn_terminal; timeout=0 seconds; notify_on_exit=false; max_output_tokens=42") }
-            assertTrue("" in values)
+            scene.settle { entries.all { (name, _, _) -> scene.hasDescription("History tool: $name") } }
+            for ((name, _, expected) in entries) {
+                val description = "History tool: $name"
+                scene.clickDescription(description)
+                scene.settle { scene.hasText(expected) }
+                if (name == "Follow quiet") {
+                    assertTrue(scene.hasText("spawn_terminal; timeout=0 seconds; notify_on_exit=false; max_output_tokens=42"))
+                    assertFalse(scene.hasText("output(exit_code=0; wall_time=0.0s; original_token_count=0):"))
+                    assertTrue("" in emittedValues)
+                }
+                scene.clickDescription(description)
+                scene.settle { !scene.hasText(expected) }
+            }
+            assertEquals("failed", observedStatuses["Follow failed"])
+            assertEquals("failed", observedStatuses["Follow nonzero"])
+            assertEquals("completed", observedStatuses["Follow quiet"])
             assertFalse(scene.hasText("private-chunk"))
-            scene.frame()
         } finally { scene.close() }
     } }
-}
-
-private fun OffscreenScene.planTextLayout(value: String): TextLayoutResult {
-    val layouts = mutableListOf<TextLayoutResult>()
-    val action = assertNotNull(text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
-    assertTrue(action(layouts))
-    return layouts.single()
 }

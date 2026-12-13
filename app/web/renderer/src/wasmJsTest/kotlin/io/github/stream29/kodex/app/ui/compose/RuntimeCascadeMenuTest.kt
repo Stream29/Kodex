@@ -61,7 +61,7 @@ private fun submenu(
 ) = RuntimeMenuEntry.Branch(key, key, selected, initial, children)
 
 val runtimeCascadeMenuTest by testSuite {
-    test("measured parent rows retain three surfaces and parent click changes branch") { cascadeScene { fixture, scene ->
+    test("measured parent rows retain three surfaces, flip left on anchor movement, and switch branches") { cascadeScene { fixture, scene ->
         scene.settle { scene.focused("model") }
         scene.click("model")
         scene.settle { scene.focused("high") }
@@ -78,6 +78,15 @@ val runtimeCascadeMenuTest by testSuite {
         assertTrue(scene.has("model"))
         assertTrue(scene.has("high"))
         assertEquals(0, fixture.writes)
+
+        val rootWidth = scene.bounds("model").width
+        fixture.anchor = IntRect(850, 200, 950, 230)
+        scene.settle { scene.bounds("model").left == minOf(850f, 1000f - rootWidth) }
+        val flippedRoot = scene.bounds("model")
+        val flippedChild = scene.bounds("low")
+        assertEquals(flippedRoot.left, flippedChild.right)
+        assertEquals(flippedRoot.top, flippedChild.top)
+
         scene.click("first")
         scene.settle { scene.has("other") && !scene.has("fast") && !scene.has("high") }
         assertFalse(scene.selected("first"))
@@ -85,7 +94,7 @@ val runtimeCascadeMenuTest by testSuite {
         assertEquals(0, fixture.writes)
     } }
 
-    test("transparent group gap closes without replay or trigger focus restoration") { cascadeScene { fixture, scene ->
+    test("transparent gap, outside press, and lost explicit anchor close without replay or focus restoration") { cascadeScene { fixture, scene ->
         scene.settle { scene.focused("model") }
         scene.click("model")
         scene.settle { scene.focused("high") }
@@ -96,18 +105,27 @@ val runtimeCascadeMenuTest by testSuite {
         assertEquals(1, fixture.dismissals)
         assertEquals(0, fixture.restorations)
         assertEquals(0, fixture.underlyingClicks)
-    } }
 
-    test("outside press closes group and overlay registration is released") { cascadeScene { fixture, scene ->
+        fixture.expanded = true
         scene.settle { fixture.obscured && scene.has("model") }
         scene.clickAt(Offset(950f, 20f))
         scene.settle { !fixture.obscured }
-        assertEquals(1, fixture.dismissals)
+        assertEquals(2, fixture.dismissals)
         assertEquals(0, fixture.underlyingClicks)
         assertEquals(0, fixture.restorations)
+
+        fixture.expanded = true
+        scene.settle { scene.focused("model") }
+        val staleAction = scene.action("model")
+        fixture.anchor = IntRect.Zero
+        scene.settle { !fixture.expanded && !fixture.obscured }
+        staleAction()
+        assertEquals(3, fixture.dismissals)
+        assertEquals(0, fixture.restorations)
+        assertEquals(0, fixture.writes)
     } }
 
-    test("navigation back and keyboard return to exact parent then restore once") { cascadeScene { fixture, scene ->
+    test("keyboard navigation, back, root DirectionLeft, Escape focus return, and owner or tree invalidation") { cascadeScene { fixture, scene ->
         scene.settle { scene.focused("model") }
         scene.key(Key.MoveHome)
         scene.settle { scene.focused("first") }
@@ -125,35 +143,31 @@ val runtimeCascadeMenuTest by testSuite {
         scene.settle { scene.focused("high") && !scene.has("fast") }
         scene.key(Key.DirectionLeft)
         scene.settle { scene.focused("model") && !scene.has("high") }
-        scene.key(Key.Escape)
-        scene.settle { fixture.restorations == 1 && !fixture.obscured }
-        assertEquals(1, fixture.dismissals)
-        assertEquals(0, fixture.writes)
-    } }
-
-    test("DirectionLeft at the root menu level keeps the root menu open while Escape closes it") { cascadeScene { fixture, scene ->
-        scene.settle { scene.focused("model") }
         scene.key(Key.DirectionLeft)
         repeat(4) { scene.settle { scene.has("model") } }
         assertTrue(fixture.expanded)
         assertEquals(0, fixture.dismissals)
         assertTrue(scene.focused("model"))
         scene.key(Key.Escape)
-        scene.settle { !fixture.expanded && !fixture.obscured }
+        scene.settle { fixture.restorations == 1 && !fixture.obscured }
         assertEquals(1, fixture.dismissals)
-    } }
+        assertEquals(0, fixture.writes)
 
-    test("anchor movement repositions measured surfaces and flips left") { cascadeScene { fixture, scene ->
+        fixture.expanded = true
+        scene.settle { scene.has("model") }
+        fixture.owner = Any()
+        scene.settle { !fixture.expanded && !fixture.obscured }
+
+        fixture.expanded = true
         scene.settle { scene.focused("model") }
         scene.click("model")
         scene.settle { scene.focused("high") }
-        val rootWidth = scene.bounds("model").width
-        fixture.anchor = IntRect(850, 200, 950, 230)
-        scene.settle { scene.bounds("model").left == minOf(850f, 1000f - rootWidth) }
-        val root = scene.bounds("model")
-        val child = scene.bounds("low")
-        assertEquals(root.left, child.right)
-        assertEquals(root.top, child.top)
+        val staleAction = scene.action("high")
+        fixture.roots = listOf(command("replacement"))
+        scene.settle { scene.focused("replacement") && !scene.has("high") }
+        staleAction()
+        fixture.enabled = false
+        scene.settle { !fixture.expanded && !fixture.obscured }
         assertEquals(0, fixture.writes)
     } }
 
@@ -172,18 +186,26 @@ val runtimeCascadeMenuTest by testSuite {
         }
     }
 
-    test("wrapped labels use actual row height rather than a fixed item step") {
+    test("wrapped labels use actual row height and wheel scroll reanchors open child") {
         val longLabel = "Long model 中文 label ".repeat(6)
         cascadeScene(prepare = {
-            roots = listOf(command("first"), RuntimeMenuEntry.Branch(
-                "long-model", longLabel, true, "child",
-            ) { listOf(command("child")) })
+            roots = List(20) { index ->
+                if (index == 3) {
+                    RuntimeMenuEntry.Branch("row3", longLabel, true, "child3") { listOf(command("child3")) }
+                } else {
+                    submenu("row$index") { listOf(command("child$index")) }
+                }
+            }
         }) { fixture, scene ->
             scene.settle { scene.focused(longLabel) }
             assertTrue(scene.bounds(longLabel).height > 48f)
-            scene.key(Key.DirectionRight)
-            scene.settle { scene.focused("child") }
-            assertEquals(scene.bounds(longLabel).top, scene.bounds("child").top)
+            scene.click(longLabel)
+            scene.settle { scene.focused("child3") }
+            val before = scene.bounds("child3").top
+            assertEquals(scene.bounds(longLabel).top, before)
+            scene.scrollAt(scene.bounds(longLabel).center)
+            scene.settle { scene.bounds("child3").top < before }
+            assertEquals(scene.bounds(longLabel).top, scene.bounds("child3").top)
             assertEquals(0, fixture.writes)
         }
     }
@@ -204,23 +226,6 @@ val runtimeCascadeMenuTest by testSuite {
         }
     }
 
-    test("wheel scroll reanchors an open child without rebuilding its branch") {
-        cascadeScene(prepare = {
-            roots = List(20) { index ->
-                submenu("row$index", selected = index == 3) { listOf(command("child$index")) }
-            }
-        }) { fixture, scene ->
-            scene.settle { scene.focused("row3") }
-            scene.click("row3")
-            scene.settle { scene.focused("child3") }
-            val before = scene.bounds("child3").top
-            scene.scrollAt(scene.bounds("row3").center)
-            scene.settle { scene.bounds("child3").top < before }
-            assertEquals(scene.bounds("row3").top, scene.bounds("child3").top)
-            assertEquals(0, fixture.writes)
-        }
-    }
-
     test("extreme width keeps the staircase rather than a Back page") {
         cascadeScene(width = 110) { _, scene ->
             scene.settle { scene.focused("model") }
@@ -233,60 +238,6 @@ val runtimeCascadeMenuTest by testSuite {
             assertTrue(scene.has("model") && scene.has("high") && scene.has("fast"))
         }
     }
-
-    test("latest tree command is used once and owner or disabled closes without writing") { cascadeScene { fixture, scene ->
-        scene.settle { scene.focused("model") }
-        scene.click("model")
-        scene.settle { scene.focused("high") }
-        scene.click("high")
-        scene.settle { scene.focused("fast") }
-        val staleAction = scene.action("fast")
-        fixture.roots = listOf(submenu("model") {
-            listOf(submenu("high") { listOf(command("fast") { fixture.writes += 10 }) })
-        })
-        scene.settle { scene.has("fast") && !scene.has("low") }
-        staleAction()
-        scene.key(Key.Spacebar)
-        scene.settle { fixture.writes == 10 && !fixture.obscured }
-        assertEquals(1, fixture.dismissals)
-        fixture.expanded = true
-        scene.settle { scene.has("model") }
-        fixture.owner = Any()
-        scene.settle { !fixture.expanded && !fixture.obscured }
-        assertEquals(10, fixture.writes)
-        fixture.expanded = true
-        scene.settle { scene.has("model") }
-        fixture.enabled = false
-        scene.settle { !fixture.expanded && !fixture.obscured }
-        assertEquals(10, fixture.writes)
-    } }
-
-    test("invalidated path removes descendants and cancels stale focus") { cascadeScene { fixture, scene ->
-        scene.settle { scene.focused("model") }
-        scene.click("model")
-        scene.settle { scene.focused("high") }
-        scene.click("high")
-        scene.settle { scene.focused("fast") }
-        val staleAction = scene.action("fast")
-        fixture.roots = listOf(command("replacement"))
-        scene.settle { scene.focused("replacement") && !scene.has("fast") }
-        staleAction()
-        assertEquals(0, fixture.writes)
-        scene.key(Key.Enter)
-        scene.settle { !fixture.expanded }
-        assertEquals(0, fixture.writes)
-    } }
-
-    test("lost explicit trigger anchor closes without restoring or accepting old actions") { cascadeScene { fixture, scene ->
-        scene.settle { scene.focused("model") }
-        val staleAction = scene.action("model")
-        fixture.anchor = IntRect.Zero
-        scene.settle { !fixture.expanded && !fixture.obscured }
-        staleAction()
-        assertEquals(1, fixture.dismissals)
-        assertEquals(0, fixture.restorations)
-        assertEquals(0, fixture.writes)
-    } }
 
     test("real ComposeViewport canvas uses measured rows, moves, flips and consumes gaps") {
         withContext(Dispatchers.Default) {

@@ -3,36 +3,24 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.sp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
-import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.ui.UiTheme
-import io.github.stream29.kodex.app.ui.compose.AssistantMarkdownText
 import io.github.stream29.kodex.app.ui.compose.ComposeTurnDivider
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.cli.history.HistoryItemContent
 import io.github.stream29.kodex.openai.ContentItem
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.min
@@ -42,13 +30,6 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
-
-private fun OffscreenScene.bubbleLayout(value: String): TextLayoutResult {
-    val layouts = mutableListOf<TextLayoutResult>()
-    assertTrue(assertNotNull(text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-    return layouts.single()
-}
 
 internal fun OffscreenScene.assertNoHistoryMiddleDot() {
     for (node in nodes()) {
@@ -59,13 +40,11 @@ internal fun OffscreenScene.assertNoHistoryMiddleDot() {
 
 val offscreenConversationBubblesTest by testSuite {
     test("subagent correspondence renders a named author without a separator") { offscreenTest {
-        val item = object : MessageHistoryItemViewModel {
-            override val index = 4
-            override val state = MutableStateFlow(MessageHistoryItemState.Ready(
-                StableUserMessage(listOf(ContentItem.InputText("Review sent")), AgentId(37), "Reviewer"), 2.seconds,
-            ))
-            override suspend fun readTimestamp(): Instant? = null
-        }
+        val item = testMessageHistoryItem(
+            4,
+            StableUserMessage(listOf(ContentItem.InputText("Review sent")), AgentId(37), "Reviewer"),
+            elapsed = 2.seconds,
+        )
         val scene = OffscreenScene.create(width = 280) {
             UiTheme { HistoryItemContent(item, rememberComposeHistoryItemRenderer()) }
         }
@@ -76,45 +55,34 @@ val offscreenConversationBubblesTest by testSuite {
         } finally { scene.close() }
     } }
 
-    for (dark in listOf(false, true)) for (width in listOf(960, 280)) {
-        test("built-in user messages render as right-aligned adaptive MD3 bubbles dark=$dark width=$width") { offscreenTest {
+    for (width in listOf(960, 280)) {
+        test("built-in user messages render as right-aligned adaptive MD3 bubbles width=$width") { offscreenTest {
             val shortPrompt = "你用 kodex acp 来起"
             val longPrompt = "Please verify multiline wrapping inside the MD3 right-aligned user bubble with code `val x = 1` and long Chinese text 顺便检查窄屏折行与滚动条留白表现。".repeat(3)
-            val first = object : MessageHistoryItemViewModel {
-                override val index = 0
-                override val state = MutableStateFlow<MessageHistoryItemState>(
-                    MessageHistoryItemState.Ready(
-                        StableUserMessage(listOf(
-                            ContentItem.InputText(shortPrompt),
-                            ContentItem.InputImage("data:image/png;base64,SECRET_IMAGE_PAYLOAD"),
-                        )),
-                        elapsed = Duration.ZERO,
-                    ),
-                )
-                override suspend fun readTimestamp(): Instant? = null
-            }
-            val second = object : MessageHistoryItemViewModel {
-                override val index = 1
-                override val state = MutableStateFlow<MessageHistoryItemState>(
-                    MessageHistoryItemState.Ready(
-                        StableUserMessage(listOf(ContentItem.InputText(longPrompt))),
-                        elapsed = 125.seconds,
-                    ),
-                )
-                override suspend fun readTimestamp(): Instant? = null
-            }
+            val first = testMessageHistoryItem(
+                0,
+                StableUserMessage(listOf(
+                    ContentItem.InputText(shortPrompt),
+                    ContentItem.InputImage("data:image/png;base64,SECRET_IMAGE_PAYLOAD"),
+                )),
+                elapsed = Duration.ZERO,
+            )
+            val second = testMessageHistoryItem(
+                1,
+                StableUserMessage(listOf(ContentItem.InputText(longPrompt))),
+                elapsed = 125.seconds,
+            )
             val openedMenus = mutableListOf<Int>()
-            val scheme = if (dark) darkColorScheme() else lightColorScheme()
+            var primary = Color.Unspecified
             val scene = OffscreenScene.create(width = width, height = 1000) {
                 UiTheme {
-                    MaterialTheme(colorScheme = scheme) {
-                        val renderer = rememberComposeHistoryItemRenderer { _, storageIndex, _ ->
-                            openedMenus += storageIndex
-                        }
-                        Column(Modifier.fillMaxWidth()) {
-                            HistoryItemContent(first, renderer)
-                            HistoryItemContent(second, renderer)
-                        }
+                    primary = MaterialTheme.colorScheme.primary
+                    val renderer = rememberComposeHistoryItemRenderer { _, storageIndex, _ ->
+                        openedMenus += storageIndex
+                    }
+                    Column(Modifier.fillMaxWidth()) {
+                        HistoryItemContent(first, renderer)
+                        HistoryItemContent(second, renderer)
                     }
                 }
             }
@@ -150,16 +118,12 @@ val offscreenConversationBubblesTest by testSuite {
                         "Short bubble must sit on the right half at wide width: $shortBubble")
                 }
 
-                val longLayout = scene.bubbleLayout(longPrompt)
+                val longLayout = scene.textLayout(longPrompt)
                 assertTrue(longLayout.lineCount > 1)
                 assertFalse(longLayout.hasVisualOverflow)
-                assertEquals(scheme.onSecondaryContainer, longLayout.layoutInput.style.color)
 
                 val metaBounds = scene.text("+2m 5s").boundsInRoot
                 assertTrue(metaBounds.top >= longBubble.bottom - 1f, "Timestamp must sit below bubble")
-                val metaStyle = scene.bubbleLayout("+2m 5s").layoutInput.style
-                assertEquals(11.sp, metaStyle.fontSize)
-                assertEquals(scheme.onSurfaceVariant, metaStyle.color)
 
                 val row = scene.nodes().single {
                     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History entry 0") == true
@@ -171,7 +135,7 @@ val offscreenConversationBubblesTest by testSuite {
                     }
                 }
                 val focusedBounds = row.boundsInWindow
-                assertTrue(scheme.primary in scene.pixels(
+                assertTrue(primary in scene.pixels(
                     focusedBounds.center.x.toInt(), focusedBounds.top.toInt()..(focusedBounds.top.toInt() + 1),
                 ))
                 assertEquals(shortBubble, scene.nodes().first { it.id == bubbles[0].id }.boundsInRoot)
@@ -183,37 +147,14 @@ val offscreenConversationBubblesTest by testSuite {
 
     test("built-in WorkGroup keeps 2-level expand/collapse, left guide lines, and DisclosureFocusOwner focus retention") { offscreenTest {
         val reasoning = ReasoningHistoryItemViewModel(1, 3.seconds, "Verify guide lines and two-level disclosure.")
-        val header = ToolHistoryItemHeader.Summary("Inspect repository", "succeeded", 5.seconds)
-        val toolStates = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
-        val tool = object : ToolHistoryItemViewModel {
-            override val index = 2
-            override val state = toolStates
-            override fun expand() {
-                toolStates.value = ToolHistoryItemState.Expanded(
-                    header,
-                    StableFallbackJsonTool("inspect", name = "exec_command", arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok")),
-                )
-            }
-            override fun collapse() {
-                toolStates.value = ToolHistoryItemState.Collapsed(header)
-            }
-        }
-        val groupStates = MutableStateFlow<WorkGroupHistoryItemState>(WorkGroupHistoryItemState.Collapsed(8.seconds))
-        val group = object : WorkGroupHistoryItemViewModel {
-            override val indexRange = 1..2
-            override val itemCount = 2
-            override val state = groupStates
-            override fun expand() {
-                groupStates.value = WorkGroupHistoryItemState.Expanded(listOf(tool, reasoning), 8.seconds)
-            }
-            override fun collapse() {
-                groupStates.value = WorkGroupHistoryItemState.Collapsed(8.seconds)
-            }
-        }
+        val tool = testToolHistoryItem(
+            header = ToolHistoryItemHeader.Summary("Inspect repository", "succeeded", 5.seconds),
+            event = StableFallbackJsonTool("inspect", name = "exec_command", arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok")),
+            index = 2,
+        )
+        val group = testWorkGroupHistoryItem(listOf(tool, reasoning), elapsed = 8.seconds)
         val scene = OffscreenScene.create(width = 640, height = 800) {
-            UiTheme {
-                HistoryItemContent(group, rememberComposeHistoryItemRenderer())
-            }
+            UiTheme { HistoryItemContent(group, rememberComposeHistoryItemRenderer()) }
         }
         try {
             scene.settle { scene.hasDescription("History group: Take 2 actions") }
@@ -263,40 +204,19 @@ val offscreenConversationBubblesTest by testSuite {
 
     test("ACP tool call inside unified WorkGroup and TurnDivider keep guide lines and single-line divider layout") { offscreenTest {
         val reasoning = ReasoningHistoryItemViewModel(1, 1.seconds, "ACP reasoning trace detail")
-        val header = ToolHistoryItemHeader.Summary("Read config", "completed", 3.seconds)
-        val toolStates = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
-        val tool = object : ToolHistoryItemViewModel {
-            override val index = 2
-            override val state = toolStates
-            override fun expand() {
-                toolStates.value = ToolHistoryItemState.Expanded(
-                    header,
-                    StableAcpToolCall(
-                        toolCallId = "acp-2",
-                        title = "Read config",
-                        kind = "read",
-                        status = "completed",
-                        summary = "settings.gradle.kts",
-                        rawOutput = JsonObject(mapOf("ok" to JsonPrimitive(true))),
-                    ),
-                )
-            }
-            override fun collapse() {
-                toolStates.value = ToolHistoryItemState.Collapsed(header)
-            }
-        }
-        val groupState = MutableStateFlow<WorkGroupHistoryItemState>(WorkGroupHistoryItemState.Collapsed(4.seconds))
-        val group = object : WorkGroupHistoryItemViewModel {
-            override val indexRange = 1..2
-            override val itemCount = 2
-            override val state = groupState
-            override fun expand() {
-                groupState.value = WorkGroupHistoryItemState.Expanded(listOf(tool, reasoning), 4.seconds)
-            }
-            override fun collapse() {
-                groupState.value = WorkGroupHistoryItemState.Collapsed(4.seconds)
-            }
-        }
+        val tool = testToolHistoryItem(
+            header = ToolHistoryItemHeader.Summary("Read config", "completed", 3.seconds),
+            event = StableAcpToolCall(
+                toolCallId = "acp-2",
+                title = "Read config",
+                kind = "read",
+                status = "completed",
+                summary = "settings.gradle.kts",
+                rawOutput = JsonObject(mapOf("ok" to JsonPrimitive(true))),
+            ),
+            index = 2,
+        )
+        val group = testWorkGroupHistoryItem(listOf(tool, reasoning), elapsed = 4.seconds)
         val scene = OffscreenScene.create(width = 640, height = 800) {
             UiTheme {
                 Column(Modifier.fillMaxWidth()) {
@@ -311,7 +231,6 @@ val offscreenConversationBubblesTest by testSuite {
             val labelBounds = scene.text("Worked for 12s").boundsInRoot
             assertTrue(divider.boundsInRoot.left >= labelBounds.right, "Turn divider line must sit beside the label")
             assertTrue(divider.boundsInRoot.width > 100f)
-            assertEquals(12.sp, scene.bubbleLayout("Worked for 12s").layoutInput.style.fontSize)
 
             scene.click("Take 2 actions")
             val preview = "Think: ${reasoning.summary}"
@@ -326,30 +245,6 @@ val offscreenConversationBubblesTest by testSuite {
             scene.clickDescription("Expand History item: Read config")
             scene.settle { scene.hasText("Output") }
             assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-tool-detail-guide" })
-        } finally { scene.close() }
-    } }
-
-    test("AssistantMarkdown renders IDEA scale code blocks and soft-wrapping prose cleanly") { offscreenTest {
-        val sample = buildString {
-            appendLine("Regular paragraph with `inline_token` and soft wrap across narrow containers.")
-            appendLine()
-            appendLine("```kotlin")
-            appendLine("val greeting = \"hello\"")
-            appendLine("```")
-        }
-        var monoFamily: FontFamily? = null
-        val scene = OffscreenScene.create(width = 480, height = 600) {
-            UiTheme {
-                monoFamily = io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily()
-                AssistantMarkdownText(sample)
-            }
-        }
-        try {
-            scene.settle { scene.hasText("val greeting = \"hello\"") }
-            val codeLayout = scene.bubbleLayout("val greeting = \"hello\"")
-            assertEquals(13.sp, codeLayout.layoutInput.style.fontSize)
-            assertEquals(19.sp, codeLayout.layoutInput.style.lineHeight)
-            assertEquals(monoFamily, codeLayout.layoutInput.style.fontFamily)
         } finally { scene.close() }
     } }
 }

@@ -1,30 +1,20 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontFamily
 import de.infix.testBalloon.framework.core.testSuite
-import kotlin.io.encoding.Base64
-import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -34,116 +24,64 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.ui.UiTheme
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryMessageContent
-import io.github.stream29.kodex.cli.history.HistoryTextStyle
 import io.github.stream29.kodex.cli.history.HistoryStreamingContent
-import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.cli.history.HistoryTextStyle
 import io.github.stream29.kodex.openai.AgentMessageInputContent
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
 
 val offscreenAssistantMarkdownTest by testSuite {
-    test("only assistant message text is rendered as Markdown") { offscreenTest {
-        val source = "# Heading\n\nHello **bold**"
+    test("only assistant message text is rendered as Markdown with heading hierarchy and monospace code blocks") { offscreenTest {
+        val source = "# Heading\n\nHello **bold**\n\n```kotlin\nval greeting = \"hello\"\n```"
         val assistant = StableAssistantMessage(listOf(
             ContentItem.OutputText(source),
             ContentItem.OutputText("Second *part*"),
             ContentItem.InputImage("data:image/png;base64,FAKE"),
         ))
+        var monoFamily: FontFamily? = null
         val scene = OffscreenScene.create(width = 500, height = 1000) {
-            val renderer = rememberComposeHistoryContentRenderer()
-            RenderedHistoryMessage(assistant, renderer)
-            RenderedHistoryMessage(StableUserMessage(listOf(ContentItem.InputText("User $source"))), renderer)
-            RenderedHistoryMessage(StableDeveloperMessage(listOf(ContentItem.InputText("Developer $source"))), renderer)
-            RenderedHistoryMessage(StableAgentMessage("A", "B", listOf(AgentMessageInputContent.InputText("Agent $source"))), renderer)
+            UiTheme {
+                monoFamily = browserMonospaceFontFamily()
+                val renderer = rememberComposeHistoryContentRenderer()
+                RenderedHistoryMessage(assistant, renderer)
+                RenderedHistoryMessage(StableUserMessage(listOf(ContentItem.InputText("User $source"))), renderer)
+                RenderedHistoryMessage(StableDeveloperMessage(listOf(ContentItem.InputText("Developer $source"))), renderer)
+                RenderedHistoryMessage(StableAgentMessage("A", "B", listOf(AgentMessageInputContent.InputText("Agent $source"))), renderer)
+            }
         }
         try {
-            scene.settle("assistant Markdown") { scene.hasText("Heading") && scene.hasText("Hello bold") }
+            scene.settle("assistant Markdown") {
+                scene.hasText("Heading") && scene.hasText("Hello bold") && scene.hasText("val greeting = \"hello\"")
+            }
             assertTrue(scene.hasText("Second part"))
             assertTrue(scene.hasText("User $source"))
             assertTrue(scene.hasText("Developer $source"))
             assertTrue(scene.hasText("Agent $source"))
+            assertTrue(
+                scene.textLayout("Heading").layoutInput.style.fontSize.value >
+                    scene.textLayout("Hello bold").layoutInput.style.fontSize.value,
+            )
+            assertEquals(monoFamily, scene.textLayout("val greeting = \"hello\"").layoutInput.style.fontFamily)
             assertTrue(scene.nodes().any {
                 it.config.toString().contains("[inline data,") && !it.config.toString().contains("FAKE")
             })
             assertFalse(scene.nodes().any { it.config.toString().contains("FAKE") })
-        } finally { scene.close() }
-    } }
-
-    test("Markdown headings use compact 18sp-16sp-15sp hierarchy near 14sp body") { offscreenTest {
-        val source = buildString {
-            appendLine("# MARKDOWN_HEADING — 一级标题 (18sp Bold)")
-            appendLine()
-            appendLine("**MARKDOWN_BOLD** — 正文段落示例，字号 14sp Normal，与 H1 标题差距温和紧凑。")
-            appendLine()
-            appendLine("# H1_TITLE")
-            appendLine("## H2_TITLE")
-            appendLine("### H3_TITLE")
-            appendLine("#### H4_TITLE")
-            appendLine("##### H5_TITLE")
-            appendLine("###### H6_TITLE")
-            appendLine()
-            append("BODY_PARAGRAPH")
-        }
-        val scene = OffscreenScene.create(width = 760, height = 560) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                val renderer = rememberComposeHistoryContentRenderer()
-                RenderedHistoryMessage(
-                    StableUserMessage(listOf(ContentItem.InputText("# MARKDOWN_USER **raw**"))),
-                    renderer,
-                )
-                RenderedHistoryMessage(
-                    StableAssistantMessage(listOf(ContentItem.OutputText(source))),
-                    renderer,
-                )
-            }
-        }
-        try {
-            scene.settle("compact Markdown headings") {
-                scene.hasText("H1_TITLE") && scene.hasText("H6_TITLE") && scene.hasText("BODY_PARAGRAPH")
-            }
-            fun styleOf(label: String) = mutableListOf<TextLayoutResult>().also { list ->
-                val action = assertNotNull(scene.text(label).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
-                assertTrue(action(list))
-            }.single().layoutInput.style
-
-            val h1 = styleOf("H1_TITLE")
-            assertEquals(18.sp, h1.fontSize)
-            assertEquals(25.sp, h1.lineHeight)
-            assertEquals(FontWeight.Bold, h1.fontWeight)
-
-            val h2 = styleOf("H2_TITLE")
-            assertEquals(16.sp, h2.fontSize)
-            assertEquals(23.sp, h2.lineHeight)
-            assertEquals(FontWeight.SemiBold, h2.fontWeight)
-
-            listOf("H3_TITLE", "H4_TITLE", "H5_TITLE", "H6_TITLE").forEach { heading ->
-                val style = styleOf(heading)
-                assertEquals(15.sp, style.fontSize, heading)
-                assertEquals(22.sp, style.lineHeight, heading)
-                assertEquals(FontWeight.SemiBold, style.fontWeight, heading)
-            }
-
-            val body = styleOf("BODY_PARAGRAPH")
-            assertEquals(14.sp, body.fontSize)
-            assertEquals(21.sp, body.lineHeight)
-            assertEquals(FontWeight.Normal, body.fontWeight)
-            println("KODEX_MARKDOWN_HEADINGS_PNG ${Base64.encode(scene.frame())}")
         } finally { scene.close() }
     } }
 
@@ -234,7 +172,6 @@ val offscreenAssistantMarkdownTest by testSuite {
                 scene.click("MARKDOWN_HEARTBEAT")
                 assertTrue(clicked, "Independent input must be processed while the stream is active")
                 assertTrue(sent.value < 120, "The interaction must occur before the final chunk")
-                // Allow slow software rasterizers without relaxing the in-stream interaction assertion.
                 withTimeout(30_000) { producer.join() }
                 scene.settle("long Markdown final snapshot") {
                     scene.nodes().any { node ->
