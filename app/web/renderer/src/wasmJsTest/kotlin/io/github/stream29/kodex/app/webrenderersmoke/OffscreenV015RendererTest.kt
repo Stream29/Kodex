@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
@@ -31,6 +32,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTheme
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.app.AgentPageContent
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
@@ -179,7 +181,7 @@ val offscreenV015RendererTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("timeline actions stay in the header and are disabled during a timeline command") { runtimeScene { _, runtime, owner ->
+    test("idle actions stay in the header and active Stop stays in the Composer") { runtimeScene { _, runtime, owner ->
         val base = pageAgent("eight-state", runtime, owner)
         val runtimeStateFlow = MutableStateFlow(
             RuntimeConfigurationState(
@@ -203,6 +205,7 @@ val offscreenV015RendererTest by testSuite {
             override fun clearPending() { commands += "clear" }
             override fun forceCompact() { commands += "compact" }
         }
+        val editor = OffscreenComposerEditorRenderer()
         val scene = OffscreenScene.create(width = 420, height = 760) {
             UiTheme {
                 Column(Modifier.fillMaxSize()) {
@@ -215,7 +218,11 @@ val offscreenV015RendererTest by testSuite {
                     val renderer = object : AgentPageRenderer by graphical {
                         @Composable
                         override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
-                            graphical.Frame(inputs) { }
+                            graphical.Frame(inputs) { slots ->
+                                WithUiRenderer(editor) {
+                                    slots.Composer(agent.composer, NewLineKey.ShiftEnter, autoFocus = false)
+                                }
+                            }
                         }
                     }
                     AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
@@ -258,7 +265,11 @@ val offscreenV015RendererTest by testSuite {
             )
             scene.settle { scene.hasText("Clear pending") && !scene.hasText("Resume") }
 
+            val clearClick = assertNotNull(generateSequence(scene.text("Clear pending")) { it.parent }
+                .firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.action })
             base.timelineCommandInProgress.value = true
+            clearClick()
+            assertEquals(listOf("compact", "resume", "clear"), commands)
             scene.settle {
                 generateSequence(scene.text("Clear pending")) { it.parent }
                     .any { it.config.getOrNull(SemanticsProperties.Disabled) != null }
@@ -269,9 +280,15 @@ val offscreenV015RendererTest by testSuite {
             base.state.value = AgentStateSnapshot.Compacted
             scene.settle { !scene.hasText("Clear pending") && !scene.hasText("Compact") }
 
-            // Active turn -> Stop only
+            // Active turn -> Stop only, even if a timeline command is still in progress.
+            base.composer.update("")
+            base.timelineCommandInProgress.value = true
             base.turnState.value = activeTestTurnState(TurnPhase.ExecuteTool)
-            scene.settle { scene.hasText("Stop") && !scene.hasText("Clear pending") }
+            scene.settle { scene.hasComposerAction("Stop", enabled = true) && !scene.hasText("Clear pending") }
+            scene.assertOnlyComposerAction("Stop")
+            scene.click("Stop")
+            base.turnState.value = activeTestTurnState(TurnPhase.Cancelling)
+            scene.settle { scene.hasComposerAction("Stop", enabled = false) }
             scene.click("Stop")
             assertEquals(listOf("compact", "resume", "clear", "cancel"), commands)
             scene.assertNoHistoryMiddleDot()

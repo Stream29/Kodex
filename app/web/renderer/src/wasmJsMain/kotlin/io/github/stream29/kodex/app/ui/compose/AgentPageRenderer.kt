@@ -101,7 +101,6 @@ private class ComposeAgentPageRenderer(
                     executionUnavailable = executionUnavailable.value,
                     runtimeConfiguration = runtimeConfiguration.value,
                     agent = agent,
-                    onCancel = onCancel.value,
                     sessionConfigExpanded = sessionConfigExpanded.value,
                 )
             },
@@ -110,6 +109,7 @@ private class ComposeAgentPageRenderer(
                 ComposeAgentPageScope(
                     inputs = inputs,
                     agent = agent,
+                    onCancel = onCancel.value,
                     historyState = historyState,
                     onOpenHistoryContextMenu = onOpenHistoryContextMenu,
                     composerFocus = composerFocus,
@@ -169,6 +169,7 @@ internal fun ComposeSessionPageLayout(
 private class ComposeAgentPageScope(
     private val inputs: AgentPageMeasureInputs,
     private val agent: AgentViewModel?,
+    private val onCancel: (() -> Unit)?,
     private val historyState: ComposeHistoryViewState,
     private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
@@ -232,7 +233,7 @@ private class ComposeAgentPageScope(
         val composerState by viewModel.state.collectAsState()
         val scope = rememberCoroutineScope()
         val coreReady = inputs.coreSync == AgentCoreSyncState.Ready
-        val providerReady = !inputs.providerSelectionRequired
+        val action = composerPrimaryAction(inputs.turnState, composerState, inputs.coreSync, inputs.providerSelectionRequired)
         ComposeComposerCard(
             variant = ComposerCardVariant.Docked,
             focusHandle = composerFocus,
@@ -247,15 +248,28 @@ private class ComposeAgentPageScope(
                 }
             },
             trailingAction = {
+                val stopping = action is ComposerPrimaryAction.Stop
                 ComposerPrimaryActionButton(
-                    label = "Send",
-                    enabled = coreReady && providerReady && composerState.canSend(),
+                    label = if (stopping) "Stop" else "Send",
+                    enabled = when (action) {
+                        is ComposerPrimaryAction.Stop -> action.enabled
+                        is ComposerPrimaryAction.Send -> action.enabled
+                    },
+                    stopStyle = stopping,
                     onClick = {
-                        val current = viewModel.state.value
-                        val currentCoreReady = agent?.coreSync?.value?.let { it == AgentCoreSyncState.Ready } ?: coreReady
-                        val currentProviderReady = if (agent != null) agent.pendingWorkspace.value == null else providerReady
-                        if (currentCoreReady && currentProviderReady && current.canSend()) {
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(current.revision) }
+                        val currentDraft = viewModel.state.value
+                        val liveAction = composerPrimaryAction(
+                            agent?.turnState?.value ?: inputs.turnState,
+                            currentDraft,
+                            agent?.coreSync?.value ?: inputs.coreSync,
+                            if (agent != null) agent.pendingWorkspace.value != null else inputs.providerSelectionRequired,
+                        )
+                        when {
+                            stopping && liveAction is ComposerPrimaryAction.Stop && liveAction.enabled ->
+                                agent?.cancel() ?: onCancel?.invoke()
+                            !stopping && liveAction is ComposerPrimaryAction.Send && liveAction.enabled ->
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(currentDraft.revision) }
+                            else -> Unit
                         }
                     },
                 )
@@ -263,9 +277,5 @@ private class ComposeAgentPageScope(
         )
     }
 }
-
-private fun ComposerState.canSend(): Boolean =
-    lifecycle == ComposerLifecycle.Open && submitEnabled && text.isNotBlank() &&
-        submission !is ComposerSubmissionState.Submitting
 
 internal const val SessionHistoryRegion = "Agent page history"

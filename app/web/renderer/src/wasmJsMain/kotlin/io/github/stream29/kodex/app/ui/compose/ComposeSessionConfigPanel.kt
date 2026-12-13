@@ -34,13 +34,14 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfigurat
 import io.github.stream29.kodex.app.runtimeconfiguration.acpOptionMetadata
 import io.github.stream29.kodex.app.runtimeconfiguration.resolveAcpOptionValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
+import io.github.stream29.kodex.cli.agent.AgentIdleControl
+import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.label
-import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
@@ -281,7 +282,6 @@ internal fun ComposeBuiltInSessionHeader(
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
     agent: AgentViewModel? = null,
-    onCancel: (() -> Unit)? = null,
     sessionConfigExpanded: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -368,36 +368,31 @@ internal fun ComposeBuiltInSessionHeader(
                     )
                 }
             }
-            for (control in inputs.runtimeControls) {
-                if (agent == null && (control != AgentRuntimeControl.Stop || onCancel == null)) continue
+            if (agent != null) for (control in inputs.idleControls) {
                 key(control) {
                     val button: @Composable () -> Unit = {
                         CompactTextButton(
                             onClick = onClick@{
-                                if (agent == null) {
-                                    onCancel?.invoke()
-                                    return@onClick
-                                }
                                 if (agent.coreSync.value != AgentCoreSyncState.Ready ||
-                                    (control != AgentRuntimeControl.Stop && agent.timelineCommandInProgress.value) ||
-                                    control !in agent.state.value.runtimeControls(agent.turnState.value)
+                                    agent.turnState.value != TurnState.NotActive ||
+                                    agent.timelineCommandInProgress.value ||
+                                    control !in agent.state.value.idleControls()
                                 ) return@onClick
                                 when (control) {
-                                    AgentRuntimeControl.Stop -> agent.cancel()
-                                    AgentRuntimeControl.ClearPending -> agent.clearPending()
-                                    AgentRuntimeControl.Resume -> agent.resume()
-                                    AgentRuntimeControl.Compact -> agent.forceCompact()
+                                    AgentIdleControl.ClearPending -> agent.clearPending()
+                                    AgentIdleControl.Resume -> agent.resume()
+                                    AgentIdleControl.Compact -> agent.forceCompact()
                                 }
                             },
                             enabled = inputs.coreSync == AgentCoreSyncState.Ready &&
-                                (control == AgentRuntimeControl.Stop || !inputs.timelineCommandInProgress),
+                                !inputs.timelineCommandInProgress,
                             colors = ButtonDefaults.textButtonColors(
-                                contentColor = if (control == AgentRuntimeControl.Stop) colors.error else colors.primary,
+                                contentColor = colors.primary,
                                 containerColor = colors.surfaceContainer,
                             ),
                         ) { Text(control.label(), maxLines = 1) }
                     }
-                    if (control == AgentRuntimeControl.Compact && runner is AgentRunnerSettings.Acp) {
+                    if (control == AgentIdleControl.Compact && runner is AgentRunnerSettings.Acp) {
                         ToolWindowTooltip(AcpCompactHelp, content = button)
                     } else button()
                 }

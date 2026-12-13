@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
@@ -114,13 +115,24 @@ val offscreenSessionConfigPanelTest by testSuite {
                 assertFalse(scene.hasDescription("Session settings"))
                 assertFalse(scene.hasDescription("Runtime: test-model max fast"))
 
-                // Running keeps Send available for steering and adds Stop.
+                base.composer.update("")
                 base.turnState.value = activeTestTurnState()
-                scene.settle { scene.hasText("Stop") && scene.hasText("Send") }
+                scene.settle { scene.hasComposerAction("Stop", enabled = true) }
+                scene.assertOnlyComposerAction("Stop")
+                base.composer.update("steer")
+                scene.settle { scene.hasComposerAction("Send", enabled = true) }
+                scene.assertOnlyComposerAction("Send")
+                base.composer.update("")
+                scene.settle { scene.hasComposerAction("Stop", enabled = true) }
                 scene.click("Stop")
                 assertEquals(1, cancels)
+                base.turnState.value = activeTestTurnState(TurnPhase.Cancelling)
+                scene.settle { scene.hasComposerAction("Stop", enabled = false) }
+                base.composer.update("retain steer")
+                scene.settle { scene.hasComposerAction("Send", enabled = false) }
                 base.turnState.value = TurnState.NotActive
-                scene.settle { scene.hasText("Send") && !scene.hasText("Stop") }
+                scene.settle { scene.hasComposerAction("Send", enabled = true) }
+                assertEquals("retain steer", base.composer.state.value.text)
 
                 scene.clickDescription("Session Config")
                 scene.settle("Session Config panel opens from the right rail") {

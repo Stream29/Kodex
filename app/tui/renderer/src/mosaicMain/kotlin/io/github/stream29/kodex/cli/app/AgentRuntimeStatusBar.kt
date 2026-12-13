@@ -14,9 +14,9 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDro
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationStatusItemsWithoutSpacing
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationButtonWidths
 import io.github.stream29.kodex.cli.runtimeconfiguration.withExecutionUnavailable
-import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
+import io.github.stream29.kodex.cli.agent.AgentIdleControl
+import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.label
-import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.components.SessionButtonBackground
 import io.github.stream29.kodex.cli.components.SessionButtonForeground
 import io.github.stream29.kodex.cli.components.SettingsLabel
@@ -105,11 +105,8 @@ internal class MosaicAgentStatusRenderer(
     override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
 }
 
-internal fun agentStatusActionWidths(actions: List<AgentRuntimeControl>): List<Int> =
-    actions.map { buttonWidth(it.label()) }
-
-internal fun agentStatusActionWidths(state: AgentStateSnapshot, turnState: TurnState): List<Int> =
-    agentStatusActionWidths(state.runtimeControls(turnState))
+internal fun agentStatusActionWidths(turnState: TurnState, idleControls: List<AgentIdleControl>): List<Int> =
+    if (turnState is TurnState.Active) listOf(buttonWidth("Stop")) else idleControls.map { buttonWidth(it.label()) }
 
 /** Preserve space for the actions and Settings before selecting the longest fitting metrics label. */
 internal fun terminalStatusMetricsLabel(
@@ -145,7 +142,8 @@ internal fun agentRuntimeStatusBarRows(
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
 ): Int = agentRuntimeStatusBarRows(
     columns = columns,
-    actions = state.runtimeControls(turnState),
+    turnState = turnState,
+    idleControls = if (turnState == TurnState.NotActive) state.idleControls() else emptyList(),
     settings = settings,
     metrics = metrics,
     environmentId = environmentId,
@@ -158,7 +156,8 @@ internal fun agentRuntimeStatusBarRows(
 
 internal fun agentRuntimeStatusBarRows(
     columns: Int,
-    actions: List<AgentRuntimeControl>,
+    turnState: TurnState,
+    idleControls: List<AgentIdleControl>,
     settings: KodexAgentSettings,
     metrics: AgentStatusMetrics?,
     environmentId: String = "",
@@ -177,7 +176,7 @@ internal fun agentRuntimeStatusBarRows(
     } else {
         runtimeConfigurationButtonWidths(settings)
     }
-    val actionWidths = agentStatusActionWidths(actions)
+    val actionWidths = agentStatusActionWidths(turnState, idleControls)
     val widths = buildList {
         if (coreSync == AgentCoreSyncState.Ready) {
             metrics?.let {

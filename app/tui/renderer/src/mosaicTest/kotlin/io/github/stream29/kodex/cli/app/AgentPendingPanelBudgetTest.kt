@@ -44,14 +44,14 @@ val agentPendingPanelBudgetTest by testSuite {
         val inputs = AgentPageMeasureInputs(
             composer = ComposerState(ComposerOwnerId("agent-1"), text = "hello"),
             pendingSteer = emptyList(),
-            runtimeControls = emptyList(),
             settings = settings,
             statusMetrics = null,
             providerSelectionRequired = true,
         )
         val statusBarRows = agentRuntimeStatusBarRows(
             columns = 100,
-            actions = inputs.runtimeControls,
+            turnState = inputs.turnState,
+            idleControls = inputs.idleControls,
             settings = settings,
             metrics = null,
         )
@@ -75,7 +75,6 @@ val agentPendingPanelBudgetTest by testSuite {
         val inputs = AgentPageMeasureInputs(
             composer = ComposerState(ComposerOwnerId("agent-1"), text = twentyLines),
             pendingSteer = emptyList(),
-            runtimeControls = emptyList(),
             settings = settings,
             statusMetrics = null,
         )

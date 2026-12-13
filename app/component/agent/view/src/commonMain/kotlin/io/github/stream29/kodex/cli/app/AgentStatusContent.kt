@@ -6,9 +6,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
+import io.github.stream29.kodex.cli.agent.AgentIdleControl
+import io.github.stream29.kodex.cli.agent.idleControls
+import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.agent.label
-import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -30,7 +31,8 @@ public actual fun AgentRuntimeStatusContent(
     coreSync: AgentCoreSyncState?,
 ) {
     renderAgentRuntimeStatus(
-        viewModel, state.runtimeControls(turnState), viewModel.timelineCommandInProgress.collectAsState().value,
+        viewModel, turnState, if (turnState == TurnState.NotActive) state.idleControls() else emptyList(),
+        viewModel.timelineCommandInProgress.collectAsState().value,
         settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environment,
         coreSync ?: viewModel.coreSync.collectAsState().value,
     )
@@ -39,7 +41,8 @@ public actual fun AgentRuntimeStatusContent(
 @Composable
 internal fun renderAgentRuntimeStatus(
     viewModel: AgentViewModel,
-    actions: List<AgentRuntimeControl>,
+    turnState: TurnState,
+    idleControls: List<AgentIdleControl>,
     timelineCommandInProgress: Boolean,
     settings: KodexAgentSettings,
     metrics: AgentStatusMetrics?,
@@ -56,16 +59,26 @@ internal fun renderAgentRuntimeStatus(
         regular = {
             val ready = coreSync == AgentCoreSyncState.Ready
             if (ready) metrics?.let { renderer.Metrics(it) }
-            actions.forEach { control ->
-                renderer.Action(control.label(), ready && (control == AgentRuntimeControl.Stop || !timelineCommandInProgress)) {
-                    if (viewModel.coreSync.value != AgentCoreSyncState.Ready ||
-                        (control != AgentRuntimeControl.Stop && viewModel.timelineCommandInProgress.value)
-                    ) return@Action
-                    when (control) {
-                        AgentRuntimeControl.Stop -> viewModel.cancel()
-                        AgentRuntimeControl.ClearPending -> viewModel.clearPending()
-                        AgentRuntimeControl.Resume -> viewModel.resume()
-                        AgentRuntimeControl.Compact -> viewModel.forceCompact()
+            if (turnState is TurnState.Active) {
+                renderer.Action("Stop", ready && !turnState.isCancelling()) {
+                    val liveTurn = viewModel.turnState.value
+                    if (viewModel.coreSync.value == AgentCoreSyncState.Ready &&
+                        liveTurn is TurnState.Active && !liveTurn.isCancelling()
+                    ) viewModel.cancel()
+                }
+            } else {
+                idleControls.forEach { control ->
+                    renderer.Action(control.label(), ready && !timelineCommandInProgress) {
+                        if (viewModel.coreSync.value != AgentCoreSyncState.Ready ||
+                            viewModel.turnState.value != TurnState.NotActive ||
+                            viewModel.timelineCommandInProgress.value ||
+                            control !in viewModel.state.value.idleControls()
+                        ) return@Action
+                        when (control) {
+                            AgentIdleControl.ClearPending -> viewModel.clearPending()
+                            AgentIdleControl.Resume -> viewModel.resume()
+                            AgentIdleControl.Compact -> viewModel.forceCompact()
+                        }
                     }
                 }
             }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
@@ -26,9 +28,11 @@ internal fun createRpcComposerViewModel(
     return createComposerViewModel(
         ownerId = ComposerOwnerId("agent-${binding.agentId}"),
         dependencies = object : ComposerDependencies {
-            override val submitEnabled = combine(binding.coreSync, sendBlocked) { sync, blocked ->
-                sync == AgentCoreSyncState.Ready && !blocked
-            }.stateIn(ownerScope, SharingStarted.Eagerly, binding.coreSync.value == AgentCoreSyncState.Ready && !sendBlocked.value)
+            override val submitEnabled = combine(binding.coreSync, binding.turnState, sendBlocked, ::canSubmit)
+                .stateIn(
+                    ownerScope, SharingStarted.Eagerly,
+                    canSubmit(binding.coreSync.value, binding.turnState.value, sendBlocked.value),
+                )
 
             override val submit = ComposerSubmitPort { _, content ->
                 submitContent(content)
@@ -39,3 +43,6 @@ internal fun createRpcComposerViewModel(
         ownerScope = ownerScope,
     )
 }
+
+private fun canSubmit(sync: AgentCoreSyncState, turn: TurnState, blocked: Boolean): Boolean =
+    sync == AgentCoreSyncState.Ready && (turn as? TurnState.Active)?.phase != TurnPhase.Cancelling && !blocked

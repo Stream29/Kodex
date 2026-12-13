@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
-import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
+import io.github.stream29.kodex.cli.agent.AgentIdleControl
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -19,9 +19,10 @@ public expect fun canEditHistory(
 public data class AgentPageMeasureInputs(
     public val composer: ComposerState,
     public val pendingSteer: List<AgentCommit.Steerable>,
-    public val runtimeControls: List<AgentRuntimeControl>,
     public val settings: KodexAgentSettings,
     public val statusMetrics: AgentStatusMetrics?,
+    public val turnState: TurnState = TurnState.NotActive,
+    public val idleControls: List<AgentIdleControl> = emptyList(),
     /** Number of pending panels mounted by this shared frame, used only for height allocation. */
     public val pendingToolPanelCount: Int = 0,
     public val environmentId: String = "",

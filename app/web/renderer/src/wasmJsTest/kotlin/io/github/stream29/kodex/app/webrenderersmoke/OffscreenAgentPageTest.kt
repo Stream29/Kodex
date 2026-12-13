@@ -2,14 +2,25 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
-import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.decodeToImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -44,41 +55,128 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenAgentPageTest by testSuite {
-    test("during a turn the composer keeps Send and the header owns Stop") { runtimeScene { _, runtime, owner ->
-        val agent = pageAgent("send", runtime, owner)
-        agent.turnState.value = activeTestTurnState(TurnPhase.Compacting)
-        agent.composer.update(" \t ")
+    test("Composer replaces Stop with Send while steering and restores Stop after the 202") { runtimeScene { _, runtime, owner ->
+        val base = pageAgent("send", runtime, owner)
+        base.turnState.value = activeTestTurnState(TurnPhase.Compacting)
+        base.composer.update(" ")
+        val receipt = CompletableDeferred<Unit>()
+        base.submitReceipt = receipt
+        var cancels = 0
+        val agent = object : AgentViewModel by base {
+            override fun cancel() { cancels++ }
+        }
+        val editor = OffscreenComposerEditorRenderer()
+        val colors = lightColorScheme()
         val scene = OffscreenScene.create {
             val renderer = rememberComposeAgentPageRenderer(remember { ComposeHistoryViewState() }, agent = agent)
-            WithUiRenderer(OffscreenComposerEditorRenderer) {
-                AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
+            MaterialTheme(colorScheme = colors) {
+                WithUiRenderer(editor) { AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {}) }
             }
         }
-        fun send(): SemanticsNode? = scene.nodes().firstOrNull { node ->
-            node.config.getOrNull(SemanticsProperties.Role) == Role.Button &&
-                sequenceOf(node).plus(node.children.asSequence()).any { candidate ->
-                    candidate.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Send" } == true
-                }
+        try {
+            scene.settle { scene.hasComposerAction("Stop", enabled = true) }
+            val stop = scene.assertOnlyComposerAction("Stop")
+            val pixels = scene.frame().decodeToImageBitmap().toPixelMap()
+            val bounds = stop.boundsInWindow
+            assertTrue(
+                (bounds.top.toInt() until bounds.bottom.toInt()).any { y ->
+                    (bounds.left.toInt() until bounds.right.toInt()).any { x ->
+                        pixels[x, y].toArgb() == colors.errorContainer.toArgb()
+                    }
+                },
+                "The enabled Stop fill must use the theme's error container.",
+            )
+            scene.clickDescription(RasterComposerLabel)
+            scene.settle { scene.composerEditor().config.getOrNull(SemanticsProperties.Focused) == true }
+            scene.key(Key.Enter)
+            assertEquals(1, editor.enterAttempts)
+            assertEquals(0, cancels)
+            assertTrue(base.submittedDrafts.isEmpty())
+
+            scene.editComposer("steer")
+            scene.settle { scene.hasComposerAction("Send", enabled = true) }
+            val staleClick = assertNotNull(scene.assertOnlyComposerAction("Send").config.getOrNull(SemanticsActions.OnClick)?.action)
+            scene.editComposer("")
+            staleClick()
+            assertTrue(base.submittedDrafts.isEmpty())
+            assertEquals(0, cancels, "A stale Send click must not become Stop.")
+            scene.settle { scene.hasComposerAction("Stop", enabled = true) }
+            scene.editComposer("steer")
+            scene.settle { scene.hasComposerAction("Send", enabled = true) }
+            scene.click("Send")
+            scene.settle {
+                base.submittedDrafts == listOf("steer") &&
+                    base.composer.state.value.submission is ComposerSubmissionState.Submitting &&
+                    scene.hasComposerAction("Send", enabled = false)
+            }
+            scene.assertOnlyComposerAction("Send")
+            assertEquals("steer", base.composer.state.value.text)
+            receipt.complete(Unit)
+            scene.settle { base.composer.state.value.text.isEmpty() && scene.hasComposerAction("Stop", enabled = true) }
+            scene.assertOnlyComposerAction("Stop")
+        } finally {
+            try { scene.close() } finally { base.closeFixture() }
+        }
+    } }
+
+    test("staged workspace gates only Send and cancelling gates both actions until idle") { runtimeScene { _, runtime, owner ->
+        val base = pageAgent("cancelling", runtime, owner)
+        val active = activeTestTurnState()
+        base.turnState.value = active
+        base.composer.update("")
+        var cancels = 0
+        val agent = object : AgentViewModel by base {
+            override val pendingWorkspace = MutableStateFlow<AgentCwd?>(AgentCwd("local", "/staged"))
+            override fun cancel() { cancels++ }
+        }
+        val editor = OffscreenComposerEditorRenderer()
+        val scene = OffscreenScene.create {
+            val renderer = rememberComposeAgentPageRenderer(remember { ComposeHistoryViewState() }, agent = agent)
+            WithUiRenderer(editor) { AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {}) }
         }
         try {
-            scene.settle { scene.hasText("Send") && scene.hasText("Stop") }
-            assertTrue(SemanticsProperties.Disabled in assertNotNull(send()).config)
-            agent.composer.update("steer")
-            scene.settle { send()?.config?.let { SemanticsProperties.Disabled !in it } == true }
-            val staleClick = assertNotNull(send()?.config?.getOrNull(SemanticsActions.OnClick)?.action)
-            agent.composer.update(" ")
-            staleClick()
-            assertTrue(agent.submittedDrafts.isEmpty())
-            agent.composer.update("steer")
-            scene.settle { send()?.config?.let { SemanticsProperties.Disabled !in it } == true }
+            scene.settle { scene.hasComposerAction("Stop", enabled = true) }
+            val stopClick = assertNotNull(scene.assertOnlyComposerAction("Stop").config.getOrNull(SemanticsActions.OnClick)?.action)
+            scene.editComposer("steer")
+            stopClick()
+            assertEquals(0, cancels, "A stale Stop click must not run after typing.")
+            scene.settle { scene.hasComposerAction("Send", enabled = false) }
+            scene.editComposer("")
+            scene.settle { scene.hasComposerAction("Stop", enabled = true) }
+            scene.click("Stop")
+            assertEquals(1, cancels)
+            agent.pendingWorkspace.value = null
+            base.turnState.value = active.copy(phase = TurnPhase.Cancelling)
+            base.composerSubmitEnabled.value = false // Models the RpcComposer gate verified in app/rpc.
+            stopClick()
+            assertEquals(1, cancels, "A stale Stop click must recheck the live turn phase.")
+            scene.settle { scene.hasComposerAction("Stop", enabled = false) }
+            scene.click("Stop")
+            assertEquals(1, cancels)
+
+            scene.editComposer("retain while cancelling")
+            scene.settle { scene.hasComposerAction("Send", enabled = false) && !base.composer.state.value.submitEnabled }
+            scene.assertOnlyComposerAction("Send")
             scene.click("Send")
-            scene.settle { agent.composer.state.value.text.isEmpty() }
-            assertEquals(listOf("steer"), agent.submittedDrafts)
-            agent.composer.update("hold")
-            agent.coreSync.value = AgentCoreSyncState.Reconnecting
-            scene.settle { send()?.config?.let { SemanticsProperties.Disabled in it } == true }
+            scene.clickDescription(RasterComposerLabel)
+            scene.settle { scene.composerEditor().config.getOrNull(SemanticsProperties.Focused) == true }
+            scene.key(Key.Enter)
+            assertEquals(1, editor.enterAttempts)
+            assertTrue(base.submittedDrafts.isEmpty())
+            assertEquals(1, cancels)
+            val retained = base.composer.state.value
+            base.turnState.value = TurnState.NotActive
+            base.composerSubmitEnabled.value = true
+            scene.settle { scene.hasComposerAction("Send", enabled = true) }
+            assertEquals(retained.copy(submitEnabled = true), base.composer.state.value)
+
+            val sendClick = assertNotNull(scene.assertOnlyComposerAction("Send").config.getOrNull(SemanticsActions.OnClick)?.action)
+            base.coreSync.value = AgentCoreSyncState.Reconnecting
+            sendClick()
+            assertTrue(base.submittedDrafts.isEmpty(), "A stale Send click must recheck live sync.")
+            scene.settle { scene.hasComposerAction("Send", enabled = false) }
         } finally {
-            try { scene.close() } finally { agent.closeFixture() }
+            try { scene.close() } finally { base.closeFixture() }
         }
     } }
     test("model selection and compaction update usage without replacing the latest response speed") { runtimeScene { _, runtime, owner ->
@@ -291,7 +389,39 @@ val offscreenAgentPageTest by testSuite {
     } }
 }
 
-private object OffscreenComposerEditorRenderer : UiRenderer by BrowserUiRenderer {
+private const val RasterComposerLabel = "Raster Composer editor"
+
+internal fun OffscreenScene.composerActionButton(label: String): SemanticsNode? = nodes().singleOrNull { node ->
+    node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+}?.let { text ->
+    generateSequence(text) { it.parent }.firstOrNull { it.config.getOrNull(SemanticsProperties.Role) == Role.Button }
+}
+
+internal fun OffscreenScene.hasComposerAction(label: String, enabled: Boolean): Boolean =
+    composerActionButton(label)?.let { (SemanticsProperties.Disabled !in it.config) == enabled } == true
+
+internal fun OffscreenScene.assertOnlyComposerAction(label: String): SemanticsNode {
+    val button = assertNotNull(composerActionButton(label))
+    assertFalse(hasText(if (label == "Stop") "Send" else "Stop"))
+    assertTrue(generateSequence(button) { it.parent }.any {
+        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Agent page") == true
+    }, "$label must be inside the Agent page body, not in the session header.")
+    return button
+}
+
+private fun OffscreenScene.composerEditor(): SemanticsNode = nodes().single {
+    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(RasterComposerLabel) == true
+}
+
+private fun OffscreenScene.editComposer(text: String) {
+    assertTrue(assertNotNull(composerEditor().config.getOrNull(SemanticsActions.SetText)?.action)(AnnotatedString(text)))
+}
+
+/** Raster editor for shared Composer callbacks, not a browser DOM input test. */
+internal class OffscreenComposerEditorRenderer : UiRenderer by BrowserUiRenderer {
+    var enterAttempts = 0
+        private set
+
     @Composable
     override fun UiEditor(
         text: String, cursorOffset: Int, onChange: (String, Int) -> Long?,
@@ -299,7 +429,23 @@ private object OffscreenComposerEditorRenderer : UiRenderer by BrowserUiRenderer
         readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int,
         submitKey: SubmitKey, revision: Long?,
     ) {
-        androidx.compose.material3.Text(text)
+        BasicTextField(
+            value = text,
+            onValueChange = { onChange(it, it.length) },
+            enabled = enabled,
+            readOnly = readOnly,
+            modifier = Modifier.fillMaxWidth()
+                .semantics { contentDescription = RasterComposerLabel }
+                .onPreviewKeyEvent {
+                    if (it.type == KeyEventType.KeyDown && it.key == Key.Enter && !it.isShiftPressed &&
+                        submitKey == SubmitKey.Enter && enabled && !readOnly
+                    ) {
+                        enterAttempts++
+                        onSubmit(text, cursorOffset)
+                        true
+                    } else false
+                },
+        )
     }
 }
 
@@ -409,9 +555,13 @@ internal class PageTestAgent(
         override fun close() { inputCloses++; inputOwner.close() }
     }
     val submittedDrafts = mutableListOf<String>()
+    val composerSubmitEnabled = MutableStateFlow(true)
+    var submitReceipt: CompletableDeferred<Unit>? = null
     override val composer = createComposerViewModel(ComposerOwnerId(name), object : ComposerDependencies {
+        override val submitEnabled = composerSubmitEnabled
         override val submit = ComposerSubmitPort { _, request ->
             submittedDrafts += (request.content.single() as ContentItem.InputText).text
+            submitReceipt?.await()
             io.github.stream29.kodex.rpc.models.TurnControlAccepted(request.commandId)
         }
         override val failures = ComposerFailureReporter { _, _ -> error("No failure in page wiring test") }

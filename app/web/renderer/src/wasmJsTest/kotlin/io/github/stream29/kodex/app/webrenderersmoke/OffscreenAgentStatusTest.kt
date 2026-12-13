@@ -34,6 +34,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
@@ -74,14 +75,12 @@ val offscreenAgentStatusTest by testSuite {
     } }
     test("shared toolbar branches and exact commands retain borrowed runtime child") { runtimeScene { ports, child, _ ->
         val agent = StatusTestAgent(child)
-        var phase: AgentStateSnapshot by mutableStateOf(AgentStateSnapshot.UserMessage)
-        var turnState: TurnState by mutableStateOf(TurnState.NotActive)
         var tokens: Long? by mutableStateOf(null)
         var browse = 0
         var settings = 0
         val scene = OffscreenScene.create {
             AgentRuntimeStatusContent(
-                agent, phase, turnState,
+                agent, agent.state.collectAsState().value, agent.turnState.collectAsState().value,
                 KodexAgentSettings(
                     cwd = AgentCwd("local", "/opaque/backend/cwd"),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
@@ -99,18 +98,18 @@ val offscreenAgentStatusTest by testSuite {
             scene.click("Settings")
             assertEquals(1, browse)
             assertEquals(1, settings)
-            phase = AgentStateSnapshot.Empty
+            agent.state.value = AgentStateSnapshot.Empty
             scene.settle { !scene.hasText("Compact") && !scene.hasText("Resume") }
-            phase = AgentStateSnapshot.Error
+            agent.state.value = AgentStateSnapshot.Error
             scene.settle { scene.hasText("Compact") && scene.hasText("Resume") }
-            phase = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
+            agent.state.value = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
             tokens = 0L
             scene.settle { scene.hasText("Resume") && scene.hasText("Clear pending") && !scene.hasText("0t") }
             scene.click("Clear pending")
-            turnState = activeTestTurnState(TurnPhase.Compacting)
-            phase = AgentStateSnapshot.Compacted
+            agent.turnState.value = activeTestTurnState(TurnPhase.Compacting)
+            agent.state.value = AgentStateSnapshot.Compacted
             tokens = 123L
             scene.settle { scene.hasText("Stop") && !scene.hasText("Compact") && scene.hasText("123t") }
             scene.click("Stop")
@@ -318,6 +317,8 @@ val offscreenAgentStatusTest by testSuite {
 }
 
 private class StatusTestAgent(override val runtimeConfiguration: RuntimeConfigurationViewModel) : SidebarTestAgent() {
+    override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.UserMessage)
+    override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     val commands = mutableListOf<String>()
     override fun resume() { commands += "resume" }
     override fun cancel() { commands += "cancel" }

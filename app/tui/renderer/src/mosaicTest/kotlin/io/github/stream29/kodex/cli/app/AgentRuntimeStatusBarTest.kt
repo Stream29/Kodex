@@ -89,13 +89,15 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             }
         } finally { fixture.closeAndJoin() }
     }
-    test("all eight durable states and an active turn render exact controls, callbacks and measured rows") {
+    test("all nine durable states and running and cancelling turns render exact controls, callbacks and measured rows") {
         val fixture = startRpcFrontendFixture(this)
         try {
             val real = requireNotNull(fixture.create().rootAgent.value)
             val commands = mutableListOf<String>()
             // Only commands are recorded: configuration and all child observations remain real.
             val agent = object : AgentViewModel by real {
+                override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+                override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
                 override fun resume() { commands += "resume" }
                 override fun cancel() { commands += "stop" }
                 override fun clearPending() { commands += "clear" }
@@ -131,8 +133,12 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                 Triple(await, idle, listOf(clear)),
                 Triple(AgentStateSnapshot.ToolCompleted, idle, listOf(resume, compact)),
                 Triple(AgentStateSnapshot.Compacted, idle, emptyList()),
+                Triple(AgentStateSnapshot.Error, idle, listOf(resume, compact)),
                 Triple(AgentStateSnapshot.UserMessage, active, listOf("Stop" to "stop")),
+                Triple(AgentStateSnapshot.UserMessage, active.copy(phase = TurnPhase.Cancelling), listOf("Stop" to null)),
             ).forEach { (state, turn, actions) ->
+                agent.state.value = state
+                agent.turnState.value = turn
                 listOf(44, 60, 80, 120).forEach { columns ->
                     runMosaicTest {
                         val snapshot = setContentAndSnapshot {
@@ -164,11 +170,16 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                             val column = snapshot.lines()[row].indexOf("[$label]") + 1
                             val before = commands.size
                             sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
-                            awaitSnapshot()
+                            if (command != null) awaitSnapshot()
                             sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
-                            awaitSnapshot()
-                            assertEquals(before + 1, commands.size)
-                            assertEquals(command, commands.last())
+                            if (command == null) {
+                                withTimeoutOrNull(100) { awaitSnapshot() }
+                                assertEquals(before, commands.size, "Cancelling must not issue another Stop")
+                            } else {
+                                awaitSnapshot()
+                                assertEquals(before + 1, commands.size)
+                                assertEquals(command, commands.last())
+                            }
                         }
                     }
                 }

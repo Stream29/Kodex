@@ -4,7 +4,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.LocalHistoryCwd
-import io.github.stream29.kodex.cli.agent.runtimeControls
+import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 public actual fun canEditHistory(
@@ -25,7 +25,7 @@ public actual fun AgentPageContent(
         val coreReady = coreSync == AgentCoreSyncState.Ready
         val turnState = viewModel.turnState.collectAsState().value
         val timelineCommandInProgress = viewModel.timelineCommandInProgress.collectAsState().value
-        val actions = state.runtimeControls(turnState)
+        val idleControls = if (turnState == TurnState.NotActive) state.idleControls() else emptyList()
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
         val settings = viewModel.settings.collectAsState().value
@@ -52,7 +52,8 @@ public actual fun AgentPageContent(
         val inputs = AgentPageMeasureInputs(
             composer = composer,
             pendingSteer = pendingSteer,
-            runtimeControls = actions,
+            turnState = turnState,
+            idleControls = idleControls,
             settings = effectiveSettings,
             statusMetrics = metrics,
             pendingToolPanelCount = if (coreReady && pendingRequest != null) 1 else 0,
@@ -73,7 +74,7 @@ public actual fun AgentPageContent(
             slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
             renderer.status?.let { status ->
                 renderAgentRuntimeStatus(
-                    viewModel, actions, timelineCommandInProgress, effectiveSettings, metrics, status,
+                    viewModel, turnState, idleControls, timelineCommandInProgress, effectiveSettings, metrics, status,
                     onBrowseWorkingDirectory, onOpenSettings,
                     environment = environment,
                     coreSync = coreSync,

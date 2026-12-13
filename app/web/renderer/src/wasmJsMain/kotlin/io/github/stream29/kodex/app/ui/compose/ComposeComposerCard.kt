@@ -111,8 +111,8 @@ internal fun ComposerPrimaryActionButton(
         shape = shape,
         colors = if (stopStyle) {
             ButtonDefaults.textButtonColors(
-                containerColor = colors.secondaryContainer,
-                contentColor = colors.onSecondaryContainer,
+                containerColor = colors.errorContainer,
+                contentColor = colors.onErrorContainer,
                 disabledContainerColor = colors.surfaceContainerHigh,
                 disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.5f),
             )
@@ -124,7 +124,7 @@ internal fun ComposerPrimaryActionButton(
                 disabledContentColor = colors.onSurfaceVariant.copy(alpha = 0.5f),
             )
         },
-        border = if (stopStyle) BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.65f)) else null,
+        border = if (stopStyle) BorderStroke(1.dp, colors.error.copy(alpha = 0.35f)) else null,
         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 6.dp),
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)

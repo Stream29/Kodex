@@ -9,8 +9,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
@@ -51,7 +54,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -67,6 +72,61 @@ import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BuiltInSessionCoreRecoveryTest {
+    @Test fun cancellingTurnBlocksComposerUntilIdleWithoutDiscardingTheDraft() = runTest {
+        val active = TurnState.Active(TurnLeaseId("composer-lease"), TurnClock(1), TurnPhase.Running)
+        val cancelling = active.copy(phase = TurnPhase.Cancelling)
+        val http = CoreTransport().apply { initialTurn = active }
+        val binding = http.bind(backgroundScope, 1)
+        val sendBlocked = MutableStateFlow(false)
+        val composer = createRpcComposerViewModel(binding, backgroundScope, sendBlocked) { _, failure ->
+            error(failure.message)
+        }
+        try {
+            val revision = composer.update("retained steer", 5)
+            runCurrent()
+            assertEquals(active, binding.turnState.value)
+            assertTrue(composer.state.value.submitEnabled)
+
+            http.publishTurn(1, cancelling)
+            runCurrent()
+            assertEquals(cancelling, binding.turnState.value)
+            assertEquals(AgentCoreSyncState.Ready, binding.coreSync.value)
+            assertFalse(composer.state.value.submitEnabled)
+            composer.submit(revision)
+            assertEquals(0, http.count(1, "messages"))
+
+            val openedWhileCancelling = createRpcComposerViewModel(binding, backgroundScope) { _, failure ->
+                error(failure.message)
+            }
+            try {
+                assertFalse(openedWhileCancelling.state.value.submitEnabled)
+            } finally {
+                openedWhileCancelling.close()
+            }
+
+            http.publishTurn(1, TurnState.NotActive)
+            runCurrent()
+            assertEquals(TurnState.NotActive, binding.turnState.value)
+            assertTrue(composer.state.value.submitEnabled)
+            sendBlocked.value = true
+            runCurrent()
+            assertFalse(composer.state.value.submitEnabled)
+            sendBlocked.value = false
+            runCurrent()
+            val restored = composer.state.value
+            assertTrue(restored.submitEnabled)
+            assertEquals("retained steer", restored.text)
+            assertEquals(5, restored.cursorOffset)
+            assertEquals(revision, restored.revision)
+            assertEquals(0, http.count(1, "messages"))
+            composer.submit(revision)
+            assertEquals(1, http.count(1, "messages"))
+            assertEquals("", composer.state.value.text)
+        } finally {
+            composer.close()
+        }
+    }
+
     @Test fun proxyFailuresOnCoreStreamsAndDerivedReadsRecoverWithoutInvalidation() = runTest {
         for (path in listOf("history/head/changes", "turn/state/changes", "controls/changes", "history/state", "history/last")) {
             val http = CoreTransport()
@@ -219,7 +279,8 @@ private class CoreTransport : BusinessHttpTransport {
     var proxyPath: String? = null
     val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
     var onResume: (TurnControlRequests.AtEpoch) -> TurnControlAccepted = { TurnControlAccepted(it.commandId) }
-    private val streams = mutableMapOf<String, CompletableDeferred<Unit>>()
+    var initialTurn: TurnState = TurnState.NotActive
+    private val streams = mutableMapOf<String, Channel<String>>()
 
     suspend fun bind(scope: CoroutineScope, id: Int, onInvalid: (Throwable) -> Unit = { throw it }): RpcSessionBinding =
         RpcSessionBinding.createFromHttp(
@@ -236,7 +297,12 @@ private class CoreTransport : BusinessHttpTransport {
     fun count(id: Int, path: String) = seen.count { it.target == "/api/agents/$id/$path" }
     fun active(id: Int) = streams.keys.count { it.startsWith("/api/agents/$id/") }
     fun disconnect(id: Int, path: String = "history/head/changes") {
-        streams.getValue("/api/agents/$id/$path").complete(Unit)
+        streams.getValue("/api/agents/$id/$path").close()
+    }
+
+    fun publishTurn(id: Int, state: TurnState) {
+        val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, S.turnState.responseSerializer, state)
+        check(streams.getValue("/api/agents/$id/turn/state/changes").trySend(frame).isSuccess)
     }
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
@@ -244,8 +310,8 @@ private class CoreTransport : BusinessHttpTransport {
         val path = request.target.substringBefore('?')
         val id = path.substringAfter("/agents/", "").substringBefore('/').toIntOrNull()
         val nonce = nonces[id] ?: 100L
-        fun raw(text: String, type: String, status: Int = 200, waitAtEnd: suspend () -> Unit = {}, close: () -> Unit = {}) =
-            Reply(request, status, type, text, waitAtEnd, close)
+        fun raw(text: String, type: String, status: Int = 200, nextFrame: suspend () -> String? = { null }, close: () -> Unit = {}) =
+            Reply(request, status, type, text, nextFrame, close)
         fun <T> value(route: BusinessHttpRoute<*, *, T>, value: T) =
             raw(route.encodeValue(value), BusinessJsonContentType)
         fun error(code: BusinessErrorCode) = raw(
@@ -255,17 +321,20 @@ private class CoreTransport : BusinessHttpTransport {
         fun <T> stream(route: BusinessHttpRoute<*, *, T>, value: T): BusinessHttpReply {
             if (id != null && busy) return error(BusinessErrorCode.BUSY)
             if (id != null) denial?.let { return error(it) }
-            val end = CompletableDeferred<Unit>()
-            check(streams.put(path, end) == null) { "Overlapping observation: $path" }
+            val frames = Channel<String>(Channel.UNLIMITED)
+            check(streams.put(path, frames) == null) { "Overlapping observation: $path" }
             val frame = if (id != null && malformed) "event: invalid\ndata: null\n\n"
                 else BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, value)
-            return raw(frame, BusinessSseContentType, waitAtEnd = { end.await() }, close = { streams.remove(path) })
+            return raw(frame, BusinessSseContentType, nextFrame = { frames.receiveCatching().getOrNull() }, close = {
+                streams.remove(path)
+                frames.cancel()
+            })
         }
         val operation = path.substringAfter("/agents/$id/")
         if (operation == proxyPath) return raw("Gateway temporarily unavailable", "text/html", 503)
         return when (operation) {
             "history/head/changes" -> stream(S.headChanges, TimelineHead(RevertClock(nonce), 0))
-            "turn/state/changes" -> stream(S.turnState, TurnState.NotActive)
+            "turn/state/changes" -> stream(S.turnState, initialTurn)
             "controls/changes" -> stream(S.controlsSnapshot, ControlsSnapshot(0L, emptyList()))
             "history/state" -> value(S.stateAt, AgentStateSnapshot.AssistantFinal)
             "turn/resume" -> {
@@ -302,17 +371,17 @@ private class Reply(
     override val status: Int,
     override val contentType: String,
     text: String,
-    private val waitAtEnd: suspend () -> Unit,
+    private val nextFrame: suspend () -> String?,
     private val onClose: () -> Unit,
 ) : BusinessHttpReply {
     override val requestId = request.requestId
-    private val bytes = text.encodeToByteArray()
+    private var bytes = text.encodeToByteArray()
     private var at = 0
 
     override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int {
         if (at == bytes.size) {
-            waitAtEnd()
-            return -1
+            bytes = nextFrame()?.encodeToByteArray() ?: return -1
+            at = 0
         }
         val count = minOf(bytes.size - at, length)
         bytes.copyInto(destination, offset, at, at + count)
