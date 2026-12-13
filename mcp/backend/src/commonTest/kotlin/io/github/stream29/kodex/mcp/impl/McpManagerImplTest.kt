@@ -7,10 +7,12 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpTool
+import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +25,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -162,7 +165,6 @@ val mcpManagerImplTest by testSuite {
             McpAuthenticationState.Authorizing,
             manager.servers.value.single().authentication,
         )
-        assertFailsWith<IllegalArgumentException> { manager.logout("oauth") }
 
         codeGate.complete("accepted-code")
         loginJob.join()
@@ -193,7 +195,7 @@ val mcpManagerImplTest by testSuite {
         manager.close()
     }
 
-    test("commitConfigurationChange cancels active login when server is removed") {
+    test("commitConfigurationChange rejects stale login commit after server is removed and recreated") {
         val uninitialized = initializedOAuth().toUninitialized()
         val initial = mapOf(
             "oauth" to McpServerConfiguration.StreamableHttp(
@@ -217,8 +219,13 @@ val mcpManagerImplTest by testSuite {
         )
         testScope.runCurrent()
 
+        var loginFailure: Throwable? = null
         val loginJob = launch {
-            manager.loginWithPreparedCallback("oauth") { waiting.await() }
+            try {
+                manager.loginWithPreparedCallback("oauth") { waiting.await() }
+            } catch (failure: Throwable) {
+                loginFailure = failure
+            }
         }
         testScope.runCurrent()
         assertTrue(loginJob.isActive)
@@ -230,9 +237,59 @@ val mcpManagerImplTest by testSuite {
             },
         )
         testScope.runCurrent()
-        assertTrue(loginJob.isCancelled)
         assertEquals(emptyList(), manager.servers.value)
+
+        // Recreate with identical config; the stale login must still be rejected.
+        assertTrue(
+            manager.commitConfigurationChange(emptyMap(), initial) {
+                store.configurations.value = initial
+                true
+            },
+        )
+        waiting.complete("accepted-code")
+        loginJob.join()
+        testScope.runCurrent()
+
+        assertIs<IllegalStateException>(loginFailure)
+        assertIs<McpOAuthConfiguration.Uninitialized>(
+            assertIs<McpServerConfiguration.StreamableHttp>(
+                store.configurations.value.getValue("oauth"),
+            ).oauth,
+        )
         manager.close()
+    }
+
+    test("projectMcpServers preserves complete oauth summary and masks disabled client runtime state") {
+        val oauth = initializedOAuth()
+        val configs = mapOf(
+            "disabled-oauth" to McpServerConfiguration.StreamableHttp(
+                url = "https://oauth.example.test/mcp",
+                oauth = oauth,
+                enabled = false,
+            ),
+        )
+        val projected = projectMcpServers(
+            configs = configs,
+            clients = mapOf("disabled-oauth" to TestMcpClient("disabled-oauth")),
+            authStates = emptyMap(),
+        ).single()
+
+        assertFalse(projected.enabled)
+        assertNull(projected.connection)
+        assertEquals(0, projected.toolCount)
+        assertEquals(McpAuthenticationState.Authorized, projected.authentication)
+        assertEquals(
+            McpOAuthSummary(
+                clientId = "client-id",
+                hasClientSecret = true,
+                redirectUri = oauth.client.redirectUri,
+                authorizationEndpoint = "https://issuer.example.test/authorize",
+                tokenEndpoint = "https://issuer.example.test/token",
+                resource = "https://resource.example.test",
+                scopes = listOf("tools.read"),
+            ),
+            projected.oauth,
+        )
     }
 
     test("reconnectDelegatesOnlyToPublishedServiceClient") {

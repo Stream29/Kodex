@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
@@ -19,8 +20,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -93,19 +92,26 @@ private class CompletionTrackingProcessSession(
     override val scope: CoroutineScope,
 ) : ProcessSession {
     private val exitCodeDeferred: CompletableDeferred<Int> = CompletableDeferred()
+    private var stdinClosed: Boolean = false
 
-    override val stdin: SendChannel<String> = Channel(Channel.UNLIMITED)
     override val stdout: StdoutBuffer = EmptyStdoutBuffer
-    override val standardOutput: StdoutBuffer = EmptyStdoutBuffer
-    override val standardError: StdoutBuffer = EmptyStdoutBuffer
     override val exitCode: Deferred<Int> = exitCodeDeferred
 
+    override suspend fun writeStdin(text: String) {
+        if (stdinClosed) throw ProcessStdinClosedException()
+    }
+
+    override suspend fun closeStdin() {
+        stdinClosed = true
+    }
+
     fun complete(exitCode: Int) {
+        stdinClosed = true
         exitCodeDeferred.complete(exitCode)
     }
 
     override fun close() {
-        stdin.close()
+        stdinClosed = true
         scope.cancel()
     }
 }

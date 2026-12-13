@@ -12,19 +12,24 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.channels.ClosedSendChannelException
-import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal suspend fun CoroutineScope.startPipeProcess(
     client: ProcessClient,
@@ -43,6 +48,94 @@ internal suspend fun CoroutineScope.startPipeProcess(
 }
 
 @OptIn(ExperimentalAtomicApi::class)
+internal class ProcessStdinWriter(
+    private val scope: CoroutineScope,
+    private val sessionJob: Job,
+    private val writeContext: CoroutineContext = EmptyCoroutineContext,
+    private val writeChunk: suspend (String) -> Unit,
+    private val onCloseSink: suspend () -> Unit = {},
+    private val onWriteFailure: (Throwable) -> Unit,
+) {
+    private val mutex = Mutex()
+    private val closed = AtomicBoolean(false)
+    private val sinkClosed = AtomicBoolean(false)
+    private val abortCause = AtomicReference<Throwable?>(null)
+    private val activeJob = AtomicReference<Job?>(null)
+    private var lingeringJob: Job? = null
+
+    suspend fun write(text: String) {
+        abortCause.load()?.let { throw it }
+        if (closed.load()) throw ProcessStdinClosedException()
+        sessionJob.ensureActive()
+        mutex.withLock {
+            abortCause.load()?.let { throw it }
+            if (closed.load()) throw ProcessStdinClosedException()
+            sessionJob.ensureActive()
+            lingeringJob?.let { previous ->
+                if (!previous.isCompleted) previous.join()
+                lingeringJob = null
+                abortCause.load()?.let { throw it }
+                if (closed.load()) throw ProcessStdinClosedException()
+                sessionJob.ensureActive()
+            }
+            if (text.isEmpty()) return@withLock
+            val job = scope.async(context = writeContext, start = CoroutineStart.LAZY) {
+                writeChunk(text)
+            }
+            activeJob.store(job)
+            try {
+                abortCause.load()?.let { cause ->
+                    job.cancel(cause.asStdinCancellation())
+                    throw cause
+                }
+                if (closed.load()) {
+                    job.cancel(CancellationException("Process standard input is closed."))
+                    throw ProcessStdinClosedException()
+                }
+                job.await()
+            } catch (cancelled: CancellationException) {
+                job.cancel(cancelled)
+                currentCoroutineContext().ensureActive()
+                abortCause.load()?.let { throw it }
+                if (closed.load()) throw ProcessStdinClosedException()
+                throw cancelled
+            } catch (failure: Throwable) {
+                abortCause.load()?.let { throw it }
+                onWriteFailure(failure)
+                throw failure
+            } finally {
+                activeJob.compareAndSet(job, null)
+                if (job.isActive) job.cancel()
+                if (!job.isCompleted) lingeringJob = job
+            }
+        }
+    }
+
+    suspend fun close() {
+        closed.store(true)
+        mutex.withLock { closeSinkOnce() }
+    }
+
+    fun markClosed() {
+        closed.store(true)
+    }
+
+    suspend fun closeSinkOnce() {
+        if (!sinkClosed.compareAndSet(expectedValue = false, newValue = true)) return
+        onCloseSink()
+    }
+
+    fun abort(cause: Throwable) {
+        abortCause.compareAndSet(null, cause)
+        closed.store(true)
+        activeJob.load()?.cancel(cause.asStdinCancellation())
+    }
+}
+
+private fun Throwable.asStdinCancellation(): CancellationException =
+    this as? CancellationException ?: CancellationException(message ?: "Process standard input was aborted.", this)
+
+@OptIn(ExperimentalAtomicApi::class)
 internal class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
@@ -50,20 +143,21 @@ internal class PipeProcessSession(
 ) : ProcessSession {
     private val sessionJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
-    override val stdin: SendChannel<String>
-        field = StdinChannel(scope, sessionJob)
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    override val standardOutput: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    override val standardError: StdoutBuffer
         field = MutableStdoutBuffer(scope)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val terminationRequested: CompletableDeferred<Unit> = CompletableDeferred()
-    private val stdinWriterPhase = AtomicReference<StdinWriterPhase>(StdinWriterPhase.BetweenWrites)
     private val outputEofCount = AtomicInt(0)
     private var primaryFailure: Throwable? = null
+
+    private val stdinWriter = ProcessStdinWriter(
+        scope = scope,
+        sessionJob = sessionJob,
+        writeChunk = ::writeStdinChunk,
+        onCloseSink = ::closeProcessStdin,
+        onWriteFailure = ::handleStdinWriteFailure,
+    )
 
     private val cancellationGuard: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         try {
@@ -82,22 +176,12 @@ internal class PipeProcessSession(
         }
     }
 
-    private val stdinWriter: Job = scope.launch {
-        try {
-            consumeStdin()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: Throwable) {
-            fail(failure)
-        }
-    }
-
     private val outputReaders: List<Job> = listOf(
         scope.launch {
-            readOutput(process.stdout, ::emitStandardOutput)
+            readOutput(process.stdout, stderr = false)
         },
         scope.launch {
-            readOutput(process.stderr, ::emitStandardError)
+            readOutput(process.stderr, stderr = true)
         },
     )
 
@@ -115,13 +199,22 @@ internal class PipeProcessSession(
         }
     }
 
+    override suspend fun writeStdin(text: String) {
+        stdinWriter.write(text)
+    }
+
+    override suspend fun closeStdin() {
+        stdinWriter.close()
+    }
+
     override fun close() {
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
-        scope.launch {
-            val cancellation = processCancellation()
-            stdin.abort(cancellation)
+        val cancellation = processCancellation()
+        stdinWriter.abort(cancellation)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 process.closeAndJoin()
+                runCatching { stdinWriter.closeSinkOnce() }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Throwable) {
@@ -130,57 +223,31 @@ internal class PipeProcessSession(
         }
     }
 
-    private suspend fun emitStandardOutput(bytes: ByteArray) {
+    private suspend fun emitOutput(bytes: ByteArray, stderr: Boolean) {
         if (bytes.isEmpty()) return
         sessionJob.ensureActive()
         if (markers == null) {
-            stdout.send(bytes)
-            standardOutput.send(bytes)
-        } else markers.emit(bytes, stdout, standardOutput)
-    }
-
-    private suspend fun emitStandardError(bytes: ByteArray) {
-        if (bytes.isEmpty()) return
-        sessionJob.ensureActive()
-        if (markers == null) {
-            stdout.send(bytes)
-            standardError.send(bytes)
-        } else markers.emit(bytes, stdout, standardError, stderr = true)
+            stdout.append(bytes)
+        } else {
+            markers.emit(bytes, stdout, stderr = stderr)
+        }
     }
 
     private suspend fun complete(code: Int) {
         markers?.finish()
-        stdout.close()
-        standardOutput.close()
-        standardError.close()
-        stdout.flush()
-        standardOutput.flush()
-        standardError.flush()
-        stdin.close()
+        stdinWriter.markClosed()
         if (!exitCode.complete(code)) return
-
         stdout.signalTerminal()
-        standardOutput.signalTerminal()
-        standardError.signalTerminal()
 
         scope.launch {
             if (outputEofCount.load() == outputReaders.size && !terminationRequested.isCompleted) {
-                stopStdinAfterEof()
+                stdinWriter.abort(ProcessStdinClosedException())
             }
-            stdinWriter.join()
+            stdinWriter.close()
             cancellationGuard.cancel()
             cancellationGuard.join()
             sessionJob.complete()
         }
-    }
-
-    private fun stopStdinAfterEof() {
-        val cause = ClosedSendChannelException("Process standard input is closed.")
-        val previous = stdinWriterPhase.exchange(StdinWriterPhase.Stopped(cause))
-        stdin.abort(cause)
-        // A receive may already have taken a value without resuming to claim it.
-        // Let that receiver run; cancelling it could leave the sender's write unacknowledged.
-        if (previous === StdinWriterPhase.Writing) stdinWriter.cancel()
     }
 
     private fun fail(failure: Throwable) {
@@ -190,50 +257,35 @@ internal class PipeProcessSession(
         }
     }
 
-    private suspend fun consumeStdin() {
-        while (stdinWriterPhase.load() !is StdinWriterPhase.Stopped) {
-            val next = stdin.receiveCatching().getOrNull() ?: break
-            if (next.written.isCompleted) continue
-            if (!stdinWriterPhase.compareAndSet(StdinWriterPhase.BetweenWrites, StdinWriterPhase.Writing)) {
-                val stopped = stdinWriterPhase.load() as StdinWriterPhase.Stopped
-                stdin.fail(next, stopped.cause)
-                break
-            }
-
-            try {
-                writeStdin(next.text)
-                stdin.succeed(next)
-            } catch (failure: CancellationException) {
-                stdin.fail(next, failure)
-                throw failure
-            } catch (failure: Throwable) {
-                stdin.fail(next, failure)
-                fail(failure)
-                return
-            } finally {
-                // If shutdown changed Writing to Stopped, do not enter a new receive.
-                stdinWriterPhase.compareAndSet(StdinWriterPhase.Writing, StdinWriterPhase.BetweenWrites)
-            }
-        }
-
-        try {
-            process.stdin.close()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: Throwable) {
-            fail(failure)
-        }
-    }
-
-    private suspend fun writeStdin(text: String) {
+    private suspend fun writeStdinChunk(text: String) {
         val input = Buffer().apply { write(text.encodeToByteArray()) }
         process.stdin.write(input, input.size)
         process.stdin.flush()
     }
 
+    private suspend fun closeProcessStdin() {
+        try {
+            process.stdin.close()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Throwable) {
+            if (!terminationRequested.isCompleted && !exitCode.isCompleted) fail(failure)
+        }
+    }
+
+    private fun handleStdinWriteFailure(failure: Throwable) {
+        if (!terminationRequested.isCompleted && !process.exitCode.isCompleted) {
+            if (failure is IOException) {
+                stdinWriter.abort(failure)
+            } else {
+                fail(failure)
+            }
+        }
+    }
+
     private suspend fun readOutput(
         source: CoroutineRawSource,
-        emit: suspend (ByteArray) -> Unit,
+        stderr: Boolean,
     ) {
         try {
             val output = Buffer()
@@ -243,7 +295,7 @@ internal class PipeProcessSession(
                     outputEofCount.fetchAndAdd(1)
                     break
                 }
-                if (count > 0L) emit(output.readByteArray(count.toInt()))
+                if (count > 0L) emitOutput(output.readByteArray(count.toInt()), stderr)
             }
         } catch (failure: CancellationException) {
             throw failure
@@ -263,17 +315,11 @@ internal class PipeProcessSession(
                 // fail() has published primaryFailure on this worker.
                 runCatching { exitCode.await() }.exceptionOrNull()?.let { primaryFailure = it }
             }
-            if (exitCode.isCompleted && !exitCode.isCancelled) {
-                stdout.finish()
-                standardOutput.finish()
-                standardError.finish()
-            } else {
+            if (!exitCode.isCompleted || exitCode.isCancelled) {
                 val cancellation = primaryFailure as? CancellationException ?: processCancellation()
                 exitCode.completeExceptionally(cancellation)
-                stdin.abort(cancellation)
+                stdinWriter.abort(cancellation)
                 stdout.abort(cancellation)
-                standardOutput.abort(cancellation)
-                standardError.abort(cancellation)
             }
             try {
                 process.closeAndJoin()
@@ -284,18 +330,14 @@ internal class PipeProcessSession(
                 } else {
                     throw cleanupFailure
                 }
+            } finally {
+                runCatching { stdinWriter.closeSinkOnce() }
             }
         }
     }
 
     private fun processCancellation(cause: Throwable? = null): CancellationException =
         CancellationException(cause?.message ?: "Process session is closed.")
-
-    private sealed interface StdinWriterPhase {
-        data object BetweenWrites : StdinWriterPhase
-        data object Writing : StdinWriterPhase
-        class Stopped(val cause: ClosedSendChannelException) : StdinWriterPhase
-    }
 }
 
 private const val ProcessIoChunkSize: Long = 8_192L

@@ -53,7 +53,12 @@ private class CloudMcpService(
 ) : McpService {
     private val httpSettings: StateFlow<McpSettings> = settings.map(::httpOnlySettings)
         .stateIn(scope, SharingStarted.Eagerly, httpOnlySettings(settings.value))
-    private val localHttpClients = scope.McpServiceImpl(httpSettings, store, refresher)
+    private val localHttpClients = scope.McpServiceImpl(
+        settings = httpSettings,
+        configurationStore = store,
+        tokenRefresher = refresher,
+        processClientFactory = { error("Cloud MCP service must not instantiate ProcessClient.") },
+    )
     private val remoteStdioProxyClients = RemoteStdioProxyClients(scope, settings, bridge)
 
     override val clients: StateFlow<Map<String, McpClient>> =

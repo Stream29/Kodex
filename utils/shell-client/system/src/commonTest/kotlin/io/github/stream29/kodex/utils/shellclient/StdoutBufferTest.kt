@@ -26,9 +26,8 @@ val stdoutBufferTest by testSuite {
         val writable = MutableStdoutBuffer(scope, quotaByteCount = 200)
         val readable: StdoutBuffer = writable
         try {
-            writable.send("first".encodeToByteArray())
-            writable.send(" second".encodeToByteArray())
-            writable.flush()
+            writable.append("first".encodeToByteArray())
+            writable.append(" second".encodeToByteArray())
 
             val fullA = readable.read(offset = 0uL)
             val fullB = readable.read(offset = 0uL)
@@ -97,9 +96,7 @@ val stdoutBufferTest by testSuite {
         // quota = 50, retention = 10% => 5 bytes head + 5 bytes tail
         val buffer = MutableStdoutBuffer(scope, quotaByteCount = 50, headTailRetentionPercent = 10)
         try {
-            buffer.send("abcdefghijkl".encodeToByteArray()) // 12 bytes: head="abcde"[0..5), omitted="fg"[5..7), tail="hijkl"[7..12)
-            assertTrue(buffer.close())
-            buffer.flush()
+            buffer.append("abcdefghijkl".encodeToByteArray()) // 12 bytes: head="abcde"[0..5), omitted="fg"[5..7), tail="hijkl"[7..12)
 
             val full = buffer.read(offset = 0uL)
             assertFalse(full.isEmpty)
@@ -147,9 +144,8 @@ val stdoutBufferTest by testSuite {
         val buffer = MutableStdoutBuffer(scope, quotaByteCount = 50, headTailRetentionPercent = 10)
         try {
             for (chunk in listOf("01", "234", "567", "89", "a", "bc", "def")) {
-                buffer.send(chunk.encodeToByteArray())
+                buffer.append(chunk.encodeToByteArray())
             }
-            buffer.flush()
 
             // Total 16 bytes "0123456789abcdef": head="01234" (5), omitted="56789a" (6), tail="bcdef" (5)
             val slice = buffer.read()
@@ -167,8 +163,7 @@ val stdoutBufferTest by testSuite {
         val unicodeBuffer = MutableStdoutBuffer(unicodeScope, quotaByteCount = 200)
         try {
             val rawUtf8 = "你好世界🚀".encodeToByteArray()
-            unicodeBuffer.send(rawUtf8)
-            unicodeBuffer.flush()
+            unicodeBuffer.append(rawUtf8)
 
             val part1 = unicodeBuffer.read(offset = 0uL, limit = 2u) // cuts mid 3-byte UTF-8 sequence as raw bytes
             val part2 = unicodeBuffer.read(offset = part1.nextOffset, limit = 100u)
@@ -189,10 +184,8 @@ val stdoutBufferTest by testSuite {
         val terminalOwner = SupervisorJob()
         val terminalBuffer = MutableStdoutBuffer(CoroutineScope(terminalOwner))
         try {
-            terminalBuffer.send("done".encodeToByteArray())
-            terminalBuffer.flush()
+            terminalBuffer.append("done".encodeToByteArray())
             terminalBuffer.signalTerminal()
-            terminalBuffer.finish()
         } finally {
             terminalOwner.cancel()
         }

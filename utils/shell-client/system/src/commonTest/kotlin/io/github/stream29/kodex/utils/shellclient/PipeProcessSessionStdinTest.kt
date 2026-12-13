@@ -14,7 +14,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
@@ -69,38 +68,45 @@ val pipeProcessSessionStdinTest by testSuite {
             raw.stderr.end.complete(null)
             dispatcher.runQueued()
             assertEquals(37, session.exitCode.completedValue())
-            assertEquals("stdout tail", session.standardOutput.read().renderedBytes().decodeToString())
-            assertEquals("stderr tail", session.standardError.read().renderedBytes().decodeToString())
+            val merged = session.stdout.read().renderedBytes().decodeToString()
+            assertTrue("stdout tail" in merged)
+            assertTrue("stderr tail" in merged)
             assertTrue(raw.stdin.cancelled)
-            assertIs<ClosedSendChannelException>(writing.completedValue().exceptionOrNull())
+            assertIs<ProcessStdinClosedException>(writing.completedValue().exceptionOrNull())
             val queuedFailure = queued.completedValue().exceptionOrNull()
-            assertTrue(queuedFailure is CancellationException || queuedFailure is ClosedSendChannelException)
-            assertIs<ClosedSendChannelException>(send("late").completedValue().exceptionOrNull())
+            assertTrue(queuedFailure is CancellationException || queuedFailure is ProcessStdinClosedException)
+            assertIs<ProcessStdinClosedException>(send("late").completedValue().exceptionOrNull())
             acknowledged.completedValue().getOrThrow()
             assertEquals(listOf("first", "blocked"), raw.stdin.writes)
             assertFinishedOnceAfterRawClose()
         }
     }
 
-    test("a rendezvous handed off before exit still settles when the receiver resumes after both EOFs") {
+    test("serializes concurrent writes and closeStdin in arrival order") {
         withPipeFixture {
-            val sent = send("handoff")
-            // send has transferred the value. Leave receiveCatching suspended before claim().
-            val resumeReceiver = dispatcher.takeOnlyQueued()
-            assertFalse(sent.isCompleted)
-            try {
-                rootAndEof()
-                dispatcher.runQueued()
-                assertEquals(37, session.exitCode.completedValue())
-                assertFalse(sent.isCompleted)
-                assertTrue(raw.stdin.writes.isEmpty())
-                assertEquals(0, raw.closeCalls)
-            } finally {
-                resumeReceiver.run()
+            val first = send("blocked")
+            dispatcher.runQueued()
+            assertTrue(raw.stdin.blocked.isCompleted)
+            val second = send("second")
+            val closing = scope.async(start = CoroutineStart.UNDISPATCHED) {
+                runCatching { session.closeStdin() }
             }
             dispatcher.runQueued()
-            assertIs<ClosedSendChannelException>(sent.completedValue().exceptionOrNull())
-            assertTrue(raw.stdin.writes.isEmpty())
+            assertFalse(first.isCompleted)
+            assertFalse(second.isCompleted)
+            assertFalse(closing.isCompleted)
+            assertFalse(raw.stdin.closed)
+
+            raw.stdin.allowWrite.complete(Unit)
+            dispatcher.runQueued()
+            first.completedValue().getOrThrow()
+            assertIs<ProcessStdinClosedException>(second.completedValue().exceptionOrNull())
+            closing.completedValue().getOrThrow()
+            assertTrue(raw.stdin.closed)
+            assertEquals(listOf("blocked"), raw.stdin.writes)
+            assertIs<ProcessStdinClosedException>(send("after-close").completedValue().exceptionOrNull())
+            rootAndEof()
+            dispatcher.runQueued()
             assertFinishedOnceAfterRawClose()
         }
     }
@@ -158,18 +164,13 @@ private suspend fun withPipeFixture(block: suspend PipeStdinFixture.() -> Unit) 
 private class PipeStdinFixture {
     val dispatcher = PipeTestDispatcher()
     val owner = SupervisorJob()
-    private val scope = CoroutineScope(owner + dispatcher)
+    val scope = CoroutineScope(owner + dispatcher)
     val raw = FakeRawPipe()
     val session = PipeProcessSession(raw, scope)
     val sessionJob = requireNotNull(session.scope.coroutineContext[Job])
-    private val closeEvents = mutableListOf<Throwable?>()
-
-    init {
-        session.stdin.invokeOnClose { closeEvents.add(it) }
-    }
 
     fun send(text: String): Deferred<Result<Unit>> = scope.async(start = CoroutineStart.UNDISPATCHED) {
-        runCatching { session.stdin.send(text) }
+        runCatching { session.writeStdin(text) }
     }
 
     fun rootAndEof() {
@@ -179,7 +180,6 @@ private class PipeStdinFixture {
     }
 
     fun assertFinishedOnceAfterRawClose() {
-        assertEquals(listOf<Throwable?>(null), closeEvents)
         assertEquals(1, raw.closeCalls)
         assertFalse(sessionJob.isCompleted)
         session.close()
@@ -214,6 +214,8 @@ private class GatedPipeInput : CoroutineRawSink {
     val writes = mutableListOf<String>()
     var cancelled = false
         private set
+    var closed = false
+        private set
 
     override suspend fun write(source: Buffer, byteCount: Long) {
         val text = source.readByteArray(byteCount.toInt()).decodeToString()
@@ -230,7 +232,9 @@ private class GatedPipeInput : CoroutineRawSink {
     }
 
     override suspend fun flush() = Unit
-    override suspend fun close() = Unit
+    override suspend fun close() {
+        closed = true
+    }
 }
 
 private class GatedPipeOutput(text: String) : CoroutineRawSource {
@@ -252,11 +256,6 @@ private class PipeTestDispatcher : CoroutineDispatcher() {
 
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         queued.addLast(block)
-    }
-
-    fun takeOnlyQueued(): Runnable {
-        assertEquals(1, queued.size)
-        return queued.removeFirst()
     }
 
     fun runQueued() {

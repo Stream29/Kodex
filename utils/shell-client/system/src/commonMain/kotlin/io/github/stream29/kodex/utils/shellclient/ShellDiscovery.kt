@@ -1,31 +1,77 @@
 package io.github.stream29.kodex.utils.shellclient
 
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.processclient.ProcessException as RawProcessException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.Buffer
+import kotlinx.io.IOException
 import kotlinx.io.files.Path
+import kotlinx.io.readByteArray
 
 internal expect fun executableRealPath(path: String): String?
 
 public actual suspend fun discoverHostShells(): HostShellDiscovery = coroutineScope {
-    ShellClient().use { client ->
+    ProcessClient().use { client ->
         BuiltInShellProbe(shellHostPlatform, ::environmentVariable, ::executableRealPath) { argv ->
-            val session = client.start(RawProcessCommand(argv.first(), argv.drop(1)))
+            val process = try {
+                client.start(ProcessCommand(argv.first(), argv.drop(1)))
+            } catch (failure: RawProcessException) {
+                throw ProcessException(failure.message ?: "Failed to start ${argv.first()}.", failure)
+            }
             try {
-                session.stdin.close()
-                ProbeResult(
-                    session.exitCode.await(),
-                    session.standardOutput.read().renderedBytes().decodeToString(),
-                )
+                runCatching { process.stdin.close() }
+                coroutineScope {
+                    val stderrDrain = launch {
+                        val discard = Buffer()
+                        runCatching {
+                            while (process.stderr.readAtMostTo(discard, ShellProbeChunkSize) >= 0L) {
+                                discard.clear()
+                            }
+                        }
+                    }
+                    try {
+                        val output = Buffer()
+                        val chunk = Buffer()
+                        while (true) {
+                            val count = process.stdout.readAtMostTo(chunk, ShellProbeChunkSize)
+                            if (count < 0L) break
+                            if (count > 0L && output.size < ShellProbeMaxOutputBytes) {
+                                val take = minOf(count, ShellProbeMaxOutputBytes - output.size)
+                                output.write(chunk, take)
+                            }
+                            chunk.clear()
+                        }
+                        stderrDrain.join()
+                        ProbeResult(
+                            code = process.exitCode.await(),
+                            stdout = output.readByteArray().decodeToString(),
+                        )
+                    } catch (failure: IOException) {
+                        throw ProcessException(failure.message ?: "Failed reading probe output from ${argv.first()}.", failure)
+                    } finally {
+                        stderrDrain.cancel()
+                    }
+                }
             } finally {
-                session.close()
+                withContext(NonCancellable) {
+                    runCatching { process.closeAndJoin() }
+                }
             }
         }.discover()
     }
 }
+
+private const val ShellProbeChunkSize: Long = 8_192L
+private const val ShellProbeMaxOutputBytes: Long = 64L * 1024L
 
 internal data class ProbeResult(val code: Int, val stdout: String)
 

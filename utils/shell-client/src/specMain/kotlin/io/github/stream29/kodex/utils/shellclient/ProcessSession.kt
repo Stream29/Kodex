@@ -2,7 +2,6 @@ package io.github.stream29.kodex.utils.shellclient
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.io.files.Path
 
 /**
@@ -65,47 +64,32 @@ public data class RawProcessCommand(
  * [scope] is a child of the [ShellClient] that created it. Cancelling that
  * scope aborts the session. [close] instead requests termination of the
  * child-process tree while preserving the platform observer until it reports
- * the resulting [exitCode] or the session fails. [SendChannel.send] on [stdin] completes after the
- * corresponding platform write settles.
+ * the resulting [exitCode] or the session fails. [writeStdin] completes after
+ * the corresponding platform write settles.
  */
 public interface ProcessSession : AutoCloseable {
     /** Scope that owns this session's process and I/O resources. */
     public val scope: CoroutineScope
 
     /**
-     * Ordered standard input for the child process. Sending acknowledges the
-     * platform write, not merely enqueueing. Closing input requests EOF on pipes;
-     * it does not close a PTY master (terminal EOF is explicit input).
+     * Writes UTF-8 [text] to the child process's standard input in strict caller order,
+     * completing after the corresponding platform write settles.
      *
-     * `send` throws `ClosedSendChannelException` after normal input closure;
-     * failed or aborted input propagates its failure or cancellation instead.
-     * `onSend` is unsupported and throws `UnsupportedOperationException`.
-     * Owner cancellation aborts pending sends with cancellation.
-     *
-     * @throws kotlinx.coroutines.channels.ClosedSendChannelException when sending after normal input closure.
-     * @throws UnsupportedOperationException when accessing `onSend`.
+     * @throws ProcessStdinClosedException when standard input was closed or the process has exited.
      * @throws kotlinx.io.IOException when a platform input write fails.
      * @throws ProcessException when the session reports a platform input failure.
-     * @throws kotlinx.coroutines.CancellationException when the owner aborts input.
+     * @throws kotlinx.coroutines.CancellationException when the caller or session is cancelled.
      */
-    public val stdin: SendChannel<String>
+    public suspend fun writeStdin(text: String)
+
+    /**
+     * Closes the child process's standard input (sending EOF on pipes; on PTYs this only stops
+     * further input admission without closing the shared master descriptor). Idempotent.
+     */
+    public suspend fun closeStdin()
 
     /** Bounded, non-destructive merged standard output and standard error buffer. */
     public val stdout: StdoutBuffer
-
-    /**
-     * Bounded, non-destructive standard-output-only buffer for pipe sessions.
-     * PTY sessions expose their terminal stream here because a pseudoterminal
-     * does not preserve the stdout/stderr distinction.
-     */
-    public val standardOutput: StdoutBuffer
-
-    /**
-     * Bounded, non-destructive standard-error-only buffer for pipe sessions.
-     * PTY sessions leave this buffer empty because a pseudoterminal exposes one
-     * combined terminal stream.
-     */
-    public val standardError: StdoutBuffer
 
     /**
      * Completes with the final child-process exit code, including after
@@ -142,5 +126,11 @@ public class ProcessException(
      * Nullable because a process operation can fail before a platform API
      * produces a lower-level throwable; `null` means no cause is available.
      */
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/** Failure raised when writing to a closed or exited process's standard input. */
+public class ProcessStdinClosedException(
+    message: String = "Process standard input is closed.",
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)

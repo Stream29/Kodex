@@ -39,26 +39,6 @@ internal class SystemShellClient(
         throw ProcessException("Failed to start ${command.executable} in ${command.workingDirectory}.", failure)
     }
 
-    override suspend fun openStream(
-        shell: ResolvedShellSpec,
-        workingDirectory: Path,
-        environment: Map<String, String>,
-        tty: Boolean,
-    ): ProcessSession {
-        val session = startStream(shell, workingDirectory, environment, tty, null)
-        try {
-            session.awaitReady()
-            return session
-        } catch (failure: ProcessException) {
-            val diagnostics = session.stdout.read().renderedBytes().decodeToString()
-            if (diagnostics.isEmpty()) throw failure
-            throw ProcessException("${failure.message}\n$diagnostics", failure)
-        } catch (failure: Throwable) {
-            session.close()
-            throw failure
-        }
-    }
-
     override suspend fun launchShellCommand(
         shell: ResolvedShellSpec,
         command: String,
@@ -95,7 +75,7 @@ internal class SystemShellClient(
         workingDirectory: Path,
         environment: Map<String, String>,
         tty: Boolean,
-        command: String?,
+        command: String,
     ): ProcessSession {
         val markers = ShellMarkers()
         val raw = RawProcessCommand(
@@ -118,8 +98,8 @@ internal class SystemShellClient(
         val startup = launch {
             try {
                 val protocol = ShellStreamProtocol(process, markers, handshakeTimeoutMillis)
-                protocol.open(shell, release = command == null)
-                if (command != null) protocol.execute(shell.kind, command)
+                protocol.open(shell)
+                protocol.execute(shell.kind, command)
                 ready.complete(Unit)
                 exit.complete(process.exitCode.await())
             } catch (failure: CancellationException) {

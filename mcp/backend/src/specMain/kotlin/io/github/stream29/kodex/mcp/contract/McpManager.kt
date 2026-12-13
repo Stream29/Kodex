@@ -29,3 +29,13 @@ public interface McpManager : AutoCloseable {
 
     override fun close(): Unit
 }
+
+/**
+ * Projects configured MCP servers, active runtime clients, and authentication states into
+ * sorted sanitized [McpManagedServerState] snapshots.
+ */
+public expect fun projectMcpServers(
+    configs: Map<String, McpServerConfiguration>,
+    clients: Map<String, McpClient>,
+    authStates: Map<String, McpAuthenticationState>,
+): List<McpManagedServerState>

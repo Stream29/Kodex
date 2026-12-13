@@ -2,8 +2,6 @@ package io.github.stream29.kodex.utils.shellclient
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,7 +19,7 @@ internal class ShellMarkers {
     private var pending = ByteArray(0)
     private var diagnostics: RetainedStdoutBytes? =
         RetainedStdoutBytes(StdoutBufferDefaultQuotaByteCount, StdoutBufferHeadTailRetentionPercent)
-    private var outputs: Pair<MutableStdoutBuffer, MutableStdoutBuffer>? = null
+    private var output: MutableStdoutBuffer? = null
 
     fun expect(marker: ShellMarker, nonce: String, release: Boolean = false): CompletableDeferred<Unit> {
         val next = Expectation(marker.text(nonce).encodeToByteArray(), release)
@@ -29,14 +27,13 @@ internal class ShellMarkers {
         return next.received
     }
 
-    suspend fun emit(bytes: ByteArray, merged: MutableStdoutBuffer, output: MutableStdoutBuffer, stderr: Boolean = false) {
+    suspend fun emit(bytes: ByteArray, output: MutableStdoutBuffer, stderr: Boolean = false) {
         mutex.withLock {
             if (passing) {
-                merged.send(bytes)
-                output.send(bytes)
+                output.append(bytes)
                 return
             }
-            if (outputs == null || !stderr) outputs = merged to output
+            if (this.output == null) this.output = output
             if (stderr) {
                 diagnostics?.append(bytes)
                 return
@@ -67,9 +64,7 @@ internal class ShellMarkers {
                     passing = true
                     diagnostics = null
                     if (end + 1 < input.size) {
-                        val remainder = input.copyOfRange(end + 1, input.size)
-                        merged.send(remainder)
-                        output.send(remainder)
+                        output.append(input.copyOfRange(end + 1, input.size))
                     }
                 } else {
                     diagnostics?.append(input.copyOfRange(0, index))
@@ -90,13 +85,10 @@ internal class ShellMarkers {
             retained.append(pending)
             pending = ByteArray(0)
             passing = true
-            val (merged, output) = outputs ?: return
+            val target = output ?: return
             val bytes = retained.read(0uL, UInt.MAX_VALUE).renderedBytes()
             if (bytes.isNotEmpty()) {
-                merged.send(bytes)
-                output.send(bytes)
-                merged.flush()
-                output.flush()
+                target.append(bytes)
             }
         }
     }
@@ -111,18 +103,18 @@ internal class ShellStreamProtocol(
     private val markers: ShellMarkers,
     private val timeoutMillis: Long,
 ) {
-    suspend fun open(shell: ResolvedShellSpec, release: Boolean) {
+    suspend fun open(shell: ResolvedShellSpec) {
         var kind = shell.baseKind
         timed("root ${shell.baseKind} readiness") {
-            probe(kind, release && shell.hops.isEmpty())
+            probe(kind)
         }
         shell.hops.forEachIndexed { index, hop ->
             timed("hop ${index + 1} ($kind → ${hop.targetKind})") {
                 val nonce = nonce()
                 val ack = markers.expect(ShellMarker.Ack, nonce)
-                session.stdin.send(ShellKindAdapter(kind).handoffFrame(hop.script, hop.targetKind, nonce))
+                session.writeStdin(ShellKindAdapter(kind).handoffFrame(hop.script, hop.targetKind, nonce))
                 awaitMarker(ack)
-                probe(hop.targetKind, release && index == shell.hops.lastIndex)
+                probe(hop.targetKind)
             }
             kind = hop.targetKind
         }
@@ -139,21 +131,21 @@ internal class ShellStreamProtocol(
                     // Bound bytes in flight even on canonical PTYs and nested SSH streams.
                     val batchNonce = nonce()
                     val consumed = markers.expect(ShellMarker.Ready, batchNonce)
-                    session.stdin.send(frame + adapter.readyProbe(batchNonce))
+                    session.writeStdin(frame + adapter.readyProbe(batchNonce))
                     awaitMarker(consumed)
                 } else {
                     val started = markers.expect(ShellMarker.Start, startNonce, release = true)
-                    session.stdin.send(frame)
+                    session.writeStdin(frame)
                     awaitMarker(started)
                 }
             }
         }
     }
 
-    private suspend fun probe(kind: ShellKind, release: Boolean) {
+    private suspend fun probe(kind: ShellKind) {
         val nonce = nonce()
-        val ready = markers.expect(ShellMarker.Ready, nonce, release)
-        session.stdin.send(ShellKindAdapter(kind).readyProbe(nonce))
+        val ready = markers.expect(ShellMarker.Ready, nonce, release = false)
+        session.writeStdin(ShellKindAdapter(kind).readyProbe(nonce))
         awaitMarker(ready)
     }
 
@@ -188,18 +180,13 @@ internal class StartingShellSession(
 ) : ProcessSession by process {
     override suspend fun awaitReady() = ready.await()
 
-    override val stdin: SendChannel<String> = object : SendChannel<String> by process.stdin {
-        private val notReady = Channel<String>(0).apply {
-            close(ProcessException("The shell stream is not ready."))
-        }
+    override suspend fun writeStdin(text: String) {
+        awaitReady()
+        process.writeStdin(text)
+    }
 
-        override suspend fun send(element: String) {
-            awaitReady()
-            process.stdin.send(element)
-        }
-
-        override fun trySend(element: String) =
-            if (ready.isCompleted && !ready.isCancelled) process.stdin.trySend(element)
-            else notReady.trySend(element)
+    override suspend fun closeStdin() {
+        awaitReady()
+        process.closeStdin()
     }
 }

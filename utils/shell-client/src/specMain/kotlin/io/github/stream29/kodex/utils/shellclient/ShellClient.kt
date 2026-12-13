@@ -28,14 +28,6 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
     public suspend fun start(command: RawProcessCommand): ProcessSession =
         throw ProcessException("This shell client does not implement raw process startup.")
 
-    /** Layer 1: opens the root stream and runs the derived hops, returning once the target is ready. */
-    public suspend fun openStream(
-        shell: ResolvedShellSpec,
-        workingDirectory: Path = Path("."),
-        environment: Map<String, String> = emptyMap(),
-        tty: Boolean = false,
-    ): ProcessSession = throw ProcessException("This shell client does not implement shell streams.")
-
     /**
      * Layer 2: starts the root process synchronously. For a derived shell, the returned
      * session performs setup under its owner; use [ProcessSession.awaitReady] before writing.

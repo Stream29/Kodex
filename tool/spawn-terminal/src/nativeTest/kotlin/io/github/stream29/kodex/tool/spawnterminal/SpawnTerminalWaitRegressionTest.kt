@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.utils.shellclient.ProcessException
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
@@ -26,7 +27,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -121,19 +121,20 @@ private class ControllableProcessSession(
 
     private val stdinChannel: Channel<String> = Channel(Channel.UNLIMITED)
     private val stdoutBuffer: ControllableStdoutBuffer = ControllableStdoutBuffer()
-    private val stderrBuffer: ControllableStdoutBuffer = ControllableStdoutBuffer()
     private val exitCodeDeferred: CompletableDeferred<Int> = CompletableDeferred()
 
-    override val stdin: SendChannel<String>
-        get() = stdinChannel
     override val stdout: StdoutBuffer
         get() = stdoutBuffer
-    override val standardOutput: StdoutBuffer
-        get() = stdoutBuffer
-    override val standardError: StdoutBuffer
-        get() = stderrBuffer
     override val exitCode: Deferred<Int>
         get() = exitCodeDeferred
+
+    override suspend fun writeStdin(text: String) {
+        if (!stdinChannel.trySend(text).isSuccess) throw ProcessStdinClosedException()
+    }
+
+    override suspend fun closeStdin() {
+        stdinChannel.close()
+    }
 
     var closeCount: Int = 0
         private set

@@ -293,7 +293,6 @@ moduleTree("utils") {
     module("os-environment")
     module("patch")
     module("process-client")
-    module("read-write-mutex")
     module("redis")
     module("rpc-exception")
     moduleTree("shell-client") {

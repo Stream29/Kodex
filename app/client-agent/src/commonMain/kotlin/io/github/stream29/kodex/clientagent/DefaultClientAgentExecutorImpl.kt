@@ -15,6 +15,7 @@ import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
@@ -30,8 +31,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -172,9 +171,8 @@ public actual class DefaultClientAgentExecutor internal constructor(
         for (terminal in terminalsToCleanup) {
             terminal.killed = true
             terminal.stdinClosed = true
-            terminal.stdinQueue.close()
+            terminal.readyGate.completeExceptionally(CancellationException("Client agent disconnected"))
             terminal.readyWatcherJob?.cancel()
-            terminal.stdinWriterJob?.cancel()
             terminal.reporterJob?.cancel()
             processesToTerminate += terminal.process
         }
@@ -231,7 +229,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
             terminalId = operation.terminalId,
             process = process,
             readyGate = readyGate,
-            stdinQueue = Channel(capacity = TerminalStdinQueueCapacity),
         )
 
         val duplicate = processMutex.withLock {
@@ -264,41 +261,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
                     managed.startupFailure = failure.safeClientAgentCause()
                     readyGate.completeExceptionally(failure)
                 }
-            }
-        }
-
-        managed.stdinWriterJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                readyGate.await()
-            } catch (_: Throwable) {
-                managed.stdinClosed = true
-                managed.stdinQueue.close()
-                return@launch
-            }
-            try {
-                for (op in managed.stdinQueue) {
-                    if (managed.killed) break
-                    if (op.chars.isNotEmpty()) {
-                        process.stdin.send(op.chars)
-                    }
-                    if (op.closeInput) {
-                        managed.stdinClosed = true
-                        process.stdin.close()
-                        break
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (closed: ClosedSendChannelException) {
-                managed.stdinClosed = true
-            } catch (failure: Exception) {
-                managed.stdinClosed = true
-                ExecutorLogger.debug {
-                    "Stdin writer ended for terminal ${managed.terminalId.value}: ${failure.safeClientAgentCause()}"
-                }
-            } finally {
-                managed.stdinClosed = true
-                managed.stdinQueue.close()
             }
         }
 
@@ -336,8 +298,8 @@ public actual class DefaultClientAgentExecutor internal constructor(
             } finally {
                 withContext(NonCancellable) {
                     managed.stdinClosed = true
-                    managed.stdinQueue.close()
-                    managed.stdinWriterJob?.cancel()
+                    managed.readyGate.completeExceptionally(CancellationException("Terminal ${managed.terminalId.value} exited"))
+                    managed.readyWatcherJob?.cancel()
                     evictTerminalIfSame(managed)
                 }
             }
@@ -354,27 +316,57 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 code = "SHELL_NOT_REGISTERED",
                 message = "Terminal ${operation.terminalId.value} does not exist or has exited",
             )
-        if (managed.killed || managed.stdinClosed || managed.process.exitCode.isCompleted) {
+        managed.ensureStdinOpen()
+        var writeStarted = false
+        try {
+            managed.stdinMutex.withLock {
+                managed.ensureStdinOpen()
+                managed.readyGate.await()
+                managed.ensureStdinOpen()
+                if (operation.chars.isNotEmpty()) {
+                    writeStarted = true
+                    managed.process.writeStdin(operation.chars)
+                }
+                if (operation.closeInput) {
+                    managed.stdinClosed = true
+                    managed.process.closeStdin()
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (writeStarted) {
+                throw ClientAgentToolException(
+                    code = "SHELL_STDIN_INTERRUPTED",
+                    message = "Terminal ${operation.terminalId.value} standard input write was interrupted; partial bytes may have been written",
+                    cause = cancelled,
+                )
+            }
+            if (managed.isStdinUnavailable()) {
+                throw managed.stdinClosedException(cancelled)
+            }
             throw ClientAgentToolException(
-                code = "SHELL_STDIN_CLOSED",
-                message = "Terminal ${operation.terminalId.value} standard input is closed",
+                code = "SHELL_STDIN_INTERRUPTED",
+                message = "Terminal ${operation.terminalId.value} standard input write was interrupted before completion",
+                cause = cancelled,
             )
-        }
-        val enqueue = managed.stdinQueue.trySend(StdinOp(operation.chars, operation.closeInput))
-        if (enqueue.isClosed) {
-            throw ClientAgentToolException(
-                code = "SHELL_STDIN_CLOSED",
-                message = "Terminal ${operation.terminalId.value} standard input is closed",
-            )
-        }
-        if (enqueue.isFailure) {
-            throw ClientAgentToolException(
-                code = "STDIN_QUEUE_FULL",
-                message = "Terminal ${operation.terminalId.value} stdin queue is full ($TerminalStdinQueueCapacity pending writes)",
-            )
-        }
-        if (operation.closeInput) {
+        } catch (closed: ProcessStdinClosedException) {
             managed.stdinClosed = true
+            throw managed.stdinClosedException(closed)
+        } catch (failure: ClientAgentToolException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (!writeStarted && managed.isStdinUnavailable()) {
+                throw managed.stdinClosedException(failure)
+            }
+            throw ClientAgentToolException(
+                code = "SHELL_STDIN_INTERRUPTED",
+                message = if (writeStarted) {
+                    "Terminal ${operation.terminalId.value} standard input write failed (${failure.safeClientAgentCause()}); partial bytes may have been written"
+                } else {
+                    "Terminal ${operation.terminalId.value} standard input write failed (${failure.safeClientAgentCause()})"
+                },
+                cause = failure,
+            )
         }
         return EnvironmentOperationResult.WriteTerminalAccepted
     }
@@ -393,9 +385,8 @@ public actual class DefaultClientAgentExecutor internal constructor(
         withContext(NonCancellable) {
             managed.killed = true
             managed.stdinClosed = true
-            managed.stdinQueue.close()
+            managed.readyGate.completeExceptionally(CancellationException("Terminal ${managed.terminalId.value} was killed"))
             managed.readyWatcherJob?.cancel()
-            managed.stdinWriterJob?.cancel()
             if (!fromReporter) {
                 managed.reporterJob?.cancel()
             }
@@ -436,7 +427,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 inFlightCallProcesses[callId] = process
                 registeredInFlight = true
             }
-            runCatching { process.stdin.close() }
+            runCatching { process.closeStdin() }
 
             var timedOut = false
             val exitCode = withTimeoutOrNull(operation.timeoutMillis.milliseconds) {
@@ -532,8 +523,8 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 processMutex.withLock {
                     inFlightCallProcesses[callId] = started
                 }
-                started.stdin.send(operation.payloadJson)
-                started.stdin.close()
+                started.writeStdin(operation.payloadJson)
+                started.closeStdin()
                 started.exitCode.await()
             }
             EnvironmentOperationResult.HookInvoked(exitCode = exitCode)
@@ -613,17 +604,13 @@ public actual fun CoroutineScope.DefaultClientAgentExecutor(
     fileSystem = fileSystem,
 )
 
-private data class StdinOp(
-    val chars: String,
-    val closeInput: Boolean,
-)
-
 private class ManagedTerminal(
     val terminalId: EnvironmentTerminalRef,
     val process: ProcessSession,
     val readyGate: CompletableDeferred<Unit>,
-    val stdinQueue: Channel<StdinOp>,
 ) {
+    val stdinMutex: Mutex = Mutex()
+
     @Volatile
     var killed: Boolean = false
 
@@ -634,8 +621,20 @@ private class ManagedTerminal(
     var startupFailure: String? = null
 
     var readyWatcherJob: Job? = null
-    var stdinWriterJob: Job? = null
     var reporterJob: Job? = null
+
+    fun isStdinUnavailable(): Boolean = killed || stdinClosed || process.exitCode.isCompleted
+
+    fun ensureStdinOpen() {
+        if (isStdinUnavailable()) throw stdinClosedException()
+    }
+
+    fun stdinClosedException(cause: Throwable? = null): ClientAgentToolException =
+        ClientAgentToolException(
+            code = "SHELL_STDIN_CLOSED",
+            message = "Terminal ${terminalId.value} standard input is closed",
+            cause = cause,
+        )
 }
 
 private val EnvironmentHookTimeout = 10.seconds
@@ -648,5 +647,3 @@ private val OneShotScrubbedEnv: Map<String, String> = mapOf(
     "KODEX_INVOCATION_ID" to "",
     "KODEX_BACKEND_URL" to "",
 )
-
-private const val TerminalStdinQueueCapacity: Int = 64

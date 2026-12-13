@@ -18,8 +18,10 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":mcp-contract"))
+            api(project(":utils-process-client"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
+            api(libs.ktor.client.core)
         }
         commonMain { kotlin.srcDir(generateMcpClientVersion.map { it.outputFile.get().asFile.parentFile }) }
         commonMain.dependencies {
@@ -27,11 +29,8 @@ kotlin {
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-logging-backend-scope"))
             implementation(project(":utils-os-environment"))
-            implementation(project(":utils-process-client"))
-            implementation(project(":utils-read-write-mutex"))
             implementation(project(":utils-shell-client-system"))
             implementation(libs.mcp.kotlin.sdk.client)
-            implementation(libs.ktor.client.core)
             implementation(libs.ktor.sse)
             implementation(libs.ktor.utils)
             implementation(libs.kotlin.logging)

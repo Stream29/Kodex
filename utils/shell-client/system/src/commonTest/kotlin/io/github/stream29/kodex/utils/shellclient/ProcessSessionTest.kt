@@ -9,7 +9,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -117,22 +116,40 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("preserves separate standard output and standard error streams") {
+    test("merges standard output and standard error streams into stdout") {
         val client = testShellClient()
         val session = client.startTestSession(separatedOutputProcessCommand)
         try {
             assertEquals(0, withTimeout(3.seconds) { session.exitCode.await() })
 
             val merged = session.stdout.read().decodeOutput()
-            val standardOutput = session.standardOutput.read().decodeOutput()
-            val standardError = session.standardError.read().decodeOutput()
 
             assertTrue("stdout-only" in merged)
             assertTrue("stderr-only" in merged)
-            assertTrue("stdout-only" in standardOutput)
-            assertFalse("stderr-only" in standardOutput)
-            assertTrue("stderr-only" in standardError)
-            assertFalse("stdout-only" in standardError)
+        } finally {
+            session.closeAndAwaitCompletion()
+            client.close()
+        }
+    }
+
+    test("drains over 1 MiB of continuous stderr output without deadlocking") {
+        val shell = oneShotProcessCommand.shell
+        val command = when (shell.type) {
+            ShellType.PowerShell ->
+                "[Console]::Error.Write('e' * 1179648); [Console]::WriteLine('stderr-drain-ok')"
+            else ->
+                "chunk='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'; " +
+                    "i=0; while [ \$i -lt 10 ]; do chunk=\"\$chunk\$chunk\"; i=\$((i+1)); done; " +
+                    "i=0; while [ \$i -lt 18 ]; do printf '%s' \"\$chunk\" >&2; i=\$((i+1)); done; " +
+                    "printf 'stderr-drain-ok\\n'"
+        }
+        val client = testShellClient()
+        val session = client.startTestSession(TestShellCommand(command, shell))
+        try {
+            val result = withTimeout(10.seconds) { session.readUntilCompleted() }
+            assertEquals(0, result.exitCode)
+            assertTrue("stderr-drain-ok" in result.output)
+            assertTrue(session.stdout.totalByteCount.value >= 1_048_576uL)
         } finally {
             session.closeAndAwaitCompletion()
             client.close()
@@ -206,7 +223,7 @@ val processSessionTest by testSuite(
         val session = client.startTestSession(interactiveProcessCommand, tty = true)
         try {
             assertTrue("ready" in session.readUntilContains("ready"))
-            session.stdin.send("hello from tty\n")
+            session.writeStdin("hello from tty\n")
             val result = session.readUntilCompleted()
 
             assertEquals(
@@ -246,7 +263,7 @@ val processSessionTest by testSuite(
         val session = client.startTestSession(interactiveProcessCommand)
         try {
             assertTrue("ready" in session.readUntilContains("ready"))
-            session.stdin.send("hello from stdin\n")
+            session.writeStdin("hello from stdin\n")
             val result = session.readUntilCompleted()
 
             assertEquals(
@@ -283,7 +300,7 @@ val processSessionTest by testSuite(
         try {
             session.scope.cancel()
             try {
-                session.stdin.send("late input\n")
+                session.writeStdin("late input\n")
                 fail("Cancelled process session accepted input.")
             } catch (_: CancellationException) {
                 // Expected: a cancelled session cannot accept input.
@@ -317,8 +334,8 @@ val processSessionTest by testSuite(
         val session = client.startTestSession(oneShotProcessCommand)
         try {
             assertEquals(0, session.readUntilCompleted().exitCode)
-            assertFailsWith<ClosedSendChannelException> {
-                session.stdin.send("late input\n")
+            assertFailsWith<ProcessStdinClosedException> {
+                session.writeStdin("late input\n")
             }
         } finally {
             session.closeAndAwaitCompletion()
@@ -371,7 +388,7 @@ val processSessionTest by testSuite(
             assertTrue("ready" in session.readUntilContains("ready"))
             val firstSnapshot = session.stdout.read(offset = 0uL).decodeOutput()
             assertTrue("ready" in firstSnapshot)
-            session.stdin.send("after snapshot\n")
+            session.writeStdin("after snapshot\n")
             val result = session.readUntilCompleted()
 
             assertEquals(0, result.exitCode)
@@ -394,7 +411,7 @@ val processSessionTest by testSuite(
         try {
             coroutineScope {
                 val sent = async(start = CoroutineStart.UNDISPATCHED) {
-                    session.stdin.send("probe\n" + "x".repeat(1_048_576))
+                    session.writeStdin("probe\n" + "x".repeat(1_048_576))
                 }
                 try {
                     // The child observed this write and will not read the rest.
@@ -419,9 +436,9 @@ val processSessionTest by testSuite(
         val session = client.startTestSession(interactiveProcessCommand)
         try {
             assertTrue("ready" in session.readUntilContains("ready"))
-            assertTrue(session.stdin.close())
-            assertFailsWith<ClosedSendChannelException> {
-                session.stdin.send("late input\n")
+            session.closeStdin()
+            assertFailsWith<ProcessStdinClosedException> {
+                session.writeStdin("late input\n")
             }
             val result = session.readUntilCompleted()
 
@@ -439,7 +456,7 @@ val processSessionTest by testSuite(
         val delayed = client.startTestSession(delayedProcessCommand)
         try {
             assertTrue("ready" in waiting.readUntilContains("ready"))
-            assertTrue(waiting.stdin.close())
+            waiting.closeStdin()
 
             val result = withTimeout(1.seconds) { waiting.readUntilCompleted() }
 

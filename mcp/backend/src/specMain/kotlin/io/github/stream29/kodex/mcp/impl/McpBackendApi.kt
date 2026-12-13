@@ -12,6 +12,8 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
@@ -40,8 +42,7 @@ public expect class McpManagerImpl : McpManager {
     /**
      * Runs browser authorization using [awaitAuthorizationCode] to publish the prepared login and
      * receive the accepted authorization code.
-     * @throws IllegalArgumentException If another attempt is active, the server cannot use OAuth,
-     * or a redirect/identity check fails.
+     * @throws IllegalArgumentException If the server cannot use OAuth or a redirect/identity check fails.
      * @throws IllegalStateException If the manager is closed, or the server is removed or stops
      * using HTTP during authorization.
      * @throws Throwable If preparation, persistence, callback waiting, or code exchange fails.
@@ -51,6 +52,9 @@ public expect class McpManagerImpl : McpManager {
         expectedRedirectUri: String? = null,
         awaitAuthorizationCode: suspend (PreparedMcpOAuthLogin) -> String,
     )
+
+    /** Returns the latest runtime authentication states merged with active manager overrides. */
+    public fun currentAuthenticationStates(): Map<String, McpAuthenticationState>
 
     /**
      * Coordinates a full-value settings commit with manager commands.
@@ -90,12 +94,16 @@ public expect class McpServiceImpl : McpService, CoroutineScope {
 /**
  * Creates an independently cancellable MCP service under this scope.
  * Stdio uses the host user's home unless [stdioWorkingDirectoryOverride] supplies a test home.
+ * [httpClientFactory] and [processClientFactory] are invoked lazily only when a runnable server
+ * requires that transport; caller-supplied clients remain caller-owned.
  */
 public expect fun CoroutineScope.McpServiceImpl(
     settings: StateFlow<McpSettings>,
     configurationStore: McpConfigurationStore? = null,
     tokenRefresher: McpOAuthTokenRefresher? = null,
     stdioWorkingDirectoryOverride: Path? = null,
+    httpClientFactory: (() -> HttpClient)? = null,
+    processClientFactory: (() -> ProcessClient)? = null,
 ): McpServiceImpl
 
 /** Shared OAuth browser-login preparation and token-refresh implementation for Streamable HTTP servers. */

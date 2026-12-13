@@ -8,17 +8,14 @@ import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
-import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
-import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -29,11 +26,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
 /** Default application-wide [McpManager] implementation. */
 public actual class McpManagerImpl internal constructor(
@@ -47,10 +42,13 @@ public actual class McpManagerImpl internal constructor(
     private val authenticationOverrides =
         MutableStateFlow<Map<String, McpAuthenticationState>>(emptyMap())
     private val mutableServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
-    private val activeLoginJobs = mutableMapOf<String, Job>()
+    private val removedRevisions = mutableMapOf<String, Long>()
     private var closed = false
 
     actual override val servers: StateFlow<List<McpManagedServerState>> = mutableServers.asStateFlow()
+
+    public actual fun currentAuthenticationStates(): Map<String, McpAuthenticationState> =
+        service.authentication.value + authenticationOverrides.value
 
     init {
         this.scope.launch {
@@ -95,9 +93,6 @@ public actual class McpManagerImpl internal constructor(
         awaitAuthorizationCode: suspend (PreparedMcpOAuthLogin) -> String,
     ) {
         val operation = command {
-            require(serverName !in activeLoginJobs) {
-                "MCP server '$serverName' is already authorizing."
-            }
             val configuration = store.configurations.value[serverName]
                 as? McpServerConfiguration.StreamableHttp
                 ?: throw IllegalArgumentException(
@@ -160,9 +155,12 @@ public actual class McpManagerImpl internal constructor(
                 if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
                 throw diagnostic
             }
-            val job = currentCoroutineContext().job
-            activeLoginJobs[serverName] = job
-            LoginOperation(configuration, prepared, preparedLogin, job)
+            LoginOperation(
+                configuration = configuration,
+                uninitialized = prepared,
+                preparedLogin = preparedLogin,
+                removedRevision = removedRevisions[serverName] ?: 0L,
+            )
         }
         var authorizationCode: String? = null
         var exchanged: McpOAuthConfiguration.Initialized? = null
@@ -177,6 +175,9 @@ public actual class McpManagerImpl internal constructor(
             currentCoroutineContext().ensureActive()
             phase = "Saving authorized MCP configuration"
             command {
+                check((removedRevisions[serverName] ?: 0L) == operation.removedRevision) {
+                    "MCP server '$serverName' was removed during authorization."
+                }
                 store.update { current ->
                     val latest = current[serverName]
                         as? McpServerConfiguration.StreamableHttp
@@ -209,14 +210,6 @@ public actual class McpManagerImpl internal constructor(
                 serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
             if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
             throw diagnostic
-        } finally {
-            withContext(NonCancellable) {
-                commandMutex.withLock {
-                    if (activeLoginJobs[serverName] === operation.job) {
-                        activeLoginJobs.remove(serverName)
-                    }
-                }
-            }
         }
     }
 
@@ -226,9 +219,6 @@ public actual class McpManagerImpl internal constructor(
      */
     actual override suspend fun logout(serverName: String) {
         command {
-            if (serverName in activeLoginJobs) throw IllegalArgumentException(
-                "MCP server '$serverName' is currently authorizing.", McpOperationRejected(McpOperationRejected.Reason.OAuthBusy),
-            )
             store.update { current ->
                 val latest = current[serverName]
                 val http = latest as? McpServerConfiguration.StreamableHttp
@@ -271,7 +261,9 @@ public actual class McpManagerImpl internal constructor(
     ): Boolean = command {
         if (!commit()) return@command false
         val changedNames = (expect.keys + update.keys).filter { expect[it] != update[it] }
-        changedNames.filter { it !in update }.forEach { activeLoginJobs[it]?.cancel() }
+        changedNames.filter { it !in update }.forEach { removed ->
+            removedRevisions[removed] = (removedRevisions[removed] ?: 0L) + 1L
+        }
         authenticationOverrides.value -= changedNames.toSet()
         true
     }
@@ -279,8 +271,6 @@ public actual class McpManagerImpl internal constructor(
     actual override fun close() {
         if (closed) return
         closed = true
-        activeLoginJobs.values.forEach { job -> job.cancel() }
-        activeLoginJobs.clear()
         scope.cancel()
     }
 
@@ -290,33 +280,11 @@ public actual class McpManagerImpl internal constructor(
     }
 
     private fun publish(snapshot: ManagerSnapshot) {
-        mutableServers.value = snapshot.configurations
-            .entries
-            .sortedBy(Map.Entry<String, McpServerConfiguration>::key)
-            .map { (name, configuration) ->
-                val client = snapshot.clients[name]
-                McpManagedServerState(
-                    serverName = name,
-                    transport = configuration.transportKind(),
-                    enabled = configuration.enabled,
-                    authentication = snapshot.authentication[name]
-                        ?: configuration.persistedAuthenticationState(),
-                    connection = client?.state?.value,
-                    toolCount = client?.listTools()?.size ?: 0,
-                    headerNames = (
-                        configuration as? McpServerConfiguration.StreamableHttp
-                        )?.headers?.keys?.sorted().orEmpty(),
-                    oauth = (
-                        configuration as? McpServerConfiguration.StreamableHttp
-                        )?.oauth?.toSummary(),
-                    streamableHttpUrl = (
-                        configuration as? McpServerConfiguration.StreamableHttp
-                        )?.url,
-                    description = configuration.description,
-                    stdioEnvironmentId = (configuration as? McpServerConfiguration.Stdio)?.environmentId,
-                    stdioCommand = (configuration as? McpServerConfiguration.Stdio)?.command,
-                )
-            }
+        mutableServers.value = projectMcpServers(
+            configs = snapshot.configurations,
+            clients = snapshot.clients,
+            authStates = snapshot.authentication,
+        )
     }
 }
 
@@ -343,7 +311,7 @@ private data class LoginOperation(
     val configuration: McpServerConfiguration.StreamableHttp,
     val uninitialized: McpOAuthConfiguration.Uninitialized,
     val preparedLogin: PreparedMcpOAuthLogin,
-    val job: Job,
+    val removedRevision: Long,
 )
 
 private fun McpOAuthConfiguration.toUninitialized(): McpOAuthConfiguration.Uninitialized =
@@ -367,23 +335,6 @@ private fun McpOAuthConfiguration.loginIdentity(): OAuthLoginIdentity =
     OAuthLoginIdentity(
         clientId = client.clientId,
         clientSecret = client.clientSecret,
-        redirectUri = client.redirectUri,
-        authorizationEndpoint = client.authorizationEndpoint,
-        tokenEndpoint = client.tokenEndpoint,
-        resource = resource,
-        scopes = scopes,
-    )
-
-private fun McpServerConfiguration.transportKind(): McpTransportKind =
-    when (this) {
-        is McpServerConfiguration.StreamableHttp -> McpTransportKind.StreamableHttp
-        is McpServerConfiguration.Stdio -> McpTransportKind.Stdio
-    }
-
-private fun McpOAuthConfiguration.toSummary(): McpOAuthSummary =
-    McpOAuthSummary(
-        clientId = client.clientId,
-        hasClientSecret = client.clientSecret != null,
         redirectUri = client.redirectUri,
         authorizationEndpoint = client.authorizationEndpoint,
         tokenEndpoint = client.tokenEndpoint,

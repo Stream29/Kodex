@@ -82,6 +82,32 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
+    test("cloud HTTP MCP creates runnable HTTP clients without instantiating ProcessClient") {
+        val runnableHttp = McpServerConfiguration.StreamableHttp(url = "http://127.0.0.1:1/mcp")
+        val remoteStdio = McpServerConfiguration.Stdio("not-a-cloud-command", "remote-a")
+        val settings = MutableStateFlow(
+            defaultBackendSettings().copy(mcpServers = mapOf("http" to runnableHttp, "stdio" to remoteStdio)),
+        )
+        val configurationStore = object : McpConfigurationStore {
+            override val configurations = MutableStateFlow(settings.value.mcpServers)
+            override suspend fun update(
+                transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,
+            ): Map<String, McpServerConfiguration> = error("No credential updates expected")
+        }
+        CoroutineScope(currentCoroutineContext()).cloudMcpService(
+            settings, configurationStore, McpOAuthTokenRefresher { error("No refresh expected") },
+            CloudEnvironmentRuntimeBridge(),
+        ).use { service ->
+            val clients = withTimeout(5_000) { service.clients.first { it.keys == setOf("http", "stdio") } }
+            val httpClient = clients.getValue("http")
+            val failed = assertIs<McpClientState.Failed>(
+                withTimeout(5_000) { httpClient.state.first { it is McpClientState.Failed } },
+            )
+            assertFalse("ProcessClient" in failed.diagnostic.orEmpty())
+            assertEquals(StdioEnvironmentOffline, clients.getValue("stdio").state.value)
+        }
+    }
+
     test("only the current socket and exact desired revision reconcile an environment") {
         val control = StdioControlTestRig()
         val envA = control.connect("a", 1)

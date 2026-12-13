@@ -88,9 +88,8 @@ val mcpOwnerPublicationGateTest by testSuite(compartment = { TestCompartment.Rea
                     owner.call { entered.complete(Unit); releaseReader.await() }
                 }
                 entered.await()
-                // The exact blocked view construction used by reconciliation.
-                // Hold the publication-to-retirement boundary, not a queued
-                // writer: ReadWriteMutex excludes later readers once queued.
+                // The exact blocked view construction used by reconciliation:
+                // hold the publication-to-retirement boundary before close() runs.
                 val blocked = McpAuthenticationBlockedClient("server", published!!.listTools())
                 val retiring = scope.async(start = CoroutineStart.UNDISPATCHED) {
                     releaseRetirement.await()
@@ -108,6 +107,54 @@ val mcpOwnerPublicationGateTest by testSuite(compartment = { TestCompartment.Rea
             } finally {
                 releaseRetirement.complete(Unit)
                 releaseReader.complete(Unit)
+                withContext(NonCancellable) {
+                    scope.cancelAndJoin()
+                    owner.close()
+                }
+            }
+        }
+    }
+
+    test("stuck RPC does not block owner close and late transport error does not overwrite Closed") {
+        withTimeout(10.seconds) {
+            val scope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
+            val entered = CompletableDeferred<Unit>()
+            val releaseRpc = CompletableDeferred<Unit>()
+            val transport = OfflineSdkTransport(listOf("echo")).apply {
+                beforeToolCall = {
+                    entered.complete(Unit)
+                    releaseRpc.await()
+                }
+            }
+            var published: McpClient? = null
+            val owner = McpClientOwner(
+                scope = scope,
+                serverName = "server",
+                initialConfiguration = McpServerConfiguration.Stdio("offline", "dev"),
+                openTransport = { transport },
+                publishCatalog = { currentOwner, catalog ->
+                    currentOwner.publishIfCurrent(catalog) { published = currentOwner.client(catalog) }
+                },
+            )
+            try {
+                owner.reconnect()
+                val stuckCall = scope.async {
+                    published!!.listTools().single().call(JsonObject(emptyMap()))
+                }
+                entered.await()
+
+                // Close must complete immediately without waiting for the hung RPC.
+                withTimeout(2.seconds) { owner.close() }
+                assertEquals(McpClientState.Closed, owner.state.value)
+                assertTrue(transport.closed)
+                assertFalse(stuckCall.isCompleted)
+
+                releaseRpc.complete(Unit)
+                val result = stuckCall.await()
+                assertTrue(result.isError == true)
+                assertEquals(McpClientState.Closed, owner.state.value)
+            } finally {
+                releaseRpc.complete(Unit)
                 withContext(NonCancellable) {
                     scope.cancelAndJoin()
                     owner.close()

@@ -5,15 +5,13 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
-import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
-import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
-import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
@@ -140,11 +138,19 @@ public class BackendGlobalState internal constructor(
 
     /** Synchronously projects configured-not-yet-ready servers in the same generation. */
     internal fun projectedMcpServers(): List<McpManagedServerState> =
-        mergeConfiguredMcpServers(settings.value.mcpServers, mcpServers.value)
+        projectMcpServers(
+            configs = settings.value.mcpServers,
+            clients = mcpService.clients.value,
+            authStates = mcpManager.currentAuthenticationStates(),
+        )
 
     internal val projectedMcpServersFlow: Flow<List<McpManagedServerState>> =
-        combine(settings, mcpServers) { currentSettings, managerStates ->
-            mergeConfiguredMcpServers(currentSettings.mcpServers, managerStates)
+        combine(settings, mcpServers) { currentSettings, _ ->
+            projectMcpServers(
+                configs = currentSettings.mcpServers,
+                clients = mcpService.clients.value,
+                authStates = mcpManager.currentAuthenticationStates(),
+            )
         }.distinctUntilChanged()
 
     internal suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
@@ -351,45 +357,4 @@ private data class ContextSnapshot(
     private val settings: BackendSettings,
 ) : AgentContextSettings {
     override val sources get() = settings.contextSources
-}
-
-private fun mergeConfiguredMcpServers(
-    configured: Map<String, McpServerConfiguration>,
-    managerStates: List<McpManagedServerState>,
-): List<McpManagedServerState> {
-    if (configured.isEmpty()) return emptyList()
-    val byName = managerStates.associateBy { it.serverName }
-    return configured.entries
-        .sortedBy { it.key }
-        .map { (name, config) ->
-            val existing = byName[name]
-            if (existing != null && existing.enabled == config.enabled) {
-                existing
-            } else {
-                when (config) {
-                    is McpServerConfiguration.StreamableHttp -> McpManagedServerState(
-                        serverName = name,
-                        transport = McpTransportKind.StreamableHttp,
-                        enabled = config.enabled,
-                        authentication = existing?.authentication ?: McpAuthenticationState.NotConfigured,
-                        connection = if (config.enabled) existing?.connection ?: McpClientState.Connecting else null,
-                        toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
-                        headerNames = config.headers.keys.distinct().sorted(),
-                        streamableHttpUrl = config.url,
-                        description = config.description,
-                    )
-                    is McpServerConfiguration.Stdio -> McpManagedServerState(
-                        serverName = name,
-                        transport = McpTransportKind.Stdio,
-                        enabled = config.enabled,
-                        authentication = McpAuthenticationState.NotConfigured,
-                        connection = if (config.enabled) existing?.connection ?: McpClientState.Connecting else null,
-                        toolCount = if (config.enabled) existing?.toolCount ?: 0 else 0,
-                        description = config.description,
-                        stdioEnvironmentId = config.environmentId,
-                        stdioCommand = config.command,
-                    )
-                }
-            }
-        }
 }

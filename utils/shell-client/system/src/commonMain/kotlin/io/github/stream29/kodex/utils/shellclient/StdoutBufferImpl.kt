@@ -1,36 +1,26 @@
 package io.github.stream29.kodex.utils.shellclient
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
  * Writable side of a [StdoutBuffer].
  *
- * Platform readers send owned byte arrays through this rendezvous channel.
- * [flush] establishes that every previously accepted array has reached the
- * readable state. This type is internal so callers only depend on [StdoutBuffer].
+ * Platform readers append owned byte arrays directly under the state mutex.
+ * This type is internal so callers only depend on [StdoutBuffer].
  */
-internal interface MutableStdoutBuffer : StdoutBuffer, SendChannel<ByteArray> {
-    suspend fun flush()
+internal interface MutableStdoutBuffer : StdoutBuffer {
+    suspend fun append(bytes: ByteArray)
 
     fun signalTerminal()
-
-    /** Stops the writer after all accepted output has reached the readable state. */
-    fun finish()
 
     fun abort(cause: Throwable)
 }
@@ -50,23 +40,31 @@ private class MutableStdoutBufferImpl(
     scope: CoroutineScope,
     quotaByteCount: Int,
     headTailRetentionPercent: Int,
-    private val input: Channel<ByteArray> = Channel(Channel.RENDEZVOUS),
-) : MutableStdoutBuffer, SendChannel<ByteArray> by input {
+) : MutableStdoutBuffer {
     private val ownerJob: Job? = scope.coroutineContext[Job]
     private val stateMutex: Mutex = Mutex()
     private val retainedOutput: RetainedStdoutBytes = RetainedStdoutBytes(
         quotaByteCount = quotaByteCount,
         headTailRetentionPercent = headTailRetentionPercent,
     )
-    private val flushes: Channel<CompletableDeferred<Unit>> = Channel(Channel.RENDEZVOUS)
     private val terminal: MutableStateFlow<Boolean> = MutableStateFlow(false)
     private val abortCause: MutableStateFlow<CancellationException?> = MutableStateFlow(null)
     private val mutableTotalByteCount: MutableStateFlow<ULong> = MutableStateFlow(0uL)
 
     override val totalByteCount: StateFlow<ULong> = mutableTotalByteCount.asStateFlow()
 
-    private val writer: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-        consumeInput()
+    override suspend fun append(bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val updatedTotal = stateMutex.withLock {
+            abortCause.value?.let { throw it }
+            if (ownerJob?.isActive == false && !terminal.value) {
+                ownerJob.ensureActive()
+            }
+            currentCoroutineContext().ensureActive()
+            retainedOutput.append(bytes)
+            retainedOutput.currentTotalByteCount()
+        }
+        mutableTotalByteCount.value = updatedTotal
     }
 
     override suspend fun read(offset: ULong, limit: UInt): StdoutSlice = stateMutex.withLock {
@@ -78,61 +76,14 @@ private class MutableStdoutBufferImpl(
         retainedOutput.read(offset = offset, limit = limit)
     }
 
-    override suspend fun flush() {
-        val completed: CompletableDeferred<Unit> = CompletableDeferred()
-        flushes.send(completed)
-        completed.await()
-    }
-
     override fun signalTerminal() {
         terminal.value = true
-    }
-
-    override fun finish() {
-        input.close()
-        flushes.close()
-        writer.cancel()
     }
 
     override fun abort(cause: Throwable) {
         val cancellation: CancellationException = cause.asStdoutBufferCancellation()
         if (!abortCause.compareAndSet(null, cancellation)) return
         signalTerminal()
-        input.cancel(cancellation)
-        flushes.cancel(cancellation)
-        writer.cancel(cancellation)
-    }
-
-    private suspend fun consumeInput() {
-        try {
-            while (
-                select {
-                    input.onReceiveCatching { result ->
-                        result.getOrNull()?.let { bytes ->
-                            val updatedTotal = stateMutex.withLock {
-                                retainedOutput.append(bytes)
-                                retainedOutput.currentTotalByteCount()
-                            }
-                            mutableTotalByteCount.value = updatedTotal
-                        }
-                        !result.isClosed
-                    }
-                    flushes.onReceiveCatching { result ->
-                        result.getOrNull()?.complete(Unit)
-                        !result.isClosed
-                    }
-                }
-            ) {
-                // The selected channel remains open; keep consuming it.
-            }
-            for (flush in flushes) {
-                flush.complete(Unit)
-            }
-        } finally {
-            val cancellation = CancellationException("Process stdout buffer was closed.")
-            input.cancel(cancellation)
-            flushes.cancel(cancellation)
-        }
     }
 }
 

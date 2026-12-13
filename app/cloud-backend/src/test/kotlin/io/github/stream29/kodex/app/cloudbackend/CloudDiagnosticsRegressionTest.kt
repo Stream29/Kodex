@@ -170,6 +170,12 @@ class CloudDiagnosticsRegressionTest {
         ))
         assertTrue("generation 37" in disconnected.message.orEmpty())
         assertTrue("daemon restarting" in disconnected.message.orEmpty())
+        val interrupted = mapShellFailure(
+            RemoteCallState.FailedToolError("partial bytes may have been written", "SHELL_STDIN_INTERRUPTED"),
+            defaultError = BusinessErrorCode.SHELL_STDIN_CLOSED,
+        )
+        assertEquals(BusinessErrorCode.UNAVAILABLE, interrupted.code)
+        assertTrue("SHELL_STDIN_INTERRUPTED" in interrupted.message.orEmpty())
     }
 
     @Test

@@ -39,7 +39,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.io.Buffer
@@ -173,17 +172,17 @@ private class PosixPtySession(
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
-    override val stdin: SendChannel<String>
-        field = StdinChannel(scope, sessionJob)
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    override val standardOutput: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    override val standardError: StdoutBuffer
         field = MutableStdoutBuffer(scope)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val terminationRequested = CompletableDeferred<Unit>()
+    private val stdinWriter = ProcessStdinWriter(
+        scope = scope,
+        sessionJob = sessionJob,
+        writeChunk = ::writePtyStdin,
+        onWriteFailure = ::handleStdinFailure,
+    )
 
     private val cancellationGuard = scope.launch(start = CoroutineStart.ATOMIC) {
         try {
@@ -192,7 +191,6 @@ private class PosixPtySession(
             releaseAfterSessionEnd()
         }
     }
-    private val stdinWriter = scope.launch { consumeStdin() }
     private val outputReader = scope.launch { consumeOutput() }
 
     init {
@@ -202,18 +200,12 @@ private class PosixPtySession(
                 // Do not wait for a descendant to close the slave. Keep this
                 // same reader alive until it has drained the available tail.
                 terminal.finishReadsWithoutWaiting()
-                stdin.close()
-                stdinWriter.cancel()
+                stdinWriter.abort(ProcessStdinClosedException())
                 outputReader.join()
                 markers?.finish()
-                stdout.flush()
-                standardOutput.flush()
-                standardError.flush()
                 terminal.close()
                 child.close()
                 stdout.signalTerminal()
-                standardOutput.signalTerminal()
-                standardError.signalTerminal()
                 exitCode.complete(code)
                 cancellationGuard.cancel()
                 sessionJob.complete()
@@ -225,42 +217,35 @@ private class PosixPtySession(
         }
     }
 
+    override suspend fun writeStdin(text: String) {
+        stdinWriter.write(text)
+    }
+
+    override suspend fun closeStdin() {
+        // Closing stdin only stops input admission. Explicit EOT bytes
+        // are delivered unchanged to the terminal line discipline.
+        stdinWriter.close()
+    }
+
     override fun close() {
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
         child.terminate()
-        val cancellation = processCancellation()
-        try {
-            stdin.abort(cancellation)
-        } finally {
-            // Cancel just the pending write, not the shared master (output still drains).
-            stdinWriter.cancel(cancellation)
-        }
+        // Abort just the pending write, not the shared master (output still drains).
+        stdinWriter.abort(processCancellation())
     }
 
-    private suspend fun consumeStdin() {
-        // Closing this channel only stops input admission. Explicit EOT bytes
-        // are delivered unchanged to the terminal line discipline.
-        while (true) {
-            val next = stdin.receiveCatching().getOrNull() ?: return
-            if (next.written.isCompleted) continue
-            try {
-                val input = Buffer().apply { write(next.text.encodeToByteArray()) }
-                terminal.write(input, input.size)
-                stdin.succeed(next)
-            } catch (failure: CancellationException) {
-                stdin.fail(next, failure)
-                throw failure
-            } catch (failure: IOException) {
-                // The slave can disappear before its exit notification reaches
-                // Kotlin. Settle the failed input without overriding root status.
-                stdin.fail(next, failure)
-                stdin.abort(failure)
-                return
-            } catch (failure: Throwable) {
-                stdin.fail(next, failure)
-                fail(failure)
-                return
-            }
+    private suspend fun writePtyStdin(text: String) {
+        val input = Buffer().apply { write(text.encodeToByteArray()) }
+        terminal.write(input, input.size)
+    }
+
+    private fun handleStdinFailure(failure: Throwable) {
+        if (failure is IOException) {
+            // The slave can disappear before its exit notification reaches
+            // Kotlin. Settle the failed input without overriding root status.
+            stdinWriter.abort(failure)
+        } else {
+            fail(failure)
         }
     }
 
@@ -272,9 +257,10 @@ private class PosixPtySession(
                 if (count < 0L) return
                 val chunk = output.readByteArray(count.toInt())
                 if (markers == null) {
-                    stdout.send(chunk)
-                    standardOutput.send(chunk)
-                } else markers.emit(chunk, stdout, standardOutput)
+                    stdout.append(chunk)
+                } else {
+                    markers.emit(chunk, stdout)
+                }
             }
         } catch (failure: CancellationException) {
             throw failure
@@ -288,22 +274,15 @@ private class PosixPtySession(
     }
 
     private suspend fun releaseAfterSessionEnd() = withContext(NonCancellable) {
-        if (exitCode.isCompleted && !exitCode.isCancelled) {
-            stdout.finish()
-            standardOutput.finish()
-            standardError.finish()
-        } else {
+        if (!exitCode.isCompleted || exitCode.isCancelled) {
             @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
             val cancellation = sessionJob.getCancellationException()
             exitCode.completeExceptionally(cancellation)
             child.terminate()
             terminal.requestClose()
             val primary = runCatching { exitCode.await() }.exceptionOrNull() ?: cancellation
-            // A caller-supplied stdin close handler must not bypass native release.
-            suppressPtyCleanup(primary) { stdin.abort(cancellation) }
+            suppressPtyCleanup(primary) { stdinWriter.abort(cancellation) }
             suppressPtyCleanup(primary) { stdout.abort(cancellation) }
-            suppressPtyCleanup(primary) { standardOutput.abort(cancellation) }
-            suppressPtyCleanup(primary) { standardError.abort(cancellation) }
             suppressPtyCleanup(primary) { terminal.close() }
             suppressPtyCleanup(primary) { child.close() }
         }

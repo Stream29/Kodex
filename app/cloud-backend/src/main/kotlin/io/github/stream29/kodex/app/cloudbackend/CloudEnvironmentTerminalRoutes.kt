@@ -265,6 +265,7 @@ internal fun mapShellFailure(
     val code = when ((state as? RemoteCallState.FailedToolError)?.code) {
         "SHELL_NOT_REGISTERED", "SESSION_NOT_FOUND" -> SHELL_NOT_REGISTERED
         "SHELL_STDIN_CLOSED", "STDIN_CLOSED" -> SHELL_STDIN_CLOSED
+        "SHELL_STDIN_INTERRUPTED" -> UNAVAILABLE
         "INVALID_DIRECTORY", "NOT_DIRECTORY", "INVALID_ENVIRONMENT_OR_DIRECTORY" -> INVALID_ENVIRONMENT_OR_DIRECTORY
         else -> if (state is RemoteCallState.FailedToolError) defaultError else UNAVAILABLE
     }

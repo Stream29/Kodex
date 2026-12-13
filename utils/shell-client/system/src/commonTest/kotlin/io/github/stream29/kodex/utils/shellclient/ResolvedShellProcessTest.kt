@@ -28,7 +28,7 @@ class ResolvedShellProcessTest {
                 print("α ' quoted", input())
                 raise SystemExit(7)
             """.trimIndent(), tty = shellPtySupportedForTest)
-            session.stdin.send("中文\n")
+            session.writeStdin("中文\n")
             assertEquals(7, awaitExit(session))
             assertTrue("α ' quoted 中文" in session.text())
 
@@ -79,11 +79,15 @@ class ResolvedShellProcessTest {
         ShellClient().use { client ->
             val first = bash.copy(hops = listOf(ResolvedShellHop(ShellKind.Bash,
                 "export SLICE_ONE=first\nprintf 'setup-only-noise\\n'")))
-            val stream = withTimeout(10_000) { client.openStream(first, tty = shellPtySupportedForTest) }
-            stream.stdin.send("printf 'open:%s\\n' \"\$SLICE_ONE\"; exit 0\n")
-            assertEquals(0, awaitExit(stream))
-            assertTrue("open:first" in stream.text(), stream.text())
-            assertFalse("setup-only-noise" in stream.text())
+            val single = client.launchShellCommand(
+                first,
+                "printf 'open:%s\\n' \"\$SLICE_ONE\"; exit 0",
+                tty = shellPtySupportedForTest,
+            )
+            withTimeout(10_000) { single.awaitReady() }
+            assertEquals(0, awaitExit(single))
+            assertTrue("open:first" in single.text(), single.text())
+            assertFalse("setup-only-noise" in single.text())
 
             val multi = first.copy(hops = first.hops + ResolvedShellHop(ShellKind.Bash, "export SLICE_TWO=second"))
             val script = "# " + "界".repeat(7_000) + "\nprintf 'value:%s:%s\\n' \"\$SLICE_ONE\" \"\$SLICE_TWO\"\n"
@@ -113,7 +117,7 @@ class ResolvedShellProcessTest {
                 python, "import sys\nassert sys.path[0] == ''\nprint('ssh:' + input())\nsys.exit(7)",
                 tty = shellPtySupportedForTest,
             )
-            withTimeout(15_000) { interactive.stdin.send("输入\n") }
+            withTimeout(15_000) { interactive.writeStdin("输入\n") }
             assertEquals(7, awaitExit(interactive), interactive.text())
             assertTrue("ssh:输入" in interactive.text(), interactive.text())
             assertFalse("__KODEX_" in interactive.text())
@@ -140,7 +144,7 @@ class ResolvedShellProcessTest {
                     print(f"{answer}:{input()}")
                     sys.exit(answer)
                 """.trimIndent(), tty = shellPtySupportedForTest)
-                val write = async { session.stdin.send("来自输入\n") }
+                val write = async { session.writeStdin("来自输入\n") }
                 assertEquals(7, awaitExit(session), session.text())
                 write.await()
                 assertTrue("7:来自输入" in session.text(), session.text())

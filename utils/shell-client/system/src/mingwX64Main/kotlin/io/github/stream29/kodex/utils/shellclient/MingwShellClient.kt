@@ -44,7 +44,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -176,15 +175,8 @@ private class WindowsPtySession(
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
     override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
-    override val stdin: SendChannel<String>
-        field = StdinChannel(scope, sessionJob)
     override val stdout: StdoutBuffer
         field = MutableStdoutBuffer(scope)
-    override val standardOutput: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    override val standardError: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
-    private val buffers: List<MutableStdoutBuffer> = listOf(stdout, standardOutput, standardError)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val explicitClose = AtomicBoolean(false)
@@ -192,6 +184,13 @@ private class WindowsPtySession(
     private val stoppingInput = AtomicBoolean(false)
     private val primaryFailure = AtomicReference<Throwable?>(null)
     private var consoleClosed = false // Only the lifecycle coroutine calls closeConsole.
+    private val stdinWriter = ProcessStdinWriter(
+        scope = scope,
+        sessionJob = sessionJob,
+        writeContext = Dispatchers.Default,
+        writeChunk = ::writeConPtyStdin,
+        onWriteFailure = ::handleStdinFailure,
+    )
 
     // Still runs when the lifecycle coroutine is inside a non-cancellable,
     // blocking ClosePseudoConsole on Windows builds before 24H2.
@@ -208,20 +207,6 @@ private class WindowsPtySession(
         }
     }
 
-    private val writer = scope.launch(Dispatchers.Default) {
-        try {
-            consumeInput()
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: IOException) {
-            // An individual stdin send can fail as the child detaches. It
-            // must not replace the process's independent native exit status.
-            if (!stoppingInput.load()) stdin.abort(failure)
-        } catch (failure: Throwable) {
-            if (!stoppingInput.load()) fail(failure)
-        }
-    }
-
     private val reader = scope.launch(Dispatchers.Default) {
         try {
             val buffer = Buffer()
@@ -230,9 +215,10 @@ private class WindowsPtySession(
                 if (size < 0L) break
                 val bytes = buffer.readByteArray(size.toInt())
                 if (markers == null) {
-                    stdout.send(bytes)
-                    standardOutput.send(bytes)
-                } else markers.emit(bytes, stdout, standardOutput)
+                    stdout.append(bytes)
+                } else {
+                    markers.emit(bytes, stdout)
+                }
             }
         } catch (failure: CancellationException) {
             throw failure
@@ -250,17 +236,15 @@ private class WindowsPtySession(
             try {
                 val code = watch.await()
                 stoppingInput.store(true)
-                stdin.close()
+                stdinWriter.abort(ProcessStdinClosedException())
                 input.requestClose()
-                writer.cancelAndJoin()
                 // Pre-24H2 can block until pending output is read; 24H2+
                 // returns without waiting for it. In both cases await pipe EOF.
                 closeConsole()
                 reader.join()
                 markers?.finish()
                 ensureActive()
-                buffers.forEach { it.flush() }
-                buffers.forEach { it.signalTerminal() }
+                stdout.signalTerminal()
                 result = code
             } catch (failure: CancellationException) {
                 cancellation = failure
@@ -273,11 +257,10 @@ private class WindowsPtySession(
                         abortPipes()
                         val terminated = cleanup.attempt { watch.terminate() }
                         val cause = cleanup.failure ?: CancellationException("Process session is closed.")
-                        stdin.abort(cause)
-                        buffers.forEach { it.abort(cause) }
+                        stdinWriter.abort(cause)
+                        stdout.abort(cause)
                         terminated
                     } else {
-                        buffers.forEach { it.finish() }
                         false
                     }
                     cleanup.attempt { input.close() }
@@ -298,10 +281,18 @@ private class WindowsPtySession(
         }
     }
 
+    override suspend fun writeStdin(text: String) {
+        stdinWriter.write(text)
+    }
+
+    override suspend fun closeStdin() {
+        stdinWriter.close()
+    }
+
     override fun close() {
         if (exitCode.isCompleted || !explicitClose.compareAndSet(false, true)) return
         abortPipes()
-        stdin.abort(CancellationException("Process session is closed."))
+        stdinWriter.abort(CancellationException("Process session is closed."))
         scope.launch(Dispatchers.Default) {
             try {
                 watch.terminate()
@@ -325,19 +316,20 @@ private class WindowsPtySession(
         }
     }
 
-    private suspend fun consumeInput() {
-        while (true) {
-            val next = stdin.receiveCatching().getOrNull() ?: return
-            if (next.written.isCompleted) continue
-            try {
-                val text = next.text.replace("\r\n", "\r").replace("\n", "\r").replace("\b", "\u007f")
-                val buffer = Buffer().apply { write(text.encodeToByteArray()) }
-                input.write(buffer, buffer.size)
-                stdin.succeed(next)
-            } catch (failure: Throwable) {
-                stdin.fail(next, failure)
-                throw failure
-            }
+    private suspend fun writeConPtyStdin(text: String) {
+        val translated = text.replace("\r\n", "\r").replace("\n", "\r").replace("\b", "\u007f")
+        val buffer = Buffer().apply { write(translated.encodeToByteArray()) }
+        input.write(buffer, buffer.size)
+    }
+
+    private fun handleStdinFailure(failure: Throwable) {
+        if (stoppingInput.load()) return
+        if (failure is IOException) {
+            // An individual stdin send can fail as the child detaches. It
+            // must not replace the process's independent native exit status.
+            stdinWriter.abort(failure)
+        } else {
+            fail(failure)
         }
     }
 

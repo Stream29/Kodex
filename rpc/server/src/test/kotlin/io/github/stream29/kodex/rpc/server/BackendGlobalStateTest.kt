@@ -306,6 +306,47 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             assertTrue(global.compareAndSetFrontendSettings(frontendInitial, frontendInitial.copy(hooks = listOf(validFrontendHook))))
         }
     }
+    test("projectedMcpServers preserves oauth summary and persisted authentication immediately after settings mutations") {
+        withGlobalFixture { global, _, _, _ ->
+            val toggled = global.setMcpServerEnabled("alpha", enabled = true)
+            assertTrue(toggled.enabled)
+            assertEquals(McpAuthenticationState.Authorized, toggled.authentication)
+            val oauthSummary = assertNotNull(toggled.oauth)
+            assertEquals("client-id", oauthSummary.clientId)
+            assertFalse(oauthSummary.hasClientSecret)
+
+            val current = global.settings.value
+            val uninitialized = McpServerConfiguration.StreamableHttp(
+                url = "https://oauth2.example.test/mcp",
+                oauth = McpOAuthConfiguration.Uninitialized(
+                    client = McpOAuthClient(
+                        clientId = "oauth2-client",
+                        clientSecret = McpSecret("oauth2-secret"),
+                        authorizationEndpoint = "https://oauth2.example.test/auth",
+                        tokenEndpoint = "https://oauth2.example.test/token",
+                    ),
+                    resource = "https://oauth2.example.test/mcp",
+                    scopes = listOf("tools.read"),
+                ),
+            )
+            assertTrue(global.compareAndSetSettings(current, current.copy(mcpServers = current.mcpServers + ("beta" to uninitialized))))
+            val beta = global.projectedMcpServers().single { it.serverName == "beta" }
+            assertEquals(McpAuthenticationState.LoginRequired, beta.authentication)
+            assertEquals(
+                McpOAuthSummary(
+                    clientId = "oauth2-client",
+                    hasClientSecret = true,
+                    redirectUri = uninitialized.oauth!!.client.redirectUri,
+                    authorizationEndpoint = "https://oauth2.example.test/auth",
+                    tokenEndpoint = "https://oauth2.example.test/token",
+                    resource = "https://oauth2.example.test/mcp",
+                    scopes = listOf("tools.read"),
+                ),
+                beta.oauth,
+            )
+            assertFalse("oauth2-secret" in beta.toString())
+        }
+    }
 }
 
 private suspend fun withGlobalFixture(

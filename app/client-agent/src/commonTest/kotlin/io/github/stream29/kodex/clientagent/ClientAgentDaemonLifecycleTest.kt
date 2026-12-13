@@ -12,6 +12,7 @@ import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellHop
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.close
 import kotlinx.coroutines.CompletableDeferred
@@ -788,6 +789,331 @@ class ClientAgentDaemonLifecycleTest {
                 assertNull(stat.sha256)
             } finally {
                 daemon.shutdown()
+            }
+        } finally {
+            server.close()
+            deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun writeTerminalDeliversOver64ConsecutiveWritesInOrderWithoutFalseClose() = runBlocking {
+        if (currentOsPlatform() == OsPlatform.Windows) return@runBlocking
+        val tempDir = createTempTestDirectory("kodex-agent-write-many")
+        val envId = EnvironmentId("env-write-many-01")
+        val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
+
+        try {
+            val baseUrl = server.start()
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(
+                    backendUrl = baseUrl,
+                    token = "write-many-token",
+                    environmentId = envId,
+                    displayName = "Write Many Node",
+                    allowInsecureLoopback = true,
+                ),
+                protocolVersion = TestDaemonProtocolVersion,
+            )
+            daemon.start()
+            try {
+                server.awaitConnection(envId, ConnectionGeneration(1L))
+
+                // 1. 80 sequential writes (> former 64-slot queue) arrive in strict order without SHELL_STDIN_CLOSED.
+                val orderedRef = EnvironmentTerminalRef.random()
+                val startOrdered = ExecutionCallId("call-ordered-start")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = startOrdered,
+                    operation = EnvironmentOperation.SpawnTerminal(
+                        terminalId = orderedRef,
+                        command = "cat",
+                        workingDirectory = tempDir.toString(),
+                        shellSpec = testDirectShellSpec(),
+                        login = false,
+                        tty = false,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.SpawnTerminalStarted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startOrdered).outcome).result,
+                )
+
+                val totalWrites = 80
+                for (index in 0 until totalWrites) {
+                    val callId = ExecutionCallId("call-ordered-write-$index")
+                    server.dispatch(
+                        environmentId = envId,
+                        callId = callId,
+                        operation = EnvironmentOperation.WriteTerminal(
+                            terminalId = orderedRef,
+                            chars = "line-$index\n",
+                            closeInput = index == totalWrites - 1,
+                        ),
+                    )
+                    assertEquals(
+                        EnvironmentOperationResult.WriteTerminalAccepted,
+                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(callId).outcome).result,
+                    )
+                }
+                val orderedExit = server.awaitTerminalExit(orderedRef)
+                assertEquals(0, orderedExit.exitCode)
+                assertEquals(
+                    (0 until totalWrites).map { "line-$it" },
+                    orderedExit.output.trim().lines(),
+                )
+
+                // 2. 72 concurrent writes dispatched while a 1-hop readyGate is still opening never fail with queue full.
+                val baseSpec = testDirectShellSpec()
+                val delayedSpec = baseSpec.copy(
+                    hops = listOf(ResolvedShellHop(baseSpec.baseKind, "sleep 0.2")),
+                )
+                val concurrentRef = EnvironmentTerminalRef.random()
+                val startConcurrent = ExecutionCallId("call-concurrent-start")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = startConcurrent,
+                    operation = EnvironmentOperation.SpawnTerminal(
+                        terminalId = concurrentRef,
+                        command = "cat",
+                        workingDirectory = tempDir.toString(),
+                        shellSpec = delayedSpec,
+                        login = false,
+                        tty = false,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.SpawnTerminalStarted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startConcurrent).outcome).result,
+                )
+
+                val burstCount = 72
+                val burstCallIds = (0 until burstCount).map { ExecutionCallId("call-burst-write-$it") }
+                for (index in 0 until burstCount) {
+                    server.dispatch(
+                        environmentId = envId,
+                        callId = burstCallIds[index],
+                        operation = EnvironmentOperation.WriteTerminal(
+                            terminalId = concurrentRef,
+                            chars = "burst-$index\n",
+                            closeInput = false,
+                        ),
+                    )
+                }
+                for (callId in burstCallIds) {
+                    assertEquals(
+                        EnvironmentOperationResult.WriteTerminalAccepted,
+                        assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(callId).outcome).result,
+                    )
+                }
+                val closeBurst = ExecutionCallId("call-burst-close")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = closeBurst,
+                    operation = EnvironmentOperation.WriteTerminal(
+                        terminalId = concurrentRef,
+                        chars = "",
+                        closeInput = true,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.WriteTerminalAccepted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(closeBurst).outcome).result,
+                )
+                val concurrentExit = server.awaitTerminalExit(concurrentRef)
+                assertEquals(0, concurrentExit.exitCode)
+                assertEquals(
+                    (0 until burstCount).map { "burst-$it" }.toSet(),
+                    concurrentExit.output.trim().lines().toSet(),
+                )
+            } finally {
+                withTimeout(5_000L) { daemon.shutdown() }
+            }
+        } finally {
+            server.close()
+            deleteRecursively(tempDir)
+        }
+    }
+
+    @Test
+    fun writeTerminalSuspendedOnReadyGateOrFullPipeIsInterruptedImmediatelyByCancelCallAndKill() = runBlocking {
+        if (currentOsPlatform() == OsPlatform.Windows) return@runBlocking
+        val tempDir = createTempTestDirectory("kodex-agent-write-interrupt")
+        val envId = EnvironmentId("env-write-interrupt-01")
+        val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
+
+        try {
+            val baseUrl = server.start()
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(
+                    backendUrl = baseUrl,
+                    token = "write-interrupt-token",
+                    environmentId = envId,
+                    displayName = "Write Interrupt Node",
+                    allowInsecureLoopback = true,
+                ),
+                protocolVersion = TestDaemonProtocolVersion,
+            )
+            daemon.start()
+            try {
+                server.awaitConnection(envId, ConnectionGeneration(1L))
+                val baseSpec = testDirectShellSpec()
+                val stalledHopSpec = baseSpec.copy(
+                    hops = listOf(ResolvedShellHop(baseSpec.baseKind, "sleep 30")),
+                )
+
+                // 1. readyGate pending: CancelCall interrupts immediately with Cancelled, then KillTerminal interrupts another with SHELL_STDIN_CLOSED.
+                val gateRef = EnvironmentTerminalRef.random()
+                val startGate = ExecutionCallId("call-gate-start")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = startGate,
+                    operation = EnvironmentOperation.SpawnTerminal(
+                        terminalId = gateRef,
+                        command = "cat",
+                        workingDirectory = tempDir.toString(),
+                        shellSpec = stalledHopSpec,
+                        login = false,
+                        tty = false,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.SpawnTerminalStarted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startGate).outcome).result,
+                )
+
+                val gateCancelWrite = ExecutionCallId("call-gate-write-cancel")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = gateCancelWrite,
+                    operation = EnvironmentOperation.WriteTerminal(
+                        terminalId = gateRef,
+                        chars = "waiting-on-ready\n",
+                    ),
+                )
+                delay(150L)
+                server.cancelCall(envId, gateCancelWrite, reason = "ready-gate-cancelled")
+                val gateCancelOutcome = assertIs<EnvironmentCallOutcome.Cancelled>(
+                    server.awaitResult(gateCancelWrite, timeoutMillis = 5_000L).outcome,
+                )
+                assertEquals("ready-gate-cancelled", gateCancelOutcome.reason)
+
+                val gateKillWrite = ExecutionCallId("call-gate-write-kill")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = gateKillWrite,
+                    operation = EnvironmentOperation.WriteTerminal(
+                        terminalId = gateRef,
+                        chars = "waiting-on-kill\n",
+                    ),
+                )
+                delay(250L)
+                val killGate = ExecutionCallId("call-gate-kill")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = killGate,
+                    operation = EnvironmentOperation.KillTerminal(gateRef),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.KillTerminalAccepted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(killGate, timeoutMillis = 5_000L).outcome).result,
+                )
+                val gateKillOutcome = assertIs<EnvironmentCallOutcome.ToolError>(
+                    server.awaitResult(gateKillWrite, timeoutMillis = 5_000L).outcome,
+                )
+                assertEquals("SHELL_STDIN_CLOSED", gateKillOutcome.code)
+
+                // 2. Full OS pipe: CancelCall interrupts immediately with Cancelled.
+                val pipeCancelRef = EnvironmentTerminalRef.random()
+                val startPipeCancel = ExecutionCallId("call-pipe-cancel-start")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = startPipeCancel,
+                    operation = EnvironmentOperation.SpawnTerminal(
+                        terminalId = pipeCancelRef,
+                        command = "IFS= read -r line; printf 'PIPE_READY\\n'; exec sleep 30",
+                        workingDirectory = tempDir.toString(),
+                        shellSpec = baseSpec,
+                        login = false,
+                        tty = false,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.SpawnTerminalStarted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startPipeCancel).outcome).result,
+                )
+                val pipeCancelWrite = ExecutionCallId("call-pipe-write-cancel")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = pipeCancelWrite,
+                    operation = EnvironmentOperation.WriteTerminal(
+                        terminalId = pipeCancelRef,
+                        chars = "probe\n" + "x".repeat(1_048_576),
+                    ),
+                )
+                server.awaitTerminalOutputContaining(pipeCancelRef, "PIPE_READY")
+                server.cancelCall(envId, pipeCancelWrite, reason = "pipe-full-cancelled")
+                val pipeCancelOutcome = assertIs<EnvironmentCallOutcome.Cancelled>(
+                    server.awaitResult(pipeCancelWrite, timeoutMillis = 5_000L).outcome,
+                )
+                assertEquals("pipe-full-cancelled", pipeCancelOutcome.reason)
+                val killPipeCancel = ExecutionCallId("call-pipe-cancel-kill")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = killPipeCancel,
+                    operation = EnvironmentOperation.KillTerminal(pipeCancelRef),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.KillTerminalAccepted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(killPipeCancel, timeoutMillis = 5_000L).outcome).result,
+                )
+
+                // 3. Full OS pipe interrupted by KillTerminal reports SHELL_STDIN_INTERRUPTED (not fake SHELL_STDIN_CLOSED).
+                val pipeKillRef = EnvironmentTerminalRef.random()
+                val startPipeKill = ExecutionCallId("call-pipe-kill-start")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = startPipeKill,
+                    operation = EnvironmentOperation.SpawnTerminal(
+                        terminalId = pipeKillRef,
+                        command = "IFS= read -r line; printf 'PIPE_READY\\n'; exec sleep 30",
+                        workingDirectory = tempDir.toString(),
+                        shellSpec = baseSpec,
+                        login = false,
+                        tty = false,
+                    ),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.SpawnTerminalStarted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(startPipeKill).outcome).result,
+                )
+                val pipeKillWrite = ExecutionCallId("call-pipe-write-kill")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = pipeKillWrite,
+                    operation = EnvironmentOperation.WriteTerminal(
+                        terminalId = pipeKillRef,
+                        chars = "probe\n" + "x".repeat(1_048_576),
+                    ),
+                )
+                server.awaitTerminalOutputContaining(pipeKillRef, "PIPE_READY")
+                val killPipe = ExecutionCallId("call-pipe-kill")
+                server.dispatch(
+                    environmentId = envId,
+                    callId = killPipe,
+                    operation = EnvironmentOperation.KillTerminal(pipeKillRef),
+                )
+                assertEquals(
+                    EnvironmentOperationResult.KillTerminalAccepted,
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(killPipe, timeoutMillis = 5_000L).outcome).result,
+                )
+                val pipeKillOutcome = assertIs<EnvironmentCallOutcome.ToolError>(
+                    server.awaitResult(pipeKillWrite, timeoutMillis = 5_000L).outcome,
+                )
+                assertEquals("SHELL_STDIN_INTERRUPTED", pipeKillOutcome.code)
+                assertTrue("partial" in pipeKillOutcome.message.lowercase(), pipeKillOutcome.message)
+            } finally {
+                withTimeout(5_000L) { daemon.shutdown() }
             }
         } finally {
             server.close()

@@ -55,8 +55,11 @@ import kotlin.time.Duration.Companion.seconds
  * Streamable HTTP servers.
  */
 public actual class DefaultMcpOAuthClient internal constructor(
-    private val httpClient: HttpClient,
+    private val httpClientFactory: () -> HttpClient,
 ) : McpOAuthLoginPreparer, McpOAuthTokenRefresher {
+    internal constructor(httpClient: HttpClient) : this(httpClientFactory = { httpClient })
+
+    private val httpClient: HttpClient by lazy(httpClientFactory)
     /** Discovers/registers and prepares PKCE without opening a callback listener. */
     actual override suspend fun prepare(
         configuration: McpServerConfiguration.StreamableHttp,
@@ -371,10 +374,10 @@ public actual class DefaultMcpOAuthClient internal constructor(
     }
 }
 
-/** Creates one OAuth client whose HTTP lifetime follows this scope. */
+/** Creates one OAuth client whose HTTP lifetime follows this scope, lazily on first use. */
 public actual fun CoroutineScope.DefaultMcpOAuthClient(): DefaultMcpOAuthClient =
     DefaultMcpOAuthClient(
-        httpClient = McpStreamableHttpClient(),
+        httpClientFactory = { McpStreamableHttpClient() },
     )
 
 /** Backend-private PKCE material remains in the exchange closure, never in RPC models. */

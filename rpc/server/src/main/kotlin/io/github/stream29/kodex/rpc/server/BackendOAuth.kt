@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
@@ -211,7 +212,17 @@ internal class BackendOAuth internal constructor(
         providers.deleteProvider(credentialId)
     }
 
-    suspend fun logoutMcpServer(name: String): Unit = accepted { mcp.logout(name) }
+    suspend fun logoutMcpServer(name: String): Unit = accepted {
+        mutex.withLock {
+            if (attempts.values.any { it.target == OAuthTarget.Mcp(name) }) {
+                throw IllegalArgumentException(
+                    "MCP server '$name' is currently authorizing.",
+                    McpOperationRejected.oauthBusy(),
+                )
+            }
+        }
+        mcp.logout(name)
+    }
 
     private suspend fun ready(
         attempt: Attempt,

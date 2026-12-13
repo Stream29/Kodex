@@ -22,6 +22,7 @@ import io.ktor.http.HttpMethod
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,9 +38,11 @@ import kotlin.test.assertFalse
 import kotlin.time.Duration.Companion.seconds
 
 val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("production service stdio route reaches the actual ProcessClient spec") {
+    test("production service stdio route reaches the actual ProcessClient spec without creating HttpClient") {
         val captured = CompletableDeferred<ProcessCommand>()
         var closes = 0
+        var httpFactoryCalls = 0
+        var processFactoryCalls = 0
         val processClient: ProcessClient = object : ProcessClient {
             override val coroutineContext: CoroutineContext = EmptyCoroutineContext
             override suspend fun start(command: ProcessCommand): ProcessSession {
@@ -49,9 +52,6 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             override fun close() {
                 closes++
             }
-        }
-        val httpClient = HttpClient(MockEngine { error("Stdio must not make HTTP requests.") }) {
-            install(SSE)
         }
         val owner = Job()
         val configuration = McpServerConfiguration.Stdio(
@@ -64,8 +64,14 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             settings = settings,
             configurationStore = null,
             tokenRefresher = null,
-            processClient = processClient,
-            httpClient = httpClient,
+            httpClientFactory = {
+                httpFactoryCalls++
+                error("Stdio must not instantiate HttpClient.")
+            },
+            processClientFactory = {
+                processFactoryCalls++
+                processClient
+            },
         )
         try {
             val shell = Shell.default
@@ -76,6 +82,8 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
                 ),
                 withTimeout(5.seconds) { captured.await() },
             )
+            assertEquals(0, httpFactoryCalls)
+            assertEquals(1, processFactoryCalls)
             val client = service.clients.value.getValue("sentinel")
             val failed = assertIs<McpClientState.Failed>(
                 withTimeout(5.seconds) { client.state.first { it is McpClientState.Failed } },
@@ -95,16 +103,19 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
                 client.state.first { it == McpClientState.Closed }
                 rebound.state.first { it is McpClientState.Failed }
             }
+            assertEquals(0, httpFactoryCalls)
+            assertEquals(1, processFactoryCalls)
         } finally {
             service.cancel()
             owner.cancelAndJoin()
-            httpClient.close()
         }
         assertEquals(1, closes)
     }
 
-    test("production service HTTP route uses configured transport URL and headers not stdio") {
+    test("production service HTTP route uses configured transport URL and headers without creating ProcessClient") {
         val captured = CompletableDeferred<Pair<String, String?>>()
+        var httpFactoryCalls = 0
+        var processFactoryCalls = 0
         val httpClient = HttpClient(
             MockEngine { request ->
                 assertEquals(HttpMethod.Post, request.method)
@@ -113,12 +124,6 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             },
         ) {
             install(SSE)
-        }
-        val processClient: ProcessClient = object : ProcessClient {
-            override val coroutineContext: CoroutineContext = EmptyCoroutineContext
-            override suspend fun start(command: ProcessCommand): ProcessSession =
-                error("HTTP must not start a stdio process.")
-            override fun close(): Unit = Unit
         }
         val owner = Job()
         val service = McpServiceImpl(
@@ -133,14 +138,22 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             ),
             configurationStore = null,
             tokenRefresher = null,
-            processClient = processClient,
-            httpClient = httpClient,
+            httpClientFactory = {
+                httpFactoryCalls++
+                httpClient
+            },
+            processClientFactory = {
+                processFactoryCalls++
+                error("HTTP must not instantiate ProcessClient.")
+            },
         )
         try {
             assertEquals(
                 "https://sentinel.example.test/mcp" to "configured-value",
                 withTimeout(5.seconds) { captured.await() },
             )
+            assertEquals(1, httpFactoryCalls)
+            assertEquals(0, processFactoryCalls)
             val client = service.clients.value.getValue("sentinel")
             assertIs<McpClientState.Failed>(
                 withTimeout(5.seconds) { client.state.first { it is McpClientState.Failed } },
@@ -150,6 +163,55 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             owner.cancelAndJoin()
             httpClient.close()
         }
+    }
+
+    test("caller-supplied shared ProcessClient is reused without closing on service shutdown and startup connects concurrently") {
+        val slowEntered = CompletableDeferred<Unit>()
+        val fastStarted = CompletableDeferred<Unit>()
+        var closes = 0
+        val sharedProcessClient: ProcessClient = object : ProcessClient {
+            override val coroutineContext: CoroutineContext = EmptyCoroutineContext
+            override suspend fun start(command: ProcessCommand): ProcessSession {
+                val shellCommand = command.arguments.last()
+                if ("slow" in shellCommand) {
+                    slowEntered.complete(Unit)
+                    awaitCancellation()
+                }
+                fastStarted.complete(Unit)
+                throw ProcessException("fast-sentinel-failure")
+            }
+            override fun close() {
+                closes++
+            }
+        }
+        val owner = Job()
+        val settings = MutableStateFlow<McpSettings>(
+            object : McpSettings {
+                override val mcpServers: Map<String, McpServerConfiguration> = mapOf(
+                    "a-slow" to McpServerConfiguration.Stdio("slow-server", "dev"),
+                    "b-fast" to McpServerConfiguration.Stdio("fast-server", "dev"),
+                )
+            },
+        )
+        val service = CoroutineScope(owner).McpServiceImpl(
+            settings = settings,
+            httpClientFactory = { error("Stdio must not instantiate HttpClient.") },
+            processClientFactory = { sharedProcessClient },
+        )
+        try {
+            withTimeout(5.seconds) {
+                slowEntered.await()
+                fastStarted.await()
+                val fastClient = service.clients.first { "b-fast" in it }.getValue("b-fast")
+                assertIs<McpClientState.Failed>(fastClient.state.first { it is McpClientState.Failed })
+            }
+            assertEquals(McpClientState.Connecting, service.clients.value.getValue("a-slow").state.value)
+        } finally {
+            service.close()
+            service.coroutineContext[Job]?.join()
+            owner.cancelAndJoin()
+        }
+        assertEquals(0, closes)
     }
 }
 

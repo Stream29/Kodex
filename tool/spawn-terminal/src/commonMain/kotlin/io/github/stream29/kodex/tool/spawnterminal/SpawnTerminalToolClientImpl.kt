@@ -5,6 +5,7 @@ package io.github.stream29.kodex.tool.spawnterminal
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.utils.shellclient.ProcessException
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
@@ -16,7 +17,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -227,10 +227,10 @@ internal class ManagedProcessSession(
     override suspend fun writeStdin(chars: String, closeInput: Boolean) {
         runSpawnTerminalProcessOperation {
             if (chars.isNotEmpty()) {
-                session.stdin.send(chars)
+                session.writeStdin(chars)
             }
             if (closeInput) {
-                session.stdin.close()
+                session.closeStdin()
             }
         }
     }
@@ -245,7 +245,7 @@ private suspend fun <Result> runSpawnTerminalProcessOperation(block: suspend () 
         block()
     } catch (failure: ProcessException) {
         throw SpawnTerminalToolException(failure.message?.takeIf { it.isNotBlank() } ?: "ProcessException", failure)
-    } catch (failure: ClosedSendChannelException) {
+    } catch (failure: ProcessStdinClosedException) {
         throw ShellStdinClosed(failure.message?.takeIf { it.isNotBlank() } ?: "Process standard input is closed.", failure)
     }
 

@@ -9,6 +9,7 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.utils.shellclient.ProcessException
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
+import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellProcessCommand
@@ -34,7 +35,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -613,15 +613,19 @@ private class PropertyProcessSession(
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
     private val stdinChannel: Channel<String> = Channel(Channel.UNLIMITED)
     private val stdoutBuffer = BoundedReferenceStdoutBuffer(quotaByteCount = quotaByteCount)
-    private val stderrBuffer = BoundedReferenceStdoutBuffer(quotaByteCount = quotaByteCount)
     private val exitCodeDeferred = CompletableDeferred<Int>()
 
-    override val stdin: SendChannel<String> get() = stdinChannel
     override val stdout: StdoutBuffer get() = stdoutBuffer
-    override val standardOutput: StdoutBuffer get() = stdoutBuffer
-    override val standardError: StdoutBuffer get() = stderrBuffer
     override val exitCode: Deferred<Int> get() = exitCodeDeferred
     val stdoutReadCount: Int get() = stdoutBuffer.readCount
+
+    override suspend fun writeStdin(text: String) {
+        if (!stdinChannel.trySend(text).isSuccess) throw ProcessStdinClosedException()
+    }
+
+    override suspend fun closeStdin() {
+        stdinChannel.close()
+    }
 
     var closeCount: Int = 0
         private set
@@ -950,9 +954,9 @@ private suspend fun <R> withRealPipeSession(
         session = started
         withTimeout(30.seconds) {
             for (chunk in utf8Chunks) {
-                started.stdin.send(chunk.decodeToString())
+                started.writeStdin(chunk.decodeToString())
             }
-            started.stdin.close()
+            started.closeStdin()
             assertEquals(0, started.exitCode.await(), "Pipe echo process must exit cleanly.")
         }
         return block(started.stdout)

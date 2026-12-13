@@ -79,8 +79,6 @@ val windowsConPtyTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertEquals(37, session.exitCode.await())
                 val merged = session.stdout.read()
                 assertTrue("kodex-conpty-final-tail" in merged.renderedBytes().decodeToString())
-                assertTrue("kodex-conpty-final-tail" in session.standardOutput.read().renderedBytes().decodeToString())
-                assertTrue(session.standardError.read().isEmpty)
                 session.scope.coroutineContext[Job]!!.join()
                 assertTrue(session.stdout.read(offset = merged.nextOffset).isEmpty)
             }

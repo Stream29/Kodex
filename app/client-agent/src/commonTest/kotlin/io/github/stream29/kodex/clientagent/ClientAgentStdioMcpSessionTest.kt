@@ -7,6 +7,10 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.processclient.ProcessException
+import io.github.stream29.kodex.utils.processclient.ProcessSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
@@ -17,10 +21,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -34,6 +41,80 @@ class ClientAgentStdioMcpSessionTest {
     @Test
     fun macosReusedGenerationRestartsAServerClearedInThePreviousSession(): Unit = runBlocking {
         if (currentOsPlatform() == OsPlatform.Macos) assertReusedGenerationRestartsClearedStdioServer()
+    }
+
+    @Test
+    fun multipleStdioServersShareOneProcessClientAndCreateZeroHttpClients(): Unit = runBlocking {
+        var createdClients = 0
+        var closedClients = 0
+        val startedCommands = Channel<String>(Channel.UNLIMITED)
+        val host = ClientAgentStdioMcpHost(
+            daemonScope = this,
+            environmentId = EnvironmentId("shared-process-client"),
+            userHome = Path("."),
+            processClientFactory = {
+                createdClients++
+                object : ProcessClient {
+                    override val coroutineContext: CoroutineContext = EmptyCoroutineContext
+                    override suspend fun start(command: ProcessCommand): ProcessSession {
+                        startedCommands.trySend(command.arguments.last())
+                        throw ProcessException("synthetic-start-failure")
+                    }
+                    override fun close() {
+                        closedClients++
+                    }
+                }
+            },
+        )
+        try {
+            val generation = ConnectionGeneration(1)
+            val states = attachStdioSession(host, generation)
+            host.apply(
+                EnvironmentControlFrame.McpStdioConfigSync(
+                    generation = generation,
+                    revision = 1,
+                    servers = mapOf(
+                        "alpha" to StdioMcpSpec("alpha-mcp"),
+                        "beta" to StdioMcpSpec("beta-mcp"),
+                    ),
+                ),
+            )
+            val seen = withTimeout(5_000L) {
+                setOf(startedCommands.receive(), startedCommands.receive())
+            }
+            assertEquals(setOf("alpha-mcp", "beta-mcp"), seen)
+            assertEquals(1, createdClients)
+            assertEquals(0, closedClients)
+
+            // Wait for both servers to settle to Failed (Transport), proving neither hit the HttpClient guard.
+            withTimeout(5_000L) {
+                var push = states.receive()
+                while (push.servers["alpha"]?.state !is McpClientState.Failed ||
+                    push.servers["beta"]?.state !is McpClientState.Failed
+                ) {
+                    push = states.receive()
+                }
+                assertFalse("HttpClient" in push.servers.toString())
+            }
+
+            // Removing one server keeps the shared daemon ProcessClient open.
+            host.apply(
+                EnvironmentControlFrame.McpStdioConfigSync(
+                    generation = generation,
+                    revision = 2,
+                    servers = mapOf("beta" to StdioMcpSpec("beta-mcp")),
+                ),
+            )
+            withTimeout(5_000L) {
+                var push = states.receive()
+                while (push.revision != 2L) push = states.receive()
+            }
+            assertEquals(1, createdClients)
+            assertEquals(0, closedClients)
+        } finally {
+            host.releaseConfigurationAndJoin()
+        }
+        assertEquals(1, closedClients)
     }
 }
 

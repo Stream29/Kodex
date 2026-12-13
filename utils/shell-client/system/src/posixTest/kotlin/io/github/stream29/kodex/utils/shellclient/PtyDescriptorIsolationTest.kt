@@ -67,8 +67,6 @@ val ptyDescriptorIsolationTest by testSuite(compartment = { TestCompartment.Real
                 withTimeout(2.seconds) {
                     assertEquals(19, process.exitCode.await())
                     assertTrue("root-tail" in process.stdout.read(offset = 0uL).renderedBytes().decodeToString())
-                    assertTrue("root-tail" in process.standardOutput.read(offset = 0uL).renderedBytes().decodeToString())
-                    assertTrue(process.standardError.read(offset = 0uL).isEmpty)
                     requireNotNull(process.scope.coroutineContext[Job]).join()
                 }
             } finally {
@@ -85,7 +83,7 @@ val ptyDescriptorIsolationTest by testSuite(compartment = { TestCompartment.Real
             val process = client.start(ptyCommand("IFS= read -r line || printf 'received-eot\\n'"))
             try {
                 withTimeout(5.seconds) {
-                    process.stdin.send("\u0004")
+                    process.writeStdin("\u0004")
                     assertEquals(0, process.exitCode.await())
                     assertTrue("received-eot" in process.stdout.read(offset = 0uL).renderedBytes().decodeToString())
                 }
@@ -108,7 +106,7 @@ val ptyDescriptorIsolationTest by testSuite(compartment = { TestCompartment.Real
                     }
                     coroutineScope {
                         val sender = async(start = CoroutineStart.UNDISPATCHED) {
-                            process.stdin.send("x".repeat(1_048_576))
+                            process.writeStdin("x".repeat(1_048_576))
                         }
                         delay(100.milliseconds)
                         assertFalse(sender.isCompleted)

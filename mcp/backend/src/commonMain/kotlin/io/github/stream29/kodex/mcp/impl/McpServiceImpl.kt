@@ -11,6 +11,7 @@ import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.persistedAuthenticationState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
@@ -51,8 +52,9 @@ public actual class McpServiceImpl internal constructor(
     private val settings: StateFlow<McpSettings>,
     private val configurationStore: McpConfigurationStore?,
     private val tokenRefresher: McpOAuthTokenRefresher?,
-    private val httpClient: HttpClient = scope.McpStreamableHttpClient(),
-    private val processClient: ProcessClient = scope.ProcessClient(),
+    private val httpClientFactory: () -> HttpClient = { scope.McpStreamableHttpClient() },
+    private val processClientFactory: () -> ProcessClient = { scope.ProcessClient() },
+    private val ownsProcessClient: Boolean = true,
     private val stdioWorkingDirectoryOverride: Path? = null,
 ) : McpService, CoroutineScope by scope {
     actual override val coroutineContext: CoroutineContext
@@ -60,6 +62,8 @@ public actual class McpServiceImpl internal constructor(
 
     private val transitionMutex: Mutex = Mutex()
     private var serviceState: McpServiceState = McpServiceState()
+    private var lazyHttpClient: HttpClient? = null
+    private var lazyProcessClient: ProcessClient? = null
 
     actual override val clients: StateFlow<Map<String, McpClient>>
         field = MutableStateFlow(emptyMap())
@@ -168,8 +172,16 @@ public actual class McpServiceImpl internal constructor(
         withContext(NonCancellable) {
             reconciliation.retiredOwners.forEach { owner -> owner.close() }
         }
-        reconciliation.createdOwners.forEach { owner -> owner.reconnect() }
+        reconciliation.createdOwners.forEach { owner ->
+            launch { owner.reconnect() }
+        }
     }
+
+    private fun requireHttpClient(): HttpClient =
+        lazyHttpClient ?: httpClientFactory().also { lazyHttpClient = it }
+
+    private fun requireProcessClient(): ProcessClient =
+        lazyProcessClient ?: processClientFactory().also { lazyProcessClient = it }
 
     private fun createOwner(
         name: String,
@@ -177,11 +189,16 @@ public actual class McpServiceImpl internal constructor(
     ): McpClientOwner {
         val authorizationMutex = Mutex()
         val serverHttpClient = if (configuration is McpServerConfiguration.StreamableHttp) {
-            httpClient.withMcpAuthorization { forceRefresh ->
+            requireHttpClient().withMcpAuthorization { forceRefresh ->
                 authorizationMutex.withLock {
                     authorizationToken(name, forceRefresh)
                 }
             }
+        } else {
+            null
+        }
+        val serverProcessClient = if (configuration is McpServerConfiguration.Stdio) {
+            requireProcessClient()
         } else {
             null
         }
@@ -190,7 +207,7 @@ public actual class McpServiceImpl internal constructor(
             serverName = name,
             initialConfiguration = configuration,
             openTransport = { configurationProvider ->
-                configurationProvider().openTransport(serverHttpClient)
+                configurationProvider().openTransport(serverHttpClient, serverProcessClient)
             },
             publishCatalog = ::publishCatalog,
             release = { serverHttpClient?.close() },
@@ -199,12 +216,14 @@ public actual class McpServiceImpl internal constructor(
 
     private suspend fun McpServerConfiguration.openTransport(
         serverHttpClient: HttpClient?,
+        serverProcessClient: ProcessClient?,
     ): Transport =
         when (this) {
             is McpServerConfiguration.StreamableHttp ->
                 requireNotNull(serverHttpClient).openMcpStreamableHttpTransport(this)
 
-            is McpServerConfiguration.Stdio -> processClient.openMcpStdioTransport(this, stdioWorkingDirectoryOverride)
+            is McpServerConfiguration.Stdio ->
+                requireNotNull(serverProcessClient).openMcpStdioTransport(this, stdioWorkingDirectoryOverride)
         }
 
     private suspend fun authorizationToken(
@@ -303,15 +322,17 @@ public actual class McpServiceImpl internal constructor(
 
     private suspend fun releaseResources() {
         withContext(NonCancellable) {
-            val owners = transitionMutex.withLock {
-                serviceState.owners.values.toList().also {
-                    serviceState = McpServiceState()
-                    clients.value = emptyMap()
-                    authentication.value = emptyMap()
-                }
+            val (owners, ownedProcessClient) = transitionMutex.withLock {
+                val currentOwners = serviceState.owners.values.toList()
+                val processClientToClose = if (ownsProcessClient) lazyProcessClient else null
+                lazyProcessClient = null
+                serviceState = McpServiceState()
+                clients.value = emptyMap()
+                authentication.value = emptyMap()
+                currentOwners to processClientToClose
             }
             owners.forEach { owner -> owner.close() }
-            processClient.close()
+            ownedProcessClient?.close()
         }
     }
 }
@@ -326,6 +347,8 @@ public actual fun CoroutineScope.McpServiceImpl(
     configurationStore: McpConfigurationStore?,
     tokenRefresher: McpOAuthTokenRefresher?,
     stdioWorkingDirectoryOverride: Path?,
+    httpClientFactory: (() -> HttpClient)?,
+    processClientFactory: (() -> ProcessClient)?,
 ): McpServiceImpl {
     val trimmedNames = settings.value.mcpServers.keys.map(String::trim)
     require(trimmedNames.none(String::isEmpty)) { "An MCP server name must not be blank." }
@@ -337,6 +360,9 @@ public actual fun CoroutineScope.McpServiceImpl(
             settings = settings,
             configurationStore = configurationStore,
             tokenRefresher = tokenRefresher,
+            httpClientFactory = httpClientFactory ?: { serviceScope.McpStreamableHttpClient() },
+            processClientFactory = processClientFactory ?: { serviceScope.ProcessClient() },
+            ownsProcessClient = processClientFactory == null,
             stdioWorkingDirectoryOverride = stdioWorkingDirectoryOverride,
         )
     }

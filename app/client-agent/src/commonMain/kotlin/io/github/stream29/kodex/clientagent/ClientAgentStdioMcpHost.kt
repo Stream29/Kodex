@@ -19,6 +19,7 @@ import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.processclient.ProcessClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -43,8 +44,10 @@ internal class ClientAgentStdioMcpHost(
     daemonScope: CoroutineScope,
     private val environmentId: EnvironmentId,
     private val userHome: Path?,
+    private val processClientFactory: (CoroutineScope) -> ProcessClient = { it.ProcessClient() },
 ) {
     private val hostScope = daemonScope.supervisorChildScope()
+    private val sharedProcessClient = lazy { processClientFactory(hostScope) }
     private val activeSession = MutableStateFlow<SessionBinding?>(null)
     private val applied = MutableStateFlow<AppliedConfig?>(null)
     private val changes = Channel<Unit>(Channel.CONFLATED)
@@ -123,6 +126,7 @@ internal class ClientAgentStdioMcpHost(
         activeSession.value = null
         applied.value = null
         changes.close()
+        if (sharedProcessClient.isInitialized()) sharedProcessClient.value.close()
         hostScope.cancel()
     }
 
@@ -219,7 +223,12 @@ internal class ClientAgentStdioMcpHost(
                 }
                 val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
                 try {
-                    val mcp = scope.McpServiceImpl(settings, stdioWorkingDirectoryOverride = userHome)
+                    val mcp = scope.McpServiceImpl(
+                        settings = settings,
+                        stdioWorkingDirectoryOverride = userHome,
+                        httpClientFactory = { error("Client-agent stdio MCP host must not instantiate HttpClient.") },
+                        processClientFactory = { sharedProcessClient.value },
+                    )
                     service.value = mcp
                     var catalogClient: McpClient? = null
                     mcp.clients.collectLatest { clients ->
