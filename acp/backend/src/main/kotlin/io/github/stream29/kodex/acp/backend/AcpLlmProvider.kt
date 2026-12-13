@@ -86,10 +86,14 @@ private typealias SettingsPatch = (KodexAgentSettings) -> KodexAgentSettings?
 public const val AcpRecoveryContinuationPrompt: String =
     "Connection was briefly interrupted; continue your previous task in the conversation's language."
 
-private val AgyAlertNotice = Regex(
-    """^\s*⚠\uFE0F?\s*(?:individual quota (?:reached|exceeded)\b|failed to construct executor:|[^\r\n]*?\b(?:usage|quota|rate)[ -]limit\b)""",
+private val AgyWireAlertFrame = Regex("""^\r?\n⚠\uFE0F?[ \t]+\S[^\r\n]*\r?\n$""")
+private val AgyKnownAlertText = Regex(
+    """^\s*⚠\uFE0F?\s*(?:individual quota (?:reached|exceeded)\b|failed to construct executor:|[^\r\n]*?\b(?:usage|quota|rate)[ -]limit\b|[^\r\n]*?\b(?:ai\s+)?credits?\s+balance\b|there was a network issue connecting to the server\b|[A-Z][A-Z0-9_]+\s*\(code\s+\d{3}\):)[^\r\n]*\s*$""",
     RegexOption.IGNORE_CASE,
 )
+
+private fun isAgyWireAlertFrame(s: CharSequence): Boolean = AgyWireAlertFrame.matches(s)
+private fun isAgyAlertSegment(s: CharSequence): Boolean = isAgyWireAlertFrame(s) || AgyKnownAlertText.matches(s)
 
 /** Resolves the durable ACP cursor for this binding at the supplied main-track frontier. */
 public suspend fun KodexAgentStorage.activeAcpContinuation(
@@ -201,18 +205,26 @@ public class AcpLlmProvider(
         (host as? AskUserWaiterCleanup)?.cancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected)
     }
 
-    private inner class PromptOutput(
+    private class PromptOutput(
         private val host: ProviderHost,
         private val handle: AcpBridgeHandle,
         private val sink: ProviderStreamSink,
         private val continuation: StableContinuation,
         private val isAgy: Boolean,
     ) {
+        private sealed interface PendingAlert {
+            // Can still be ordinary text if this message continues.
+            data class InCurrentMessage(val raw: String) : PendingAlert
+            // Retain the diagnostic across an output boundary, but never replay it into text.
+            data class BeforeBoundary(val message: String) : PendingAlert
+        }
+
         private val cursor = continuation.cursor as ContinuationCursor.Acp
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
         private val text = StringBuilder()
         private var part: Part? = null
+        private var pendingAlert: PendingAlert? = null
         private var latestUsage: AcpContextUsage? = null
         private var hasNativeAsk = false
 
@@ -302,22 +314,30 @@ public class AcpLlmProvider(
             // Keep the buffered answer intact: orphan settlements precede the final answer,
             // which must remain the terminal history event for a successful prompt.
             retirePendingTools("Tool call did not complete before ACP turn ended (stopReason=$stopReason).")
-            val hasFinalText = part == Part.Message && text.isNotBlank()
-            val alert = isAgy && hasFinalText && AgyAlertNotice.containsMatchIn(text)
+            var hasFinalText = part == Part.Message && text.isNotBlank()
+            val pending = pendingAlert
+            val segmentAlert = when {
+                !isAgy -> null
+                hasFinalText && isAgyAlertSegment(text) -> text.toString().trim().also {
+                    part = null
+                    text.clear()
+                    hasFinalText = false
+                }
+                pending is PendingAlert.InCurrentMessage -> pending.raw.trim()
+                !hasFinalText && pending is PendingAlert.BeforeBoundary -> pending.message
+                else -> null
+            }
+            pendingAlert = null
             val error = when {
                 preempted -> null
-                alert -> text.toString()
+                segmentAlert != null -> segmentAlert
                 stopReason == "cancelled" -> "ACP turn cancelled by the remote client."
                 stopReason != "end_turn" -> "ACP turn stopped with reason: $stopReason"
                 !hasFinalText && !hasNativeAsk -> "ACP turn stopped with reason: end_turn (no final message)."
                 else -> null
             }
-            if (alert && !preempted) {
-                part = null
-                text.clear()
-            }
             val usage = latestUsage ?: result.usage
-            val meta = promptMetadata(result, usage, isAgy && error == null && hasFinalText)
+            val meta = promptMetadata(result, usage, measureAgyResponse = isAgy && error == null && hasFinalText)
             flush(
                 finalMessage = stopReason == "end_turn" && error == null,
                 trailing = listOfNotNull(meta, continuation),
@@ -329,6 +349,33 @@ public class AcpLlmProvider(
 
         private suspend fun addText(next: Part, delta: String) {
             if (delta.isEmpty()) return
+            if (isAgy) {
+                val pending = pendingAlert as? PendingAlert.InCurrentMessage
+                when (next) {
+                    Part.Message -> {
+                        if (pending != null) {
+                            pendingAlert = null
+                            appendText(Part.Message, pending.raw)
+                        }
+                        if (isAgyWireAlertFrame(delta)) {
+                            pendingAlert = PendingAlert.InCurrentMessage(delta)
+                            return
+                        }
+                    }
+                    Part.Reasoning -> if (pending != null) {
+                        if (part == Part.Message && text.isNotEmpty()) {
+                            pendingAlert = null
+                            appendText(Part.Message, pending.raw)
+                        } else if (part == null) {
+                            pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
+                        }
+                    }
+                }
+            }
+            appendText(next, delta)
+        }
+
+        private suspend fun appendText(next: Part, delta: String) {
             if (part != next) {
                 flush(finalMessage = false)
                 part = next
@@ -353,6 +400,17 @@ public class AcpLlmProvider(
             publishEnd: Boolean = true,
             patchSettings: SettingsPatch? = null,
         ) {
+            val endingPart = part
+            if (isAgy && !finalMessage) {
+                val pending = pendingAlert
+                if (part == Part.Message && isAgyAlertSegment(text)) {
+                    pendingAlert = PendingAlert.BeforeBoundary(text.toString().trim())
+                    part = null
+                    text.clear()
+                } else if (pending is PendingAlert.InCurrentMessage) {
+                    pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
+                }
+            }
             val output = when (part) {
                 Part.Reasoning -> StableReasoning(ResponseItem.Reasoning(
                     summary = listOf(ReasoningItemReasoningSummary.SummaryText(text = text.toString())),
@@ -370,7 +428,7 @@ public class AcpLlmProvider(
             if (batch.isNotEmpty() || patchSettings != null) commitOutput(batch, retainCursor, patchSettings)
             part = null
             text.clear()
-            if (output != null && publishEnd) sink.emit(AgentStreamEvent.PartEnded)
+            if (endingPart != null && publishEnd) sink.emit(AgentStreamEvent.PartEnded)
         }
 
         private suspend fun commitOutput(

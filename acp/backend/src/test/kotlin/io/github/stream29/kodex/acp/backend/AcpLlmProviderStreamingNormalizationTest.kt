@@ -5,10 +5,10 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import kotlin.test.assertFailsWith
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -36,10 +36,13 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -338,24 +341,231 @@ class AcpLlmProviderStreamingNormalizationTest {
     @Test
     fun knownAgyAlertsTerminateWithoutCommittingAnAssistantAnswer() = runTest {
         for (body in listOf(
-            "Individual quota reached. Try again later.",
-            "5-hour third-party usage limit reached. Try again later.",
+            "Your AI credits balance is too low to continue.",
+            "There was a network issue connecting to the server, please try again.",
+            "NOT_FOUND (code 404): Requested entity was not found.",
+            "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+            "Individual quota reached. Resets in 15 minutes.",
+            "5-hour third-party usage limit reached. Resets in 2 hours.",
             "failed to construct executor: complete diagnostic",
+        )) {
+            val notice = "⚠ $body"
+            for (chunks in listOf(listOf("\n$notice\n"), listOf(notice), listOf("⚠ ", body))) {
+                val host = TestHost(acpSettings())
+                val wire = ProviderWire(onPrompt = { prompt ->
+                    for (chunk in chunks) messageChunk(prompt.sid, chunk)
+                    complete(prompt, "end_turn")
+                })
+                withProvider(host, { wire }, command = "agy") { provider ->
+                    val error = assertFailsWith<IllegalStateException> {
+                        request(provider, host, host.accept(user("Work")))
+                    }
+                    assertEquals(notice, error.message, "Chunks: $chunks")
+                    assertTrue(host.history().none { it is StableAssistantMessage }, notice)
+                    if (chunks == listOf("\n$notice\n")) {
+                        assertTrue(host.outputs.single().none { it is AgentStreamEvent.TextDelta }, notice)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unknownAgyWireAlertIsInterceptedButStandardAcpKeepsTheSameText() = runTest {
+        val frame = "\r\n⚠\uFE0F\tUpstream service temporarily overloaded.\r\n"
+        for (command in listOf("agy", "test-acp")) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                messageChunk(prompt.sid, frame, updateType = "assistant_message")
+                complete(prompt, "end_turn")
+            })
+            withProvider(host, { wire }, command = command) { provider ->
+                val turn = host.accept(user("Work"))
+                if (command == "agy") {
+                    val error = assertFailsWith<IllegalStateException> { request(provider, host, turn) }
+                    assertEquals(frame.trim(), error.message)
+                    assertTrue(host.history().none { it is StableAssistantMessage })
+                    assertTrue(host.outputs.single().none { it is AgentStreamEvent.TextDelta })
+                } else {
+                    assertEquals(RequestFinish.Finish, request(provider, host, turn))
+                    assertEquals(assistant(frame), host.history().filterIsInstance<StableAssistantMessage>().single())
+                    assertEquals(listOf(frame), host.textDeltas())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun agyAlertBeforeToolSettlementRetainsTheDiagnosticWithoutCommentary() = runTest {
+        for (body in listOf(
+            "NOT_FOUND (code 404): Requested entity was not found.", // #2302 c98
+            "There was a network issue connecting to the server, please try again.", // #2014 c567
+        )) {
+            val frame = "\n⚠ $body\n"
+            for (chunks in listOf(listOf(frame), listOf("\n⚠ ", "$body\n"))) {
+                val host = TestHost(acpSettings())
+                val wire = ProviderWire(onPrompt = { prompt ->
+                    update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"in_progress"}""")
+                    for (chunk in chunks) messageChunk(prompt.sid, chunk)
+                    update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"completed"}""")
+                    complete(prompt, "end_turn")
+                })
+                withProvider(host, { wire }, command = "agy") { provider ->
+                    val error = assertFailsWith<IllegalStateException> {
+                        request(provider, host, host.accept(user("Work")))
+                    }
+                    assertEquals(frame.trim(), error.message, "Chunks: $chunks")
+                    val history = host.history()
+                    assertEquals("completed", history.filterIsInstance<StableAcpToolCall>().single().status)
+                    assertTrue(history.none { it is StableAssistantMessage })
+                    assertEquals(if (chunks.size == 1) 0 else 1, host.outputs.single().count { it == AgentStreamEvent.PartEnded })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun trailingAgyAlertKeepsEarlierTextAsCommentaryAndRetainsUsage() = runTest {
+        val host = TestHost(acpSettings())
+        val answer = "Working on it..."
+        val frame = "\n⚠ Your AI credits balance is too low to continue.\n"
+        val wire = ProviderWire(onPrompt = { prompt ->
+            messageChunk(prompt.sid, answer)
+            messageChunk(prompt.sid, frame)
+            update(prompt.sid, """{"sessionUpdate":"usage_update","used":120,"size":240}""")
+            complete(prompt, "end_turn")
+        })
+        withProvider(host, { wire }, command = "agy") { provider ->
+            val error = assertFailsWith<IllegalStateException> {
+                request(provider, host, host.accept(user("Work")))
+            }
+            assertEquals(frame.trim(), error.message)
+            val history = host.history()
+            assertEquals(assistant(answer).copy(phase = MessagePhase.Commentary), history.filterIsInstance<StableAssistantMessage>().single())
+            assertEquals(LlmRequestMeta.Usage(120, 240), history.filterIsInstance<LlmRequestMeta.Usage>().single())
+            assertEquals(listOf(answer), host.textDeltas())
+        }
+    }
+
+    @Test
+    fun agyWarningLinesFoldBackIntoOrdinaryAnswersInOrder() = runTest {
+        for (chunks in listOf(
+            listOf("风险提示：", "\n⚠ 注意：此处有风险\n", "建议如下..."),
+            listOf("\n⚠ 注意：\n", "详细说明..."),
+            listOf("⚠ failed to construct executor: 根因如下\n\n1. ..."),
         )) {
             val host = TestHost(acpSettings())
             val wire = ProviderWire(onPrompt = { prompt ->
-                update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ "}}""")
-                answer(prompt, body)
+                for (chunk in chunks) messageChunk(prompt.sid, chunk)
+                complete(prompt, "end_turn")
+            })
+            withProvider(host, { wire }, command = "agy") { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Explain this warning"))))
+                assertEquals(assistant(chunks.joinToString("")), host.history().filterIsInstance<StableAssistantMessage>().single())
+                assertEquals(chunks, host.textDeltas())
+                assertIs<AgentStreamEvent.MessageStarted>(host.outputs.single().first())
+            }
+        }
+    }
+
+    @Test
+    fun agyAlertBeforeToolDoesNotOverrideARecoveredFinalAnswer() = runTest {
+        val host = TestHost(acpSettings())
+        val finalText = "Recovered and finished."
+        val wire = ProviderWire(onPrompt = { prompt ->
+            messageChunk(prompt.sid, "\n⚠ There was a network issue connecting to the server, please try again.\n")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Retry lookup","status":"completed"}""")
+            answer(prompt, finalText)
+        })
+        withProvider(host, { wire }, command = "agy") { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+            assertEquals(assistant(finalText), host.history().filterIsInstance<StableAssistantMessage>().single())
+            assertEquals(listOf(finalText), host.textDeltas())
+        }
+    }
+
+    @Test
+    fun agyAlertDoesNotTurnCooperativePreemptionIntoAFailure() = runTest {
+        val notice = "⚠ Your AI credits balance is too low to continue."
+        for (chunks in listOf(listOf("\n$notice\n"), listOf("⚠ ", "Your AI credits balance is too low to continue."))) {
+            val host = seededHost("ext-live")
+            val wire = ProviderWire()
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Work"))) }
+                val prompt = wire.prompts.receive()
+                for (chunk in chunks) wire.messageChunk(prompt.sid, chunk)
+                host.leading = user("Follow up")
+                host.signalSteer()
+                runCurrent()
+                assertEquals(listOf(prompt.sid), wire.cancellations)
+                wire.complete(prompt, "cancelled")
+                assertEquals(RequestFinish.Continue, running.await())
+                assertTrue(host.history().none { it is StableAssistantMessage || it is StableError })
+            }
+        }
+    }
+
+    @Test
+    fun agyReasoningBoundaryKeepsAlertOnlyWhenThereIsNoPrecedingText() = runTest {
+        val frame = "\n⚠ 注意：此处有风险\n"
+        for (prefix in listOf("", "Working...")) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                if (prefix.isNotEmpty()) messageChunk(prompt.sid, prefix)
+                messageChunk(prompt.sid, frame)
+                messageChunk(prompt.sid, "Thinking", updateType = "agent_thought_chunk")
+                complete(prompt, "end_turn")
             })
             withProvider(host, { wire }, command = "agy") { provider ->
                 val error = assertFailsWith<IllegalStateException> {
                     request(provider, host, host.accept(user("Work")))
                 }
-                assertEquals("⚠ $body", error.message)
+                val history = host.history()
+                assertEquals(1, history.count { it is StableReasoning })
+                val messages = history.filterIsInstance<StableAssistantMessage>()
+                if (prefix.isEmpty()) {
+                    assertEquals(frame.trim(), error.message)
+                    assertTrue(messages.isEmpty())
+                    assertTrue(host.textDeltas().isEmpty())
+                } else {
+                    assertEquals("ACP turn stopped with reason: end_turn (no final message).", error.message)
+                    assertEquals(assistant(prefix + frame).copy(phase = MessagePhase.Commentary), messages.single())
+                    assertEquals(listOf(prefix, frame), host.textDeltas())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun agyAlertIsNotCommittedByRpcFailureCleanup() = runTest {
+        val notice = "⚠ There was a network issue connecting to the server, please try again."
+        for (chunks in listOf(listOf("\n$notice\n"), listOf("⚠ ", "There was a network issue connecting to the server, please try again."))) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                for (chunk in chunks) messageChunk(prompt.sid, chunk)
+                fail(prompt.id, "Prompt request failed")
+            })
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val failure = assertFailsWith<AcpRpcException> {
+                    request(provider, host, host.accept(user("Work")))
+                }
+                assertTrue(failure.message.orEmpty().contains("Prompt request failed"))
                 assertTrue(host.history().none { it is StableAssistantMessage })
             }
         }
     }
+
+    private suspend fun ProviderWire.messageChunk(sessionId: String, text: String, updateType: String = "agent_message_chunk") {
+        update(sessionId, buildJsonObject {
+            put("sessionUpdate", updateType)
+            put("content", buildJsonObject {
+                put("type", "text")
+                put("text", text)
+            })
+        }.toString())
+    }
+
+    private fun TestHost.textDeltas(): List<String> = outputs.single().filterIsInstance<AgentStreamEvent.TextDelta>().map { it.delta }
 
     @Test
     fun steerFormattingPreservesUserMedia() {

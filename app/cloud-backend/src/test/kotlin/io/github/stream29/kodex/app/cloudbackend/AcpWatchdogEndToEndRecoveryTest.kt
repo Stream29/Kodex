@@ -26,9 +26,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -38,8 +42,15 @@ import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesApiRequest
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
@@ -53,7 +64,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.launch
@@ -67,7 +78,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -177,14 +187,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             )
 
             suspend fun inspectInMemorySnapshot(id: AgentId): TurnAgentSnapshot? {
-                if (id != agentId) return null
-                val frontier = storage.currentMainTrackFrontier()
-                val phase = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
-                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted, AgentState.Error -> WatchdogAgentPhase.Parked
-                    is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
-                    AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
-                }
-                return TurnAgentSnapshot(frontier, phase)
+                return if (id == agentId) storage.watchdogSnapshot() else null
             }
 
             suspend fun steer(command: String, text: String) {
@@ -265,6 +268,153 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             }
         }
     }
+
+    test("#2728: agy credits alert parks in Error; switching to Responses permits an explicit clean Resume") {
+        runTest {
+            val agentId = AgentId(2728)
+            val userText = "Continue the original task."
+            val input = StableUserMessage(listOf(ContentItem.InputText(userText)))
+            val alert = "\n⚠ Your AI credits balance is too low to continue.\n"
+            val finalText = "Resumed the original task."
+            val acpPrompts = mutableListOf<List<String>>()
+            val responsesRequests = mutableListOf<ResponsesApiRequest>()
+            val generation = 1L
+            val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, agyAcp = true, generation = generation)
+            val envProvider = object : AcpEnvironmentBridgeProvider {
+                override fun listAcpEnvironments() = listOf(descriptor)
+                override fun resolveEnvironmentByName(name: String) = descriptor.takeIf { it.displayName == name }
+                override fun resolveEnvironmentById(environmentId: String) = descriptor.takeIf { it.environmentId == environmentId }
+
+                override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
+                    generation to EndToEndAcpTransport { sid, texts, emitUpdate ->
+                        acpPrompts += texts
+                        emitUpdate(sid, buildJsonObject {
+                            put("sessionUpdate", "agent_message_chunk")
+                            put("content", buildJsonObject {
+                                put("type", "text")
+                                put("text", alert)
+                            })
+                        }.toString())
+                        "end_turn"
+                    }
+            }
+            val configService = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), envProvider)
+            configService.upsertClientConfig("agy-cfg", "Agy", descriptor.environmentId, "agy", listOf("acp"), emptyMap())
+            val settings = KodexAgentSettings(
+                cwd = AgentCwd(descriptor.environmentId, "/repo"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
+            )
+            val storage = InMemoryKodexAgentStorage(settings, agentId = agentId)
+            val leaseTtlMs = 500L
+            val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
+            val client = mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse()) }
+                createResponse { request ->
+                    responsesRequests += request
+                    val message = ResponseItem.Message(
+                        id = ResponseItemId("resume-final-message"),
+                        role = MessageRole.Assistant,
+                        content = listOf(ContentItem.OutputText(finalText)),
+                        phase = MessagePhase.FinalAnswer,
+                    )
+                    flowOf(
+                        ResponsesStreamEvent.OutputItemAdded(0, message.copy(content = emptyList())),
+                        ResponsesStreamEvent.OutputItemDone(0, message),
+                        ResponsesStreamEvent.Completed(Response(id = "resume-final-response", endTurn = true)),
+                    )
+                }
+            }
+            val bridges = DefaultAcpBridgeRegistry(
+                scope = backgroundScope,
+                configService = configService,
+                envProvider = envProvider,
+                storageForAgent = { id -> storage.also { check(id == agentId) } },
+                injectKodexSystemPrompt = false,
+            )
+            val dependencies = KodexAgentDependencies(
+                client = client,
+                modelCatalog = ownedOpenAiModelCatalog(client = client),
+                contextSettings = TestAgentContextSettings,
+                turnStore = turnStore,
+                clock = object : Clock {
+                    override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
+                },
+                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
+                acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
+            )
+            val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused in alert recovery") })
+                .buildMasterAgentRuntime(
+                    dependencies = dependencies,
+                    turnStore = turnStore,
+                    recoverInterruptedTurns = true,
+                    acpBridgeRegistry = bridges,
+                )
+            val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
+                if (id == agentId) storage.watchdogSnapshot() else null
+            })
+            suspend fun currentState(): AgentState = storage.currentMainTrackFrontier().let {
+                storage.getStateAt(it.revertClock, it.mainTrackIndex)
+            }
+            try {
+                turnStore.enqueueControl(agentId, TurnControl.Steer("initial", storage.currentHead().revertClock, listOf(input)))
+                val failure = assertFailsWith<IllegalStateException> { runtime.drainControls() }
+                assertEquals(alert.trim(), failure.message)
+                assertEquals(listOf(listOf(userText)), acpPrompts)
+
+                val failedHead = storage.latestIndex()
+                val failedHistory = storage.getCommitsIn(0..failedHead, AgentCommitType.All).map { it.commit }
+                assertEquals(StableError(alert.trim()), failedHistory.filterIsInstance<StableError>().single())
+                assertTrue(failedHistory.none { it is StableAssistantMessage })
+                assertEquals(AgentState.Error, currentState())
+                assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
+                advanceTimeBy(leaseTtlMs + 1)
+                assertEquals(0, watchdog.reconcileExpired())
+                assertTrue(turnStore.listControlsWithVersion(agentId).commands.isEmpty())
+
+                val model = OpenAiModelId("test-model")
+                turnStore.enqueueControl(agentId, TurnControl.ReconfigureExecution(
+                    "switch-to-responses",
+                    storage.currentHead().revertClock,
+                    ExecutionConfigurationIntent.Patch.Runner(ExecutionRunnerTarget.Responses(model, providerId = "test-provider")),
+                ))
+                runtime.drainControls()
+                assertEquals(AgentState.Error, currentState())
+                assertTrue(responsesRequests.isEmpty())
+                val switchCommits = storage.getCommitsIn((failedHead + 1)..storage.latestIndex(), AgentCommitType.All).map { it.commit }
+                val switchedSettings = switchCommits.filterIsInstance<KodexAgentSettings>().single()
+                assertEquals(model, assertIs<AgentRunnerSettings.Responses>(switchedSettings.runner).providerConfig.model)
+                assertEquals(StableContinuationInvalid("switch_llm"), switchCommits.filterIsInstance<StableContinuationInvalid>().single())
+
+                turnStore.enqueueControl(agentId, TurnControl.Resume("resume", storage.currentHead().revertClock))
+                runtime.drainControls()
+                val replay = responsesRequests.single().input
+                val userMessages = replay.filterIsInstance<ResponseItem.Message>().filter { it.role == MessageRole.User }
+                assertEquals(input.content, userMessages.single().content)
+                assertTrue(replay.none { "⚠" in it.toString() || "StableError" in it.toString() })
+                assertEquals(AgentState.AssistantFinal, currentState())
+                val final = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
+                    .map { it.commit }.filterIsInstance<StableAssistantMessage>().single()
+                assertEquals(MessagePhase.FinalAnswer, final.phase)
+                assertEquals(listOf(ContentItem.OutputText(finalText)), final.content)
+            } finally {
+                bridges.close()
+                dependencies.close()
+                turnStore.close()
+            }
+        }
+    }
+}
+
+private suspend fun InMemoryKodexAgentStorage.watchdogSnapshot(): TurnAgentSnapshot {
+    val frontier = currentMainTrackFrontier()
+    val state = getStateAt(frontier.revertClock, frontier.mainTrackIndex)
+    val phase = when (state) {
+        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted,
+        AgentState.Error -> WatchdogAgentPhase.Parked
+        is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
+        AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
+    }
+    return TurnAgentSnapshot(frontier, phase, isError = state == AgentState.Error)
 }
 
 private class EndToEndAcpTransport(
