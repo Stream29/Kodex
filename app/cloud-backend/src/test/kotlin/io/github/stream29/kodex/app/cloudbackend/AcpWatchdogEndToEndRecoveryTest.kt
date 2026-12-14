@@ -62,11 +62,13 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
@@ -78,9 +80,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 
@@ -408,7 +412,343 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             }
         }
     }
+
+    test("agy empty catalog recovers once in-turn; persistent empty catalog and online timeout settle single StableError with zero Watchdog spin and preserve D1/D5 boundaries") {
+        runTest {
+            // Part 1: Resumed agy session with valid watermark w -> consecutive empty catalog settles single StableError,
+            // zero Watchdog recovery across multiple leases, cursor w preserved; subsequent Resume catches up I(w, h).
+            run {
+                val agentId = AgentId(2849)
+                var openIndex = 0
+                val promptsSeen = mutableListOf<Pair<String, List<String>>>()
+                val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, generation = 1L)
+                val envProvider = object : AcpEnvironmentBridgeProvider {
+                    override fun listAcpEnvironments() = listOf(descriptor)
+                    override fun resolveEnvironmentByName(name: String) = descriptor.takeIf { it.displayName == name }
+                    override fun resolveEnvironmentById(environmentId: String) = descriptor.takeIf { it.environmentId == environmentId }
+                    override suspend fun openTransport(
+                        environmentId: String,
+                        command: String,
+                        args: List<String>,
+                        agentId: AgentId?,
+                    ): Pair<Long, AcpTransport> {
+                        val attempt = ++openIndex
+                        val openOptions = if (attempt <= 2) "[]" else HealthyE2eAgyConfigOptionsJson
+                        return 1L to EndToEndAcpTransport(
+                            openConfigOptionsJson = openOptions,
+                            setConfigOptionsJson = openOptions,
+                            onPrompt = { sid, texts, emitUpdate ->
+                                promptsSeen += sid to texts
+                                emitUpdate(sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Caught up cleanly."}}""")
+                                "end_turn"
+                            },
+                        )
+                    }
+                }
+                val configService = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), envProvider)
+                configService.upsertClientConfig("agy-cfg", "Agy", descriptor.environmentId, "agy", listOf("acp"), emptyMap())
+                val initialSettings = KodexAgentSettings(
+                    cwd = AgentCwd(descriptor.environmentId, "/repo"),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
+                )
+                val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
+                storage.seedCommits(
+                    StableContinuation(
+                        ContinuationCursor.Acp("agy-cfg", initialSettings.cwd, "ext-e2e-resume", lastDispatchedCommitIndex = 0),
+                        storage.cacheNonce(),
+                    ),
+                )
+                val leaseTtlMs = 500L
+                val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
+                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val bridges = DefaultAcpBridgeRegistry(
+                    scope = backgroundScope,
+                    configService = configService,
+                    envProvider = envProvider,
+                    storageForAgent = { id -> storage.also { check(id == agentId) } },
+                    injectKodexSystemPrompt = false,
+                    monotonicTimeMs = { testScheduler.currentTime },
+                )
+                val dependencies = KodexAgentDependencies(
+                    client = client,
+                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    contextSettings = TestAgentContextSettings,
+                    turnStore = turnStore,
+                    clock = object : Clock {
+                        override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
+                    },
+                    toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
+                    acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
+                )
+                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
+                    .buildMasterAgentRuntime(
+                        dependencies = dependencies,
+                        turnStore = turnStore,
+                        recoverInterruptedTurns = true,
+                        acpBridgeRegistry = bridges,
+                    )
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
+                    if (id == agentId) storage.watchdogSnapshot() else null
+                })
+                try {
+                    turnStore.enqueueControl(
+                        agentId,
+                        TurnControl.Steer(
+                            "msg-1",
+                            storage.currentHead().revertClock,
+                            listOf(StableUserMessage(listOf(ContentItem.InputText("Original unsent input")))),
+                        ),
+                    )
+                    val failure = assertFailsWith<IllegalStateException> { runtime.drainControls() }
+                    assertFalse(failure is RecoverableTurnInterruptionException)
+                    assertEquals(2, openIndex, "Must open at most 1 extra bridge for empty catalog")
+                    assertTrue(promptsSeen.isEmpty(), "Zero prompt may be sent on exhausted empty catalog")
+
+                    val history = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All).map { it.commit }
+                    val errorCommit = history.filterIsInstance<StableError>().single()
+                    assertTrue("2 attempts" in errorCommit.message, errorCommit.message)
+                    assertTrue(history.none { it is StableContinuationInvalid }, "Empty catalog must not invalidate w")
+                    assertEquals(TurnState.NotActive, turnStore.getTurnState(agentId))
+                    assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
+
+                    // Advance across multiple lease TTLs: Watchdog MUST NOT enqueue Resume or open new bridges.
+                    repeat(4) {
+                        advanceTimeBy(leaseTtlMs + 1)
+                        assertEquals(0, watchdog.reconcileExpired())
+                    }
+                    assertEquals(2, openIndex)
+                    assertTrue(turnStore.listControlsWithVersion(agentId).commands.isEmpty())
+
+                    // D1/D5: Explicit Resume after agy recovers delivers I(w, h) = ["Original unsent input"] on same s!
+                    turnStore.enqueueControl(agentId, TurnControl.Resume("resume-after-recovery", storage.currentHead().revertClock))
+                    runtime.drainControls()
+                    assertEquals(3, openIndex)
+                    assertEquals(listOf("ext-e2e-resume" to listOf("Original unsent input")), promptsSeen)
+                    assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
+                } finally {
+                    bridges.close()
+                    dependencies.close()
+                    turnStore.close()
+                }
+            }
+
+            // Part 2: Cold session (no prior valid w) -> online 45 s cold-attach budget exhaustion settles single StableError,
+            // zero Watchdog recovery, and D5 Error stop boundary prevents blind replay of pre-Error input on Resume.
+            run {
+                val agentId = AgentId(2829)
+                var openIndex = 0
+                val promptsSeen = mutableListOf<Pair<String, List<String>>>()
+                val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, generation = 1L)
+                val envProvider = object : AcpEnvironmentBridgeProvider {
+                    override fun listAcpEnvironments() = listOf(descriptor)
+                    override fun resolveEnvironmentByName(name: String) = descriptor.takeIf { it.displayName == name }
+                    override fun resolveEnvironmentById(environmentId: String) = descriptor.takeIf { it.environmentId == environmentId }
+                    override suspend fun openTransport(
+                        environmentId: String,
+                        command: String,
+                        args: List<String>,
+                        agentId: AgentId?,
+                    ): Pair<Long, AcpTransport> {
+                        val attempt = ++openIndex
+                        return 1L to EndToEndAcpTransport(
+                            openConfigOptionsJson = if (attempt == 1) "[]" else HealthyE2eAgyConfigOptionsJson,
+                            setConfigOptionsJson = HealthyE2eAgyConfigOptionsJson,
+                            onOpen = {
+                                when (attempt) {
+                                    1 -> {
+                                        delay(20.seconds)
+                                        false
+                                    }
+                                    2 -> true // Hang attempt 2 until 45 s total monotonic budget expires (25 s remaining < 30 s RPC timeout)
+                                    else -> false
+                                }
+                            },
+                            onPrompt = { sid, texts, emitUpdate ->
+                                promptsSeen += sid to texts
+                                emitUpdate(sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Resumed cold."}}""")
+                                "end_turn"
+                            },
+                        )
+                    }
+                }
+                val configService = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), envProvider)
+                configService.upsertClientConfig("agy-cfg", "Agy", descriptor.environmentId, "agy", listOf("acp"), emptyMap())
+                val initialSettings = KodexAgentSettings(
+                    cwd = AgentCwd(descriptor.environmentId, "/repo"),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
+                )
+                val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
+                val leaseTtlMs = 5_000L
+                val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
+                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val bridges = DefaultAcpBridgeRegistry(
+                    scope = backgroundScope,
+                    configService = configService,
+                    envProvider = envProvider,
+                    storageForAgent = { id -> storage.also { check(id == agentId) } },
+                    injectKodexSystemPrompt = false,
+                    monotonicTimeMs = { testScheduler.currentTime },
+                )
+                val dependencies = KodexAgentDependencies(
+                    client = client,
+                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    contextSettings = TestAgentContextSettings,
+                    turnStore = turnStore,
+                    clock = object : Clock {
+                        override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
+                    },
+                    toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
+                    acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
+                )
+                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
+                    .buildMasterAgentRuntime(
+                        dependencies = dependencies,
+                        turnStore = turnStore,
+                        recoverInterruptedTurns = true,
+                        acpBridgeRegistry = bridges,
+                    )
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
+                    if (id == agentId) storage.watchdogSnapshot() else null
+                })
+                try {
+                    turnStore.enqueueControl(
+                        agentId,
+                        TurnControl.Steer(
+                            "cold-1",
+                            storage.currentHead().revertClock,
+                            listOf(StableUserMessage(listOf(ContentItem.InputText("Cold pre-error input")))),
+                        ),
+                    )
+                    val draining = launch {
+                        val failure = assertFailsWith<IllegalStateException> { runtime.drainControls() }
+                        assertFalse(failure is RecoverableTurnInterruptionException)
+                    }
+                    advanceTimeBy(45.seconds)
+                    runCurrent()
+                    draining.join()
+
+                    assertEquals(2, openIndex)
+                    assertTrue(promptsSeen.isEmpty())
+                    val errors = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
+                        .map { it.commit }
+                        .filterIsInstance<StableError>()
+                    assertEquals(1, errors.size)
+                    assertTrue("45000" in errors.single().message, errors.single().message)
+                    assertEquals(WatchdogAgentPhase.Parked, storage.watchdogSnapshot().phase)
+
+                    repeat(3) {
+                        advanceTimeBy(leaseTtlMs + 1)
+                        assertEquals(0, watchdog.reconcileExpired())
+                    }
+                    assertEquals(2, openIndex)
+
+                    // D5 cold-start Error stop boundary: explicit Resume does NOT replay pre-Error input directly,
+                    // instead supplies bounded SQL history instruction + neutral resume prompt.
+                    turnStore.enqueueControl(agentId, TurnControl.Resume("cold-resume", storage.currentHead().revertClock))
+                    runtime.drainControls()
+                    assertEquals(3, openIndex)
+                    val delivered = promptsSeen.single().second
+                    assertTrue(delivered.none { "Cold pre-error input" in it }, delivered.toString())
+                    assertTrue(delivered.any { "kodex agent sql --stdin" in it }, delivered.toString())
+                } finally {
+                    bridges.close()
+                    dependencies.close()
+                    turnStore.close()
+                }
+            }
+
+            // Part 3: Single-attempt empty catalog recovers cleanly on Attempt 2 within one TurnRunner drain (zero StableError).
+            run {
+                val agentId = AgentId(2818)
+                var openIndex = 0
+                val promptsSeen = mutableListOf<Pair<String, List<String>>>()
+                val descriptor = AcpEnvironmentDescriptor("env-e2e", "MacBook", online = true, generation = 1L)
+                val envProvider = object : AcpEnvironmentBridgeProvider {
+                    override fun listAcpEnvironments() = listOf(descriptor)
+                    override fun resolveEnvironmentByName(name: String) = descriptor.takeIf { it.displayName == name }
+                    override fun resolveEnvironmentById(environmentId: String) = descriptor.takeIf { it.environmentId == environmentId }
+                    override suspend fun openTransport(
+                        environmentId: String,
+                        command: String,
+                        args: List<String>,
+                        agentId: AgentId?,
+                    ): Pair<Long, AcpTransport> {
+                        val attempt = ++openIndex
+                        val openOptions = if (attempt == 1) "[]" else HealthyE2eAgyConfigOptionsJson
+                        return 1L to EndToEndAcpTransport(
+                            openConfigOptionsJson = openOptions,
+                            setConfigOptionsJson = openOptions,
+                            onPrompt = { sid, texts, emitUpdate ->
+                                promptsSeen += sid to texts
+                                emitUpdate(sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered in-turn."}}""")
+                                "end_turn"
+                            },
+                        )
+                    }
+                }
+                val configService = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), envProvider)
+                configService.upsertClientConfig("agy-cfg", "Agy", descriptor.environmentId, "agy", listOf("acp"), emptyMap())
+                val initialSettings = KodexAgentSettings(
+                    cwd = AgentCwd(descriptor.environmentId, "/repo"),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
+                )
+                val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
+                val turnStore = InMemoryTurnStore(leaseTtlMs = 5_000L, nowMs = { testScheduler.currentTime })
+                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val bridges = DefaultAcpBridgeRegistry(
+                    scope = backgroundScope,
+                    configService = configService,
+                    envProvider = envProvider,
+                    storageForAgent = { id -> storage.also { check(id == agentId) } },
+                    injectKodexSystemPrompt = false,
+                    monotonicTimeMs = { testScheduler.currentTime },
+                )
+                val dependencies = KodexAgentDependencies(
+                    client = client,
+                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    contextSettings = TestAgentContextSettings,
+                    turnStore = turnStore,
+                    clock = object : Clock {
+                        override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
+                    },
+                    toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
+                    acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
+                )
+                val runtime = KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unused") })
+                    .buildMasterAgentRuntime(
+                        dependencies = dependencies,
+                        turnStore = turnStore,
+                        recoverInterruptedTurns = true,
+                        acpBridgeRegistry = bridges,
+                    )
+                try {
+                    turnStore.enqueueControl(
+                        agentId,
+                        TurnControl.Steer(
+                            "recover-1",
+                            storage.currentHead().revertClock,
+                            listOf(StableUserMessage(listOf(ContentItem.InputText("First prompt on fresh agy")))),
+                        ),
+                    )
+                    runtime.drainControls()
+                    assertEquals(2, openIndex)
+                    assertEquals(listOf("ext-e2e" to listOf("First prompt on fresh agy")), promptsSeen)
+                    val history = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All).map { it.commit }
+                    assertTrue(history.none { it is StableError })
+                    val frontier = storage.currentMainTrackFrontier()
+                    assertEquals(AgentState.AssistantFinal, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                } finally {
+                    bridges.close()
+                    dependencies.close()
+                    turnStore.close()
+                }
+            }
+        }
+    }
 }
+
+private const val HealthyE2eAgyConfigOptionsJson: String =
+    """[{"id":"mode","name":"Mode","currentValue":"accept-edits","options":[{"value":"accept-edits","name":"Accept Edits"}]},{"id":"model","name":"Model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}]"""
 
 private suspend fun InMemoryKodexAgentStorage.watchdogSnapshot(): TurnAgentSnapshot {
     val frontier = currentMainTrackFrontier()
@@ -428,6 +768,9 @@ private suspend fun InMemoryKodexAgentStorage.watchdogSnapshot(): TurnAgentSnaps
 }
 
 private class EndToEndAcpTransport(
+    private val openConfigOptionsJson: String = HealthyE2eAgyConfigOptionsJson,
+    private val setConfigOptionsJson: String = HealthyE2eAgyConfigOptionsJson,
+    private val onOpen: (suspend () -> Boolean)? = null,
     private val onPrompt: suspend (
         sessionId: String,
         texts: List<String>,
@@ -453,12 +796,13 @@ private class EndToEndAcpTransport(
                 }.toString(),
             )
             "session/resume", "session/load", "session/new" -> {
+                if (onOpen != null && onOpen.invoke()) return
                 val sid = message["params"]?.jsonObject?.get("sessionId")?.jsonPrimitive?.content ?: "ext-e2e"
                 incoming.send(
                     buildJsonObject {
                         put("jsonrpc", "2.0")
                         put("id", id)
-                        put("result", AcpContractJson.parseToJsonElement("""{"sessionId":"$sid","configOptions":[]}"""))
+                        put("result", AcpContractJson.parseToJsonElement("""{"sessionId":"$sid","configOptions":$openConfigOptionsJson}"""))
                     }.toString(),
                 )
             }
@@ -466,7 +810,7 @@ private class EndToEndAcpTransport(
                 buildJsonObject {
                     put("jsonrpc", "2.0")
                     put("id", id)
-                    put("result", AcpContractJson.parseToJsonElement("""{"configOptions":[]}"""))
+                    put("result", AcpContractJson.parseToJsonElement("""{"configOptions":$setConfigOptionsJson}"""))
                 }.toString(),
             )
             "session/prompt" -> {

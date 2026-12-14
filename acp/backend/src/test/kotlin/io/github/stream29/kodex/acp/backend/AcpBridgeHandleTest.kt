@@ -3,7 +3,9 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -13,20 +15,26 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpBridgeHandleTest {
@@ -420,6 +428,7 @@ class AcpBridgeHandleTest {
         val t2 = HandleCompactTransport(
             advertiseCompact = false,
             openConfig = mapOf("mode" to "review", "model" to "m2"),
+            optionChoices = mapOf("model" to listOf("m2")),
         )
         val t3 = HandleCompactTransport(
             advertiseCompact = false,
@@ -511,6 +520,211 @@ class AcpBridgeHandleTest {
             assertFalse(t3.calls.any { it.first == "session/set_config_option" })
         }
     }
+
+    @Test
+    fun coldAttachBudgetTimeoutClosesUndeliveredAttemptWithoutPublishingOrRetiringHandle() = runTest {
+        val t1 = HandleCompactTransport(
+            advertiseCompact = false,
+            hangOpen = true,
+            closeIncomingOnClose = false,
+        )
+        val t2 = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1")),
+        )
+        val queue = ArrayDeque(listOf(t1, t2))
+        val invocations = mutableListOf<String>()
+        val provider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments() = listOf(AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L))
+            override fun resolveEnvironmentByName(name: String) = listAcpEnvironments().firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String) = listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
+                error("Expected invocation-bound launch")
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId,
+                invocationId: String,
+            ): Pair<Long, AcpTransport> {
+                invocations += invocationId
+                return 1L to queue.removeFirst()
+            }
+        }
+        val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), provider)
+        val handle = AcpBridgeHandle(
+            scope = backgroundScope,
+            agentId = AgentId(9),
+            configService = service,
+            envProvider = provider,
+            injectKodexSystemPrompt = false,
+            registryManaged = true,
+            expectedGeneration = 1L,
+            monotonicTimeMs = { testScheduler.currentTime },
+        )
+        val agy = AcpClientConfig(
+            id = "agy-cfg",
+            name = "Agy",
+            environmentId = "env",
+            command = "agy",
+            args = listOf("acp"),
+            updatedAt = kotlin.time.Clock.System.now(),
+        )
+        handle.use {
+            val attaching = async {
+                val thrown: Throwable = assertFailsWith<Exception> {
+                    handle.ensureAttached(
+                        clientConfig = agy,
+                        cwd = "/repo",
+                        expectedExternalSessionId = null,
+                        configOverrides = emptyMap(),
+                        coldAttachRemaining = 10.seconds,
+                        attemptNumber = 1,
+                    )
+                }
+                assertFalse(thrown is RecoverableTurnInterruptionException)
+                assertIs<AcpColdAttachTimeoutException>(thrown)
+            }
+            advanceTimeBy(10.seconds)
+            runCurrent()
+            val timeout = attaching.await()
+            assertTrue("session_new" in timeout.message.orEmpty())
+            assertFalse(t1.isOpen)
+            assertFalse(handle.isAttached)
+            assertNull(handle.sessionConfig.value)
+            assertFalse(handle.hasLiveProcess(invocations[0], "env", 1L))
+
+            // Handle is not permanently retired; a subsequent healthy attach succeeds cleanly and
+            // late frames/reader end on t1 cannot pollute or close t2.
+            val recovered = assertIs<AcpAttachResult.Created>(
+                handle.ensureAttached(
+                    clientConfig = agy,
+                    cwd = "/repo",
+                    expectedExternalSessionId = null,
+                    configOverrides = emptyMap(),
+                    coldAttachRemaining = 45.seconds,
+                    attemptNumber = 2,
+                ),
+            )
+            assertEquals("m1", recovered.configOptions.single().currentValue)
+            assertTrue(handle.hasLiveProcess(invocations[1], "env", 1L))
+            t1.emitConfigUpdate(recovered.externalSessionId, mapOf("model" to "stale"))
+            t1.finishIncoming()
+            runCurrent()
+            assertTrue(handle.isAttached)
+            assertEquals("m1", handle.sessionConfig.value?.options?.single()?.currentValue)
+        }
+    }
+
+    @Test
+    fun reusedFastPathNonCancellableWriteIsNotTruncatedByColdAttachBudgetAndEmptiedReusedClosesByIdentity() = runTest {
+        val transport = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1", "m2")),
+            manualConfig = true,
+        )
+        val provider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments() = listOf(AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L))
+            override fun resolveEnvironmentByName(name: String) = listAcpEnvironments().firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String) = listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) = 1L to transport
+        }
+        val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), provider)
+        val agy = AcpClientConfig(
+            id = "agy-cfg",
+            name = "Agy",
+            environmentId = "env",
+            command = "agy",
+            args = listOf("acp"),
+            updatedAt = kotlin.time.Clock.System.now(),
+        )
+        val handle = AcpBridgeHandle(
+            scope = backgroundScope,
+            agentId = null,
+            configService = service,
+            envProvider = provider,
+            injectKodexSystemPrompt = false,
+            monotonicTimeMs = { testScheduler.currentTime },
+        )
+        handle.use {
+            assertIs<AcpAttachResult.Resumed>(handle.ensureAttached(agy, "/repo", "external", emptyMap()))
+
+            // Even with a tiny 1 ms coldAttachRemaining, Reused fast path runs outside cold-attach timeout.
+            val reusing = async {
+                handle.ensureAttached(
+                    clientConfig = agy,
+                    cwd = "/repo",
+                    expectedExternalSessionId = "external",
+                    configOverrides = mapOf("model" to "m2"),
+                    coldAttachRemaining = 1.milliseconds,
+                )
+            }
+            val call = transport.configCalls.receive()
+            advanceTimeBy(5.seconds)
+            runCurrent()
+            assertFalse(reusing.isCompleted)
+            transport.replyConfigWithChoices(call, mapOf("mode" to "accept-edits", "model" to "m2"), mapOf("model" to listOf("m1", "m2")))
+            val reused = assertIs<AcpAttachResult.Reused>(reusing.await())
+            assertEquals("m2", reused.configOptions.single().currentValue)
+
+            // Late empty catalog update on reused attachment causes ensureAttached to close by identity and throw AcpEmptyModelCatalogException.
+            transport.emitEmptyConfigUpdate("external")
+            runCurrent()
+            assertFailsWith<AcpEmptyModelCatalogException> {
+                handle.ensureAttached(agy, "/repo", "external", emptyMap())
+            }
+            assertFalse(transport.isOpen)
+            assertFalse(handle.isAttached)
+            assertNull(handle.sessionConfig.value)
+        }
+    }
+
+    @Test
+    fun parentCancelAndDisconnectBeatColdAttachTimeout() = runTest {
+        // 1) Parent cancellation propagates CancellationException (not AcpColdAttachTimeoutException).
+        run {
+            val transport = HandleCompactTransport(advertiseCompact = false, hangOpen = true)
+            val (handle, base) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            val agy = base.copy(command = "agy")
+            handle.use {
+                var caught: Throwable? = null
+                val job = launch {
+                    try {
+                        handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 45.seconds)
+                    } catch (t: Throwable) {
+                        caught = t
+                        throw t
+                    }
+                }
+                runCurrent()
+                job.cancelAndJoin()
+                assertIs<CancellationException>(caught)
+                assertFalse(transport.isOpen)
+                assertFalse(handle.isAttached)
+            }
+        }
+
+        // 2) Real environment disconnect during hung attach throws AcpEnvironmentOfflineException (recoverable).
+        run {
+            val transport = HandleCompactTransport(advertiseCompact = false, hangOpen = true)
+            val (handle, base) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            val agy = base.copy(command = "agy")
+            handle.use {
+                val attaching = async {
+                    assertFailsWith<AcpEnvironmentOfflineException> {
+                        handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 45.seconds)
+                    }
+                }
+                runCurrent()
+                handle.onEnvironmentDisconnected("env", generation = 1L)
+                attaching.await()
+                assertFalse(transport.isOpen)
+                assertFalse(handle.isAttached)
+            }
+        }
+    }
 }
 
 private class HandleCompactTransport(
@@ -518,7 +732,9 @@ private class HandleCompactTransport(
     private val onPrompt: suspend () -> Unit = {},
     private val onCancel: suspend () -> Unit = {},
     private val hangPrompt: Boolean = false,
+    private val hangOpen: Boolean = false,
     private val openConfig: Map<String, String> = emptyMap(),
+    private val optionChoices: Map<String, List<String>> = emptyMap(),
     private val manualConfig: Boolean = false,
     private val closeIncomingOnClose: Boolean = true,
 ) : AcpTransport {
@@ -551,6 +767,9 @@ private class HandleCompactTransport(
             onPrompt()
             if (hangPrompt) return
         }
+        if ((method == "session/new" || method == "session/resume" || method == "session/load") && hangOpen) {
+            return
+        }
         if (method == "session/set_config_option" && manualConfig) {
             configCalls.send(ConfigCall(request.getValue("id"), params))
             return
@@ -558,9 +777,9 @@ private class HandleCompactTransport(
         val result = when (method) {
             "initialize" -> buildJsonObject { put("agentCapabilities", buildJsonObject {}) }
             "session/prompt" -> buildJsonObject { put("stopReason", "end_turn") }
-            "session/resume", "session/load" -> buildJsonObject {
+            "session/new", "session/resume", "session/load" -> buildJsonObject {
                 put("sessionId", "external")
-                put("configOptions", options(openConfig))
+                put("configOptions", options(openConfig, optionChoices))
                 if (advertiseCompact) {
                     incoming.send(buildJsonObject {
                         put("jsonrpc", "2.0")
@@ -583,11 +802,31 @@ private class HandleCompactTransport(
         reply(promptId, buildJsonObject { put("stopReason", reason) })
 
     suspend fun replyConfig(call: ConfigCall, vararg values: Pair<String, String>) =
-        reply(call.id, buildJsonObject { put("configOptions", options(values.toMap())) })
+        reply(call.id, buildJsonObject { put("configOptions", options(values.toMap(), optionChoices)) })
 
-    private fun options(values: Map<String, String>) = kotlinx.serialization.json.JsonArray(values.map { (id, value) ->
-        buildJsonObject { put("id", id); put("currentValue", value) }
-    })
+    suspend fun replyConfigWithChoices(
+        call: ConfigCall,
+        values: Map<String, String>,
+        choices: Map<String, List<String>>,
+    ) = reply(call.id, buildJsonObject { put("configOptions", options(values, choices)) })
+
+    private fun options(values: Map<String, String>, choices: Map<String, List<String>> = emptyMap()) =
+        kotlinx.serialization.json.JsonArray(values.map { (id, value) ->
+            buildJsonObject {
+                put("id", id)
+                put("currentValue", value)
+                choices[id]?.let { list ->
+                    put(
+                        "options",
+                        buildJsonArray {
+                            for (choice in list) {
+                                add(buildJsonObject { put("value", choice); put("name", choice) })
+                            }
+                        },
+                    )
+                }
+            }
+        })
 
     private suspend fun reply(id: kotlinx.serialization.json.JsonElement, result: JsonObject) {
         incoming.send(buildJsonObject {
@@ -605,7 +844,21 @@ private class HandleCompactTransport(
                 put("sessionId", sessionId)
                 put("update", buildJsonObject {
                     put("sessionUpdate", "config_option_update")
-                    put("configOptions", options(values))
+                    put("configOptions", options(values, optionChoices))
+                })
+            })
+        }.toString())
+    }
+
+    suspend fun emitEmptyConfigUpdate(sessionId: String) {
+        incoming.send(buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "session/update")
+            put("params", buildJsonObject {
+                put("sessionId", sessionId)
+                put("update", buildJsonObject {
+                    put("sessionUpdate", "config_option_update")
+                    put("configOptions", buildJsonArray {})
                 })
             })
         }.toString())

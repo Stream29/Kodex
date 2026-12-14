@@ -5,12 +5,15 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -21,6 +24,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -280,10 +284,132 @@ class AcpClientConfigServiceTest {
         assertTrue(store.getClientConfig("agy-1")!!.cachedConfigOptions.isEmpty())
         assertEquals(nonceAfterCreate + 1L, service.streamCatalogNonce().first())
     }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun probeRejectsAgyEmptyCatalogWithoutTouchingCacheClosesSessionAndAllowsUnactivatedAgyAndEmptyNonAgy() = runTest {
+        val store = InMemoryAcpClientConfigStore()
+        var nextTransport: () -> ProbeTransport = { ProbeTransport() }
+        val envProvider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
+                listOf(AcpEnvironmentDescriptor("env-1", "MacBook", online = true, generation = 1L))
+
+            override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+                listAcpEnvironments().firstOrNull { it.displayName == name }
+
+            override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
+                listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId?,
+            ): Pair<Long, AcpTransport> = 1L to nextTransport()
+        }
+        val service = AcpClientConfigService(backgroundScope, store, envProvider)
+        val agy = service.upsertClientConfig("agy-1", "Agy", "env-1", "/usr/local/bin/agy", listOf("acp"), mapOf("model" to "gemini-pro"))
+        val nonAgy = service.upsertClientConfig("codex-1", "Codex", "env-1", "codex-acp", listOf("--stdio"), emptyMap())
+
+        // 1) Seed valid cache via healthy agy probe with blank currentValue (probe does not require active model).
+        val unactivatedHealthy = ProbeTransport(
+            newSessionResultJson = """
+                {
+                  "sessionId": "ext-probe-unactivated",
+                  "configOptions": [
+                    {"id":"mode","name":"Mode","currentValue":"accept-edits","options":[{"value":"accept-edits","name":"Accept Edits"}]},
+                    {"id":"model","name":"Model","currentValue":"","options":[{"group":"Gemini","options":[{"value":"gemini-pro","name":"Gemini Pro"},{"value":"  ","name":"Blank"},{"value":"gemini-pro","name":"Dup"}]}]}
+                  ]
+                }
+            """.trimIndent(),
+        )
+        nextTransport = { unactivatedHealthy }
+        val seeded = service.probeClientConfigOptions(agy.id, cwd = "/repo")
+        assertEquals(listOf("model"), seeded.cachedConfigOptions.map { it.id })
+        assertEquals("", seeded.cachedConfigOptions.single().currentValue)
+        assertEquals(listOf("initialize", "session/new", "session/close"), unactivatedHealthy.methods)
+        assertFalse(unactivatedHealthy.isOpen)
+        val nonceAfterHealthy = service.streamCatalogNonce().first()
+
+        // 2) Every empty agy catalog form rejects with IllegalStateException (G105 UNAVAILABLE),
+        // executes session/close, preserves close cleanup error as suppressed, never writes CAS or bumps nonce.
+        val emptyPayloads = listOf(
+            """{"sessionId":"ext-absent"}""",
+            """{"sessionId":"ext-empty","configOptions":[]}""",
+            """{"sessionId":"ext-no-model","configOptions":[{"id":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}]}""",
+            """{"sessionId":"ext-blank-choices","configOptions":[{"id":"model","currentValue":"","options":[{"value":""},{"value":"   "},{"value":null}]}]}""",
+        )
+        for ((idx, payload) in emptyPayloads.withIndex()) {
+            val transport = ProbeTransport(
+                newSessionResultJson = payload,
+                failCloseMessage = if (idx == 0) "close failed during cleanup" else null,
+            )
+            nextTransport = { transport }
+            val failure = assertFailsWith<AcpEmptyModelCatalogException> {
+                service.probeClientConfigOptions(agy.id, cwd = "/repo")
+            }
+            assertTrue(agy.id in failure.message.orEmpty())
+            assertTrue("env-1" in failure.message.orEmpty())
+            assertEquals(listOf("initialize", "session/new", "session/close"), transport.methods)
+            assertFalse(transport.isOpen)
+            if (idx == 0) {
+                assertTrue(failure.suppressedExceptions.any { "close failed during cleanup" in it.message.orEmpty() })
+            }
+            assertEquals(nonceAfterHealthy, service.streamCatalogNonce().first())
+            assertEquals(seeded.cachedConfigOptions, store.getClientConfig(agy.id)!!.cachedConfigOptions)
+        }
+
+        // 3) Non-agy empty catalog still succeeds legally and caches empty list.
+        val nonAgyEmpty = ProbeTransport(newSessionResultJson = """{"sessionId":"ext-non-agy","configOptions":[]}""")
+        nextTransport = { nonAgyEmpty }
+        val probedNonAgy = service.probeClientConfigOptions(nonAgy.id, cwd = "/repo")
+        assertTrue(probedNonAgy.cachedConfigOptions.isEmpty())
+        assertEquals(listOf("initialize", "session/new", "session/close"), nonAgyEmpty.methods)
+        assertEquals(nonceAfterHealthy + 1L, service.streamCatalogNonce().first())
+
+        // 4) Caller cancellation during probe propagates CancellationException, closes transport, zero CAS/nonce bump.
+        val probeStarted = CompletableDeferred<Unit>()
+        val hangingTransport = ProbeTransport(
+            onNewSession = {
+                probeStarted.complete(Unit)
+                awaitCancellation()
+            },
+        )
+        nextTransport = { hangingTransport }
+        val nonceBeforeCancel = service.streamCatalogNonce().first()
+        var caught: Throwable? = null
+        val job = launch {
+            try {
+                service.probeClientConfigOptions(agy.id, cwd = "/repo")
+            } catch (t: Throwable) {
+                caught = t
+                throw t
+            }
+        }
+        probeStarted.await()
+        job.cancelAndJoin()
+        assertIs<CancellationException>(caught)
+        assertFalse(hangingTransport.isOpen)
+        assertEquals(nonceBeforeCancel, service.streamCatalogNonce().first())
+        assertEquals(seeded.cachedConfigOptions, store.getClientConfig(agy.id)!!.cachedConfigOptions)
+    }
 }
 
-private class ProbeTransport : AcpTransport {
+private class ProbeTransport(
+    private val newSessionResultJson: String = """
+        {
+          "sessionId": "ext-probe",
+          "configOptions": [
+            {"id":"mode","name":"Mode","currentValue":"accept-edits","options":[{"value":"accept-edits","name":"Accept Edits"}]},
+            {"id":"model","name":"Model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}
+          ]
+        }
+    """.trimIndent(),
+    private val failCloseMessage: String? = null,
+    private val onNewSession: (suspend () -> Unit)? = null,
+) : AcpTransport {
     private val incoming = Channel<String>(Channel.UNLIMITED)
+    val methods = mutableListOf<String>()
     override val bridgeId: String = "probe-transport"
     override val incomingLines = incoming.receiveAsFlow()
     override var isOpen: Boolean = true
@@ -292,20 +418,31 @@ private class ProbeTransport : AcpTransport {
     override suspend fun sendLine(jsonRpcLine: String) {
         val message = AcpContractJson.parseToJsonElement(jsonRpcLine).jsonObject
         val method = message.getValue("method").jsonPrimitive.content
+        methods += method
         val id = message["id"] ?: return
+        if (method == "session/new" && onNewSession != null) {
+            onNewSession.invoke()
+            return
+        }
+        if (method == "session/close" && failCloseMessage != null) {
+            incoming.send(
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put(
+                        "error",
+                        buildJsonObject {
+                            put("code", -32000)
+                            put("message", failCloseMessage)
+                        },
+                    )
+                }.toString(),
+            )
+            return
+        }
         val result: JsonObject = when (method) {
             "initialize" -> AcpContractJson.parseToJsonElement("""{"agentCapabilities":{}}""").jsonObject
-            "session/new" -> AcpContractJson.parseToJsonElement(
-                """
-                {
-                  "sessionId": "ext-probe",
-                  "configOptions": [
-                    {"id":"mode","name":"Mode","currentValue":"accept-edits","options":[{"value":"accept-edits","name":"Accept Edits"}]},
-                    {"id":"model","name":"Model","currentValue":"gemini-pro","options":[{"value":"gemini-pro","name":"Gemini Pro"}]}
-                  ]
-                }
-                """.trimIndent(),
-            ).jsonObject
+            "session/new" -> AcpContractJson.parseToJsonElement(newSessionResultJson).jsonObject
             else -> buildJsonObject {}
         }
         incoming.send(

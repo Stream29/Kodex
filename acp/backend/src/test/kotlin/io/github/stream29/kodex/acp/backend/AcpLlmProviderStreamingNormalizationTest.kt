@@ -357,7 +357,7 @@ class AcpLlmProviderStreamingNormalizationTest {
             val notice = "⚠ $body"
             for (chunks in listOf(listOf("\n$notice\n"), listOf(notice), listOf("⚠ ", body))) {
                 val host = TestHost(acpSettings())
-                val wire = ProviderWire(onPrompt = { prompt ->
+                val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                     for (chunk in chunks) messageChunk(prompt.sid, chunk)
                     complete(prompt, "end_turn")
                 })
@@ -380,10 +380,13 @@ class AcpLlmProviderStreamingNormalizationTest {
         val frame = "\r\n⚠\uFE0F\tUpstream service temporarily overloaded.\r\n"
         for (command in listOf("agy", "test-acp")) {
             val host = TestHost(acpSettings())
-            val wire = ProviderWire(onPrompt = { prompt ->
-                messageChunk(prompt.sid, frame, updateType = "assistant_message")
-                complete(prompt, "end_turn")
-            })
+            val wire = ProviderWire(
+                openConfigOptionsJson = if (command == "agy") HealthyAgyConfigOptionsJson else null,
+                onPrompt = { prompt ->
+                    messageChunk(prompt.sid, frame, updateType = "assistant_message")
+                    complete(prompt, "end_turn")
+                },
+            )
             withProvider(host, { wire }, command = command) { provider ->
                 val turn = host.accept(user("Work"))
                 if (command == "agy") {
@@ -409,7 +412,7 @@ class AcpLlmProviderStreamingNormalizationTest {
             val frame = "\n⚠ $body\n"
             for (chunks in listOf(listOf(frame), listOf("\n⚠ ", "$body\n"))) {
                 val host = TestHost(acpSettings())
-                val wire = ProviderWire(onPrompt = { prompt ->
+                val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                     update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"in_progress"}""")
                     for (chunk in chunks) messageChunk(prompt.sid, chunk)
                     update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"completed"}""")
@@ -434,7 +437,7 @@ class AcpLlmProviderStreamingNormalizationTest {
         val host = TestHost(acpSettings())
         val answer = "Working on it..."
         val frame = "\n⚠ Your AI credits balance is too low to continue.\n"
-        val wire = ProviderWire(onPrompt = { prompt ->
+        val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
             messageChunk(prompt.sid, answer)
             messageChunk(prompt.sid, frame)
             update(prompt.sid, """{"sessionUpdate":"usage_update","used":120,"size":240}""")
@@ -460,7 +463,7 @@ class AcpLlmProviderStreamingNormalizationTest {
             listOf("⚠ failed to construct executor: 根因如下\n\n1. ..."),
         )) {
             val host = TestHost(acpSettings())
-            val wire = ProviderWire(onPrompt = { prompt ->
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                 for (chunk in chunks) messageChunk(prompt.sid, chunk)
                 complete(prompt, "end_turn")
             })
@@ -477,7 +480,7 @@ class AcpLlmProviderStreamingNormalizationTest {
     fun agyAlertBeforeToolDoesNotOverrideARecoveredFinalAnswer() = runTest {
         val host = TestHost(acpSettings())
         val finalText = "Recovered and finished."
-        val wire = ProviderWire(onPrompt = { prompt ->
+        val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
             messageChunk(prompt.sid, "\n⚠ There was a network issue connecting to the server, please try again.\n")
             update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Retry lookup","status":"completed"}""")
             answer(prompt, finalText)
@@ -494,7 +497,7 @@ class AcpLlmProviderStreamingNormalizationTest {
         val notice = "⚠ Your AI credits balance is too low to continue."
         for (chunks in listOf(listOf("\n$notice\n"), listOf("⚠ ", "Your AI credits balance is too low to continue."))) {
             val host = seededHost("ext-live")
-            val wire = ProviderWire()
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson)
             withProvider(host, { wire }, command = "agy") { provider ->
                 val running = async { request(provider, host, host.accept(user("Work"))) }
                 val prompt = wire.prompts.receive()
@@ -515,7 +518,7 @@ class AcpLlmProviderStreamingNormalizationTest {
         val frame = "\n⚠ 注意：此处有风险\n"
         for (prefix in listOf("", "Working...")) {
             val host = TestHost(acpSettings())
-            val wire = ProviderWire(onPrompt = { prompt ->
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                 if (prefix.isNotEmpty()) messageChunk(prompt.sid, prefix)
                 messageChunk(prompt.sid, frame)
                 messageChunk(prompt.sid, "Thinking", updateType = "agent_thought_chunk")
@@ -553,7 +556,7 @@ class AcpLlmProviderStreamingNormalizationTest {
         val notice = "⚠ There was a network issue connecting to the server, please try again."
         for (chunks in listOf(listOf("\n$notice\n"), listOf("⚠ ", "There was a network issue connecting to the server, please try again."))) {
             val host = TestHost(acpSettings())
-            val wire = ProviderWire(onPrompt = { prompt ->
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                 for (chunk in chunks) messageChunk(prompt.sid, chunk)
                 fail(prompt.id, "Prompt request failed")
             })
@@ -593,7 +596,7 @@ val acpSilentEndTurnTest by testSuite {
     for ((toolType, updateJson) in completedToolUpdates) {
         test("$toolType and thoughts followed by a newline seal the turn without blank commentary") {
             val host = TestHost(acpSettings())
-            val wire = ProviderWire(onPrompt = { prompt ->
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                 update(prompt.sid, updateJson)
                 messageChunk(prompt.sid, "Reviewing the result", updateType = "agent_thought_chunk")
                 messageChunk(prompt.sid, "\n")
@@ -617,7 +620,7 @@ val acpSilentEndTurnTest by testSuite {
 
     test("a settled pending tool and trailing thoughts seal in the same batch as continuation and usage") {
         val host = TestHost(acpSettings())
-        val wire = ProviderWire(onPrompt = { prompt ->
+        val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
             update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"in_progress"}""")
             update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"completed"}""")
             messageChunk(prompt.sid, "Reviewing the result", updateType = "agent_thought_chunk")
@@ -705,7 +708,7 @@ val acpSilentEndTurnTest by testSuite {
         test("agy alert ${if (beforeBoundary) "before a boundary" else "in the current message"} overrides completed tool progress") {
             val host = TestHost(acpSettings())
             val frame = "\n⚠ Individual quota reached. Resets in 15 minutes.\n"
-            val wire = ProviderWire(onPrompt = { prompt ->
+            val wire = ProviderWire(openConfigOptionsJson = HealthyAgyConfigOptionsJson, onPrompt = { prompt ->
                 update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"completed"}""")
                 messageChunk(prompt.sid, frame)
                 if (beforeBoundary) {

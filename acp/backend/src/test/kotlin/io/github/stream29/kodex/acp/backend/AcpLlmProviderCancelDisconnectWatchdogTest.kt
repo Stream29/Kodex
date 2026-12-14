@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
@@ -32,6 +33,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -599,6 +601,219 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             onEnvironmentDisconnected("env-1", 2L)
             assertFalse(replacement.isOpen)
             assertFalse(hasLiveBridge(AgentId(1), nextInvocation, "env-1", 2L))
+        }
+    }
+
+    @Test
+    fun preemptionStopLeaseLossAndGenerationChangeAtRecoveryPointsAbortCleanlyWithoutOrphanBridgeOrAskCleanup() = runTest {
+        // 1) Preemption inserted between Attempt 1 (empty catalog) and Attempt 2 (reopen) -> Deferred,
+        // zero 2nd open, zero prompt, zero cancel, zero PG pre-commit, preserves pending Ask.
+        run {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    host.leading = user("Arrived during empty-catalog open")
+                    false
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                val turn = host.accept(user("Initial"))
+                assertEquals(RequestFinish.Deferred, request(provider, host, turn))
+                assertEquals(1, opens, "Preemption between attempts must prevent reopen")
+                assertFalse(w1.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                assertTrue(w1.cancellations.isEmpty())
+                assertNull(host.externalId())
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
+        }
+
+        // 2) Preemption inserted after Attempt 2 (healthy attach) completes -> closes unattempted Created, Deferred, zero prompt/pre-commit.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(
+                createdSessionId = "ext-deferred-after-retry",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onOpenSession = { _, _, _, _ ->
+                    host.leading = user("Arrived during healthy retry open")
+                    false
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                assertEquals(RequestFinish.Deferred, request(provider, host, host.accept(user("Initial"))))
+                assertFalse(w1.isOpen)
+                assertFalse(w2.isOpen, "Unattempted Created attachment must be closed on post-attach deferral")
+                assertTrue(w2.prompts.tryReceive().isFailure)
+                assertTrue(w2.cancellations.isEmpty())
+                assertNull(host.externalId())
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+            }
+        }
+
+        // 3) Steer G: Preemption inserted AFTER PG pre-commit in beforeSendFinalCheck -> rolls back Created, closes Created, Deferred.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(createdSessionId = "ext-rollback-g", openConfigOptionsJson = HealthyAgyConfigOptionsJson)
+            val wires = ArrayDeque(listOf(w1, w2))
+            var preempted = false
+            host.afterAppend = { commits, _ ->
+                if (!preempted && commits.any { it is StableContinuation }) {
+                    preempted = true
+                    host.leading = user("Preempt after pre-commit")
+                }
+            }
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                assertEquals(RequestFinish.Deferred, request(provider, host, host.accept(user("Initial"))))
+                assertFalse(w1.isOpen)
+                assertFalse(w2.isOpen)
+                assertTrue(w2.prompts.tryReceive().isFailure)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("prompt_not_attempted")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // 4) Steer D6-升级: Legacy null-watermark cursor + S1 -> empty catalog + preempted before Attempt 2 ->
+        // ZERO legacy_watermark_unknown written, Deferred preserves b so next turn delivers [S1, S2] once.
+        run {
+            val host = TestHost(acpSettings())
+            host.accept(user("Legacy v8 prior"))
+            host.seedContinuation("ext-v8", lastDispatchedCommitIndex = null)
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    host.leading = user("S2 arrived mid-attach")
+                    false
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-v9-upgraded",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Upgraded cleanly") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val turn1 = host.accept(user("S1"))
+                assertEquals(RequestFinish.Deferred, request(provider, host, turn1))
+                assertTrue(host.history().filterIsInstance<StableContinuationInvalid>().isEmpty())
+                // Same lease consumes S2 (preserving original b from turn1) and sends [S1, S2] together.
+                host.leading = null
+                host.storage.commit(listOf(user("S2")))
+                assertEquals(RequestFinish.Finish, request(provider, host, turn1))
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-v9-upgraded", prompt.sid)
+                assertTrue(prompt.texts.any { "S1" in it } && prompt.texts.any { "S2" in it }, prompt.texts.toString())
+                assertEquals(
+                    listOf(StableContinuationInvalid("legacy_watermark_unknown")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // 5) Lease loss (turnClock advance) between attempts aborts without reopening.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    host.storage.beginTurn()
+                    false
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                assertFailsWith<Exception> { request(provider, host, host.accept(user("Lost lease"))) }
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 6) Stop during Attempt 1 empty-catalog open propagates CancellationException (does NOT retry or classify as empty catalog).
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    host.active = false
+                    false
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                assertFailsWith<CancellationException> { request(provider, host, host.accept(user("Stopped"))) }
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 7) Generation change during Attempt 1 open takes precedence over empty catalog (throws recoverable, zero 2nd open).
+        run {
+            val host = TestHost(acpSettings())
+            var generation = 1L
+            val openEntered = CompletableDeferred<Unit>()
+            val releaseOpen = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    openEntered.complete(Unit)
+                    releaseOpen.await()
+                    false
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy", generation = { generation }) { provider ->
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> {
+                        request(provider, host, host.accept(user("Gen changed")))
+                    }
+                }
+                openEntered.await()
+                onEnvironmentDisconnected("env-1", 1L)
+                generation = 2L
+                releaseOpen.complete(Unit)
+                running.await()
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+            }
+        }
+
+        // 8) Active empty-catalog retry & exhaustion NEVER cancel pending Ask, and late old reader frames cannot affect replacement.
+        run {
+            val host = seededHost("ext-keep")
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                closeIncomingOnClose = false,
+            )
+            val w2 = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Recover without ask cleanup"))) }
+                val prompt = w2.prompts.receive()
+                // Late frame and reader end from dead w1 must not corrupt or close w2.
+                w1.update("ext-keep", """{"sessionUpdate":"config_option_update","configOptions":[]}""")
+                w1.finishIncoming()
+                runCurrent()
+                assertTrue(w2.isOpen)
+                w2.answer(prompt, "Done cleanly")
+                assertEquals(RequestFinish.Finish, running.await())
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
         }
     }
 }

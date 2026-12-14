@@ -44,6 +44,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -561,6 +563,81 @@ class AcpLlmProviderCompactionContinuationTest {
                 }
                 assertEquals("ext-keep", host.externalId())
                 assertTrue(wireDenied.prompts.tryReceive().isFailure)
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+    }
+
+    @Test
+    fun agyNativeCompactRecoversOnceFromEmptyCatalogIgnoresOrdinarySteerAndRejectsUnconfirmedModel() = runTest {
+        // 1) Attempt 1 empty catalog -> Attempt 2 healthy -> runs native /compact, preserves cursor & watermark,
+        // and does NOT let a leading ordinary Steer preempt an already-claimed compact.
+        run {
+            val host = seededHost("ext-agy-compact", lastDispatchedCommitIndex = 0)
+            host.accept(user("Keep history"))
+            host.leading = user("Queued ordinary steer must not preempt claimed compact")
+            val w1 = ProviderWire(advertiseCompact = true, openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(
+                advertiseCompact = true,
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { prompt ->
+                    update(prompt.sid, """{"sessionUpdate":"usage_update","used":88,"size":1000}""")
+                    complete(prompt, "end_turn")
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val index = compact(provider, host)
+                assertFalse(w1.isOpen)
+                assertTrue(w2.isOpen)
+                assertNotEquals(assertNotNull(w1.invocationId), assertNotNull(w2.invocationId))
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-agy-compact", prompt.sid)
+                assertEquals(listOf("/compact"), prompt.texts)
+                assertEquals("ext-agy-compact", host.externalId())
+                val batch = host.storage.getCommitsIn(index..index, AgentCommitType.All).map { it.commit }
+                assertEquals(
+                    StableContinuation(
+                        ContinuationCursor.Acp("acp", host.settings().cwd, "ext-agy-compact", lastDispatchedCommitIndex = 0),
+                        host.storage.cacheNonce(),
+                    ),
+                    batch.filterIsInstance<StableContinuation>().single(),
+                )
+                assertTrue(host.history().none { it is StableError || it is StableAssistantMessage })
+            }
+        }
+
+        // 2) Consecutive empty catalog during compact stops after 1 extra open and does NOT invalidate cursor.
+        run {
+            val host = seededHost("ext-agy-keep", lastDispatchedCommitIndex = 0)
+            val w1 = ProviderWire(advertiseCompact = true, openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(advertiseCompact = true, openConfigOptionsJson = """{"configOptions":[]}""")
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                assertFailsWith<AcpEmptyModelCatalogException> { compact(provider, host) }
+                assertEquals(2, opens)
+                assertFalse(w1.isOpen || w2.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure && w2.prompts.tryReceive().isFailure)
+                assertEquals("ext-agy-keep", host.externalId())
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+
+        // 3) Healthy catalog with unactivated model refuses to send /compact, does NOT retry, preserves cursor.
+        run {
+            val host = seededHost("ext-agy-unactivated", lastDispatchedCommitIndex = 0)
+            val wire = ProviderWire(
+                advertiseCompact = true,
+                openConfigOptionsJson = agyCatalogJson(activeModel = "", models = listOf("gemini-pro")),
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpConfigOptionRejectedException> { compact(provider, host) }
+                assertEquals(1, opens)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+                assertEquals("ext-agy-unactivated", host.externalId())
                 assertTrue(host.history().none { it is StableContinuationInvalid })
             }
         }

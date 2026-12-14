@@ -53,8 +53,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.testTimeSource
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -64,8 +66,72 @@ import kotlin.test.assertIs
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 internal val testAskQuestion = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Ship", "Ship now?")))
+
+internal fun agyCatalogJson(
+    activeModel: String = "gemini-pro",
+    models: List<String> = listOf("gemini-pro", "gemini-4-neon"),
+    mode: String? = "accept-edits",
+    thoughtLevel: String? = null,
+    thoughtChoices: List<String> = emptyList(),
+): String = buildJsonObject {
+    put(
+        "configOptions",
+        buildJsonArray {
+            if (mode != null) {
+                add(
+                    buildJsonObject {
+                        put("id", "mode")
+                        put("name", "Mode")
+                        put("currentValue", mode)
+                        put(
+                            "options",
+                            buildJsonArray {
+                                add(buildJsonObject { put("value", "accept-edits"); put("name", "Accept Edits") })
+                            },
+                        )
+                    },
+                )
+            }
+            add(
+                buildJsonObject {
+                    put("id", "model")
+                    put("name", "Model")
+                    put("currentValue", activeModel)
+                    put(
+                        "options",
+                        buildJsonArray {
+                            for (model in models) {
+                                add(buildJsonObject { put("value", model); put("name", model) })
+                            }
+                        },
+                    )
+                },
+            )
+            if (thoughtLevel != null || thoughtChoices.isNotEmpty()) {
+                add(
+                    buildJsonObject {
+                        put("id", "thought_level")
+                        put("name", "Thought Level")
+                        put("currentValue", thoughtLevel.orEmpty())
+                        put(
+                            "options",
+                            buildJsonArray {
+                                for (choice in thoughtChoices) {
+                                    add(buildJsonObject { put("value", choice); put("name", choice) })
+                                }
+                            },
+                        )
+                    },
+                )
+            }
+        },
+    )
+}.toString()
+
+internal val HealthyAgyConfigOptionsJson: String = agyCatalogJson()
 
 internal fun acpSettings() = KodexAgentSettings(
     cwd = AgentCwd("env-1", "/repo"),
@@ -97,6 +163,7 @@ internal suspend fun TestScope.withProvider(
     idleTtl: Duration = 60.seconds,
     profileDefaults: Map<String, String> = emptyMap(),
     monotonicTimeMs: () -> Long = { testScheduler.currentTime },
+    timeSource: TimeSource.WithComparableMarks = testTimeSource,
     onOpenTransport: (String, List<String>) -> Unit = { _, _ -> },
     onServiceReady: (AcpClientConfigService) -> Unit = {},
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
@@ -129,7 +196,7 @@ internal suspend fun TestScope.withProvider(
         injectKodexSystemPrompt = false, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
     )
     try {
-        registry.block(AcpLlmProvider(AgentId(1), registry))
+        registry.block(AcpLlmProvider(AgentId(1), registry, timeSource))
     } finally {
         registry.close()
     }
@@ -330,13 +397,17 @@ internal class ProviderWire(
     private val createdSessionId: String = "ext-created",
     private val advertiseCompact: Boolean = false,
     private val resumeMissing: Boolean = false,
+    private val resumeUnsupportedFallbackToLoad: Boolean = false,
     private val resumeErrorMessage: String? = null,
     private val supportsAppend: Boolean = false,
     private val openConfigValue: String? = null,
     private val openConfigOptionsJson: String? = null,
+    private val closeIncomingOnClose: Boolean = true,
     private val beforeNew: () -> Unit = {},
+    private val onClose: () -> Unit = {},
     private val onCancel: suspend () -> Unit = {},
     private val failPromptSendLine: (() -> Throwable)? = null,
+    private val onOpenSession: (suspend ProviderWire.(String, JsonElement, String, JsonObject) -> Boolean)? = null,
     private val onSetConfigOption: (suspend ProviderWire.(JsonElement, JsonObject) -> Unit)? = null,
     private val onPromptSendLine: (suspend ProviderWire.(JsonObject) -> Unit)? = null,
     private val onPrompt: suspend ProviderWire.(Prompt) -> Unit = {},
@@ -349,6 +420,8 @@ internal class ProviderWire(
     val newSessionParams = mutableListOf<JsonObject>()
     val cancellations = mutableListOf<String>()
     var invocationId: String? = null
+    var closeCount: Int = 0
+        private set
     override val bridgeId = "provider-test"
     override val incomingLines = incoming.receiveAsFlow()
     override var isOpen = true
@@ -371,10 +444,20 @@ internal class ProviderWire(
                 if (method == "session/new") {
                     newSessionParams += params
                     beforeNew()
-                } else if (resumeMissing) {
-                    return fail(id, "Session not found")
-                } else if (resumeErrorMessage != null) {
-                    return fail(id, resumeErrorMessage)
+                }
+                if (method == "session/resume" && resumeUnsupportedFallbackToLoad) {
+                    return fail(id, "Method not found", code = -32601)
+                }
+                val customOpen = onOpenSession
+                if (customOpen != null && customOpen(method, id, sid, params)) {
+                    return
+                }
+                if (method != "session/new") {
+                    if (resumeMissing) {
+                        return fail(id, "Session not found")
+                    } else if (resumeErrorMessage != null) {
+                        return fail(id, resumeErrorMessage)
+                    }
                 }
                 if (advertiseCompact) {
                     update(sid, """{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}""")
@@ -428,10 +511,10 @@ internal class ProviderWire(
     suspend fun complete(prompt: Prompt, stopReason: String) =
         reply(prompt.id, buildJsonObject { put("stopReason", stopReason) })
 
-    suspend fun fail(id: JsonElement, message: String, data: JsonElement? = null) = send(buildJsonObject {
+    suspend fun fail(id: JsonElement, message: String, data: JsonElement? = null, code: Int = -32000) = send(buildJsonObject {
         put("id", id)
         put("error", buildJsonObject {
-            put("code", -32000)
+            put("code", code)
             put("message", message)
             data?.let { put("data", it) }
         })
@@ -462,9 +545,15 @@ internal class ProviderWire(
         incoming.close(failure)
     }
 
+    fun finishIncoming() {
+        incoming.close()
+    }
+
     override fun close() {
         isOpen = false
-        incoming.close()
+        closeCount++
+        onClose()
+        if (closeIncomingOnClose) incoming.close()
         prompts.close()
     }
 }

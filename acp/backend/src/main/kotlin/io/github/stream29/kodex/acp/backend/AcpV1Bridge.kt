@@ -492,9 +492,18 @@ public class AcpV1Bridge(
         synchronized(configStateLock) {
             configOptionsBySession[externalSessionId] = parsed
             val seq = ++configObservationSeq
+            val presentIds = HashSet<String>(parsed.size)
             for (opt in parsed) {
+                presentIds.add(opt.id)
                 val value = opt.currentValue.takeIf { it.isNotBlank() }
                 observedOptionValues[externalSessionId to opt.id] = ConfigOptionObservation(seq, value)
+            }
+            val iterator = observedOptionValues.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.key.first == externalSessionId && entry.key.second !in presentIds) {
+                    entry.setValue(ConfigOptionObservation(seq, null))
+                }
             }
         }
         onConfigOptions?.invoke(externalSessionId, parsed)
@@ -505,10 +514,17 @@ public class AcpV1Bridge(
      * produce no message or thought chunks for this prompt; the terminal `end_turn` result is
      * still a successful prompt result and the session remains attached.
      */
-    public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult {
+    public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult =
+        compactNative(externalSessionId) {}
+
+    internal suspend fun compactNative(
+        externalSessionId: String,
+        beforeWireSend: () -> Unit,
+    ): AcpV1PromptResult {
         val outcome = promptFenced(
             externalSessionId = externalSessionId,
             parts = listOf(AcpPromptPart.Text("/compact")),
+            beforeWireSend = beforeWireSend,
         ) { send, _ -> send(); true }
         val completed = outcome as? AcpFencedPromptOutcome.Completed
             ?: error("ACP /compact prompt was not sent.")
@@ -532,6 +548,7 @@ public class AcpV1Bridge(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
         gateLock: Any = Any(),
+        beforeWireSend: () -> Unit = {},
         onSendEntered: () -> Unit = {},
         transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
     ): AcpFencedPromptOutcome {
@@ -567,6 +584,7 @@ public class AcpV1Bridge(
         val response = rpcCallPrompt(
             params = params,
             gate = gate,
+            beforeWireSend = beforeWireSend,
             onSendEntered = onSendEntered,
             transmit = transmit,
         ) ?: return AcpFencedPromptOutcome.NotSent
@@ -647,6 +665,7 @@ public class AcpV1Bridge(
     private suspend fun rpcCallPrompt(
         params: JsonObject,
         gate: PromptRpcGate,
+        beforeWireSend: () -> Unit,
         onSendEntered: () -> Unit,
         transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
     ): RpcResult? {
@@ -674,6 +693,7 @@ public class AcpV1Bridge(
                         it.forCaller(),
                     )
                 }
+                beforeWireSend()
                 call.sentAtNanos = System.nanoTime()
                 onSendEntered()
                 withTimeout(rpcTimeoutMs) {
@@ -854,13 +874,15 @@ public class AcpV1Bridge(
 
         public fun parseConfigOptions(array: JsonArray?): List<AcpConfigOption> {
             if (array == null) return emptyList()
+            fun JsonElement?.nonNullPrimitiveContent(): String? =
+                (this as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
             return array.mapNotNull { elem ->
                 val obj = elem as? JsonObject ?: return@mapNotNull null
-                val id = (obj["id"] as? JsonPrimitive)?.content ?: return@mapNotNull null
-                val name = (obj["name"] as? JsonPrimitive)?.content ?: id
-                val category = (obj["category"] as? JsonPrimitive)?.content
-                val type = (obj["type"] as? JsonPrimitive)?.content ?: "select"
-                val currentValue = (obj["currentValue"] as? JsonPrimitive)?.content ?: ""
+                val id = obj["id"].nonNullPrimitiveContent() ?: return@mapNotNull null
+                val name = obj["name"].nonNullPrimitiveContent() ?: id
+                val category = obj["category"].nonNullPrimitiveContent()
+                val type = obj["type"].nonNullPrimitiveContent() ?: "select"
+                val currentValue = obj["currentValue"].nonNullPrimitiveContent() ?: ""
                 val choices = (obj["options"] as? JsonArray).orEmpty()
                     .filterIsInstance<JsonObject>()
                     .flatMap { choiceOrGroup ->
@@ -868,11 +890,11 @@ public class AcpV1Bridge(
                         (choiceOrGroup["options"] as? JsonArray)?.filterIsInstance<JsonObject>()
                             ?: listOf(choiceOrGroup)
                     }.mapNotNull { choice ->
-                        val value = (choice["value"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        val value = choice["value"].nonNullPrimitiveContent() ?: return@mapNotNull null
                         AcpConfigChoice(
                             value = value,
-                            name = (choice["name"] as? JsonPrimitive)?.content ?: value,
-                            description = (choice["description"] as? JsonPrimitive)?.content,
+                            name = choice["name"].nonNullPrimitiveContent() ?: value,
+                            description = choice["description"].nonNullPrimitiveContent(),
                         )
                     }
                 AcpConfigOption(
@@ -897,7 +919,7 @@ public class AcpRpcException(
     if (code.isNotBlank()) append(" ($code)")
     if (message.isNotBlank()) append(": ").append(message)
     if (data != null) append("\nRPC error data: ").append(data)
-})) {
+}).withoutNul()) {
     public val rpcMessage: String = message
 }
 

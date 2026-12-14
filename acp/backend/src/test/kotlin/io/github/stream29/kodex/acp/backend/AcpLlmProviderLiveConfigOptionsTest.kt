@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -9,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -19,22 +22,28 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -278,9 +287,13 @@ class AcpLlmProviderLiveConfigOptionsTest {
                 onSetConfigOption = { id, _ -> fail(id, "Unsupported model value") },
             )
             withProvider(host, { wire }) { provider ->
-                assertFailsWith<AcpRpcException> {
+                val failure = assertFailsWith<AcpConfigOptionRejectedException> {
                     request(provider, host, host.accept(user("Must not send prompt")))
                 }
+                assertIs<AcpRpcException>(failure.cause)
+                assertTrue("model" in failure.message.orEmpty())
+                assertTrue("persisted configOverrides" in failure.message.orEmpty())
+                assertTrue("Unsupported model value" in failure.message.orEmpty())
                 assertTrue(wire.prompts.tryReceive().isFailure, "Zero business prompt may be sent on persisted override RPC error")
             }
         }
@@ -348,8 +361,8 @@ class AcpLlmProviderLiveConfigOptionsTest {
         val wireB = ProviderWire(
             openConfigOptionsJson = """
                 {"configOptions":[
-                  {"id":"mode","currentValue":"review","options":[]},
-                  {"id":"model","currentValue":"live-b","options":[]}
+                  {"id":"mode","currentValue":"review","options":[{"value":"accept-edits","name":"Accept Edits"}]},
+                  {"id":"model","currentValue":"live-b","options":[{"value":"live-b","name":"Live B"}]}
                 ]}
             """.trimIndent(),
         )
@@ -449,6 +462,750 @@ class AcpLlmProviderLiveConfigOptionsTest {
             runCurrent()
             assertFalse(wireA.isOpen)
             assertEquals(listOf("codex" to listOf("--v1")), opened)
+        }
+    }
+
+    @Test
+    fun agyEmptyCatalogRecoversOnceAcrossNewTtlResumeLoadAndModelWriteClear() = runTest {
+        data class Scenario(
+            val name: String,
+            val mode: String, // "new", "ttl_resume", "load", "write_clear"
+            val badConfigJson: String?,
+            val overrides: Map<String, String> = emptyMap(),
+        )
+
+        val scenarios = listOf(
+            Scenario("new-missing-field", "new", null),
+            Scenario("ttl-resume-empty-array", "ttl_resume", """{"configOptions":[]}"""),
+            Scenario(
+                "load-missing-model",
+                "load",
+                """{"configOptions":[{"id":"thought_level","currentValue":"high","options":[{"value":"high","name":"High"}]}]}""",
+            ),
+            Scenario(
+                "new-blank-and-null-choices",
+                "new",
+                """{"configOptions":[{"id":"model","currentValue":"","options":[{"value":""},{"value":"   "},{"value":null}]}]}""",
+            ),
+            Scenario(
+                "resume-write-model-clears-catalog-and-rejects",
+                "write_clear",
+                agyCatalogJson(activeModel = "gemini-pro", models = listOf("gemini-pro", "gemini-4-neon")),
+                overrides = mapOf("model" to "gemini-4-neon"),
+            ),
+        )
+
+        for (scenario in scenarios) {
+            val events = mutableListOf<String>()
+            val base = acpSettings().let { s ->
+                if (scenario.overrides.isEmpty()) s
+                else s.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", scenario.overrides)))
+            }
+            val host = TestHost(base)
+            if (scenario.mode != "new") {
+                host.seedContinuation("ext-keep", lastDispatchedCommitIndex = 0)
+            }
+            val initialWarmWire = if (scenario.mode == "ttl_resume") {
+                ProviderWire(
+                    openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                    onPrompt = { answer(it, "Warm turn") },
+                )
+            } else {
+                null
+            }
+            val badWire = ProviderWire(
+                createdSessionId = "ext-bad",
+                resumeUnsupportedFallbackToLoad = scenario.mode == "load",
+                openConfigOptionsJson = scenario.badConfigJson,
+                onClose = { events += "close:bad" },
+                onSetConfigOption = if (scenario.mode == "write_clear") {
+                    { id, _ ->
+                        // Catalog becomes empty on wire AND RPC rejects with -32602 Unknown model ID.
+                        update("ext-keep", """{"sessionUpdate":"config_option_update","configOptions":[]}""")
+                        fail(id, "Unknown model ID: gemini-4-neon", code = -32602)
+                    }
+                } else {
+                    null
+                },
+            )
+            // Grouped options + duplicate + blank entries must deduplicate cleanly on recovery.
+            val healthyGroupedJson = """
+                {"configOptions":[
+                  {"id":"mode","currentValue":"accept-edits","options":[{"value":"accept-edits","name":"Accept Edits"}]},
+                  {"id":"model","currentValue":"${scenario.overrides["model"] ?: "gemini-pro"}","options":[
+                    {"group":"Gemini","options":[
+                      {"value":"gemini-pro","name":"Gemini Pro"},
+                      {"value":"  ","name":"Blank"},
+                      {"value":"gemini-pro","name":"Dup"},
+                      {"value":"gemini-4-neon","name":"Gemini 4 Neon"}
+                    ]}
+                  ]}
+                ]}
+            """.trimIndent()
+            val goodWire = ProviderWire(
+                createdSessionId = "ext-good",
+                resumeUnsupportedFallbackToLoad = scenario.mode == "load",
+                openConfigOptionsJson = healthyGroupedJson,
+                onPrompt = { answer(it, "Recovered:${scenario.name}") },
+            )
+            val wires = ArrayDeque(listOfNotNull(initialWarmWire, badWire, goodWire))
+            var opensAfterWarm = 0
+            lateinit var service: AcpClientConfigService
+            withProvider(
+                host,
+                {
+                    if (initialWarmWire == null || !initialWarmWire.isOpen) {
+                        opensAfterWarm++
+                        events += "open:$opensAfterWarm"
+                    }
+                    wires.removeFirst()
+                },
+                command = "/usr/local/bin/agy",
+                args = listOf("acp"),
+                idleTtl = 10.seconds,
+                onServiceReady = { service = it },
+            ) { provider ->
+                if (scenario.mode == "ttl_resume") {
+                    assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Warm"))))
+                    assertTrue(initialWarmWire!!.isOpen)
+                    advanceTimeBy(10.seconds)
+                    runCurrent()
+                    assertFalse(initialWarmWire.isOpen)
+                }
+
+                val turn = host.accept(user("Real input ${scenario.name}"))
+                assertEquals(RequestFinish.Finish, request(provider, host, turn), scenario.name)
+
+                // Bad bridge closed strictly BEFORE replacement bridge opened.
+                assertEquals(listOf("open:1", "close:bad", "open:2"), events, scenario.name)
+                assertFalse(badWire.isOpen, scenario.name)
+                assertTrue(goodWire.isOpen, scenario.name)
+                assertNotEquals(assertNotNull(badWire.invocationId), assertNotNull(goodWire.invocationId), scenario.name)
+                assertFalse(hasLiveBridge(AgentId(1), badWire.invocationId!!, "env-1", 1L), scenario.name)
+                assertTrue(hasLiveBridge(AgentId(1), goodWire.invocationId!!, "env-1", 1L), scenario.name)
+
+                // Bad bridge sent zero prompts and zero session/close.
+                assertTrue(badWire.prompts.tryReceive().isFailure, scenario.name)
+                assertFalse("session/close" in badWire.methods, scenario.name)
+                if (scenario.mode == "load") {
+                    assertTrue("session/load" in badWire.methods && "session/load" in goodWire.methods, scenario.name)
+                }
+
+                val prompt = goodWire.prompts.receive()
+                assertEquals(if (scenario.mode == "new") "ext-good" else "ext-keep", prompt.sid, scenario.name)
+                assertEquals(listOf("Real input ${scenario.name}"), prompt.texts, scenario.name)
+                assertTrue(goodWire.prompts.tryReceive().isFailure, scenario.name)
+                assertTrue(host.history().none { it is StableError }, scenario.name)
+                assertTrue(host.history().none { it is StableContinuationInvalid }, scenario.name)
+
+                // Cached client catalog and session lastKnownConfigOptions hold healthy model catalog (no empty overwrite).
+                val cached = assertNotNull(service.getClientConfig("acp")).cachedConfigOptions
+                assertEquals(listOf("model"), cached.map { it.id }, scenario.name)
+                assertEquals(
+                    listOf("gemini-pro", "gemini-4-neon"),
+                    cached.single().validChoiceValues(),
+                    scenario.name,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun agyEmptyCatalogExhaustion45sBudgetInnerRpcTimeoutAndExternalMissingSharedQuota() = runTest {
+        // 1) Consecutive empty catalog: at most 1 extra bridge open, non-recoverable with both reasons, cursor preserved.
+        run {
+            val host = seededHost("ext-keep")
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(openConfigOptionsJson = """{"configOptions":[{"id":"model","currentValue":"","options":[]}]}""")
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    wires.removeFirst()
+                },
+                command = "agy",
+            ) { provider ->
+                val thrown: Throwable = assertFailsWith<Exception> {
+                    request(provider, host, host.accept(user("Must fail cleanly")))
+                }
+                assertFalse(thrown is RecoverableTurnInterruptionException)
+                val failure = assertIs<AcpEmptyModelCatalogException>(thrown)
+                assertEquals(2, opens)
+                assertTrue("2 attempts" in failure.message.orEmpty(), failure.message)
+                assertTrue("First failure:" in failure.message.orEmpty() && "Final failure:" in failure.message.orEmpty(), failure.message)
+                assertFalse(w1.isOpen)
+                assertFalse(w2.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure && w2.prompts.tryReceive().isFailure)
+                assertTrue(w1.cancellations.isEmpty() && w2.cancellations.isEmpty())
+                assertEquals("ext-keep", host.externalId(), "Empty catalog must not invalidate existing cursor")
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+
+        // 2) Slow-but-healthy 12 s cold start is NOT artificially truncated to 5 s.
+        run {
+            val host = TestHost(acpSettings())
+            val slowHealthy = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onOpenSession = { _, _, _, _ ->
+                    delay(12.seconds)
+                    false
+                },
+                onPrompt = { answer(it, "Healthy after 12s") },
+            )
+            withProvider(host, { slowHealthy }, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Slow normal start"))) }
+                advanceTimeBy(12.seconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, running.await())
+                assertEquals(listOf("Slow normal start"), slowHealthy.prompts.receive().texts)
+            }
+        }
+
+        // 3) Attempt 1 takes 20 s (empty catalog), Attempt 2 blocks -> outer withTimeoutOrNull(25s) expires at total 45 s (NOT reset to +45 s).
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    delay(20.seconds)
+                    false
+                },
+            )
+            val w2 = ProviderWire(
+                onOpenSession = { _, _, _, _ -> true }, // Never replies
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async {
+                    val thrown: Throwable = assertFailsWith<Exception> {
+                        request(provider, host, host.accept(user("Budget test")))
+                    }
+                    assertFalse(thrown is RecoverableTurnInterruptionException)
+                    assertIs<AcpColdAttachTimeoutException>(thrown)
+                }
+                advanceTimeBy(44.seconds)
+                runCurrent()
+                assertFalse(running.isCompleted)
+                advanceTimeBy(1.seconds)
+                runCurrent()
+                val timeout = running.await()
+                assertEquals(2, timeout.attempts)
+                assertEquals(45_000L, timeout.elapsedMs)
+                assertTrue("session_new" in timeout.message.orEmpty(), timeout.message)
+                assertTrue("Prior attempt failure:" in timeout.message.orEmpty(), timeout.message)
+                assertTrue(timeout.suppressedExceptions.any { it is AcpEmptyModelCatalogException })
+                assertFalse(w1.isOpen)
+                assertFalse(w2.isOpen)
+                assertTrue(w2.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 4) First-attempt inner 30 s RPC timeout while online converts to non-recoverable timeout WITHOUT retrying.
+        run {
+            val host = TestHost(acpSettings())
+            val hung = ProviderWire(onOpenSession = { _, _, _, _ -> true })
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    hung
+                },
+                command = "agy",
+            ) { provider ->
+                val running = async {
+                    val thrown: Throwable = assertFailsWith<Exception> {
+                        request(provider, host, host.accept(user("Inner RPC timeout")))
+                    }
+                    assertFalse(thrown is RecoverableTurnInterruptionException)
+                    assertIs<AcpColdAttachTimeoutException>(thrown)
+                }
+                advanceTimeBy(30.seconds)
+                runCurrent()
+                running.await()
+                assertEquals(1, opens, "Online inner RPC timeout must not retry")
+                assertFalse(hung.isOpen)
+                assertTrue(hung.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 5a) ExternalMissing shares the single empty-catalog retry quota:
+        // resume(empty) -> resume(ExternalMissing) -> new(empty) MUST stop immediately (zero 4th open).
+        run {
+            val host = seededHost("ext-missing")
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(resumeMissing = true)
+            val w3 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    wires.removeFirst()
+                },
+                command = "agy",
+            ) { provider ->
+                val failure = assertFailsWith<AcpEmptyModelCatalogException> {
+                    request(provider, host, host.accept(user("Shared quota")))
+                }
+                assertEquals(3, opens)
+                assertNull(host.externalId(), "Real ExternalMissing invalidates old cursor")
+                assertEquals(
+                    listOf(StableContinuationInvalid("external_session_missing")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+                assertTrue(failure.suppressedExceptions.any { it is AcpRpcException })
+                assertFalse(w1.isOpen || w2.isOpen || w3.isOpen)
+            }
+        }
+
+        // 5b) ExternalMissing shares the 45 s monotonic deadline (never resets on fallback to newSession).
+        run {
+            val host = seededHost("ext-missing")
+            val w1 = ProviderWire(
+                resumeMissing = true,
+                onOpenSession = { method, _, _, _ ->
+                    if (method == "session/resume") delay(20.seconds)
+                    false
+                },
+            )
+            val w2 = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onOpenSession = { _, _, _, _ ->
+                    delay(15.seconds)
+                    false
+                },
+            )
+            val w3 = ProviderWire(onOpenSession = { _, _, _, _ -> true })
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<AcpColdAttachTimeoutException> {
+                        request(provider, host, host.accept(user("Shared deadline")))
+                    }
+                }
+                advanceTimeBy(44.seconds)
+                runCurrent()
+                assertFalse(running.isCompleted)
+                advanceTimeBy(1.seconds)
+                runCurrent()
+                val timeout = running.await()
+                assertEquals(3, timeout.attempts)
+                assertEquals(45_000L, timeout.elapsedMs)
+                assertFalse(w3.isOpen)
+            }
+        }
+    }
+
+    @Test
+    fun agyNonEmptyCatalogConfigRejectionsOrderingRuntimeDefaultsModeAndRedaction() = runTest {
+        val healthyWithThoughts = agyCatalogJson(
+            activeModel = "gemini-pro",
+            models = listOf("gemini-pro", "gemini-4-neon"),
+            thoughtLevel = "low",
+            thoughtChoices = listOf("low", "high"),
+        )
+
+        // 1) Invalid & blank persisted model on new and resume reject immediately with zero set_config_option, zero retry, zero prompt.
+        for (isResume in listOf(false, true)) {
+            for (badModel in listOf("unknown-model", "   ")) {
+                val base = acpSettings().copy(
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to badModel))),
+                )
+                val host = TestHost(base)
+                if (isResume) host.seedContinuation("ext-keep")
+                val wire = ProviderWire(openConfigOptionsJson = healthyWithThoughts)
+                var opens = 0
+                withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                    val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                        request(provider, host, host.accept(user("Bad model")))
+                    }
+                    assertEquals(1, opens)
+                    assertFalse("session/set_config_option" in wire.methods)
+                    assertTrue(wire.prompts.tryReceive().isFailure)
+                    assertTrue("persisted configOverrides" in err.message.orEmpty(), err.message)
+                    assertTrue("gemini-pro" in err.message.orEmpty() && "gemini-4-neon" in err.message.orEmpty(), err.message)
+                }
+            }
+        }
+
+        // 2) Valid model ID rejected by -32602 RPC WITHOUT empty catalog does NOT retry; credentials & NUL are redacted.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "gemini-4-neon"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyWithThoughts,
+                onSetConfigOption = { id, _ ->
+                    fail(
+                        id,
+                        "Unknown model ID\u0000: Authorization: Bearer sk-secret-token-xyz api_key=supersecret999 is offline not found",
+                        data = JsonPrimitive("refresh_token=nested-secret-777"),
+                        code = -32602,
+                    )
+                },
+            )
+            var opens = 0
+            withProvider(
+                host,
+                { opens++; wire },
+                command = "agy",
+                args = listOf("acp", "--secret-arg-do-not-leak"),
+            ) { provider ->
+                val thrown: Throwable = assertFailsWith<Exception> {
+                    request(provider, host, host.accept(user("Secret test")))
+                }
+                assertFalse(thrown is RecoverableTurnInterruptionException)
+                val err = assertIs<AcpConfigOptionRejectedException>(thrown)
+                assertEquals(1, opens, "Non-empty catalog RPC -32602 must NOT retry")
+                assertFalse(AcpBridgeHandle.isDisconnectError(err))
+                assertTrue(wire.prompts.tryReceive().isFailure)
+                val rendered = listOfNotNull(err.message, err.cause?.message, formatMcpDiagnostic(err)).joinToString("\n")
+                assertTrue("-32602" in rendered, rendered)
+                assertTrue("<redacted>" in rendered, rendered)
+                assertFalse("sk-secret-token-xyz" in rendered, rendered)
+                assertFalse("supersecret999" in rendered, rendered)
+                assertFalse("nested-secret-777" in rendered, rendered)
+                assertFalse("--secret-arg-do-not-leak" in rendered, rendered)
+                assertFalse('\u0000' in rendered, rendered)
+            }
+        }
+
+        // 3) thought_level RPC rejection and fresh/notification conflict fail immediately with zero prompt and zero retry.
+        for (conflictViaNotification in listOf(false, true)) {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "gemini-pro", "thought_level" to "high"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyWithThoughts,
+                onSetConfigOption = { id, _ ->
+                    val conflictPayload = AcpContractJson.parseToJsonElement(
+                        agyCatalogJson(activeModel = "gemini-pro", thoughtLevel = "low", thoughtChoices = listOf("low", "high")),
+                    ).jsonObject
+                    if (conflictViaNotification) {
+                        val updateObj = buildJsonObject {
+                            put("sessionUpdate", "config_option_update")
+                            put("configOptions", conflictPayload.getValue("configOptions"))
+                        }
+                        update("ext-created", updateObj.toString())
+                        reply(id, buildJsonObject {})
+                    } else {
+                        reply(id, conflictPayload)
+                    }
+                },
+            )
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("Conflict")))
+                }
+                assertTrue("thought_level" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 4) agy mode overrides persisted "mode"="plan" to "accept-edits" and warns-continues when peer rejects mode.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("mode" to "plan"))),
+            )
+            val host = TestHost(base)
+            val setCalls = mutableListOf<Pair<String, String>>()
+            val wire = ProviderWire(
+                openConfigOptionsJson = agyCatalogJson(activeModel = "gemini-pro", mode = "review"),
+                onSetConfigOption = { id, params ->
+                    val cfgId = params.getValue("configId").jsonPrimitive.content
+                    val value = params.getValue("value").jsonPrimitive.content
+                    setCalls += cfgId to value
+                    fail(id, "mode unsupported", code = -32602)
+                },
+                onPrompt = { answer(it, "Mode ignored cleanly") },
+            )
+            withProvider(host, { wire }, command = "agy") { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Run"))))
+                assertEquals(listOf("mode" to "accept-edits"), setCalls)
+                assertEquals(listOf("Run"), wire.prompts.receive().texts)
+            }
+        }
+
+        // 5) Persisted override with identical key/value to profile default is still treated as PersistedOverride (must fail!).
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("thought_level" to "ultra"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(openConfigOptionsJson = healthyWithThoughts)
+            withProvider(
+                host,
+                { wire },
+                command = "agy",
+                profileDefaults = mapOf("thought_level" to "ultra"),
+            ) { provider ->
+                val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("Same value in overrides and defaults")))
+                }
+                assertTrue("persisted configOverrides" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 6) Order independence: thought_level passed BEFORE model still sets model first; already-matched model is skipped.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(
+                    AgentProviderConfig.Acp(
+                        "acp",
+                        linkedMapOf("thought_level" to "high", "model" to "gemini-4-neon"),
+                    ),
+                ),
+            )
+            val host = TestHost(base)
+            val setCalls = mutableListOf<Pair<String, String>>()
+            var currentModel = "gemini-pro"
+            var currentThought = "low"
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyWithThoughts,
+                onSetConfigOption = { id, params ->
+                    val cfgId = params.getValue("configId").jsonPrimitive.content
+                    val value = params.getValue("value").jsonPrimitive.content
+                    setCalls += cfgId to value
+                    if (cfgId == "model") currentModel = value
+                    if (cfgId == "thought_level") currentThought = value
+                    reply(
+                        id,
+                        AcpContractJson.parseToJsonElement(
+                            agyCatalogJson(
+                                activeModel = currentModel,
+                                models = listOf("gemini-pro", "gemini-4-neon"),
+                                thoughtLevel = currentThought,
+                                thoughtChoices = listOf("low", "high"),
+                            ),
+                        ).jsonObject,
+                    )
+                },
+                onPrompt = { answer(it, "Ordered ok") },
+            )
+            withProvider(host, { wire }, command = "agy") { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("First"))))
+                assertEquals(listOf("model" to "gemini-4-neon", "thought_level" to "high"), setCalls)
+                // Already-matched model must be skipped while changed thought_level still writes.
+                val updatedSettings = host.settings().copy(
+                    runner = AgentRunnerSettings.Acp(
+                        AgentProviderConfig.Acp(
+                            "acp",
+                            linkedMapOf("thought_level" to "low", "model" to "gemini-4-neon"),
+                        ),
+                    ),
+                )
+                host.storage.commit(listOf(updatedSettings))
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Second"))))
+                assertEquals(
+                    listOf("model" to "gemini-4-neon", "thought_level" to "high", "thought_level" to "low"),
+                    setCalls,
+                )
+            }
+        }
+
+        // 7) Runtime-only stale default model MUST fail asking to update default model; runtime-only non-model default warns and continues.
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(openConfigOptionsJson = healthyWithThoughts)
+            withProvider(host, { wire }, command = "agy", profileDefaults = mapOf("model" to "stale-default")) { provider ->
+                val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("Stale default model")))
+                }
+                assertTrue("runtime clientConfig.defaults" in err.message.orEmpty(), err.message)
+                assertTrue("update the client default model" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyWithThoughts,
+                onPrompt = { answer(it, "Default thought skipped") },
+            )
+            withProvider(host, { wire }, command = "agy", profileDefaults = mapOf("thought_level" to "stale-thought")) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Non-critical default"))))
+                assertEquals(listOf("Non-critical default"), wire.prompts.receive().texts)
+            }
+        }
+    }
+
+    @Test
+    fun agyActiveModelGatesNoTargetEmptyEchoLateClearReusedRecoveryAndNonAgyContrast() = runTest {
+        val unactivatedAgy = agyCatalogJson(activeModel = "", models = listOf("gemini-pro", "gemini-4-neon"))
+        val healthyAgy = agyCatalogJson(activeModel = "gemini-pro", models = listOf("gemini-pro", "gemini-4-neon"), thoughtLevel = "low", thoughtChoices = listOf("low", "high"))
+
+        // 1) No target model + unactivated currentValue fails directly without retrying.
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(openConfigOptionsJson = unactivatedAgy)
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("No active model")))
+                }
+                assertEquals(1, opens)
+                assertTrue("explicitly select a model" in err.message.orEmpty(), err.message)
+                assertTrue("gemini-pro" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 2) agy set_config_option("model", ...) returning {} with zero updates does NOT retry as empty catalog,
+        // and refuses to send because active model is unconfirmed.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "gemini-4-neon"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyAgy,
+                onSetConfigOption = { id, _ -> reply(id, buildJsonObject {}) },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val err = assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("No echo on model")))
+                }
+                assertEquals(1, opens, "{} no-echo must not be misclassified as empty catalog")
+                assertTrue("unconfirmed" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 3) Live reconcile on agy: {} reply on model forces real write back to old while keeping thought_level skipped;
+        // invalid target fails without opening bridge.
+        run {
+            val host = seededHost("ext-live")
+            val setCalls = mutableListOf<Pair<String, String>>()
+            val wire = ProviderWire(
+                openConfigOptionsJson = healthyAgy,
+                onSetConfigOption = { id, params ->
+                    val cfgId = params.getValue("configId").jsonPrimitive.content
+                    val value = params.getValue("value").jsonPrimitive.content
+                    setCalls += cfgId to value
+                    reply(id, buildJsonObject {})
+                },
+                onPrompt = { answer(it, "Ready") },
+            )
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val key = host.bridgeKey()
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Attach"))))
+                assertFailsWith<AcpConfigOptionRejectedException> {
+                    reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "not-in-catalog"))
+                }
+                assertTrue(setCalls.isEmpty())
+                reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "gemini-4-neon", "thought_level" to "low"))
+                assertEquals(listOf("model" to "gemini-4-neon"), setCalls)
+                reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "gemini-pro", "thought_level" to "low"))
+                assertEquals(listOf("model" to "gemini-4-neon", "model" to "gemini-pro"), setCalls)
+            }
+        }
+
+        // 4) Late config_option_update clears model AFTER PG pre-commit -> rolls back continuation, closes Created, zero prompt, no retry.
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(createdSessionId = "ext-late-clear", openConfigOptionsJson = healthyAgy)
+            var cleared = false
+            host.afterAppend = { commits, _ ->
+                if (!cleared && commits.any { it is StableContinuation }) {
+                    cleared = true
+                    wire.update("ext-late-clear", """{"sessionUpdate":"config_option_update","configOptions":[]}""")
+                    runCurrent()
+                }
+            }
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("Must roll back")))
+                }
+                assertEquals(1, opens)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+                assertFalse(wire.isOpen)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("prompt_not_attempted")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // 5) Stale reused agy attachment whose catalog was emptied while idle closes by identity and recovers on same s.
+        run {
+            val host = seededHost("ext-reuse")
+            val w1 = ProviderWire(
+                openConfigOptionsJson = healthyAgy,
+                onPrompt = { answer(it, "First ok") },
+            )
+            val w2 = ProviderWire(
+                openConfigOptionsJson = healthyAgy,
+                onPrompt = { answer(it, "Second recovered") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Turn 1"))))
+                assertTrue(w1.isOpen)
+                w1.update("ext-reuse", """{"sessionUpdate":"config_option_update","configOptions":[]}""")
+                runCurrent()
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Turn 2"))))
+                assertFalse(w1.isOpen)
+                assertTrue(w2.isOpen)
+                val secondPrompt = w2.prompts.receive()
+                assertEquals("ext-reuse", secondPrompt.sid)
+                assertEquals(listOf("Turn 2"), secondPrompt.texts)
+            }
+        }
+
+        // 6) Non-agy contrast: absent configOptions, {} no-echo on model, and stale runtime-only default model ALL succeed.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "custom-model"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(
+                openConfigOptionsJson = null,
+                onSetConfigOption = { id, params ->
+                    if (params.getValue("configId").jsonPrimitive.content == "model") {
+                        reply(id, buildJsonObject {})
+                    } else {
+                        fail(id, "Unsupported default")
+                    }
+                },
+                onPrompt = { answer(it, "Non-agy ok") },
+            )
+            withProvider(
+                host,
+                { wire },
+                command = "test-acp",
+                profileDefaults = mapOf("thought_level" to "unsupported"),
+            ) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Non-agy request"))))
+                assertEquals(listOf("Non-agy request"), wire.prompts.receive().texts)
+            }
+        }
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[]}""",
+                onSetConfigOption = { id, _ -> fail(id, "Stale non-agy default model unsupported") },
+                onPrompt = { answer(it, "Non-agy stale default model ok") },
+            )
+            withProvider(
+                host,
+                { wire },
+                command = "test-acp",
+                profileDefaults = mapOf("model" to "stale-non-agy-model"),
+            ) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Non-agy default model"))))
+                assertEquals(listOf("Non-agy default model"), wire.prompts.receive().texts)
+            }
         }
     }
 }

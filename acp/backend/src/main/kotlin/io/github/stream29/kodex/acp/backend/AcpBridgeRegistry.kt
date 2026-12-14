@@ -30,8 +30,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.AbstractLongTimeSource
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.DurationUnit
+import kotlin.time.TimeSource
+
+private val DefaultRegistryMonotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
 /** Owns the process for each active ACP binding, independently of Agent/Turn residency. */
 public class DefaultAcpBridgeRegistry(
@@ -42,7 +47,7 @@ public class DefaultAcpBridgeRegistry(
     private val injectKodexSystemPrompt: Boolean = true,
     private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
-    private val monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val monotonicTimeMs: () -> Long = DefaultRegistryMonotonicTimeMs,
 ) : AcpBridgeRegistry {
     private class Entry(val generation: Long?, val handle: AcpBridgeHandle) {
         val promptMutex = Mutex()
@@ -65,15 +70,29 @@ public class DefaultAcpBridgeRegistry(
     private var closed = false
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
 
+    internal val timeSource: TimeSource.WithComparableMarks =
+        if (monotonicTimeMs === DefaultRegistryMonotonicTimeMs) {
+            TimeSource.Monotonic
+        } else {
+            object : AbstractLongTimeSource(DurationUnit.MILLISECONDS) {
+                override fun read(): Long = monotonicTimeMs()
+            }
+        }
+
     internal suspend fun <T> withBridge(
         key: AcpBridgeKey,
         block: suspend (AcpBridgeHandle, AcpClientConfig) -> T,
+    ): T = withBridgeChecked(key) { handle, client, _ -> block(handle, client) }
+
+    internal suspend fun <T> withBridgeChecked(
+        key: AcpBridgeKey,
+        block: suspend (AcpBridgeHandle, AcpClientConfig, requireCurrent: () -> Unit) -> T,
     ): T = withEntry(key) { entry ->
         entry.promptMutex.withLock {
             requireCurrent(key, entry)
             val client = resolveClient(key)
             requireCurrent(key, entry)
-            block(entry.handle, client)
+            block(entry.handle, client) { requireCurrent(key, entry) }
         }
     }
 
