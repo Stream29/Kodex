@@ -54,6 +54,9 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.reviewed))
     runs-on: macos-14
     timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,18 +75,26 @@ jobs:
       - name: Stage and verify the exact binary publication
         env:
           CHROME_BIN: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          eval "$(python3 dependency-fix/scripts/compose.py recipe --format sh)"
           cd dependency-fix/compose-ui
           VERSION="1.11.1-kodex.$(git rev-parse --short=12 HEAD)"
-          ARGS=(--no-configuration-cache --no-parallel --max-workers=1
+          COMMON_ARGS=(--no-configuration-cache --no-parallel --max-workers=1
             "-Dorg.gradle.java.home=$JAVA_HOME"
             "-Dorg.gradle.jvmargs=-Xmx6g -Dfile.encoding=UTF-8"
             -Pkotlin.compiler.execution.strategy=in-process
-            "-PforkVersion=$VERSION" "-Pkodex.nodeCommand=$(command -v node)")
-          ./gradlew "${ARGS[@]}" publishWasmJsPublicationToForkStagingRepository
-          python3 publication.py prepare --version "$VERSION"
-          ./gradlew -p binary-probe "${ARGS[@]}" wasmJsBrowserTest
+            "-Pkodex.nodeCommand=$(command -v node)")
+          ./gradlew "${COMMON_ARGS[@]}" "-PforkVersion=$VERSION" "$COMPOSE_GRADLE_TASK"
+          python3 publication.py prepare --leaf "$COMPOSE_LEAF" --version "$VERSION"
+          if [ "$COMPOSE_LEAF" = "ui-text" ]; then
+            PROBE_ARGS=("-PuiForkVersion=$COMPOSE_PINNED_UI_VERSION" "-PforkTextVersion=$VERSION")
+          else
+            PROBE_ARGS=("-PuiForkVersion=$VERSION")
+          fi
+          ./gradlew -p binary-probe "${COMMON_ARGS[@]}" "${PROBE_ARGS[@]}" wasmJsBrowserTest
           cd ../..
           python3 dependency-fix/scripts/compose.py seal --bundle "$RUNNER_TEMP/compose-ui-bundle"
       - uses: actions/upload-artifact@v4

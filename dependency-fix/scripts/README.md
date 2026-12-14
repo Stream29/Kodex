@@ -13,22 +13,44 @@
 - Compose's existing `compat/compose-ui` input remains until the binary publication
   below has passed immutable upload and readback. Source preparation is not a consumer switch.
 
-## Compose Wasm leaf
+## Compose Wasm leaves
 
 - `dependency-fix/compose-ui` pins the standalone `kodex-ui-wasm` maintenance branch
-  in `Stream29/compose-multiplatform-core`. It verifies the official 1.11.1 source
-  archive and the reviewed semantics patch, retaining the upstream license and notice.
-- Only `org.jetbrains.compose.ui:ui-wasm-js` is replaced. The official `ui:1.11.1`
-  root and all other Compose modules remain unchanged. The exact version is
-  `1.11.1-kodex.<12-character producer commit>`, derived from the product gitlink.
-- `fork-packages-compose-ui.yml` runs the offline publication tests, stages the
-  five real Wasm payloads on macOS/Java25, normalizes self-contained leaf metadata,
-  and runs the four strict regressions in a separate binary-only browser consumer.
-  The probe checks official-root/fork-leaf selection and normal Skiko extraction.
-- `compose.py seal` binds the source commit/tree, payload digests and executed XML
-  results. A separate, single-writer main CI job uploads the sealed payloads through
-  the shared immutable publisher and reads back every byte. Protected-main pushes
-  or explicitly reviewed dispatches are required; PRs cannot publish.
+  in `Stream29/compose-multiplatform-core`. It supports explicit single-leaf builds
+  from official `1.11.1` source archives while retaining upstream licenses and
+  modification notices:
+  - `org.jetbrains.compose.ui:ui-wasm-js` (root project `:`): already published and
+    pinned at `1.11.1-kodex.f055e1ea6835` (`semantics.patch`); never republished when
+    building `ui-text-wasm-js`.
+  - `org.jetbrains.compose.ui:ui-text-wasm-js` (subproject `:ui-text`): narrow patch
+    `ui-text/prepared-typeface.patch` against `PlatformFont.skiko.kt` adding
+    `PreparedTypeface` and pre-registration alias validation. Publishes the exact
+    4-file closure (`.pom`, `.module`, `.klib`, `-sources.jar`) with KLIB
+    `unique_name=org.jetbrains.compose.ui\:ui-text` and `builtins_platform=WASM`.
+- The official `ui:1.11.1` and `ui-text:1.11.1` roots and all other Compose modules
+  remain unchanged. Versions are `1.11.1-kodex.<12-character producer commit>`,
+  derived from the product gitlink.
+- `compose.py`'s committed `ACTIVE_RECIPE` deterministically selects the target leaf
+  (`ui-text`, task `:ui-text:publishWasmJsPublicationToForkStagingRepository`) and
+  requires pre-authorized `authorizedCommit`, `authorizedFiles`, and
+  `authorizedPayloadSha256` before sealing or publishing. No manual `workflow_dispatch`
+  leaf override is accepted, preventing protected-main pushes from republishing
+  `ui-wasm-js`.
+- `fork-packages-compose-ui.yml` runs the offline publication tests, reads the
+  committed recipe via `compose.py recipe --format sh`, stages only the selected
+  target leaf on macOS/Java25 (`build` job holds `packages: read` + `GITHUB_TOKEN`
+  to resolve the pinned `ui-wasm-js:1.11.1-kodex.f055e1ea6835` leaf from GitHub
+  Packages via `BasicAuthentication`), normalizes self-contained leaf metadata via
+  `publication.py prepare --leaf`, and runs `binary-probe` verifying official roots,
+  both fork leaves, dynamic `-Xfriend-modules` resolution, all 4 AX regressions, and
+  all 5 `PreparedTypefaceTest` browser probes.
+- `compose.py seal` binds the source commit/tree, exact 4-file closure, KLIB
+  `unique_name`, executed XML results, and **byte-for-byte** sorted SHA-256 parity
+  against `ACTIVE_RECIPE`'s authorized digests BEFORE uploading any bundle or writing
+  remotely (failing closed if authorization is absent or any byte diverges). A
+  separate, single-writer main CI job (`packages: write`) uploads the sealed payloads
+  through the shared immutable publisher and reads back every byte. Protected-main
+  pushes or explicitly reviewed dispatches are required; PRs cannot publish.
 - This one-host Wasm recipe is separate from the Native/JVM matrix below. It
   advertises no fork root, JVM, Native or JS publication. The product's production
   Web and actual frontend-host acceptance remain required before a Kodex release.
