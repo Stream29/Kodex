@@ -8,7 +8,6 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -20,10 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
@@ -46,8 +42,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.get
@@ -61,8 +55,6 @@ import io.ktor.server.response.respondTextWriter
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
-import io.lettuce.core.ScanArgs
-import io.lettuce.core.ScanCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -73,7 +65,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -81,8 +72,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -95,74 +84,55 @@ private const val ToolCallId = "unknown-result-call"
 private const val LeaseTtlMs = 4_000L
 
 val cloudTurnControlEndToEndTestShutdown by testSuite(compartment = { TestCompartment.RealTime }) {
-    val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
     for (signal in listOf("TERM", "KILL")) {
         test("SIG$signal: unfinished native turns recover without replaying an unknown tool or reviving stopped work") {
-            val stack = stackFixture()
-            withTimeout(65.seconds) { verifyTurnRecoveryAfterSignal(stack, signal) }
+            withTimeout(65.seconds) { verifyTurnRecoveryAfterSignal(adminPool(), sharedRedis(), signal) }
         }
     }
 }
 
-private suspend fun verifyTurnRecoveryAfterSignal(stack: ManagedTwoPieceStack, signal: String) {
-    val namespace = "turn_shutdown_${UUID.randomUUID().toString().replace("-", "")}"
-    val prefix = "kodex:test:$namespace"
-    val scratch = Files.createTempDirectory(namespace).toFile()
-    val pg = PostgresConfig(host = stack.pgHost, port = stack.pgPort, database = stack.pgDb, sslMode = PostgresSslMode.Disable)
-    val credentials = PostgresCredentials(stack.pgUser, stack.pgPassword)
-    try {
-        PostgresDatabase.open(pg, credentials).use { admin ->
-            admin.transaction { exec("""CREATE SCHEMA "$namespace"""") }
-            try {
-                PostgresDatabase.open(pg.copy(schema = namespace), credentials).use { database ->
-                    SharedRedisClient.open(RedisConnectionConfig(stack.redisUri)).use { redis ->
-                        try {
-                            RedisTurnStore(redis, keyPrefix = prefix, leaseTtlMs = LeaseTtlMs).use { turns ->
-                                runTurnShutdownScenario(stack, namespace, prefix, scratch, database, turns, signal)
-                            }
-                        } finally {
-                            withContext(NonCancellable) {
-                                redis.connectStrings().use { connection ->
-                                    val command = connection.sync()
-                                    var cursor: ScanCursor = ScanCursor.INITIAL
-                                    while (!cursor.isFinished) {
-                                        val page = command.scan(cursor, ScanArgs.Builder.matches("$prefix:*"))
-                                        if (page.keys.isNotEmpty()) command.del(*page.keys.toTypedArray())
-                                        cursor = page
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                admin.transaction { exec("""DROP SCHEMA "$namespace" CASCADE""") }
+private suspend fun verifyTurnRecoveryAfterSignal(
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
+    signal: String,
+) {
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        prefix = "turn_shutdown",
+        enableReadOnlyPool = false,
+    ) { lease ->
+        try {
+            RedisTurnStore(
+                lease.redis,
+                keyPrefix = lease.turnKeyPrefix,
+                wakeupStreamKey = lease.wakeupStreamKey,
+                leaseTtlMs = LeaseTtlMs,
+            ).use { turns ->
+                runTurnShutdownScenario(lease, turns, signal)
             }
+        } catch (failure: Throwable) {
+            for (name in listOf("old.log", "new.log")) {
+                val output = File(lease.tempDir, name)
+                if (output.isFile) failure.addSuppressed(AssertionError("$name:\n${output.readText()}"))
+            }
+            throw failure
         }
-    } catch (failure: Throwable) {
-        for (name in listOf("old.log", "new.log")) {
-            val output = File(scratch, name)
-            if (output.isFile) failure.addSuppressed(AssertionError("$name:\n${output.readText()}"))
-        }
-        throw failure
-    } finally {
-        scratch.deleteRecursively()
     }
 }
 
 private suspend fun runTurnShutdownScenario(
-    stack: ManagedTwoPieceStack,
-    namespace: String,
-    prefix: String,
-    scratch: File,
-    database: PostgresDatabase,
+    lease: IsolatedCloudStorageLease,
     turns: TurnStore,
     signal: String,
 ) {
-    ensureKodexCloudPostgresSchema(database)
+    val database = lease.database
+    val scratch = lease.tempDir
     val tokenStore = PostgresDeviceTokenStore(database)
     val frontendToken = tokenStore.createToken("shutdown frontend", TokenRole.FrontendClient).plaintextToken
-    val daemonId = EnvironmentId(namespace)
+    val daemonId = EnvironmentId(lease.schema)
     val daemonToken = tokenStore.createToken("shutdown daemon", TokenRole.EnvironmentAgent, daemonId).plaintextToken
     val executions = AtomicInteger()
     val executing = CompletableDeferred<Unit>()
@@ -195,7 +165,7 @@ private suspend fun runTurnShutdownScenario(
             ),
         )
         val activeTurnIds = mutableMapOf<AgentId, String>()
-        val old = RecoveryBackendProcess(stack, namespace, prefix, File(scratch, "old.log"))
+        val old = RecoveryBackendProcess(lease, File(scratch, "old.log"))
         val (waiting, inFlight, completed, stopped) = old.use {
             val baseUrl = old.awaitReady()
             withTrackOneCloudTestDaemon(baseUrl, null, daemonId, daemonToken, handleOperation = tool) {
@@ -252,7 +222,7 @@ private suspend fun runTurnShutdownScenario(
         }
 
         model.recovering = true
-        RecoveryBackendProcess(stack, namespace, prefix, File(scratch, "new.log")).use { replacement ->
+        RecoveryBackendProcess(lease, File(scratch, "new.log")).use { replacement ->
             val baseUrl = replacement.awaitReady()
             withTrackOneCloudTestDaemon(baseUrl, null, daemonId, daemonToken, handleOperation = tool) {
                 // No frontend commands at all on the replacement. Read only from the durable stores.
@@ -386,9 +356,7 @@ private class ShutdownModelEndpoint {
 }
 
 private class RecoveryBackendProcess(
-    stack: ManagedTwoPieceStack,
-    schema: String,
-    prefix: String,
+    lease: IsolatedCloudStorageLease,
     private val output: File,
 ) : AutoCloseable {
     private val process = ProcessBuilder(
@@ -396,14 +364,15 @@ private class RecoveryBackendProcess(
         "-XX:ActiveProcessorCount=2", "-cp", checkNotNull(System.getProperty("kodex.test.backend-classpath")),
         "io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt", "serve", "--insecure-http",
         "--host", "127.0.0.1", "--port", "0",
-        "--pg-host", stack.pgHost, "--pg-port", stack.pgPort.toString(), "--pg-database", stack.pgDb,
-        "--pg-user", stack.pgUser, "--pg-schema", schema,
-        "--redis-uri", stack.redisUri, "--turn-key-prefix", prefix, "--command-admission-namespace", schema,
+        "--pg-host", lease.postgres.host, "--pg-port", lease.postgres.port.toString(), "--pg-database", lease.postgres.db,
+        "--pg-user", lease.postgres.user, "--pg-schema", lease.schema,
+        "--redis-uri", lease.redisUri, "--turn-key-prefix", lease.turnKeyPrefix,
+        "--command-admission-namespace", lease.commandAdmissionNamespace,
         "--turn-lease-ttl-ms", LeaseTtlMs.toString(), "--turn-watchdog-interval-ms", "100",
     ).apply {
         directory(output.parentFile)
         environment().keys.removeIf { it.startsWith("KODEX_") }
-        environment()["KODEX_PG_PASSWORD"] = stack.pgPassword
+        environment()["KODEX_PG_PASSWORD"] = lease.postgres.password
         redirectErrorStream(true)
         redirectOutput(output)
     }.start()

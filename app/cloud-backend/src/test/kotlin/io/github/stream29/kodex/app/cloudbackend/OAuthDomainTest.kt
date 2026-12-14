@@ -2,13 +2,13 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
-import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -37,7 +37,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptDeviceCodeWait
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
-import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthAttemptTerminalRetention
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
@@ -49,6 +48,7 @@ import io.github.stream29.kodex.rpc.server.OAuthAttemptTiming
 import io.github.stream29.kodex.rpc.server.OAuthDeadlineStage
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -74,8 +74,8 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
+import java.io.File
 import java.io.IOException
-import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -86,7 +86,6 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -96,11 +95,34 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val oauthDomainTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
+    suspend fun withOAuthFixture(
+        clock: Clock = Clock.System,
+        timing: OAuthAttemptTiming = OAuthAttemptTiming(),
+        storeTerminalRetention: Duration = OAuthAttemptTerminalRetention,
+        beforePublish: suspend (OAuthAttemptProjection) -> Unit = {},
+        awaitPublishReceipt: suspend (OAuthAttemptProjection, Long?) -> Long? = { _, r -> r },
+        beforeRead: suspend (AttemptRef) -> Unit = {},
+        block: suspend CoroutineScope.(OAuthDomainFixture) -> Unit,
+    ) = withOAuthDomainFixture(
+        adminPool = adminPool(),
+        sharedRedis = sharedRedis(),
+        clock = clock,
+        timing = timing,
+        storeTerminalRetention = storeTerminalRetention,
+        beforePublish = beforePublish,
+        awaitPublishReceipt = awaitPublishReceipt,
+        beforeRead = beforeRead,
+        block = block,
+    )
+
     test("device code commit before observe, multiple observers, zero secrets in Redis, CreateNew auto-binds defaults, and operator-only enforcement") {
         withTimeout(60.seconds) {
-            withOAuthDomainFixture { fix ->
+            withOAuthFixture { fix ->
                 val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("work"))
                 var createdId = ""
                 fix.business { g ->
@@ -209,7 +231,7 @@ val oauthDomainTest by testSuite(
             val dropProcessingReceipt = AtomicBoolean(true)
             val failCommittedWrite = AtomicBoolean(false)
             val failReads = AtomicBoolean(false)
-            withOAuthDomainFixture(
+            withOAuthFixture(
                 beforePublish = { projection ->
                     if (projection.state == OAuthAttemptState.Committed && failCommittedWrite.get()) {
                         throw IOException("simulated redis outage on commit publish")
@@ -278,11 +300,10 @@ val oauthDomainTest by testSuite(
     test("owner exit or replacement stops reporting Processing and resolves to OutcomeUnknown then 410") {
         withTimeout(60.seconds) {
             val sharedClock = MutableClock(Instant.fromEpochMilliseconds(1_700_000_000_000L))
-            val namespace = "oauth_owner_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-            withFrontendHttpFixture(listen = false) { f ->
+            withIsolatedOAuthStorage(adminPool(), sharedRedis(), clock = sharedClock) { f ->
                 val loginA = ControlledOpenAiLogin()
                 var capturedRef: AttemptRef? = null
-                withOAuthServerOnFixture(f, namespace = namespace, clock = sharedClock, login = loginA) { serverA ->
+                withOAuthServerOnFixture(f, clock = sharedClock, login = loginA) { serverA ->
                     loginA.exchangeGate = CompletableDeferred()
                     serverA.business { g ->
                         val started = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("owner-stop")))
@@ -301,7 +322,7 @@ val oauthDomainTest by testSuite(
                     }
                 }
                 val ref = assertNotNull(capturedRef)
-                withOAuthServerOnFixture(f, namespace = namespace, clock = sharedClock) { serverB ->
+                withOAuthServerOnFixture(f, clock = sharedClock) { serverB ->
                     serverB.business { g ->
                         assertEquals(OAuthAttemptState.OutcomeUnknown, g.getOAuthAttempt(ref))
                         assertEquals(listOf<OAuthAttemptState>(OAuthAttemptState.OutcomeUnknown), g.observeOAuthAttempt(ref).toList())
@@ -316,7 +337,7 @@ val oauthDomainTest by testSuite(
 
     test("target retry while cleanup in flight returns OAUTH_BUSY, and target delete rejects late relogin commit without resurrecting row") {
         withTimeout(60.seconds) {
-            withOAuthDomainFixture { fix ->
+            withOAuthFixture { fix ->
                 fix.business { g ->
                     val createStart = g.startOAuthAttempt(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("delete-race")))
                     fix.login.sendNextPoll(
@@ -390,7 +411,7 @@ val oauthDomainTest by testSuite(
     test("MCP logout while authorizing/cleaning returns OAUTH_BUSY and settings removal cancels MCP attempt") {
         withTimeout(60.seconds) {
             withMockMcpOAuthServer { mcpServer ->
-                withOAuthDomainFixture { fix ->
+                withOAuthFixture { fix ->
                     fix.business { g ->
                         val callbackUri = "${fix.baseUrl}$CloudMcpOAuthCallbackPath"
                         val current = g.getSettings()
@@ -427,7 +448,7 @@ val oauthDomainTest by testSuite(
         withTimeout(60.seconds) {
             val clock = MutableClock(Instant.fromEpochMilliseconds(1_700_000_000_000L))
             val deadlines = DeadlineGate()
-            withOAuthDomainFixture(
+            withOAuthFixture(
                 clock = clock,
                 timing = OAuthAttemptTiming(
                     deviceCodePollWait = { _ -> awaitCancellation() },
@@ -542,7 +563,7 @@ val oauthDomainTest by testSuite(
 
     test("real Redis TTL auto-eviction, device code provider_denied, and invalid MCP target") {
         withTimeout(60.seconds) {
-            withOAuthDomainFixture(
+            withOAuthFixture(
                 timing = OAuthAttemptTiming(terminalRetention = 300.milliseconds),
                 storeTerminalRetention = 300.milliseconds,
             ) { fix ->
@@ -582,7 +603,55 @@ val oauthDomainTest by testSuite(
     }
 }
 
+private class OAuthStorageHolder(
+    val database: PostgresDatabase,
+    val redis: SharedRedisClient,
+    val namespaces: CloudRedisNamespaces,
+    val tempDir: File,
+    val tokens: PostgresDeviceTokenStore,
+    val registry: AgentCliCredentialRegistry,
+    val operator: IssuedDeviceToken,
+    val cli: IssuedAgentCliCredential,
+    val liveHost: AtomicReference<AgentCliHostKey?>,
+)
+
+private suspend fun withIsolatedOAuthStorage(
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
+    clock: Clock = Clock.System,
+    block: suspend (OAuthStorageHolder) -> Unit,
+) {
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        prefix = "oauth",
+        enableReadOnlyPool = false,
+        maxAppPoolSize = 4,
+    ) { lease ->
+        val tokens = PostgresDeviceTokenStore(lease.database, clock)
+        val registry = AgentCliCredentialRegistry(clock)
+        val operator = tokens.createToken("oauth-operator")
+        val host = AgentCliHostKey(FixtureAgent, "oauth-invocation", EnvironmentId("fixture"), ConnectionGeneration(1))
+        val cli = registry.issue(host)
+        block(
+            OAuthStorageHolder(
+                database = lease.database,
+                redis = lease.redis,
+                namespaces = lease.namespaces,
+                tempDir = lease.tempDir,
+                tokens = tokens,
+                registry = registry,
+                operator = operator,
+                cli = cli,
+                liveHost = AtomicReference(host),
+            ),
+        )
+    }
+}
+
 private suspend fun withOAuthDomainFixture(
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
     clock: Clock = Clock.System,
     timing: OAuthAttemptTiming = OAuthAttemptTiming(),
     storeTerminalRetention: Duration = OAuthAttemptTerminalRetention,
@@ -591,11 +660,9 @@ private suspend fun withOAuthDomainFixture(
     beforeRead: suspend (AttemptRef) -> Unit = {},
     block: suspend CoroutineScope.(OAuthDomainFixture) -> Unit,
 ) {
-    val namespace = "oauth_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-    withFrontendHttpFixture(listen = false) { f ->
+    withIsolatedOAuthStorage(adminPool, sharedRedis, clock = clock) { f ->
         withOAuthServerOnFixture(
             fixture = f,
-            namespace = namespace,
             clock = clock,
             timing = timing,
             storeTerminalRetention = storeTerminalRetention,
@@ -608,8 +675,7 @@ private suspend fun withOAuthDomainFixture(
 }
 
 private suspend fun withOAuthServerOnFixture(
-    fixture: FrontendHttpFixture,
-    namespace: String,
+    fixture: OAuthStorageHolder,
     clock: Clock = Clock.System,
     timing: OAuthAttemptTiming = OAuthAttemptTiming(),
     storeTerminalRetention: Duration = OAuthAttemptTerminalRetention,
@@ -619,28 +685,15 @@ private suspend fun withOAuthServerOnFixture(
     beforeRead: suspend (AttemptRef) -> Unit = {},
     block: suspend CoroutineScope.(OAuthDomainFixture) -> Unit,
 ) = coroutineScope {
-    val tempRoot = Files.createTempDirectory("fhp06-oauth-").toRealPath()
-    val certFile = tempRoot.resolve("oauth.crt")
-    val keyFile = tempRoot.resolve("oauth.key")
-    val certProc = ProcessBuilder(
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", keyFile.toString(), "-out", certFile.toString(), "-days", "1",
-        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
-    ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-    check(certProc.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && certProc.exitValue() == 0) {
-        certProc.destroyForcibly()
-        "Failed to generate TLS cert for OAuthDomainTest"
-    }
-    val tlsConfig = CloudTlsConfig(certificatePath = certFile.toString(), privateKeyPath = keyFile.toString())
-    val loadedTls = loadPemKeyStore(tlsConfig)
-    val certObj = Files.newInputStream(certFile).use { java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(it) }
-    val trustStore = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType()).apply { load(null, null); setCertificateEntry("test-server", certObj) }
-    val tmf = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).apply { init(trustStore) }
-    val trustManager = tmf.trustManagers.filterIsInstance<javax.net.ssl.X509TrustManager>().first()
-    val sslContext = javax.net.ssl.SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
+    val namespace = fixture.namespaces.commandAdmissionNamespace
+    val serverDir = File(fixture.tempDir, "srv-${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+    val cert = createLoopbackTlsCert(serverDir, "oauth")
+    val loadedTls = loadPemKeyStore(cert.tlsConfig)
+    val trustManager = loadTrustingTrustManager(cert.certFile)
+    val sslContext = loadTrustingSslContext(cert.certFile)
     val oauthHub = CloudOAuthCallbackHub()
     val bridge = CloudEnvironmentRuntimeBridge(dispatcher = fixture.database.ioDispatcher, sharedRedis = fixture.redis)
-    val serverConfig = CloudBackendServerConfig(host = "127.0.0.1", port = 0, tls = tlsConfig)
+    val serverConfig = fixture.namespaces.serverConfig(tls = cert.tlsConfig)
     val proxies = validateTransportConfig(serverConfig)
     val adminStore = CloudAdminStore(fixture.database)
     val passwordAuth = CloudPasswordAuth(adminStore, null)
@@ -650,7 +703,7 @@ private suspend fun withOAuthServerOnFixture(
     val access = CloudAccessOperationsImpl(
         fixture.tokens, passkeyAuth.store, adminStore, passwordAuth, "oauth-fixture", subscriptions::revokeDevice,
     )
-    val admission = CloudCommandAdmission(fixture.redis, "oauth-adm-$namespace")
+    val admission = CloudCommandAdmission(fixture.redis, namespace)
     val authentication = CloudBusinessAuthentication(
         TestBusinessProtocolVersion, serverConfig, proxies, fixture.database, fixture.tokens, fixture.registry,
     ) { key -> key == fixture.liveHost.get() }
@@ -668,9 +721,9 @@ private suspend fun withOAuthServerOnFixture(
     var liveBaseUrl = ""
     try {
         withBackendServicesWithPersistence(
-            home = Path(tempRoot.resolve("home").toString()),
-            codexHome = Path(tempRoot.resolve("codex").toString()),
-            agentsHome = Path(tempRoot.resolve("agents").toString()),
+            home = Path(File(serverDir, "home").absolutePath),
+            codexHome = Path(File(serverDir, "codex").absolutePath),
+            agentsHome = Path(File(serverDir, "agents").absolutePath),
             defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings()),
             createLoginClient = { login },
             createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
@@ -761,13 +814,13 @@ private suspend fun withOAuthServerOnFixture(
     } finally {
         withContext(NonCancellable) {
             store.close()
-            tempRoot.toFile().deleteRecursively()
+            serverDir.deleteRecursively()
         }
     }
 }
 
 private class OAuthDomainFixture(
-    val fixture: FrontendHttpFixture,
+    val fixture: OAuthStorageHolder,
     val services: BackendServices,
     val subscriptions: CloudBusinessSubscriptions,
     val store: RedisOAuthAttemptStore,

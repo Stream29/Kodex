@@ -43,6 +43,7 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -51,6 +52,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import java.lang.management.ManagementFactory
@@ -76,12 +78,13 @@ private const val StderrMarker = "fixture-only-ACP-stderr-marker"
 private const val PayloadMarker = "fixture-only-ACP-payload-marker"
 private val FixtureEnv = EnvironmentId("acp-backpressure-fixture")
 
-val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+val environmentAcpBurstTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     for (chunkSize in listOf(1, 16 * KiB, MaxChunk)) {
         test("paused reader accepts a 256-chunk burst of $chunkSize byte binary chunks in order") {
-            withBridgePeer(auth().database) {
+            withIsolatedAuthDatabase(adminPool()) { database ->
+                withBridgePeer(database) {
                 val bridge = openBridge()
                 // Four unequal JSON-RPC lines, split at arbitrary chunk boundaries (including within UTF-8).
                 val expected = List(4) { i -> rpcLine(i, 64 * chunkSize + if (i % 2 == 0) 1 else -1) }
@@ -105,15 +108,17 @@ val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTim
                 expectCloseFrame(bridge)
                 println("ACP burst: 256 x $chunkSize B, ${wire.size} payload B, four exact ordered lines")
             }
+            }
         }
     }
 }
 
 val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     test("a stalled bridge does not block another bridge, remote calls or heartbeats") {
-        withBridgePeer(auth().database) {
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withBridgePeer(database) {
             val stalled = openBridge()
             val progressing = openBridge()
             val filler = ByteArray(MaxChunk) { 'a'.code.toByte() }
@@ -155,10 +160,11 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             assertClosed(stalled, "initiator=local-close", "Transport closed locally")
             openBridge().close()
         }
+        }
     }
 
     test("cancelling a stalled collector releases three batches of queued payload") {
-        val database = auth().database
+        withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 val bridge = openBridge()
@@ -196,10 +202,11 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                 }
             }
         }
+        }
     }
 
     test("remote exits report the exit code during startup and suppress the daemon message") {
-        val database = auth().database
+        withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 coroutineScope {
@@ -221,10 +228,11 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             }
             logs.assertNoSecrets()
         }
+        }
     }
 
     test("socket disconnect closes bridges with an environment reason and discards their queues") {
-        val database = auth().database
+        withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 val bridges = List(2) { openBridge() }
@@ -239,10 +247,11 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             }
             logs.assertNoSecrets()
         }
+        }
     }
 
     test("malformed binary frames and corrupt zlib streams close only the offending bridge without logging frame bodies") {
-        val database = auth().database
+        withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 val healthy = openBridge()
@@ -320,10 +329,11 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             }
             logs.assertNoSecrets()
         }
+        }
     }
 
     test("a JSON-RPC line can be exactly 32 MiB but not one byte longer") {
-        val database = auth().database
+        withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 val bridge = openBridge()
@@ -358,10 +368,12 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             }
             logs.assertNoSecrets()
         }
+        }
     }
 
     test("normal local close acts as a tail barrier after previously accepted outbound binary ACP chunks") {
-        withBridgePeer(auth().database) {
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withBridgePeer(database) {
             val bridge = openBridge()
             val lines = List(8) { index -> rpcLine(index, 64) } + List(8) { index -> rpcLine(index + 100, 1024) }
             for (line in lines) {
@@ -408,14 +420,15 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             assertTrue(sawZlib, "Expected compressible >=512 B outbound lines to use Zlib encoding")
             assertEquals(lines.joinToString("\n", postfix = "\n"), receivedBytes.toByteArray().decodeToString())
         }
+        }
     }
 }
 
 /** In-memory WebSocket peer with real frame serialization, hub admission/routing and ACP transport. */
-private fun withBridgePeer(
+private suspend fun withBridgePeer(
     database: PostgresDatabase,
     block: suspend BridgePeer.() -> Unit,
-) {
+) = withContext(Dispatchers.IO) {
     val clock = FixtureClock()
     val auth = AuthenticatedTokenContext(AuthMarker, TokenRole.EnvironmentAgent, FixtureEnv)
     val hub = EnvironmentConnectionHub(
@@ -553,7 +566,7 @@ private class BridgeLogCapture : AppenderBase<ILoggingEvent>() {
     fun assertNoSecrets() = entries.forEach(::assertNoSecrets)
 }
 
-private fun captureBridgeLogs(block: (BridgeLogCapture) -> Unit) {
+private suspend fun captureBridgeLogs(block: suspend (BridgeLogCapture) -> Unit) {
     val logger = LoggerFactory.getLogger("io.github.stream29.kodex.app.cloudbackend") as Logger
     val capture = BridgeLogCapture().apply { start() }
     logger.addAppender(capture)

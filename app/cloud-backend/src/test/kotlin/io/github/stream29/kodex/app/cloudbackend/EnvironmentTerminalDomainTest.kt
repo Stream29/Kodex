@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliInvocation
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
@@ -27,9 +26,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.retainedByteCount
@@ -53,7 +50,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertContains
@@ -68,11 +64,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val environmentTerminalStoreUnitTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("terminal snapshot reads retained running timeout and exited status") {
-        SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-            EnvironmentTerminalStore(redis, keyPrefix = "env-term-snapshot:${UUID.randomUUID()}").use { store ->
+        withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_snap") { redis, namespaces ->
+            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix).use { store ->
                 val environment = EnvironmentId("snapshot-read")
                 val summary = store.createPendingRunning(
                     environmentId = environment, environmentName = "fixture", command = "complete", cwd = "/work",
@@ -100,9 +98,8 @@ val environmentTerminalStoreUnitTest by testSuite(
     }
 
     test("EnvironmentTerminalStore handles ordered HTTP UTF-8 output, follow, observation, quota, and kill tombstone in Redis") {
-        val redisUri = requireCloudTestRedis()
-        SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
-            EnvironmentTerminalStore(redis, keyPrefix = "env-term-unit:${UUID.randomUUID()}", maxRetainedBytes = 32).use { store ->
+        withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_unit") { redis, namespaces ->
+            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix, maxRetainedBytes = 32).use { store ->
                 val envId = EnvironmentId("env-unit")
                 val worldBytes = "世界!".encodeToByteArray()
 
@@ -179,8 +176,8 @@ val environmentTerminalStoreUnitTest by testSuite(
 
     test("terminal catalog uses scoped invalidation and never publishes heartbeat/output updates") {
         withTimeout(10.seconds) {
-            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-                val prefix = "env-term-scoped:${UUID.randomUUID()}"
+            withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_scoped") { redis, namespaces ->
+                val prefix = namespaces.terminalKeyPrefix
                 val env = EnvironmentId("catalog")
                 val agentA = AgentId(1)
                 val agentB = AgentId(2)
@@ -241,8 +238,8 @@ val environmentTerminalStoreUnitTest by testSuite(
 
     test("an empty catalog stays idle and both rolling lease and terminal retention expire without publications") {
         withTimeout(10.seconds) {
-            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-                val prefix = "env-term-expiry:${UUID.randomUUID()}"
+            withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_exp") { redis, namespaces ->
+                val prefix = namespaces.terminalKeyPrefix
                 val env = EnvironmentId("expiry")
                 val clockReads = AtomicInteger()
                 val clock = object : Clock {
@@ -284,9 +281,9 @@ val environmentTerminalStoreUnitTest by testSuite(
 
     test("CLI terminal read --follow reuses Redis frames across Reconnect without splitting UTF-8") {
         withTimeout(10.seconds) {
-            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
+            withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_cli") { redis, namespaces ->
                 EnvironmentTerminalStore(
-                    redis, keyPrefix = "env-term-cli:${UUID.randomUUID()}", activeLease = 2.seconds,
+                    redis, keyPrefix = namespaces.terminalKeyPrefix, activeLease = 2.seconds,
                 ).use { store ->
                     val env = EnvironmentId("cli")
                     val terminal = store.createPendingRunning(environmentId = env, environmentName = env.value, command = "cat", cwd = "/work")
@@ -341,14 +338,23 @@ val environmentTerminalStoreUnitTest by testSuite(
 }
 
 val environmentTerminalEndToEndTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("G67 finite stream retains exact UTF-8 bytes and gaps across interruption, and terminates by lifecycle") {
         withTimeout(90.seconds) {
-            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-                EnvironmentTerminalStore(redis, keyPrefix = "env-term-g67:${UUID.randomUUID()}", activeLease = 3.seconds).use { store ->
-                    withGlobalBusinessLiveFixture(terminalStoreOverride = store) {
-                        val env = EnvironmentId("g67")
+            withGlobalBusinessLiveFixture(
+                terminalStoreFactory = { redis, prefix ->
+                    EnvironmentTerminalStore(redis, keyPrefix = prefix, activeLease = 3.seconds)
+                },
+                adminPool = adminPool(),
+                sharedRedis = sharedRedis(),
+                enableReadOnlyPool = false,
+            ) {
+                val store = checkNotNull(terminalStoreOverride)
+                val env = EnvironmentId("g67")
                         suspend fun terminal() = store.createPendingRunning(
                             environmentId = env, environmentName = env.value, command = "cat", cwd = "/work",
                         ).ref
@@ -422,15 +428,13 @@ val environmentTerminalEndToEndTest by testSuite(
                             assertEquals(listOf<TerminalLifecycle>(TerminalLifecycle.Running), seen)
                             assertEquals(BusinessErrorCode.SHELL_NOT_REGISTERED, assertIs<BusinessCallFailure.Reported>(expired.failure).error.code)
                         }
-                    }
-                }
             }
         }
     }
 
     test("cross-device spawn/list/details/read/follow/write/kill via HTTP report, Auth, --ttl, and offline kill tombstone") {
         withTimeout(90.seconds) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val envAlpha = EnvironmentId("env-term-alpha")
                 val envBeta = EnvironmentId("env-term-beta")
                 daemon(envBeta, "WinBox") { betaDaemon ->

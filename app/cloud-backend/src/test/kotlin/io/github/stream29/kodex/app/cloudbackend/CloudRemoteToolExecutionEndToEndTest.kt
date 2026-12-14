@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -20,14 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
@@ -46,21 +38,14 @@ import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
-import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
-import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
@@ -82,9 +67,6 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.WebSockets
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -101,18 +83,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.awt.image.BufferedImage
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.nio.file.Files
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
-import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -137,17 +112,6 @@ internal class PipeShellFixtureExecutor(
     )
 }
 
-private object RemoteToolStubLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
-    override suspend fun exchangeAuthorizationCode(
-        request: OpenAiAuthorizationCodeExchange,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
-
-    override suspend fun refreshSubscriptionTokens(
-        refreshToken: String,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
-}
-
 private fun ResponsesApiRequest.degradedNotice(): String =
     input.filterIsInstance<ResponseItem.Message>()
         .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }
@@ -169,82 +133,62 @@ private fun scriptedToolCall(
 )
 
 val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedisFixture = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("A running Turn applies a user-authorized daemon switch and executes on the new host over private-CA WSS") {
-        val services = CloudTestServices.fromEnvironment()
-        val pgEnv = services.postgres
         withTimeout(120.seconds) {
-            val tempRoot = Files.createTempDirectory("kodex-remote-tools-e2e-").toFile()
-            val serverWorkspace = File(tempRoot, "cloud-host-workspace").apply { mkdirs() }
-            val remoteWorkspace = File(tempRoot, "remote-agent-workspace").apply { mkdirs() }
-            val remoteSubdir = File(remoteWorkspace, "subproject").apply { mkdirs() }
-            val recoveryWorkspace = File(tempRoot, "recovery-workspace").apply { mkdirs() }
-            File(recoveryWorkspace, "AGENTS.md").writeText("RECOVERY_DAEMON_CONTEXT_317\n")
-            val remoteEnvId = EnvironmentId("env-remote-node")
-            val recoveryEnvId = EnvironmentId("env-recovery-node")
-            val authorizedRequest = "Run the remote verification suite. If the primary daemon goes offline, " +
-                "switch this Session to Recovery Node at ${recoveryWorkspace.absolutePath}."
-            val certFile = File(tempRoot, "ca-server.crt")
-            val keyFile = File(tempRoot, "ca-server.key")
-            runOpenSsl(
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", keyFile.absolutePath,
-                "-out", certFile.absolutePath,
-                "-days", "1",
-                "-subj", "/CN=127.0.0.1",
-                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
-            )
+            withIsolatedCloudStorage(
+                adminPool = adminPool(),
+                sharedRedis = sharedRedisFixture(),
+                prefix = "remote_e2e",
+                enableReadOnlyPool = false,
+            ) { lease ->
+                val tempRoot = lease.tempDir
+                val database = lease.database
+                val sharedRedis = lease.redis
+                val serverWorkspace = File(tempRoot, "cloud-host-workspace").apply { mkdirs() }
+                val remoteWorkspace = File(tempRoot, "remote-agent-workspace").apply { mkdirs() }
+                val remoteSubdir = File(remoteWorkspace, "subproject").apply { mkdirs() }
+                val recoveryWorkspace = File(tempRoot, "recovery-workspace").apply { mkdirs() }
+                File(recoveryWorkspace, "AGENTS.md").writeText("RECOVERY_DAEMON_CONTEXT_317\n")
+                val remoteEnvId = EnvironmentId("env-remote-node")
+                val recoveryEnvId = EnvironmentId("env-recovery-node")
+                val authorizedRequest = "Run the remote verification suite. If the primary daemon goes offline, " +
+                    "switch this Session to Recovery Node at ${recoveryWorkspace.absolutePath}."
+                val cert = createLoopbackTlsCert(tempRoot, name = "ca-server")
+                val certFile = cert.certFile
 
-            // Seed remote AGENTS.md, SKILL.md, and sample PNG ONLY in remoteWorkspace (never in serverWorkspace).
-            File(remoteWorkspace, "AGENTS.md").writeText("# Remote Agents\nREMOTE_AGENTS_SENTINEL_991\n")
-            val skillDir = File(remoteWorkspace, ".agents/skills/remote-demo").apply { mkdirs() }
-            File(skillDir, "SKILL.md").writeText(
-                """
-                ---
-                name: remote-demo-skill
-                description: REMOTE_SKILL_SENTINEL_992
-                ---
-                Body of remote demo skill.
-                """.trimIndent(),
-            )
-            val pngFile = File(remoteWorkspace, "diagram.png")
-            val img = BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB).apply {
-                setRGB(0, 0, 0xFF112233.toInt())
-            }
-            check(ImageIO.write(img, "png", pngFile)) { "Failed to write sample PNG" }
-
-            val schemaName = "remote_e2e_${Random.nextLong().toULong().toString(16)}"
-            val adminConfig = PostgresConfig(
-                host = pgEnv.host,
-                port = pgEnv.port,
-                database = pgEnv.db,
-                schema = "public",
-                sslMode = PostgresSslMode.Disable,
-            )
-            val appCreds = PostgresCredentials(pgEnv.user, pgEnv.password)
-            val roCreds = PostgresCredentials(pgEnv.roUser, pgEnv.roPassword)
-            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.transaction {
-                    exec("""CREATE SCHEMA "$schemaName"""")
+                // Seed remote AGENTS.md, SKILL.md, and sample PNG ONLY in remoteWorkspace (never in serverWorkspace).
+                File(remoteWorkspace, "AGENTS.md").writeText("# Remote Agents\nREMOTE_AGENTS_SENTINEL_991\n")
+                val skillDir = File(remoteWorkspace, ".agents/skills/remote-demo").apply { mkdirs() }
+                File(skillDir, "SKILL.md").writeText(
+                    """
+                    ---
+                    name: remote-demo-skill
+                    description: REMOTE_SKILL_SENTINEL_992
+                    ---
+                    Body of remote demo skill.
+                    """.trimIndent(),
+                )
+                val pngFile = File(remoteWorkspace, "diagram.png")
+                val img = BufferedImage(4, 4, BufferedImage.TYPE_INT_ARGB).apply {
+                    setRGB(0, 0, 0xFF112233.toInt())
                 }
-            }
+                check(ImageIO.write(img, "png", pngFile)) { "Failed to write sample PNG" }
 
-            try {
-                PostgresDatabase.open(adminConfig.copy(schema = schemaName), appCreds, roCreds).use { database ->
-                    ensureKodexCloudPostgresSchema(database)
-                    grantReadOnlySqlRole(database, pgEnv.roUser, enforceReadOnlyRole = false)
+                val tokenStore = PostgresDeviceTokenStore(database)
+                val oauthHub = CloudOAuthCallbackHub()
 
-                    val tokenStore = PostgresDeviceTokenStore(database)
-                    val oauthHub = CloudOAuthCallbackHub()
-
-                    val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
-                    val rootTurnStep = AtomicInteger(0)
-                    val childTurnFinished = CompletableDeferred<Unit>()
-                    val interactiveSessionReady = CompletableDeferred<EnvironmentTerminalRef>()
-                    val interactiveStdoutCaptured = CompletableDeferred<String>()
-                    val disconnectStartedFile = File(recoveryWorkspace, "inflight-started.pid")
-                    val readyForOfflineTest = CompletableDeferred<Unit>()
-                    val offlineTestReady = CompletableDeferred<Unit>()
-                    val readyForReconfigure = CompletableDeferred<Unit>()
+                val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
+                val rootTurnStep = AtomicInteger(0)
+                val childTurnFinished = CompletableDeferred<Unit>()
+                val interactiveSessionReady = CompletableDeferred<EnvironmentTerminalRef>()
+                val interactiveStdoutCaptured = CompletableDeferred<String>()
+                val disconnectStartedFile = File(recoveryWorkspace, "inflight-started.pid")
+                val readyForOfflineTest = CompletableDeferred<Unit>()
+                val offlineTestReady = CompletableDeferred<Unit>()
+                val readyForReconfigure = CompletableDeferred<Unit>()
 
                     val openAiClient: OpenAiClient = mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -523,12 +467,17 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
 
-                    val sharedRedis = SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri))
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
-                    val turnPrefix = "remote-tools:${UUID.randomUUID()}"
-                    val wakeupKey = "$turnPrefix:wakeups"
-                    val turnStore = RedisTurnStore(client = sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupKey)
-                    val wakeups = RedisTurnWakeups(sharedClient = sharedRedis, streamKey = wakeupKey)
+                    val turnStore = RedisTurnStore(
+                        client = sharedRedis,
+                        keyPrefix = lease.turnKeyPrefix,
+                        wakeupStreamKey = lease.wakeupStreamKey,
+                    )
+                    val wakeups = RedisTurnWakeups(
+                        sharedClient = sharedRedis,
+                        streamKey = lease.wakeupStreamKey,
+                        consumerGroup = lease.wakeupConsumerGroup,
+                    )
                     try {
                     withBackendServicesWithPersistence(
                         home = Path(File(tempRoot, "home").absolutePath),
@@ -539,7 +488,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                         ),
                         providerRepository = cloudTestProviderRepository(),
-                        createLoginClient = { RemoteToolStubLoginClient },
+                        createLoginClient = { StubOpenAiLoginClient },
                         createClient = { openAiClient },
                         turnStore = turnStore,
                         openOAuthListener = { scope, target, candidates ->
@@ -555,15 +504,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             )
                         },
                     ) { services ->
-                        val serverConfig = CloudBackendServerConfig(
-                            host = "127.0.0.1",
-                            port = 0,
-                            turnKeyPrefix = turnPrefix,
-                            tls = CloudTlsConfig(
-                                certificatePath = certFile.absolutePath,
-                                privateKeyPath = keyFile.absolutePath,
-                            ),
-                        )
+                        val serverConfig = lease.namespaces.serverConfig(tls = cert.tlsConfig)
                         withCloudBackendServer(
                             protocolVersion = TestBusinessProtocolVersion,
                             config = serverConfig,
@@ -571,7 +512,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             tokenStore = tokenStore,
                             services = services,
                             oauthCallbackHub = oauthHub,
-                            checkRedisReady = { true },
+                            checkRedisReady = { sharedRedis.ping() },
                             checkTurnWakeupWorkerReady = { true },
                             environmentBridge = environmentBridge,
                             turnStore = turnStore,
@@ -602,7 +543,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 displayName = "Remote Linux Node",
                             )
 
-                            val rpcHttpClient = newRemoteToolTrustingClient(certFile)
+                            val rpcHttpClient = newTrustingHttpsClient(certFile)
 
                             val initialExec = DefaultClientAgentExecutor(
                                 defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
@@ -949,41 +890,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     } finally {
                         wakeups.close()
                         turnStore.close()
-                        sharedRedis.close()
                     }
-                }
-            } finally {
-                runCatching {
-                    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                        adminDb.transaction {
-                            exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
-                        }
-                    }
-                }
-                tempRoot.deleteRecursively()
-            }
-        }
-    }
-}
-
-private fun newRemoteToolTrustingClient(certFile: File): HttpClient {
-    val cert = ByteArrayInputStream(certFile.readBytes()).use { stream ->
-        CertificateFactory.getInstance("X.509").generateCertificate(stream)
-    }
-    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-        load(null, null)
-        setCertificateEntry("remote-tool-test-server", cert)
-    }
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-        init(trustStore)
-    }
-    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    return HttpClient(CIO) {
-        followRedirects = false
-        install(WebSockets)
-        engine {
-            https {
-                this.trustManager = trustManager
             }
         }
     }

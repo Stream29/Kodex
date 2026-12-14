@@ -33,7 +33,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
@@ -85,7 +84,6 @@ import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertContains
 import kotlin.test.assertFalse
-import kotlin.test.assertFails
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -210,11 +208,12 @@ private suspend fun PostgresAgentStorage.assertSwitchIndex(
 
 val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompartment.RealTime }) {
     val stack = testFixture { ManagedTwoPieceStack.fromEnvironment() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     test("same ACP binding reuses its external continuation; another client replays losslessly") {
         val peer = ControlledAcpPeer()
         withTimeout(50.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 ctx.registerAcpProfile("other-client")
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
@@ -254,7 +253,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val responsesDone = CompletableDeferred<Unit>()
         val fixture = stack()
         withTimeout(60.seconds) {
-            withDualCloudBackend(fixture, acpPeer = peer, clientB = {
+            withDualCloudBackend(fixture, adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
@@ -333,7 +332,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     // The dual-node fixture has no SQL pool; give the SQL service a read-only pool
                     // against the same isolated schema without provisioning a cluster-wide role.
                     val creds = PostgresCredentials(fixture.pgUser, fixture.pgPassword)
-                    PostgresDatabase.open(ctx.database.config, creds, readOnlyCredentials = creds).use { sqlDb ->
+                    openBoundedReadOnlyCopy(ctx.database, creds, readOnlyCredentials = creds).use { sqlDb ->
                         val sql = PostgresBackendAgentSqlService(sqlDb, sqlDb.ioDispatcher)
                         sql.expectFresh(source, "work later reverted", retainsResponses = true)
                         val fullBoundary = storage.latestIndex()
@@ -364,7 +363,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
 
     test("switching ACP bindings leaves image and tool records intact without generating a checkpoint") {
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = ControlledAcpPeer()) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = ControlledAcpPeer()) { ctx ->
                 ctx.registerAcpProfile("repair-target")
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
@@ -387,7 +386,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val peer = ControlledAcpPeer()
         val summaries = AtomicInteger()
         withTimeout(60.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer, clientB = {
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
@@ -449,7 +448,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val peer = ControlledAcpPeer()
         val responsesCalls = AtomicInteger()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer, clientB = {
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
@@ -544,7 +543,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
     test("a leading ACP binding switch cancels active tools and automatically resumes under the new binding") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 ctx.registerAcpProfile("tool-target")
                 val storage = PostgresAgentStorage(ctx.database, id)
@@ -621,7 +620,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
     test("unanswered asks survive ACP to Responses to ACP switches and keep their delivery mode") {
         val peer = ControlledAcpPeer()
         withTimeout(50.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 ctx.registerAcpProfile("ask-target")
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
@@ -682,7 +681,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
 
     test("an unreadable checkpoint publishes a live replay error for both Patch and Target") {
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = ControlledAcpPeer()) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = ControlledAcpPeer()) { ctx ->
                 val provider = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId())
                 val original = AgentProviderConfig.Responses(provider, OpenAiModelId("test-model"))
                 val id = createInitializedUnopenedRootAgent(ctx, runner = AgentRunnerSettings.Responses(original))
@@ -715,7 +714,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
     test("an ACP configuration control settles at a safe point and idle observations preserve durable overrides") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true)
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -762,7 +761,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
     test("a leading ACP option control cancels and automatically resumes with both overrides") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true)
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -819,7 +818,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         test("manual ACP compact: ${if (native) "native in-place" else "summary fallback"}") {
             val peer = ControlledAcpPeer()
             withTimeout(50.seconds) {
-                withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+                withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                     val id = ctx.createAcpRoot()
                     val storage = PostgresAgentStorage(ctx.database, id)
                     HttpClient(CIO).use { http ->
@@ -870,7 +869,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
     test("ACP live option reconciliation failure rejects without committing config or losing continuation, and retry succeeds") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true, rejectConfigWriteOnce = "fixture-option")
         withTimeout(45.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -922,7 +921,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val peer = ControlledAcpPeer()
         val responsesRequests = Channel<ResponsesApiRequest>(Channel.UNLIMITED)
         withTimeout(50.seconds) {
-            withDualCloudBackend(stack(), acpPeer = peer, clientB = {
+            withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                     createResponse { request ->

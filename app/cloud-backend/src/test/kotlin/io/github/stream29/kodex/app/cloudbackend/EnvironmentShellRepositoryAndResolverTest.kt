@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -54,7 +53,8 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-val environmentShellRepositoryAndResolverTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val environmentShellRepositoryAndResolverTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     val envId = EnvironmentId("env-shell-unit")
     val autoBash = AutoDetectedShell("bash", ShellKind.Bash, "/bin/bash", version = "5.2.26")
     val autoPython = AutoDetectedShell("python", ShellKind.Python, "/usr/bin/python3", version = "3.12.3")
@@ -288,8 +288,7 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { TestC
     }
 
     test("PG repository linearizes FOR UPDATE CRUD, conflict-safe sync, dependency checks, default clearing, and kodex_sql_ro isolation") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val db = fixture.database
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "env_shell", enableReadOnlyPool = true) { db, _ ->
             val tokenStore = PostgresDeviceTokenStore(db)
             val repo = EnvironmentShellRepository(db)
             val targetEnv = EnvironmentId("env-pg-shells")
@@ -457,8 +456,7 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { TestC
     }
 
     test("availableShellsProvider injects only available shells sorted without ProbeShells RPC and returns empty for missing or revoked environments") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val db = fixture.database
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "env_shell_inject") { db, _ ->
             val tokenStore = PostgresDeviceTokenStore(db)
             val repo = EnvironmentShellRepository(db)
             val targetEnv = EnvironmentId("env-shells-inject")

@@ -2,22 +2,15 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
@@ -26,30 +19,18 @@ import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
-import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
@@ -297,252 +278,225 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
 private fun testAssetSha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
 val cloudEnvironmentConnectIntegrationTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("issues connect command, redeems single-use token via Redis GETDEL, enforces replay/AgentCli limits, and connects daemon") {
-        val services = CloudTestServices.fromEnvironment()
-
         withTimeout(90.seconds) {
-            val tempRoot = Files.createTempDirectory("kodex-connect-e2e-").toFile()
-            val schemaName = "cloud_connect_${System.nanoTime()}"
-            val adminConfig = services.postgres.config
-            val appCreds = services.postgres.credentials
-            val roCreds = services.postgres.readOnlyCredentials
-            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.transaction { exec("""CREATE SCHEMA "$schemaName"""") }
-            }
-            try {
-                PostgresDatabase.open(adminConfig.copy(schema = schemaName), appCreds, roCreds).use { database ->
-                    ensureKodexCloudPostgresSchema(database)
-                    grantReadOnlySqlRole(database, roCreds.username, enforceReadOnlyRole = false)
-                    val tokenStore = PostgresDeviceTokenStore(database)
-                    val registry = AgentCliCredentialRegistry()
-                    val oauthHub = CloudOAuthCallbackHub()
-                    val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
-                    SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri)).use { sharedRedis ->
-                        val turnStore = InMemoryTurnStore()
-                        withBackendServicesWithPersistence(
-                            home = Path(File(tempRoot, "home").absolutePath),
-                            codexHome = Path(File(tempRoot, "codex").absolutePath),
-                            agentsHome = Path(File(tempRoot, "agents").absolutePath),
-                            defaults = defaultBackendSettings().copy(
-                                sessionTitle = SessionTitleSettings(),
-                                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
-                            ),
-                            providerRepository = cloudTestProviderRepository(),
-                            createLoginClient = { ConnectStubLoginClient },
-                            turnStore = turnStore,
-                            createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
-                            openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
-                            createPersistence = { owner, deps, admission ->
-                                createPostgresBackendPersistence(
-                                    owner = owner,
-                                    database = database,
-                                    dependencies = deps,
-                                    checkAdmission = admission,
-                                    environmentBridge = environmentBridge,
+            withIsolatedCloudStorage(
+                adminPool = adminPool(),
+                sharedRedis = sharedRedis(),
+                prefix = "cloud_connect",
+                enableReadOnlyPool = false,
+            ) { lease ->
+                val database = lease.database
+                val sharedRedisClient = lease.redis
+                val tokenStore = PostgresDeviceTokenStore(database)
+                val registry = AgentCliCredentialRegistry()
+                val oauthHub = CloudOAuthCallbackHub()
+                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                val turnStore = InMemoryTurnStore()
+                withBackendServicesWithPersistence(
+                    home = Path(File(lease.tempDir, "home").absolutePath),
+                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
+                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    defaults = defaultBackendSettings().copy(
+                        sessionTitle = SessionTitleSettings(),
+                        newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
+                    ),
+                    providerRepository = cloudTestProviderRepository(),
+                    createLoginClient = { StubOpenAiLoginClient },
+                    turnStore = turnStore,
+                    createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+                    openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
+                    createPersistence = { owner, deps, admission ->
+                        createPostgresBackendPersistence(
+                            owner = owner,
+                            database = database,
+                            dependencies = deps,
+                            checkAdmission = admission,
+                            environmentBridge = environmentBridge,
+                        )
+                    },
+                ) { services ->
+                    withCloudBackendServer(
+                        protocolVersion = TestBusinessProtocolVersion,
+                        config = lease.namespaces.serverConfig(),
+                        database = database,
+                        tokenStore = tokenStore,
+                        services = services,
+                        oauthCallbackHub = oauthHub,
+                        agentCliRegistry = registry,
+                        checkRedisReady = { sharedRedisClient.ping() },
+                        checkTurnWakeupWorkerReady = { true },
+                        environmentBridge = environmentBridge,
+                        sharedRedis = sharedRedisClient,
+                    ) { handle ->
+                        val baseUrl = "http://127.0.0.1:${handle.boundPort}"
+                        val operatorToken = tokenStore.createToken("connect-op", TokenRole.FrontendClient).plaintextToken
+                        val http = HttpClient(CIO) {
+                            followRedirects = false
+                            install(WebSockets)
+                        }
+                        try {
+                            withBearerBusinessHttpClient(baseUrl, operatorToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { businessClient ->
+                                val global = httpGlobalBusiness(businessClient, NoOpOAuthAttemptBusiness)
+                                val issued = global.createEnvironmentConnectCommand(
+                                    EnvironmentConnectRequest(displayName = "Remote Studio", foreground = true),
                                 )
-                            },
-                        ) { services ->
-                            withCloudBackendServer(
-                                protocolVersion = TestBusinessProtocolVersion,
-                                config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true),
-                                database = database,
-                                tokenStore = tokenStore,
-                                services = services,
-                                oauthCallbackHub = oauthHub,
-                                agentCliRegistry = registry,
-                                checkRedisReady = { sharedRedis.ping() },
-                                checkTurnWakeupWorkerReady = { true },
-                                environmentBridge = environmentBridge,
-                                sharedRedis = sharedRedis,
-                            ) { handle ->
-                                val baseUrl = "http://127.0.0.1:${handle.boundPort}"
-                                val operatorToken = tokenStore.createToken("connect-op", TokenRole.FrontendClient).plaintextToken
-                                val http = HttpClient(CIO) {
-                                    followRedirects = false
-                                    install(WebSockets)
+                                assertContains(issued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                assertContains(issued.unixCommand, "--name 'Remote Studio'")
+                                assertContains(issued.unixCommand, "--foreground")
+                                assertContains(issued.windowsCommand, "$baseUrl$EnvironmentConnectWindowsScriptPath")
+                                assertContains(issued.windowsCommand, "-Foreground")
+
+                                val tokenMatch = Regex("--token\\s+([^\\s]+)").find(issued.unixCommand)
+                                val enrollToken = assertNotNull(tokenMatch).groupValues[1]
+
+                                // First redeem succeeds and binds EnvironmentAgent token
+                                val redeemResp = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
+                                    contentType(ContentType.Application.Json)
+                                    setBody(
+                                        ConnectTestJson.encodeToString(
+                                            EnvironmentEnrollmentRedeemRequest.serializer(),
+                                            EnvironmentEnrollmentRedeemRequest(
+                                                enrollmentToken = enrollToken,
+                                                hostname = "studio-host",
+                                                osPlatform = OsPlatform.Linux,
+                                            ),
+                                        ),
+                                    )
                                 }
-                                try {
-                                    withBearerBusinessHttpClient(baseUrl, operatorToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { businessClient ->
-                                        val global = httpGlobalBusiness(businessClient, ConnectNoOAuth)
-                                        val issued = global.createEnvironmentConnectCommand(
-                                            EnvironmentConnectRequest(displayName = "Remote Studio", foreground = true),
-                                        )
-                                        assertContains(issued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
-                                        assertContains(issued.unixCommand, "--name 'Remote Studio'")
-                                        assertContains(issued.unixCommand, "--foreground")
-                                        assertContains(issued.windowsCommand, "$baseUrl$EnvironmentConnectWindowsScriptPath")
-                                        assertContains(issued.windowsCommand, "-Foreground")
+                                assertEquals(HttpStatusCode.OK, redeemResp.status)
+                                val redeemed = ConnectTestJson.decodeFromString(
+                                    EnvironmentEnrollmentRedeemResponse.serializer(),
+                                    redeemResp.bodyAsText(),
+                                )
+                                assertEquals("Remote Studio", redeemed.displayName)
+                                assertEquals(baseUrl, redeemed.backendUrl)
+                                assertTrue(redeemed.clientToken.isNotBlank())
 
-                                        val tokenMatch = Regex("--token\\s+([^\\s]+)").find(issued.unixCommand)
-                                        val enrollToken = assertNotNull(tokenMatch).groupValues[1]
+                                // 1:1 paired clientToken authenticates as FrontendClient on frontend business routes
+                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { pairedHttp ->
+                                    val pairedGlobal = httpGlobalBusiness(pairedHttp, NoOpOAuthAttemptBusiness)
+                                    assertNotNull(pairedGlobal.getEnvironments())
+                                }
 
-                                        // First redeem succeeds and binds EnvironmentAgent token
-                                        val redeemResp = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
-                                            contentType(ContentType.Application.Json)
-                                            setBody(
-                                                ConnectTestJson.encodeToString(
-                                                    EnvironmentEnrollmentRedeemRequest.serializer(),
-                                                    EnvironmentEnrollmentRedeemRequest(
-                                                        enrollmentToken = enrollToken,
-                                                        hostname = "studio-host",
-                                                        osPlatform = OsPlatform.Linux,
-                                                    ),
-                                                ),
-                                            )
-                                        }
-                                        assertEquals(HttpStatusCode.OK, redeemResp.status)
-                                        val redeemed = ConnectTestJson.decodeFromString(
-                                            EnvironmentEnrollmentRedeemResponse.serializer(),
-                                            redeemResp.bodyAsText(),
-                                        )
-                                        assertEquals("Remote Studio", redeemed.displayName)
-                                        assertEquals(baseUrl, redeemed.backendUrl)
-                                        assertTrue(redeemed.clientToken.isNotBlank())
-
-                                        // 1:1 paired clientToken authenticates as FrontendClient on frontend business routes
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { pairedHttp ->
-                                            val pairedGlobal = httpGlobalBusiness(pairedHttp, ConnectNoOAuth)
-                                            assertNotNull(pairedGlobal.getEnvironments())
-                                        }
-
-                                        // Non-operator EnvironmentAgent token cannot issue connect commands (403 FORBIDDEN on server + typed client fails)
-                                        val forbiddenRaw = http.post("$baseUrl/api/environments/connect-command") {
-                                            header(HttpHeaders.Authorization, "Bearer ${redeemed.agentToken}")
-                                            contentType(ContentType.Application.Json)
-                                            setBody("{}")
-                                        }
-                                        assertEquals(HttpStatusCode.Forbidden, forbiddenRaw.status)
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { agentHttp ->
-                                            val agentGlobal = httpGlobalBusiness(agentHttp, ConnectNoOAuth)
-                                            assertFailsWith<BusinessCallException> {
-                                                agentGlobal.createEnvironmentConnectCommand(EnvironmentConnectRequest())
-                                            }
-                                        }
-
-                                        // Second redeem of same single-use token is rejected with 401
-                                        val replayResp = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
-                                            contentType(ContentType.Application.Json)
-                                            setBody(
-                                                ConnectTestJson.encodeToString(
-                                                    EnvironmentEnrollmentRedeemRequest.serializer(),
-                                                    EnvironmentEnrollmentRedeemRequest(
-                                                        enrollmentToken = enrollToken,
-                                                        hostname = "studio-host",
-                                                        osPlatform = OsPlatform.Linux,
-                                                    ),
-                                                ),
-                                            )
-                                        }
-                                        assertEquals(HttpStatusCode.Unauthorized, replayResp.status)
-
-                                        // Issued agentToken connects WS daemon cleanly -> Online -> rename -> remove
-                                        withTrackOneCloudTestDaemon(
-                                            backendUrl = baseUrl,
-                                            handle = handle,
-                                            daemonId = redeemed.environmentId,
-                                            token = redeemed.agentToken,
-                                            httpClient = http,
-                                        ) {
-                                            val online = global.getEnvironments().single { it.environmentId == redeemed.environmentId }
-                                            assertEquals(EnvironmentStatus.Online, online.status)
-
-                                            // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
-                                            val rootId = global.spawnTestSession(tempRoot.absolutePath, redeemed.environmentId.value)
-                                            val rootInv = services.sessionRepository.open(rootId).runtime.invocationId
-                                            val connectLease = TurnLeaseId("connect-test-${rootId.value}")
-                                            assertNotNull(turnStore.startTurn(rootId, connectLease))
-                                            try {
-                                                val cliCred = registry.issue(
-                                                    AgentCliHostKey(
-                                                        rootId,
-                                                        rootInv,
-                                                        redeemed.environmentId,
-                                                        checkNotNull(online.connectionGeneration),
-                                                    ),
-                                                )
-                                                withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
-                                                    val cliGlobal = httpGlobalBusiness(cliHttp, ConnectNoOAuth)
-                                                    assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
-                                                    val cliIssued = cliGlobal.createEnvironmentConnectCommand(
-                                                        EnvironmentConnectRequest(displayName = "Agent Paired"),
-                                                    )
-                                                    assertEquals("Agent Paired", cliIssued.displayName)
-                                                    assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
-                                                }
-                                            } finally {
-                                                turnStore.releaseAndWake(rootId, connectLease)
-                                            }
-
-                                            val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")
-                                            assertEquals("Renamed Studio", renamed.displayName)
-                                            assertTrue(global.revokeEnvironment(redeemed.environmentId))
-                                            val after = global.getEnvironments().firstOrNull { it.environmentId == redeemed.environmentId }
-                                            assertTrue(after == null || after.status == EnvironmentStatus.Revoked)
-                                        }
-
-                                        // Revoking the environment also revokes its 1:1 paired clientToken, while unbound operatorToken remains valid
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { revokedClientHttp ->
-                                            val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp, ConnectNoOAuth)
-                                            assertFailsWith<BusinessCallException> {
-                                                revokedClientGlobal.getEnvironments()
-                                            }
-                                        }
-                                        assertTrue(global.getEnvironments().none { it.environmentId == redeemed.environmentId && it.status == EnvironmentStatus.Online })
-
-                                        // Rate limit triggers 429 on bursts
-                                        var gotRateLimited = false
-                                        repeat(25) {
-                                            val burst = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
-                                                contentType(ContentType.Application.Json)
-                                                setBody(
-                                                    ConnectTestJson.encodeToString(
-                                                        EnvironmentEnrollmentRedeemRequest.serializer(),
-                                                        EnvironmentEnrollmentRedeemRequest(
-                                                            enrollmentToken = "bad-token-$it",
-                                                            hostname = "burst",
-                                                            osPlatform = OsPlatform.Linux,
-                                                        ),
-                                                    ),
-                                                )
-                                            }
-                                            if (burst.status == HttpStatusCode.TooManyRequests) {
-                                                gotRateLimited = true
-                                                return@repeat
-                                            }
-                                        }
-                                        assertTrue(gotRateLimited, "Expected HTTP 429 after repeated failed redemptions")
+                                // Non-operator EnvironmentAgent token cannot issue connect commands (403 FORBIDDEN on server + typed client fails)
+                                val forbiddenRaw = http.post("$baseUrl/api/environments/connect-command") {
+                                    header(HttpHeaders.Authorization, "Bearer ${redeemed.agentToken}")
+                                    contentType(ContentType.Application.Json)
+                                    setBody("{}")
+                                }
+                                assertEquals(HttpStatusCode.Forbidden, forbiddenRaw.status)
+                                withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { agentHttp ->
+                                    val agentGlobal = httpGlobalBusiness(agentHttp, NoOpOAuthAttemptBusiness)
+                                    assertFailsWith<BusinessCallException> {
+                                        agentGlobal.createEnvironmentConnectCommand(EnvironmentConnectRequest())
                                     }
-                                } finally {
-                                    http.close()
                                 }
+
+                                // Second redeem of same single-use token is rejected with 401
+                                val replayResp = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
+                                    contentType(ContentType.Application.Json)
+                                    setBody(
+                                        ConnectTestJson.encodeToString(
+                                            EnvironmentEnrollmentRedeemRequest.serializer(),
+                                            EnvironmentEnrollmentRedeemRequest(
+                                                enrollmentToken = enrollToken,
+                                                hostname = "studio-host",
+                                                osPlatform = OsPlatform.Linux,
+                                            ),
+                                        ),
+                                    )
+                                }
+                                assertEquals(HttpStatusCode.Unauthorized, replayResp.status)
+
+                                // Issued agentToken connects WS daemon cleanly -> Online -> rename -> remove
+                                withTrackOneCloudTestDaemon(
+                                    backendUrl = baseUrl,
+                                    handle = handle,
+                                    daemonId = redeemed.environmentId,
+                                    token = redeemed.agentToken,
+                                    httpClient = http,
+                                ) {
+                                    val online = global.getEnvironments().single { it.environmentId == redeemed.environmentId }
+                                    assertEquals(EnvironmentStatus.Online, online.status)
+
+                                    // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
+                                    val rootId = global.spawnTestSession(lease.tempDir.absolutePath, redeemed.environmentId.value)
+                                    val rootInv = services.sessionRepository.open(rootId).runtime.invocationId
+                                    val connectLease = TurnLeaseId("connect-test-${rootId.value}")
+                                    assertNotNull(turnStore.startTurn(rootId, connectLease))
+                                    try {
+                                        val cliCred = registry.issue(
+                                            AgentCliHostKey(
+                                                rootId,
+                                                rootInv,
+                                                redeemed.environmentId,
+                                                checkNotNull(online.connectionGeneration),
+                                            ),
+                                        )
+                                        withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
+                                            val cliGlobal = httpGlobalBusiness(cliHttp, NoOpOAuthAttemptBusiness)
+                                            assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
+                                            val cliIssued = cliGlobal.createEnvironmentConnectCommand(
+                                                EnvironmentConnectRequest(displayName = "Agent Paired"),
+                                            )
+                                            assertEquals("Agent Paired", cliIssued.displayName)
+                                            assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                        }
+                                    } finally {
+                                        turnStore.releaseAndWake(rootId, connectLease)
+                                    }
+
+                                    val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")
+                                    assertEquals("Renamed Studio", renamed.displayName)
+                                    assertTrue(global.revokeEnvironment(redeemed.environmentId))
+                                    val after = global.getEnvironments().firstOrNull { it.environmentId == redeemed.environmentId }
+                                    assertTrue(after == null || after.status == EnvironmentStatus.Revoked)
+                                }
+
+                                // Revoking the environment also revokes its 1:1 paired clientToken, while unbound operatorToken remains valid
+                                withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { revokedClientHttp ->
+                                    val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp, NoOpOAuthAttemptBusiness)
+                                    assertFailsWith<BusinessCallException> {
+                                        revokedClientGlobal.getEnvironments()
+                                    }
+                                }
+                                assertTrue(global.getEnvironments().none { it.environmentId == redeemed.environmentId && it.status == EnvironmentStatus.Online })
+
+                                // Rate limit triggers 429 on bursts
+                                var gotRateLimited = false
+                                repeat(25) {
+                                    val burst = http.post("$baseUrl$EnvironmentEnrollmentRedeemPath") {
+                                        contentType(ContentType.Application.Json)
+                                        setBody(
+                                            ConnectTestJson.encodeToString(
+                                                EnvironmentEnrollmentRedeemRequest.serializer(),
+                                                EnvironmentEnrollmentRedeemRequest(
+                                                    enrollmentToken = "bad-token-$it",
+                                                    hostname = "burst",
+                                                    osPlatform = OsPlatform.Linux,
+                                                ),
+                                            ),
+                                        )
+                                    }
+                                    if (burst.status == HttpStatusCode.TooManyRequests) {
+                                        gotRateLimited = true
+                                        return@repeat
+                                    }
+                                }
+                                assertTrue(gotRateLimited, "Expected HTTP 429 after repeated failed redemptions")
                             }
+                        } finally {
+                            http.close()
                         }
                     }
                 }
-            } finally {
-                runCatching {
-                    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                        adminDb.transaction { exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""") }
-                    }
-                }
-                tempRoot.deleteRecursively()
             }
         }
     }
-}
-
-private object ConnectNoOAuth : OAuthAttemptBusiness {
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = error("Unused")
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = error("Unused")
-    override fun observeOAuthAttempt(ref: AttemptRef) = error("Unused")
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef): Unit = error("Unused")
-    override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit = error("Unused")
-}
-
-private object ConnectStubLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
-    override suspend fun exchangeAuthorizationCode(request: OpenAiAuthorizationCodeExchange): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
-    override suspend fun refreshSubscriptionTokens(refreshToken: String): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
 }

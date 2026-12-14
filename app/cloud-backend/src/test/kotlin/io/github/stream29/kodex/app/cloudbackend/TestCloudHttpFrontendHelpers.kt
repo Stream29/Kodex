@@ -65,15 +65,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.security.KeyStore
 import java.security.SecureRandom
-import java.security.cert.CertificateFactory
 import java.util.UUID
 import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
 import kotlin.test.assertEquals
 import kotlin.test.fail
 
@@ -130,17 +125,7 @@ internal fun createTestBusinessHttpClient(
     if (trustCertFile == null) {
         return HttpClient(CIO, configure)
     }
-    val cert = ByteArrayInputStream(trustCertFile.readBytes()).use { stream ->
-        CertificateFactory.getInstance("X.509").generateCertificate(stream)
-    }
-    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-        load(null, null)
-        setCertificateEntry("test-server", cert)
-    }
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-        init(trustStore)
-    }
-    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+    val trustManager = loadTrustingTrustManager(trustCertFile)
     val sslContext = SSLContext.getInstance("TLS").apply {
         init(null, arrayOf(trustManager), SecureRandom())
     }

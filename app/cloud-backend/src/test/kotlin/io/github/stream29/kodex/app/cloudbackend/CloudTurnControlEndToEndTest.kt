@@ -43,11 +43,8 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxEntry
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
@@ -76,19 +73,13 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
-import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
@@ -139,12 +130,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
-import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -161,17 +150,6 @@ import kotlin.time.Instant
 // The caller owns both services; tests own only their schemas and key namespaces.
 internal typealias ManagedTwoPieceStack = CloudTestServices
 
-private object TurnTestLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
-    override suspend fun exchangeAuthorizationCode(
-        request: OpenAiAuthorizationCodeExchange,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
-
-    override suspend fun refreshSubscriptionTokens(
-        refreshToken: String,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
-}
-
 internal data class CloudNodeContext(
     val services: BackendServices,
     val handle: CloudBackendHandle,
@@ -184,10 +162,13 @@ internal data class DualCloudContext(
     val nodeB: CloudNodeContext,
     val operatorToken: String,
     val turnPrefix: String,
+    val namespaces: CloudRedisNamespaces,
+    val redis: SharedRedisClient,
 )
 
 internal suspend fun withDualCloudBackend(
     stack: ManagedTwoPieceStack,
+    adminPool: CloudPostgresAdminPool? = null,
     clientA: () -> OpenAiClient = {
         mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
     },
@@ -214,215 +195,223 @@ internal suspend fun withDualCloudBackend(
     enableSessionTitles: Boolean = false,
     block: suspend CoroutineScope.(DualCloudContext) -> Unit,
 ) {
-    val tempRoot = Files.createTempDirectory("kodex-turn-505-").toFile()
-    val schemaName = "turn_505_${Random.nextLong().toULong().toString(16)}"
-    val turnPrefix = "kodex:turn:505:${UUID.randomUUID()}"
-    val wakeupStreamKey = "$turnPrefix:wakeups"
-
-    val adminConfig = PostgresConfig(
-        host = stack.pgHost,
-        port = stack.pgPort,
-        database = stack.pgDb,
-        schema = "public",
-        sslMode = PostgresSslMode.Disable,
-    )
-    val creds = PostgresCredentials(stack.pgUser, stack.pgPassword)
-    PostgresDatabase.open(adminConfig, creds).use { adminDb ->
-        adminDb.transaction { exec("""CREATE SCHEMA "$schemaName"""") }
-    }
-
-    try {
-        PostgresDatabase.open(adminConfig.copy(schema = schemaName), creds).use { database ->
-            ensureKodexCloudPostgresSchema(database)
-            val tokenStore = PostgresDeviceTokenStore(database)
-            val providerRepository = PostgresProviderRepository(database)
-            val provider = assertIs<ProviderMutationResult.Success>(providerRepository.upsertCodexApi(
-                UpsertCodexApiProviderRequest(
-                    label = "Fixture Responses",
-                    baseUrl = "https://responses.fixture.invalid",
-                    apiKey = "fixture-only",
-                ),
-                Clock.System.now(),
-            )).record
-            val redisCfg = RedisConnectionConfig(uri = stack.redisUri)
-
-            SharedRedisClient.open(redisCfg).use { redisA ->
-                SharedRedisClient.open(redisCfg).use { redisB ->
-                    RedisTurnStore(
-                        client = redisA,
-                        keyPrefix = turnPrefix,
-                        wakeupStreamKey = wakeupStreamKey,
-                        leaseTtlMs = turnLeaseTtlMs,
-                        claimTtlMs = turnClaimTtlMs,
-                    ).use { turnStoreA ->
+    withCloudStorageSlot("dual-cloud") {
+        withIsolatedTempDir("kodex-turn-505-") { tempRoot ->
+            withIsolatedPostgresSchemaOnHeldSlot(
+                adminPool = adminPool,
+                postgres = stack.postgres,
+                schemaPrefix = "turn_505",
+                enableReadOnlyPool = false,
+                maxAppPoolSize = 8,
+                initializeSchema = { database ->
+                    withContext(Dispatchers.IO) {
+                        ensureKodexCloudPostgresSchema(database)
+                    }
+                },
+            ) { database, _ ->
+                val tokenStore = PostgresDeviceTokenStore(database)
+                val providerRepository = PostgresProviderRepository(database)
+                val provider = assertIs<ProviderMutationResult.Success>(providerRepository.upsertCodexApi(
+                    UpsertCodexApiProviderRequest(
+                        label = "Fixture Responses",
+                        baseUrl = "https://responses.fixture.invalid",
+                        apiKey = "fixture-only",
+                    ),
+                    Clock.System.now(),
+                )).record
+                withIsolatedRedisNamespacesOnHeldSlot(
+                    redisUri = stack.redisUri,
+                    prefix = "turn_505",
+                    dedicatedRedis = true,
+                ) { redisA, namespaces ->
+                    val redisB = withContext(Dispatchers.IO) {
+                        SharedRedisClient.open(RedisConnectionConfig(uri = stack.redisUri))
+                    }
+                    try {
                         RedisTurnStore(
-                            client = redisB,
-                            keyPrefix = turnPrefix,
-                            wakeupStreamKey = wakeupStreamKey,
+                            client = redisA,
+                            keyPrefix = namespaces.turnKeyPrefix,
+                            wakeupStreamKey = namespaces.wakeupStreamKey,
                             leaseTtlMs = turnLeaseTtlMs,
                             claimTtlMs = turnClaimTtlMs,
-                        ).use { turnStoreB ->
-                            val runtimeTurnStoreB = object : TurnStore by turnStoreB {
-                                override suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
-                                    beforeStartTurnB?.invoke(agentId)
-                                    return turnStoreB.startTurn(agentId, leaseId)
-                                }
+                        ).use { turnStoreA ->
+                            RedisTurnStore(
+                                client = redisB,
+                                keyPrefix = namespaces.turnKeyPrefix,
+                                wakeupStreamKey = namespaces.wakeupStreamKey,
+                                leaseTtlMs = turnLeaseTtlMs,
+                                claimTtlMs = turnClaimTtlMs,
+                            ).use { turnStoreB ->
+                                val runtimeTurnStoreB = object : TurnStore by turnStoreB {
+                                    override suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
+                                        beforeStartTurnB?.invoke(agentId)
+                                        return turnStoreB.startTurn(agentId, leaseId)
+                                    }
 
-                                override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
-                                    onHeartbeatB?.invoke()
-                                    return turnStoreB.heartbeatTurn(agentId, leaseId)
-                                }
+                                    override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
+                                        onHeartbeatB?.invoke()
+                                        return turnStoreB.heartbeatTurn(agentId, leaseId)
+                                    }
 
-                                override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean {
-                                    beforeAcpRelease?.invoke(agentId, leaseId.value)
-                                    return turnStoreB.finishTurnIfIdle(agentId, leaseId)
+                                    override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean {
+                                        beforeAcpRelease?.invoke(agentId, leaseId.value)
+                                        return turnStoreB.finishTurnIfIdle(agentId, leaseId)
+                                    }
                                 }
-                            }
-                            RedisStreamingStore(redisB, turnStoreB, keyPrefix = "$turnPrefix:streaming").use { streamingStoreB ->
-                                CloudTurnStreaming(streamingStoreB, onTurnHookEventB).use { streamingB ->
-                                    onTurnStreamingB?.invoke(streamingB)
-                            RedisTurnWakeups(sharedClient = redisA, streamKey = wakeupStreamKey).use { wakeupsA ->
-                                RedisTurnWakeups(sharedClient = redisB, streamKey = wakeupStreamKey).use { wakeupsB ->
-                                    val oauthA = CloudOAuthCallbackHub()
-                                    val oauthB = CloudOAuthCallbackHub()
-                                    val bridgeA = CloudEnvironmentRuntimeBridge(
-                                        dispatcher = database.ioDispatcher,
-                                        sharedRedis = redisA.takeIf { enableSessionTitles },
-                                    )
-                                    val bridgeB = CloudEnvironmentRuntimeBridge(
-                                        dispatcher = database.ioDispatcher,
-                                        sharedRedis = redisB.takeIf { enableSessionTitles },
-                                    )
-                                    val titleSettings = SessionTitleSettings(providerId = provider.id.takeIf { enableSessionTitles })
-                                    var acpBridgesA: AcpBridgeRegistry? = null
-                                    var acpBridgesB: AcpBridgeRegistry? = null
-                                    withBackendServicesWithPersistence(
-                                        home = Path(File(tempRoot, "home-a").absolutePath),
-                                        codexHome = Path(File(tempRoot, "codex-a").absolutePath),
-                                        agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
-                                        defaults = defaultBackendSettings().copy(
-                                            sessionTitle = titleSettings,
-                                            newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
-                                        ),
-                                        createLoginClient = { TurnTestLoginClient },
-                                        createClient = { clientA() },
-                                        providerRepository = providerRepository,
-                                        turnStore = turnStoreA,
-                                        openOAuthListener = { scope, target, candidates ->
-                                            oauthA.openListener(scope, target, candidates)
-                                        },
-                                        createPersistence = { owner, deps, admission ->
-                                            createPostgresBackendPersistence(
-                                                owner = owner,
-                                                database = database,
-                                                dependencies = deps,
-                                                checkAdmission = admission,
-                                                environmentBridge = bridgeA,
-                                            ).also { acpBridgesA = it.acpBridgeRegistry }
-                                        },
-                                    ) { servicesA ->
-                                        withBackendServicesWithPersistence(
-                                            home = Path(File(tempRoot, "home-b").absolutePath),
-                                            codexHome = Path(File(tempRoot, "codex-b").absolutePath),
-                                            agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
-                                            defaults = defaultBackendSettings().copy(
-                                                sessionTitle = titleSettings,
-                                                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
-                                            ),
-                                            createLoginClient = { TurnTestLoginClient },
-                                            createClient = { clientB() },
-                                            clock = clockB,
-                                            providerRepository = providerRepository,
-                                            turnStore = runtimeTurnStoreB,
-                                            streamingContentReader = StreamingContentReader(streamingStoreB::follow),
-                                            openOAuthListener = { scope, target, candidates ->
-                                                oauthB.openListener(scope, target, candidates)
-                                            },
-                                            createPersistence = { owner, deps, admission ->
-                                                createPostgresBackendPersistence(
-                                                    owner = owner,
-                                                    database = database,
-                                                    dependencies = deps,
-                                                    checkAdmission = admission,
-                                                    environmentBridge = bridgeB,
-                                                    streamPublisher = streamingB,
-                                                ).also { acpBridgesB = it.acpBridgeRegistry }
-                                            },
-                                        ) { servicesB ->
-                                            val cfgA = CloudBackendServerConfig(
-                                                host = "127.0.0.1",
-                                                port = 0,
-                                                insecureHttp = true,
-                                                turnKeyPrefix = turnPrefix,
-                                                turnLeaseTtlMs = turnLeaseTtlMs,
-                                                turnClaimTtlMs = turnClaimTtlMs,
-                                            )
-                                            val cfgB = CloudBackendServerConfig(
-                                                host = "127.0.0.1",
-                                                port = 0,
-                                                insecureHttp = true,
-                                                turnKeyPrefix = turnPrefix,
-                                                turnLeaseTtlMs = turnLeaseTtlMs,
-                                                turnClaimTtlMs = turnClaimTtlMs,
-                                                turnWakeupPrefetch = turnWakeupPrefetchB,
-                                            )
-                                            withCloudBackendServer(
-                                                protocolVersion = TestBusinessProtocolVersion,
-                                                config = cfgA,
-                                                database = database,
-                                                tokenStore = tokenStore,
-                                                services = servicesA,
-                                                oauthCallbackHub = oauthA,
-                                                environmentBridge = bridgeA,
-                                                acpBridges = acpBridgesA,
-                                                checkRedisReady = { true },
-                                                turnStore = turnStoreA,
-                                                turnWakeupSource = wakeupsA.asTurnWakeupSource(),
-                                                enableTurnWakeupWorker = enableWakeupWorkerA,
-                                                enableTurnWatchdog = enableWatchdogA,
-                                                sharedRedis = redisA,
-                                            ) { handleA ->
-                                                withCloudBackendServer(
-                                                    protocolVersion = TestBusinessProtocolVersion,
-                                                    config = cfgB,
-                                                    database = database,
-                                                    tokenStore = tokenStore,
-                                                    services = servicesB,
-                                                    oauthCallbackHub = oauthB,
-                                                    environmentBridge = bridgeB,
-                                                    acpBridges = acpBridgesB,
-                                                    checkRedisReady = { true },
-                                                    turnStore = turnStoreB,
-                                                    turnWakeupSource = decorateWakeupSourceB(wakeupsB.asTurnWakeupSource()),
-                                                    enableTurnWakeupWorker = enableWakeupWorkerB,
-                                                    enableTurnWatchdog = enableWatchdogB,
-                                                    sharedRedis = redisB,
-                                                    drainSessionsOnShutdown = {
-                                                        beforeDrainSessionsB()
-                                                        servicesB.shutdownSessions()
+                                RedisStreamingStore(redisB, turnStoreB, keyPrefix = namespaces.streamingKeyPrefix).use { streamingStoreB ->
+                                    CloudTurnStreaming(streamingStoreB, onTurnHookEventB).use { streamingB ->
+                                        onTurnStreamingB?.invoke(streamingB)
+                                        RedisTurnWakeups(
+                                            sharedClient = redisA,
+                                            streamKey = namespaces.wakeupStreamKey,
+                                            consumerGroup = namespaces.wakeupConsumerGroup,
+                                        ).use { wakeupsA ->
+                                            RedisTurnWakeups(
+                                                sharedClient = redisB,
+                                                streamKey = namespaces.wakeupStreamKey,
+                                                consumerGroup = namespaces.wakeupConsumerGroup,
+                                            ).use { wakeupsB ->
+                                                val oauthA = CloudOAuthCallbackHub()
+                                                val oauthB = CloudOAuthCallbackHub()
+                                                val bridgeA = CloudEnvironmentRuntimeBridge(
+                                                    dispatcher = database.ioDispatcher,
+                                                    sharedRedis = redisA.takeIf { enableSessionTitles },
+                                                )
+                                                val bridgeB = CloudEnvironmentRuntimeBridge(
+                                                    dispatcher = database.ioDispatcher,
+                                                    sharedRedis = redisB.takeIf { enableSessionTitles },
+                                                )
+                                                val titleSettings = SessionTitleSettings(providerId = provider.id.takeIf { enableSessionTitles })
+                                                var acpBridgesA: AcpBridgeRegistry? = null
+                                                var acpBridgesB: AcpBridgeRegistry? = null
+                                                withBackendServicesWithPersistence(
+                                                    home = Path(File(tempRoot, "home-a").absolutePath),
+                                                    codexHome = Path(File(tempRoot, "codex-a").absolutePath),
+                                                    agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
+                                                    defaults = defaultBackendSettings().copy(
+                                                        sessionTitle = titleSettings,
+                                                        newSession = KodexNewSessionSettings(
+                                                            providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model")),
+                                                        ),
+                                                    ),
+                                                    createLoginClient = { StubOpenAiLoginClient },
+                                                    createClient = { clientA() },
+                                                    providerRepository = providerRepository,
+                                                    turnStore = turnStoreA,
+                                                    openOAuthListener = { scope, target, candidates ->
+                                                        oauthA.openListener(scope, target, candidates)
                                                     },
-                                                ) { handleB ->
-                                                    val daemonToken = tokenStore.createToken(
-                                                        label = "turn-control-fixture",
-                                                        role = TokenRole.EnvironmentAgent,
-                                                        boundEnvironmentId = TurnControlDaemonId,
-                                                    ).plaintextToken
-                                                    val context = DualCloudContext(
-                                                        database = database,
-                                                        nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
-                                                        nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
-                                                        operatorToken = tokenStore.createToken("turn-control-operator").plaintextToken,
-                                                        turnPrefix = turnPrefix,
-                                                    )
-                                                    withTrackOneCloudTestDaemon("http://127.0.0.1:${handleA.boundPort}", handleA, TurnControlDaemonId, daemonToken) {
-                                                        if (acpPeer != null) {
-                                                            acpPeer.connected(handleB, TurnControlDaemonId, daemonToken) { block(context) }
-                                                        } else {
-                                                            withTrackOneCloudTestDaemon(
-                                                                "http://127.0.0.1:${handleB.boundPort}", handleB,
-                                                                TurnControlDaemonId, daemonToken, executorFactory = daemonExecutorB,
-                                                            ) {
-                                                                block(context)
+                                                    createPersistence = { owner, deps, admission ->
+                                                        createPostgresBackendPersistence(
+                                                            owner = owner,
+                                                            database = database,
+                                                            dependencies = deps,
+                                                            checkAdmission = admission,
+                                                            environmentBridge = bridgeA,
+                                                        ).also { acpBridgesA = it.acpBridgeRegistry }
+                                                    },
+                                                ) { servicesA ->
+                                                    withBackendServicesWithPersistence(
+                                                        home = Path(File(tempRoot, "home-b").absolutePath),
+                                                        codexHome = Path(File(tempRoot, "codex-b").absolutePath),
+                                                        agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
+                                                        defaults = defaultBackendSettings().copy(
+                                                            sessionTitle = titleSettings,
+                                                            newSession = KodexNewSessionSettings(
+                                                                providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model")),
+                                                            ),
+                                                        ),
+                                                        createLoginClient = { StubOpenAiLoginClient },
+                                                        createClient = { clientB() },
+                                                        clock = clockB,
+                                                        providerRepository = providerRepository,
+                                                        turnStore = runtimeTurnStoreB,
+                                                        streamingContentReader = StreamingContentReader(streamingStoreB::follow),
+                                                        openOAuthListener = { scope, target, candidates ->
+                                                            oauthB.openListener(scope, target, candidates)
+                                                        },
+                                                        createPersistence = { owner, deps, admission ->
+                                                            createPostgresBackendPersistence(
+                                                                owner = owner,
+                                                                database = database,
+                                                                dependencies = deps,
+                                                                checkAdmission = admission,
+                                                                environmentBridge = bridgeB,
+                                                                streamPublisher = streamingB,
+                                                            ).also { acpBridgesB = it.acpBridgeRegistry }
+                                                        },
+                                                    ) { servicesB ->
+                                                        val cfgA = namespaces.serverConfig(
+                                                            turnLeaseTtlMs = turnLeaseTtlMs,
+                                                            turnClaimTtlMs = turnClaimTtlMs,
+                                                        )
+                                                        val cfgB = namespaces.serverConfig(
+                                                            turnLeaseTtlMs = turnLeaseTtlMs,
+                                                            turnClaimTtlMs = turnClaimTtlMs,
+                                                            turnWakeupPrefetch = turnWakeupPrefetchB,
+                                                        )
+                                                        withCloudBackendServer(
+                                                            protocolVersion = TestBusinessProtocolVersion,
+                                                            config = cfgA,
+                                                            database = database,
+                                                            tokenStore = tokenStore,
+                                                            services = servicesA,
+                                                            oauthCallbackHub = oauthA,
+                                                            environmentBridge = bridgeA,
+                                                            acpBridges = acpBridgesA,
+                                                            checkRedisReady = { redisA.ping() },
+                                                            turnStore = turnStoreA,
+                                                            turnWakeupSource = wakeupsA.asTurnWakeupSource(),
+                                                            enableTurnWakeupWorker = enableWakeupWorkerA,
+                                                            enableTurnWatchdog = enableWatchdogA,
+                                                            sharedRedis = redisA,
+                                                        ) { handleA ->
+                                                            withCloudBackendServer(
+                                                                protocolVersion = TestBusinessProtocolVersion,
+                                                                config = cfgB,
+                                                                database = database,
+                                                                tokenStore = tokenStore,
+                                                                services = servicesB,
+                                                                oauthCallbackHub = oauthB,
+                                                                environmentBridge = bridgeB,
+                                                                acpBridges = acpBridgesB,
+                                                                checkRedisReady = { redisB.ping() },
+                                                                turnStore = turnStoreB,
+                                                                turnWakeupSource = decorateWakeupSourceB(wakeupsB.asTurnWakeupSource()),
+                                                                enableTurnWakeupWorker = enableWakeupWorkerB,
+                                                                enableTurnWatchdog = enableWatchdogB,
+                                                                sharedRedis = redisB,
+                                                                drainSessionsOnShutdown = {
+                                                                    beforeDrainSessionsB()
+                                                                    servicesB.shutdownSessions()
+                                                                },
+                                                            ) { handleB ->
+                                                                val daemonToken = tokenStore.createToken(
+                                                                    label = "turn-control-fixture",
+                                                                    role = TokenRole.EnvironmentAgent,
+                                                                    boundEnvironmentId = TurnControlDaemonId,
+                                                                ).plaintextToken
+                                                                val context = DualCloudContext(
+                                                                    database = database,
+                                                                    nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
+                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
+                                                                    operatorToken = tokenStore.createToken("turn-control-operator").plaintextToken,
+                                                                    turnPrefix = namespaces.turnKeyPrefix,
+                                                                    namespaces = namespaces,
+                                                                    redis = redisA,
+                                                                )
+                                                                withTrackOneCloudTestDaemon("http://127.0.0.1:${handleA.boundPort}", handleA, TurnControlDaemonId, daemonToken) {
+                                                                    if (acpPeer != null) {
+                                                                        acpPeer.connected(handleB, TurnControlDaemonId, daemonToken) { block(context) }
+                                                                    } else {
+                                                                        withTrackOneCloudTestDaemon(
+                                                                            "http://127.0.0.1:${handleB.boundPort}", handleB,
+                                                                            TurnControlDaemonId, daemonToken, executorFactory = daemonExecutorB,
+                                                                        ) {
+                                                                            block(context)
+                                                                        }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -432,20 +421,15 @@ internal suspend fun withDualCloudBackend(
                                     }
                                 }
                             }
-                                }
-                            }
+                        }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            redisB.close()
                         }
                     }
                 }
             }
         }
-    } finally {
-        runCatching {
-            PostgresDatabase.open(adminConfig, creds).use { adminDb ->
-                adminDb.transaction { exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""") }
-            }
-        }
-        runCatching { tempRoot.deleteRecursively() }
     }
 }
 
@@ -545,11 +529,12 @@ internal suspend fun PostgresAgentStorage.acpHistory() =
 
 val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     test("A15 cancels the in-flight ACP prompt before handoff on the same bridge and lease") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -604,7 +589,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
         val finishing = CompletableDeferred<String>()
         val release = CompletableDeferred<Unit>()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer, beforeAcpRelease = { _, turnId ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer, beforeAcpRelease = { _, turnId ->
                 finishing.complete(turnId)
                 release.await()
             }) { ctx ->
@@ -641,7 +626,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
     test("explicit A34 Stop reuses the pending ACP cancel and preserves queued input") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 HttpClient(CIO).use { http ->
                     http.submitToA15(ctx, id, "A")
@@ -672,7 +657,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
     test("a stale head does not preempt; schedule, subagent, terminal and answer Steers each preempt ACP") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -758,7 +743,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
     test("an unanswered ask and CLI ask create --wait do not shield ACP from steer") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -822,7 +807,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
     test("bridge exit during steer preserves the pending input for recovery") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
-            withDualCloudBackend(stackFixture(), acpPeer = peer, enableWatchdogB = true) { ctx ->
+            withDualCloudBackend(stackFixture(), adminPool = adminPool(), acpPeer = peer, enableWatchdogB = true) { ctx ->
                 val id = ctx.createAcpRoot()
                 val storage = PostgresAgentStorage(ctx.database, id)
                 HttpClient(CIO).use { http ->
@@ -885,27 +870,26 @@ private suspend fun DualCloudContext.awaitWakeupFinal(agentId: AgentId, text: St
     }
 }
 
-private suspend fun DualCloudContext.awaitWakeupPendingCount(stack: ManagedTwoPieceStack, expected: Long) {
-    SharedRedisClient.open(RedisConnectionConfig(uri = stack.redisUri)).use { redis ->
-        redis.connectStrings().use { connection ->
-            val commands = connection.async()
-            withTimeout(5.seconds) {
-                while (commands.xpending("$turnPrefix:wakeups", RedisTurnWakeups.DEFAULT_CONSUMER_GROUP)
-                        .awaitRedisCancellable().count != expected
-                ) delay(20)
-            }
+private suspend fun DualCloudContext.awaitWakeupPendingCount(expected: Long) {
+    redis.connectStrings().use { connection ->
+        val commands = connection.async()
+        withTimeout(5.seconds) {
+            while (commands.xpending(namespaces.wakeupStreamKey, namespaces.wakeupConsumerGroup)
+                    .awaitRedisCancellable().count != expected
+            ) delay(20)
         }
     }
 }
 
 val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     test("completed children still receive background wakeups without reopening and soft-reopen on explicit resume and submit") {
         val inferences = AtomicInteger()
         val parentTimeline = CompletableDeferred<PostgresAgentStorage>()
         val parentTarget = CompletableDeferred<Pair<io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository, AgentId>>()
-        withDualCloudBackend(stackFixture(), enableWakeupWorkerB = false, clientA = {
+        withDualCloudBackend(stackFixture(), adminPool = adminPool(), enableWakeupWorkerB = false, clientA = {
             wakeupTestClient { prompt ->
                 inferences.incrementAndGet()
                 val (repo, parentId) = parentTarget.await()
@@ -1037,6 +1021,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val releaseSiblings = CompletableDeferred<Unit>()
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 turnWakeupPrefetchB = 2,
                 clientB = {
                     wakeupTestClient { prompt ->
@@ -1066,7 +1051,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
                 ctx.nodeA.submit(fifth, "fifth")
                 ctx.awaitWakeupFinal(fifth, "final for fifth")
-                ctx.awaitWakeupPendingCount(stack, expected = 0)
+                ctx.awaitWakeupPendingCount(expected = 0)
                 for ((prompt, agent) in agents) {
                     assertEquals(leases.getValue(prompt), ctx.nodeA.turnStore.activeLease(agent))
                 }
@@ -1103,6 +1088,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val firstDisposition = CompletableDeferred<Boolean>()
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 turnWakeupPrefetchB = 2,
                 beforeStartTurnB = { check(!failStart.get()) { "injected transient lease admission failure" } },
                 decorateWakeupSourceB = { source ->
@@ -1119,10 +1105,10 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertFalse(withTimeout(10.seconds) { firstDisposition.await() })
                 assertEquals(TurnState.NotActive, ctx.nodeA.turnStore.getTurnState(agent))
                 assertTrue(ctx.nodeA.turnStore.listControlsWithVersion(agent).commands.isNotEmpty())
-                ctx.awaitWakeupPendingCount(stack, expected = 1)
+                ctx.awaitWakeupPendingCount(expected = 1)
                 failStart.set(false)
                 ctx.awaitWakeupFinal(agent, "reclaimed", timeout = 25.seconds)
-                ctx.awaitWakeupPendingCount(stack, expected = 0)
+                ctx.awaitWakeupPendingCount(expected = 0)
             }
         }
     }
@@ -1138,6 +1124,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val server = launch {
                 withDualCloudBackend(
                     stack = stackFixture(),
+                    adminPool = adminPool(),
                     turnWakeupPrefetchB = 2,
                     decorateWakeupSourceB = { source ->
                         object : TurnWakeupSource by source {
@@ -1197,6 +1184,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -1286,6 +1274,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -1392,6 +1381,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -1472,6 +1462,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 turnLeaseTtlMs = 400L,
                 turnClaimTtlMs = 2_000L,
                 clientB = {
@@ -1554,6 +1545,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -1621,6 +1613,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
         withTimeout(60.seconds) {
             withDualCloudBackend(
                 stack = stack,
+                adminPool = adminPool(),
                 enableWakeupWorkerA = false,
                 enableWakeupWorkerB = false,
             ) { ctx ->
@@ -1714,6 +1707,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 }
                 withDualCloudBackend(
                     stack = stack,
+                    adminPool = adminPool(),
                     clientB = { streamingClient },
                     turnLeaseTtlMs = 600L,
                     turnClaimTtlMs = 2_000L,

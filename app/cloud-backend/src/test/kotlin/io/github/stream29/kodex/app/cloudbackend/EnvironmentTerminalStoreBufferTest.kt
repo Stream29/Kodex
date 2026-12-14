@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
@@ -14,13 +13,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
-import java.util.UUID
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -31,10 +27,12 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("Redis retains a 256 KiB UTF-8-aligned head and tail, paginates exact omission, and enforces idempotency/409/403/410") {
-        SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-            EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
+        withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_buf") { redis, namespaces ->
+            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix).use { store ->
                 val env = EnvironmentId("buffer-device")
                 val wrongEnv = EnvironmentId("other-device")
                 val ref = store.createPendingRunning(
@@ -124,8 +122,8 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
     }
 
     test("terminal outbox delivers exited and killed events across TTL, omits opted-out and rolled-back terminals, and enforces ZSET O(n) indexes") {
-        SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
-            val keyPrefix = "terminal-outbox:${UUID.randomUUID()}"
+        withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_outbox") { redis, namespaces ->
+            val keyPrefix = namespaces.terminalKeyPrefix
             val env = EnvironmentId("kill-device")
             val agent = AgentId(7)
             val killedRefs: List<EnvironmentTerminalRef>

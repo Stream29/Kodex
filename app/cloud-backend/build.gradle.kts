@@ -4,6 +4,7 @@ import java.io.FileOutputStream
 import java.util.zip.GZIPOutputStream
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.DuplicatesStrategy
@@ -424,7 +425,17 @@ abstract class BackendProcessClasspath : CommandLineArgumentProvider {
         listOf("-Dkodex.test.backend-classpath=${classpath.asPath}")
 }
 
+val cloudStorageSlots = providers.gradleProperty("kodexCloudSlots").orNull?.trim()?.let { raw ->
+    val parsed = raw.toIntOrNull()
+        ?: throw GradleException("Invalid -PkodexCloudSlots='$raw': expected an integer in 1..4.")
+    if (parsed !in 1..4) {
+        throw GradleException("Invalid -PkodexCloudSlots=$parsed: allowed range is 1..4.")
+    }
+    parsed
+} ?: 1
+
 tasks.withType<Test>().configureEach {
+    systemProperty("kodex.cloud.slots", cloudStorageSlots.toString())
     jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
         it.classpath.from(sourceSets.test.get().runtimeClasspath)
         if (name == "staticWebTest" || name == "staticWebStorageTest") it.classpath.from(staticAssets)

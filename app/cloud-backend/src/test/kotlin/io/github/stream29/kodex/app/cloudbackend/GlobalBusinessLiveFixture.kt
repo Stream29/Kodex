@@ -14,19 +14,15 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.FileFingerprint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.isActive
 import io.ktor.client.HttpClient
@@ -63,7 +59,6 @@ import kotlinx.io.files.FileNotFoundException
 import kotlinx.io.files.Path
 import java.net.URI
 import java.nio.file.Files
-import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.assertEquals
@@ -77,19 +72,34 @@ import kotlin.time.TimeSource
  */
 internal suspend fun withGlobalBusinessLiveFixture(
     useRedisTurns: Boolean = false,
-    terminalStoreOverride: EnvironmentTerminalStore? = null,
+    terminalStoreFactory: ((SharedRedisClient, String) -> EnvironmentTerminalStore)? = null,
     protocolVersion: String = TestBusinessProtocolVersion,
+    adminPool: CloudPostgresAdminPool? = null,
+    sharedRedis: CloudSharedRedisFixture? = null,
+    enableReadOnlyPool: Boolean = true,
     block: suspend GlobalLiveFixture.() -> Unit,
 ) {
-    val storage = CloudTestServices.fromEnvironment()
-    val env = storage.postgres
-    require(env.host == "127.0.0.1")
-    val redisUri = storage.redisUri
-    require(URI(redisUri).host == "127.0.0.1")
-    SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
-        withStage404LiveServer(env, useRedisTurns = useRedisTurns, protocolVersion = protocolVersion) { database, tokens, services, cloud, client, oldHttp, _ ->
+    withStage404LiveServerLease(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        useRedisTurns = useRedisTurns,
+        enableReadOnlyPool = enableReadOnlyPool,
+        protocolVersion = protocolVersion,
+    ) { server ->
+        val lease = server.lease
+        require(lease.postgres.host == "127.0.0.1")
+        require(URI(lease.redisUri).host == "127.0.0.1")
+        val database = server.database
+        val tokens = server.tokenStore
+        val services = server.services
+        val cloud = server.handle
+        val client = server.httpClient
+        val oldHttp = server.baseHttp
+        val redis = lease.redis
+        val customTerminalStore = terminalStoreFactory?.invoke(redis, "${lease.terminalKeyPrefix}:override")
+        try {
             coroutineScope {
-                val config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
+                val config = lease.namespaces.serverConfig()
                 val proxies = validateTransportConfig(config)
                 val registry = checkNotNull(cloud.agentCliRegistry)
                 val admin = CloudAdminStore(database)
@@ -113,7 +123,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
                         (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration)
                 }
-                val connectStore = CloudEnvironmentConnectStore(redis, tokens)
+                val connectStore = CloudEnvironmentConnectStore(redis, tokens, namespace = lease.commandAdmissionNamespace)
                 val access = CloudAccessOperationsImpl(
                     tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice,
                     connectStore = connectStore, backendBaseUrl = "http://127.0.0.1",
@@ -121,8 +131,8 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                 val dropCreate = AtomicBoolean(false)
                 val eofCatalogChanges = AtomicBoolean(false)
-                val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
-                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
+                val admission = CloudCommandAdmission(redis, lease.commandAdmissionNamespace)
+                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, lease.commandAdmissionNamespace)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
                 val jetty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
@@ -161,7 +171,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                             logBusinessObservation(event)
                         }) {
                             registerGlobalDomains(services)
-                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, terminalStoreOverride ?: envTerminalStore))
+                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore))
                             registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }
@@ -171,7 +181,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     val origin = "http://127.0.0.1:${jetty.engine.resolvedConnectors().single().port}"
                     val operator = tokens.createToken("global test operator", TokenRole.FrontendClient).plaintextToken
                     GlobalLiveFixture(database, tokens, services, cloud, client, oldHttp, origin, operator,
-                        observations, dropCreate, eofCatalogChanges, protocolVersion).block()
+                        observations, dropCreate, eofCatalogChanges, protocolVersion, customTerminalStore).block()
                 } finally {
                     withContext(NonCancellable) {
                         detachEnvTokens()
@@ -184,6 +194,10 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         }
                     }
                 }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                customTerminalStore?.close()
             }
         }
     }
@@ -225,13 +239,14 @@ internal class GlobalLiveFixture(
     val dropCreate: AtomicBoolean,
     val eofCatalogChanges: AtomicBoolean,
     val protocolVersion: String = TestBusinessProtocolVersion,
+    val terminalStoreOverride: EnvironmentTerminalStore? = null,
 ) {
     suspend fun <R> business(
         token: String = operator,
         multiplexSubscriptions: Boolean = false,
         block: suspend CoroutineScope.(GlobalBusiness) -> R,
     ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }, multiplexSubscriptions) {
-        block(httpGlobalBusiness(it, NoTestOAuth))
+        block(httpGlobalBusiness(it, NoOpOAuthAttemptBusiness))
     }
 
     fun cliCommands(token: String = operator): TestCloudCliCommands =
@@ -399,14 +414,6 @@ internal class DirectoryDaemon {
     val listEntered = CompletableDeferred<Unit>()
     val listCancelled = CompletableDeferred<Unit>()
     lateinit var credential: String
-}
-
-private object NoTestOAuth : OAuthAttemptBusiness {
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = error("FHP-06 is not registered")
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = error("FHP-06 is not registered")
-    override fun observeOAuthAttempt(ref: AttemptRef) = error("FHP-06 is not registered")
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef): Unit = error("FHP-06 is not registered")
-    override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit = error("FHP-06 is not registered")
 }
 
 private class TestVirtualLinuxFileSystem(

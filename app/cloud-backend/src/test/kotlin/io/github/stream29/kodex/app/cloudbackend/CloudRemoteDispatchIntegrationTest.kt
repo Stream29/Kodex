@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -26,8 +25,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
@@ -36,20 +33,13 @@ import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.channels.Channel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -97,20 +87,14 @@ import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
-import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -159,7 +143,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
@@ -171,7 +154,6 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.random.Random
 import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -191,53 +173,16 @@ internal typealias Stage404PgEnv = CloudTestPostgres
 
 private val Stage404Json = Json { ignoreUnknownKeys = true }
 
-private object Stage404StubLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
-    override suspend fun exchangeAuthorizationCode(
-        request: OpenAiAuthorizationCodeExchange,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
-
-    override suspend fun refreshSubscriptionTokens(
-        refreshToken: String,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
-}
-
-private suspend fun withIsolatedStage404Schema(
-    env: Stage404PgEnv,
-    block: suspend (PostgresDatabase, String) -> Unit,
-) {
-    val schemaName = "stage404_${Random.nextLong().toULong().toString(16)}"
-    val adminConfig = PostgresConfig(
-        host = env.host,
-        port = env.port,
-        database = env.db,
-        schema = "public",
-        sslMode = PostgresSslMode.Disable,
-    )
-    val appCreds = PostgresCredentials(env.user, env.password)
-    val roCreds = PostgresCredentials(env.roUser, env.roPassword)
-    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.transaction {
-            exec("""CREATE SCHEMA "$schemaName"""")
-        }
-    }
-    try {
-        val isolatedConfig = adminConfig.copy(schema = schemaName)
-        PostgresDatabase.open(isolatedConfig, appCreds, roCreds).use { database ->
-            ensureKodexCloudPostgresSchema(database)
-            grantReadOnlySqlRole(database, env.roUser, enforceReadOnlyRole = false)
-            block(database, schemaName)
-        }
-    } finally {
-        runCatching {
-            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.transaction {
-                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
-                }
-            }
-        }
-    }
-}
+internal data class Stage404ServerContext(
+    val lease: IsolatedCloudStorageLease,
+    val database: PostgresDatabase,
+    val tokenStore: PostgresDeviceTokenStore,
+    val services: BackendServices,
+    val handle: CloudBackendHandle,
+    val httpClient: HttpClient,
+    val baseHttp: String,
+    val baseWs: String,
+)
 
 private val Stage404TestShell = ResolvedShellSpec(
     name = "bash",
@@ -247,51 +192,62 @@ private val Stage404TestShell = ResolvedShellSpec(
     baseLogin = true,
 )
 
-internal suspend fun withStage404LiveServer(
-    env: Stage404PgEnv,
+internal suspend fun withStage404LiveServerLease(
+    adminPool: CloudPostgresAdminPool? = null,
+    sharedRedis: CloudSharedRedisFixture? = null,
+    postgres: Stage404PgEnv? = null,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     useRedisTurns: Boolean = false,
     enableTurnWakeups: Boolean = false,
+    enableReadOnlyPool: Boolean = true,
     protocolVersion: String = TestBusinessProtocolVersion,
     createClient: () -> OpenAiClient = {
         mockOpenAiClient {
             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
         }
     },
-    block: suspend (
-        database: PostgresDatabase,
-        tokenStore: PostgresDeviceTokenStore,
-        services: BackendServices,
-        handle: CloudBackendHandle,
-        httpClient: HttpClient,
-        baseHttp: String,
-        baseWs: String,
-    ) -> Unit,
+    block: suspend (Stage404ServerContext) -> Unit,
 ) {
-    val redisUri = requireCloudTestRedis()
-    val tempRoot = Files.createTempDirectory("kodex-stage404-").toFile()
-    try {
-        withIsolatedStage404Schema(env) { database, _ ->
-            val tokenStore = PostgresDeviceTokenStore(database)
-            val oauthHub = CloudOAuthCallbackHub()
-            val sharedRedis = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
-            val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
-            val turnPrefix = if (useRedisTurns) "kodex:catalog-test:${UUID.randomUUID()}"
-                else CloudBackendServerConfig.DefaultTurnKeyPrefix
-            val wakeupStreamKey = "$turnPrefix:wakeups"
-            val wakeups = Channel<AgentId>(Channel.UNLIMITED)
-            val turnStore = if (useRedisTurns) {
-                RedisTurnStore(
-                    client = sharedRedis,
-                    keyPrefix = turnPrefix,
-                    wakeupStreamKey = wakeupStreamKey,
-                    leaseTtlMs = 60_000,
-                )
-            } else InMemoryTurnStore(onWakeup = { wakeups.trySend(it) })
-            val redisWakeups = if (useRedisTurns) {
-                RedisTurnWakeups(sharedRedis, wakeupStreamKey)
-            } else null
-            try {
+    val resolvedPg = adminPool?.postgres ?: postgres ?: requireCloudTestPostgres()
+    val servicesEnv = CloudTestServices.fromEnvironment()
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        services = if (adminPool == null && postgres == null) servicesEnv else null,
+        prefix = "stage404",
+        enableReadOnlyPool = enableReadOnlyPool,
+        maxAppPoolSize = 6,
+        maxReadOnlyPoolSize = 2,
+        tempDirPrefix = "kodex-stage404-",
+    ) { lease ->
+        check(lease.postgres == resolvedPg)
+        val database = lease.database
+        val sharedRedisClient = lease.redis
+        val tempRoot = lease.tempDir
+        val tokenStore = PostgresDeviceTokenStore(database)
+        val oauthHub = CloudOAuthCallbackHub()
+        val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedisClient)
+        val wakeups = Channel<AgentId>(Channel.UNLIMITED)
+        val turnStore = if (useRedisTurns) {
+            RedisTurnStore(
+                client = sharedRedisClient,
+                keyPrefix = lease.turnKeyPrefix,
+                wakeupStreamKey = lease.wakeupStreamKey,
+                leaseTtlMs = 60_000,
+            )
+        } else {
+            InMemoryTurnStore(onWakeup = { wakeups.trySend(it) })
+        }
+        val redisWakeups = if (useRedisTurns) {
+            RedisTurnWakeups(
+                sharedClient = sharedRedisClient,
+                streamKey = lease.wakeupStreamKey,
+                consumerGroup = lease.wakeupConsumerGroup,
+            )
+        } else {
+            null
+        }
+        try {
             withBackendServicesWithPersistence(
                 home = Path(File(tempRoot, "home").absolutePath),
                 codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -301,7 +257,7 @@ internal suspend fun withStage404LiveServer(
                     newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                 ),
                 providerRepository = cloudTestProviderRepository(),
-                createLoginClient = { Stage404StubLoginClient },
+                createLoginClient = { StubOpenAiLoginClient },
                 createClient = { _ -> createClient() },
                 turnStore = turnStore,
                 mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
@@ -318,12 +274,11 @@ internal suspend fun withStage404LiveServer(
                     )
                 },
             ) { services ->
-                val serverConfig = CloudBackendServerConfig(
+                val serverConfig = lease.namespaces.serverConfig(
                     host = "127.0.0.1",
                     port = 0,
                     insecureHttp = true,
                     environmentHub = hubConfig,
-                    turnKeyPrefix = turnPrefix,
                 )
                 withCloudBackendServer(
                     protocolVersion = protocolVersion,
@@ -332,7 +287,7 @@ internal suspend fun withStage404LiveServer(
                     tokenStore = tokenStore,
                     services = services,
                     oauthCallbackHub = oauthHub,
-                    checkRedisReady = { sharedRedis.ping() },
+                    checkRedisReady = { sharedRedisClient.ping() },
                     checkTurnWakeupWorkerReady = { true },
                     turnStore = turnStore,
                     turnWakeupSource = redisWakeups?.asTurnWakeupSource() ?: if (enableTurnWakeups) object : TurnWakeupSource {
@@ -346,7 +301,7 @@ internal suspend fun withStage404LiveServer(
                         }
                     } else null,
                     environmentBridge = environmentBridge,
-                    sharedRedis = sharedRedis,
+                    sharedRedis = sharedRedisClient,
                 ) { handle ->
                     val baseHttp = "http://127.0.0.1:${handle.boundPort}"
                     val baseWs = "ws://127.0.0.1:${handle.boundPort}"
@@ -355,21 +310,69 @@ internal suspend fun withStage404LiveServer(
                         install(WebSockets)
                     }
                     try {
-                        block(database, tokenStore, services, handle, httpClient, baseHttp, baseWs)
+                        block(
+                            Stage404ServerContext(
+                                lease = lease,
+                                database = database,
+                                tokenStore = tokenStore,
+                                services = services,
+                                handle = handle,
+                                httpClient = httpClient,
+                                baseHttp = baseHttp,
+                                baseWs = baseWs,
+                            ),
+                        )
                     } finally {
                         httpClient.close()
                     }
                 }
             }
-            } finally {
+        } finally {
+            withContext(NonCancellable) {
                 redisWakeups?.close()
                 wakeups.close()
-                sharedRedis.close()
                 turnStore.close()
             }
         }
-    } finally {
-        tempRoot.deleteRecursively()
+    }
+}
+
+internal suspend fun withStage404LiveServer(
+    env: Stage404PgEnv,
+    hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
+    useRedisTurns: Boolean = false,
+    enableTurnWakeups: Boolean = false,
+    protocolVersion: String = TestBusinessProtocolVersion,
+    adminPool: CloudPostgresAdminPool? = null,
+    sharedRedis: CloudSharedRedisFixture? = null,
+    enableReadOnlyPool: Boolean = true,
+    createClient: () -> OpenAiClient = {
+        mockOpenAiClient {
+            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+        }
+    },
+    block: suspend (
+        database: PostgresDatabase,
+        tokenStore: PostgresDeviceTokenStore,
+        services: BackendServices,
+        handle: CloudBackendHandle,
+        httpClient: HttpClient,
+        baseHttp: String,
+        baseWs: String,
+    ) -> Unit,
+) {
+    withStage404LiveServerLease(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        postgres = env,
+        hubConfig = hubConfig,
+        useRedisTurns = useRedisTurns,
+        enableTurnWakeups = enableTurnWakeups,
+        enableReadOnlyPool = enableReadOnlyPool,
+        protocolVersion = protocolVersion,
+        createClient = createClient,
+    ) { ctx ->
+        block(ctx.database, ctx.tokenStore, ctx.services, ctx.handle, ctx.httpClient, ctx.baseHttp, ctx.baseWs)
     }
 }
 
@@ -705,11 +708,44 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
     }
 }
 
-val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
+    suspend fun withLiveServer(
+        hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
+        useRedisTurns: Boolean = false,
+        enableTurnWakeups: Boolean = false,
+        enableReadOnlyPool: Boolean = false,
+        createClient: () -> OpenAiClient = {
+            mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+            }
+        },
+        block: suspend (
+            database: PostgresDatabase,
+            tokenStore: PostgresDeviceTokenStore,
+            services: BackendServices,
+            handle: CloudBackendHandle,
+            httpClient: HttpClient,
+            baseHttp: String,
+            baseWs: String,
+        ) -> Unit,
+    ) = withStage404LiveServer(
+        env = adminPool().postgres,
+        hubConfig = hubConfig,
+        useRedisTurns = useRedisTurns,
+        enableTurnWakeups = enableTurnWakeups,
+        adminPool = adminPool(),
+        sharedRedis = sharedRedis(),
+        enableReadOnlyPool = enableReadOnlyPool,
+        createClient = createClient,
+        block = block,
+    )
+
     test("a connected daemon's invalid context root and 2 MiB cap remain explicit failures") {
-        val env = requireCloudTestPostgres()
         withTimeout(30.seconds) {
-            withStage404LiveServer(env) { _, tokens, _, handle, http, baseHttp, _ ->
+            withLiveServer { _, tokens, _, handle, http, baseHttp, _ ->
                 val id = EnvironmentId("context-error-daemon")
                 val token = tokens.createToken("context-error", TokenRole.EnvironmentAgent, id)
                 val errorsByPath = mapOf(
@@ -737,9 +773,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("agent config validates on the chosen daemon, commits canonical paths and retires its old terminal") {
-        val env = requireCloudTestPostgres()
         withTimeout(40.seconds) {
-            withStage404LiveServer(env, enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
+            withLiveServer(enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("config-a")
                 val b = EnvironmentId("config-b")
                 val tokenA = tokens.createToken("config-a", TokenRole.EnvironmentAgent, a)
@@ -824,9 +859,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("root and child switch independently through agent config and A61; only root moves sidebar groups") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withStage404LiveServer(env, enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
+            withLiveServer(enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("ws-http-a")
                 val b = EnvironmentId("ws-http-b")
                 val feToken = tokens.createToken("ws-http-fe", TokenRole.FrontendClient)
@@ -986,9 +1020,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withIsolatedStage404Schema(env) { database, _ ->
+            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "stage404", enableReadOnlyPool = false) { database, _ ->
                 val store = PostgresDeviceTokenStore(database)
                 val firstId = store.getBackendInstanceId()
                 // Calling ensureCloudAuthSchema repeatedly preserves the immutable BackendInstanceId.
@@ -1065,66 +1098,43 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
             }
 
             // Also verify seamless upgrade of legacy cloud_device_tokens schema (missing role / bound_environment_id).
-            val upgradeSchema = "stage404_upgrade_${Random.nextLong().toULong().toString(16)}"
-            val adminConfig = PostgresConfig(
-                host = env.host,
-                port = env.port,
-                database = env.db,
-                schema = "public",
-                sslMode = PostgresSslMode.Disable,
-            )
-            val appCreds = PostgresCredentials(env.user, env.password)
-            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.transaction { exec("""CREATE SCHEMA "$upgradeSchema"""") }
-            }
-            try {
-                PostgresDatabase.open(adminConfig.copy(schema = upgradeSchema), appCreds).use { db ->
-                    db.transaction {
-                        exec(
-                            """
-                            CREATE TABLE cloud_device_tokens (
-                                token_id TEXT PRIMARY KEY,
-                                label TEXT NOT NULL,
-                                token_hash TEXT NOT NULL UNIQUE,
-                                created_at TIMESTAMPTZ NOT NULL,
-                                expires_at TIMESTAMPTZ,
-                                revoked_at TIMESTAMPTZ,
-                                last_used_at TIMESTAMPTZ
-                            )
-                            """.trimIndent(),
+            withIsolatedPostgresSchema(adminPool(), schemaPrefix = "stage404_upgrade", enableReadOnlyPool = false) { db, _ ->
+                db.transaction {
+                    exec(
+                        """
+                        CREATE TABLE cloud_device_tokens (
+                            token_id TEXT PRIMARY KEY,
+                            label TEXT NOT NULL,
+                            token_hash TEXT NOT NULL UNIQUE,
+                            created_at TIMESTAMPTZ NOT NULL,
+                            expires_at TIMESTAMPTZ,
+                            revoked_at TIMESTAMPTZ,
+                            last_used_at TIMESTAMPTZ
                         )
-                        exec(
-                            """
-                            INSERT INTO cloud_device_tokens (token_id, label, token_hash, created_at)
-                            VALUES ('tok_legacy', 'legacy-client', ?, NOW())
-                            """.trimIndent(),
-                            listOf(VarCharColumnType() to sha256Hex("kdx_legacy_secret")),
-                        )
-                    }
-                    ensureCloudAuthSchema(db)
-                    val upgradedStore = PostgresDeviceTokenStore(db)
-                    val legacyCtx = upgradedStore.verifyTokenContext("kdx_legacy_secret")
-                    assertNotNull(legacyCtx)
-                    assertEquals(TokenRole.FrontendClient, legacyCtx.role)
-                    assertNull(legacyCtx.boundEnvironmentId)
-                    assertFalse(legacyCtx.revoked)
+                        """.trimIndent(),
+                    )
+                    exec(
+                        """
+                        INSERT INTO cloud_device_tokens (token_id, label, token_hash, created_at)
+                        VALUES ('tok_legacy', 'legacy-client', ?, NOW())
+                        """.trimIndent(),
+                        listOf(VarCharColumnType() to sha256Hex("kdx_legacy_secret")),
+                    )
                 }
-            } finally {
-                runCatching {
-                    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                        adminDb.transaction {
-                            exec("""DROP SCHEMA IF EXISTS "$upgradeSchema" CASCADE""")
-                        }
-                    }
-                }
+                ensureCloudAuthSchema(db)
+                val upgradedStore = PostgresDeviceTokenStore(db)
+                val legacyCtx = upgradedStore.verifyTokenContext("kdx_legacy_secret")
+                assertNotNull(legacyCtx)
+                assertEquals(TokenRole.FrontendClient, legacyCtx.role)
+                assertNull(legacyCtx.boundEnvironmentId)
+                assertFalse(legacyCtx.revoked)
             }
         }
     }
 
     test("Role & handshake security matrix enforces /agent/v1/connect, retired /rpc/v1 426, /api/v1/auth/login, and browser cookie SQL restriction") {
-        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer(enableReadOnlyPool = true) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-sec-matrix")
                 val frontendTok = tokenStore.createToken(label = "sec-fe", role = TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken(
@@ -1317,9 +1327,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("cloud MCP config, push, tool call, reconnect and revoke round-trip over the environment socket") {
-        val env = requireCloudTestPostgres()
         withTimeout(45.seconds) {
-            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
                 val id = EnvironmentId("mcp-workstation")
                 val global = services.global
                 val operator = tokenStore.createToken("MCP operator", TokenRole.FrontendClient)
@@ -1428,9 +1437,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Remote dispatch enforces offline immediate failure, >32 concurrent calls, AgentCliToken injection, and HTTP terminal report") {
-        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer(enableReadOnlyPool = true) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-happy-path")
                 val otherEnvId = EnvironmentId("env-other-forbidden")
                 val frontendTok = tokenStore.createToken("happy-fe", TokenRole.FrontendClient)
@@ -1710,10 +1718,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Socket drop, AgentDraining, and heartbeat timeout mid-call terminate with FAILED_DISCONNECTED_UNKNOWN_OUTCOME and zero replay") {
-        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(
-                env = env,
+            withLiveServer(
                 hubConfig = EnvironmentHubConfig(
                     heartbeatIntervalMillis = 120L,
                     deadTimeoutMillis = 400L,
@@ -1815,9 +1821,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Generation preemption closes G=1, terminates G=1 calls with GenerationSuperseded, and drops forged/late G=1 frames") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+            withLiveServer { _, tokenStore, _, handle, httpClient, _, baseWs ->
                 val envId = EnvironmentId("env-preempt")
                 val agentTok = tokenStore.createToken("preempt-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
@@ -1916,9 +1921,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Cancelling backend caller coroutine propagates CancelCall(callId, G) to connected Agent") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
+            withLiveServer { _, tokenStore, _, handle, httpClient, _, baseWs ->
                 val envId = EnvironmentId("env-cancel")
                 val agentTok = tokenStore.createToken("cancel-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
@@ -1982,9 +1986,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("GlobalBusiness revocation disconnects the active daemon, fails in-flight calls, and rejects reconnect") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-revoke-live")
                 val frontendTok = tokenStore.createToken("rev-fe", TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken("rev-agent", TokenRole.EnvironmentAgent, envId)
@@ -2063,9 +2066,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Frontend HTTP/SSE disconnect does not stop Agent or in-flight calls, and single-session routing never fails over to another environment") {
-        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
-            withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envA = EnvironmentId("env-session-a")
                 val envB = EnvironmentId("env-session-b")
                 val frontendTok = tokenStore.createToken("fe-indep", TokenRole.FrontendClient)
@@ -2189,9 +2191,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("GlobalBusiness starts with no environments, routes to registered daemons, and isolates same-cwd session groups through revocation") {
-        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(env = env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 // The former reserved ID is now just another daemon ID, not a default or a fallback.
                 val envMac = EnvironmentId("local")
                 val envLinux = EnvironmentId("env-linuxbox")
@@ -2348,9 +2349,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Ephemeral AgentCli tokens are excluded from listTokens, survive WS disconnect, and revoke on spawn failure or HTTP terminal exit") {
-        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(env) { database, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
+            withLiveServer { database, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-ephemeral-cleanup")
                 val agentTok = tokenStore.createToken(
                     label = "agent-daemon",
@@ -2548,7 +2548,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
     for (notifyOnExit in listOf(false, true)) {
         test("real built-in terminal self-switch separates accepted from applied and keeps same-env terminal running (notify_on_exit=$notifyOnExit)") {
-            val env = requireCloudTestPostgres()
             val workRoot = Files.createTempDirectory("kodex-r11-self-switch-").toFile().canonicalFile
             val workDir = File(workRoot, "work").apply { check(mkdir()) }
             val userDir = File(workRoot, "user").apply { check(mkdir()) }
@@ -2567,8 +2566,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
             val llmRequests = Channel<ResponsesApiRequest>(Channel.UNLIMITED)
             try {
                 withTimeout(75.seconds) {
-                    withStage404LiveServer(
-                        env = env,
+                    withLiveServer(
                         useRedisTurns = true,
                         enableTurnWakeups = true,
                         createClient = {

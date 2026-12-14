@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -28,12 +26,14 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val postgresProviderRepositoryTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
     test("Postgres cloud_providers table enforces UNIQUE labels, capability upper bounds, CAS generations, non-resurrection, and denies read-only SQL access") {
         withTimeout(45.seconds) {
-            withFrontendHttpFixture(listen = false) { fix ->
-                val repo = PostgresProviderRepository(fix.database)
+            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "prov", enableReadOnlyPool = true) { database, _ ->
+                val repo = PostgresProviderRepository(database)
                 val t0 = Instant.parse("2026-12-04T00:00:00Z")
                 val payload1 = CredentialWritePayload(
                     authMode = "chatgpt",
@@ -155,7 +155,7 @@ val postgresProviderRepositoryTest by testSuite(
                 assertEquals("access-2", relogged?.tokens?.accessToken)
 
                 // Read-only SQL role MUST NOT read cloud_providers
-                val roSql = PostgresAgentSql(fix.database)
+                val roSql = PostgresAgentSql(database)
                 val queryRes = roSql.query("SELECT * FROM cloud_providers")
                 assertNotNull(queryRes.error)
                 assertNull(queryRes.rows)

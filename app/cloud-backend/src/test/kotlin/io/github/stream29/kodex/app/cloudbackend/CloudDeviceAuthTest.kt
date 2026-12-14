@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -111,11 +112,11 @@ val deviceAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) 
 
 }
 
-val cloudDeviceAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     test("authorize from a browser session, enforce role and Origin, and persist only a claimed scoped token") {
-        with(auth().database) {
-            val database = this
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withContext(Dispatchers.IO) {
             val clock = DeviceTestClock()
             val config = CloudBackendServerConfig(publicBaseUrl = DeviceTestOrigin, insecureHttp = true)
             val proxies = TrustedProxyAllowlist(emptyList())
@@ -272,6 +273,7 @@ val cloudDeviceAuthTest by testSuite(compartment = { TestCompartment.RealTime })
                 sendJson(PollPath, """{"device_code":"${abandoned.deviceCode}"}""")
                     .assertDevicePollError(HttpStatusCode.BadRequest, "expired")
                 assertEquals(3, tokens.listTokens().size)
+            }
             }
         }
     }

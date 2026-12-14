@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -36,7 +35,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.streamingCursor
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -52,7 +50,6 @@ import io.ktor.server.request.path
 import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
-import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -80,15 +77,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.net.URI
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
-import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManagerFactory
 import kotlin.io.path.name
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -110,9 +103,10 @@ internal class FrontendHttpFixture(
     private val owner: CoroutineScope,
     val root: Path,
     val redis: SharedRedisClient,
-    val admissionNamespace: String,
+    val namespaces: CloudRedisNamespaces,
     val schedules: PostgresScheduleRepository,
 ) {
+    val admissionNamespace: String get() = namespaces.commandAdmissionNamespace
     lateinit var baseUrl: String
     var tlsClientContext: SSLContext? = null
     val operator = tokens.createToken("fixture-operator")
@@ -476,157 +470,152 @@ internal suspend fun <R> withFrontendHttpFixture(
     listen: Boolean = true,
     tls: Boolean = false,
     clock: Clock = Clock.System,
+    adminPool: CloudPostgresAdminPool? = null,
+    sharedRedis: CloudSharedRedisFixture? = null,
+    dedicatedRedis: Boolean = sharedRedis == null,
+    enableReadOnlyPool: Boolean = true,
     block: suspend (FrontendHttpFixture) -> R,
-): R = coroutineScope {
-    val storage = CloudTestServices.fromEnvironment()
-    val host = storage.pgHost
+): R = withIsolatedCloudStorage(
+    adminPool = adminPool,
+    sharedRedis = sharedRedis,
+    prefix = "fhp_fixture",
+    enableReadOnlyPool = enableReadOnlyPool,
+    maxAppPoolSize = 6,
+    maxReadOnlyPoolSize = 2,
+    dedicatedRedis = dedicatedRedis,
+    tempDirPrefix = "fhp-http-fixture-",
+) { lease ->
+    val host = lease.postgres.host
     require(host == "127.0.0.1") { "The fixture requires a separate loopback PostgreSQL instance" }
-    val config = storage.postgres.config
-    val pg = storage.postgres.credentials
-    val readOnly = storage.postgres.readOnlyCredentials
-    val schema = "fhp_fixture_" + UUID.randomUUID().toString().replace("-", "")
-    val redisUri = storage.redisUri
-    require(URI(redisUri).host == "127.0.0.1") { "The fixture requires a separate loopback Redis instance" }
-    val redis = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
-    var subscriptionMultiplexerClose: (() -> Unit)? = null
-    try {
-    PostgresDatabase.open(config, pg).use { admin ->
-        admin.transaction { exec("CREATE SCHEMA \"$schema\"") }
+    require(URI(lease.redisUri).host == "127.0.0.1") { "The fixture requires a separate loopback Redis instance" }
+    val db = lease.database
+    val redis = lease.redis
+    val temp = lease.tempDir.toPath()
+    coroutineScope {
+        val serviceScope = CoroutineScope(coroutineContext + kotlinx.coroutines.SupervisorJob(coroutineContext[kotlinx.coroutines.Job]))
+        val tokenStore = PostgresDeviceTokenStore(db, clock)
+        val registry = AgentCliCredentialRegistry(clock)
+        val fixture = FrontendHttpFixture(
+            db, tokenStore, registry, serviceScope, temp, redis, lease.namespaces,
+            serviceScope.PostgresScheduleRepository(db),
+        )
+        val admission = CloudCommandAdmission(redis, fixture.admissionNamespace) { result ->
+            if (result == 1L && fixture.dropAdmissionReceipt.getAndSet(false)) {
+                fixture.droppedAdmissionReceipts.incrementAndGet()
+                awaitCancellation()
+            }
+            result
+        }
+        val web = withContext(Dispatchers.IO) {
+            Files.createDirectory(temp.resolve("目录"))
+            Files.createDirectory(temp.resolve("web")).also { webDir ->
+                Files.writeString(webDir.resolve("index.html"), "<!doctype html><title>FHP wire fixture</title>")
+            }
+        }
+        val fixtureTls = if (tls) withContext(Dispatchers.IO) { fixtureTls(temp) } else null
+        fixture.tlsClientContext = fixtureTls?.clientContext
+        val tlsConfig = fixtureTls?.config
+        val server = lease.namespaces.serverConfig(
+            host = "127.0.0.1",
+            port = 0,
+            insecureHttp = !tls,
+            tls = tlsConfig,
+            staticDir = web.toString(),
+            sseMaxPerCredential = perCredential,
+            sseMaxPerInstance = perInstance,
+        )
+        val keyStore = tlsConfig?.let(::loadPemKeyStore)
+        val proxies = validateTransportConfig(server)
+        val adminStore = CloudAdminStore(db)
+        withContext(Dispatchers.IO) {
+            adminStore.initialize("fixture", AdminPasswordHash.hash(FixturePassword.toCharArray()))
+        }
+        val password = CloudPasswordAuth(adminStore, null)
+        val subscriptions = CloudBusinessSubscriptions(serviceScope, server, clock, frameBudget)
+        fixture.subscriptions = subscriptions
+        fixture.recheckNow = { subscriptions.reverifyActive() }
+        val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry) { key ->
+            fixture.revocationChecks.incrementAndGet()
+            fixture.liveHostHook.get()(key)
+            key == fixture.liveHost.get()
+        }
+        val hub = EnvironmentConnectionHub(tokenStore, server.environmentHub, { fixture.baseUrl }, agentCliRegistry = registry)
+        val passkey = CloudPasskeyAuth(adminStore, CloudPasskeyStore(db), tokenStore, hub.backendInstanceId)
+        val access = CloudAccessOperationsImpl(tokenStore, passkey.store, adminStore, password, "fixture", subscriptions::revokeDevice)
+        registry.setRevocationListener(subscriptions::revokeAgentCli)
+        val engine = embeddedServer(Jetty, configure = {
+            configureCloudJetty(enableHttp2 = true)
+            if (keyStore == null) connector { this.host = host; port = 0 }
+            else sslConnector(
+                keyStore.keyStore, keyStore.keyAlias, { keyStore.keyStorePassword }, { keyStore.privateKeyPassword },
+            ) { this.host = host; port = 0 }
+        }) {
+            installTrustedForwardedHeaders(proxies)
+            installCloudJsonAndStatusPages()
+            installCloudCallObservabilityAndCompression()
+            installCloudSecurityAndAuthPlugins(server, proxies, db, tokenStore, registry)
+            installFixtureFaults(fixture)
+            routing {
+                installCloudHttpRoutes(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry, adminStore, password, passkey,
+                    CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
+                installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
+                    timing, { observation ->
+                        logBusinessObservation(observation)
+                        fixture.observations.add(observation)
+                    }) { fixture.register(this, access) }
+                post("/__fixture/control/{action}") {
+                    if (runCatching { authentication.authenticate(call) }.getOrNull()?.caller != BusinessCaller.OperatorBearer) {
+                        call.respond(HttpStatusCode.Forbidden)
+                    } else if (call.parameters["action"]?.let(fixture::control) == true) call.respond(HttpStatusCode.NoContent)
+                    else call.respond(HttpStatusCode.NotFound)
+                }
+                get("/__fixture/status") {
+                    if (runCatching { authentication.authenticate(call) }.getOrNull()?.caller != BusinessCaller.OperatorBearer) {
+                        call.respond(HttpStatusCode.Forbidden)
+                    } else call.respondText(
+                        """{"accepted":${fixture.accepted.get()},"completed":${fixture.completed.get()},""" +
+                            """"listWaiting":${fixture.listWaiting.get()},"listCancelled":${fixture.listCancelCount.get()},""" +
+                            """"stateOpened":${fixture.stateOpened.get()},"stateReaders":${fixture.stateReaders.get()},""" +
+                            """"groupReaders":${fixture.groupReaders.get()},"contentTears":${fixture.contentTears.get()},${fixture.admissionCounters()}}""",
+                        ContentType.Application.Json,
+                    )
+                }
+                installCloudStaticWebRoutes(server)
+            }
+        }
         try {
-            PostgresDatabase.open(config.copy(schema = schema), pg, readOnly).use { db ->
-                ensureKodexCloudPostgresSchema(db)
-                grantReadOnlySqlRole(db, readOnly.username, enforceReadOnlyRole = false)
-                val temp = Files.createTempDirectory("fhp-http-fixture-").toRealPath()
-                val serviceScope = CoroutineScope(coroutineContext + kotlinx.coroutines.SupervisorJob(coroutineContext[kotlinx.coroutines.Job]))
-                val tokenStore = PostgresDeviceTokenStore(db, clock)
-                val registry = AgentCliCredentialRegistry(clock)
-                val fixture = FrontendHttpFixture(db, tokenStore, registry, serviceScope, temp, redis, schema,
-                    serviceScope.PostgresScheduleRepository(db))
-                subscriptionMultiplexerClose = fixture.subscriptionMultiplexer::close
-                val admission = CloudCommandAdmission(redis, fixture.admissionNamespace) { result ->
-                    if (result == 1L && fixture.dropAdmissionReceipt.getAndSet(false)) {
-                        fixture.droppedAdmissionReceipts.incrementAndGet()
-                        awaitCancellation()
-                    }
-                    result
-                }
-                Files.createDirectory(temp.resolve("目录"))
-                val web = Files.createDirectory(temp.resolve("web"))
-                Files.writeString(web.resolve("index.html"), "<!doctype html><title>FHP wire fixture</title>")
-                val fixtureTls = if (tls) fixtureTls(temp) else null
-                fixture.tlsClientContext = fixtureTls?.clientContext
-                val tlsConfig = fixtureTls?.config
-                val server = CloudBackendServerConfig(
-                    host = "127.0.0.1", port = 0, insecureHttp = !tls, tls = tlsConfig, staticDir = web.toString(),
-                    sseMaxPerCredential = perCredential, sseMaxPerInstance = perInstance,
-                )
-                val keyStore = tlsConfig?.let(::loadPemKeyStore)
-                val proxies = validateTransportConfig(server)
-                val adminStore = CloudAdminStore(db)
-                adminStore.initialize("fixture", AdminPasswordHash.hash(FixturePassword.toCharArray()))
-                val password = CloudPasswordAuth(adminStore, null)
-                val subscriptions = CloudBusinessSubscriptions(serviceScope, server, clock, frameBudget)
-                fixture.subscriptions = subscriptions
-                fixture.recheckNow = { subscriptions.reverifyActive() }
-                val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry) { key ->
-                    fixture.revocationChecks.incrementAndGet()
-                    fixture.liveHostHook.get()(key)
-                    key == fixture.liveHost.get()
-                }
-                val hub = EnvironmentConnectionHub(tokenStore, server.environmentHub, { fixture.baseUrl }, agentCliRegistry = registry)
-                val passkey = CloudPasskeyAuth(adminStore, CloudPasskeyStore(db), tokenStore, hub.backendInstanceId)
-                val access = CloudAccessOperationsImpl(tokenStore, passkey.store, adminStore, password, "fixture", subscriptions::revokeDevice)
-                registry.setRevocationListener(subscriptions::revokeAgentCli)
-                val engine = embeddedServer(Jetty, configure = {
-                    configureCloudJetty(enableHttp2 = true)
-                    if (keyStore == null) connector { this.host = host; port = 0 }
-                    else sslConnector(
-                        keyStore.keyStore, keyStore.keyAlias, { keyStore.keyStorePassword }, { keyStore.privateKeyPassword },
-                    ) { this.host = host; port = 0 }
-                }) {
-                    installTrustedForwardedHeaders(proxies)
-                    installCloudJsonAndStatusPages()
-                    installCloudCallObservabilityAndCompression()
-                    installCloudSecurityAndAuthPlugins(server, proxies, db, tokenStore, registry)
-                    installFixtureFaults(fixture)
-                    routing {
-                        installCloudHttpRoutes(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry, adminStore, password, passkey,
-                            CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
-                            timing, { observation ->
-                                logBusinessObservation(observation)
-                                fixture.observations.add(observation)
-                            }) { fixture.register(this, access) }
-                        post("/__fixture/control/{action}") {
-                            if (runCatching { authentication.authenticate(call) }.getOrNull()?.caller != BusinessCaller.OperatorBearer) {
-                                call.respond(HttpStatusCode.Forbidden)
-                            } else if (call.parameters["action"]?.let(fixture::control) == true) call.respond(HttpStatusCode.NoContent)
-                            else call.respond(HttpStatusCode.NotFound)
-                        }
-                        get("/__fixture/status") {
-                            if (runCatching { authentication.authenticate(call) }.getOrNull()?.caller != BusinessCaller.OperatorBearer) {
-                                call.respond(HttpStatusCode.Forbidden)
-                            } else call.respondText(
-                                """{"accepted":${fixture.accepted.get()},"completed":${fixture.completed.get()},""" +
-                                    """"listWaiting":${fixture.listWaiting.get()},"listCancelled":${fixture.listCancelCount.get()},""" +
-                                    """"stateOpened":${fixture.stateOpened.get()},"stateReaders":${fixture.stateReaders.get()},""" +
-                                    """"groupReaders":${fixture.groupReaders.get()},"contentTears":${fixture.contentTears.get()},${fixture.admissionCounters()}}""",
-                                ContentType.Application.Json,
-                            )
-                        }
-                        installCloudStaticWebRoutes(server)
-                    }
-                }
-                try {
-                    engine.startSuspend(wait = false)
-                    fixture.baseUrl = "${if (tls) "https" else "http"}://127.0.0.1:${engine.engine.resolvedConnectors().single().port}"
-                    serviceScope.launch {
-                        while (true) {
-                            delay(recheckInterval)
-                            subscriptions.reverifyActive()
-                        }
-                    }
-                    if (listen) serviceScope.launch { listenForBrowserRevocations(db) { subscriptions.reverifyActive(browserOnly = true) } }
-                    block(fixture)
-                } finally {
-                    withContext(kotlinx.coroutines.NonCancellable) {
-                        subscriptions.stop()
-                        serviceScope.cancel()
-                        engine.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
-                        serviceScope.coroutineContext[kotlinx.coroutines.Job]?.join()
-                        temp.toFile().deleteRecursively()
-                    }
+            engine.startSuspend(wait = false)
+            fixture.baseUrl = "${if (tls) "https" else "http"}://127.0.0.1:${engine.engine.resolvedConnectors().single().port}"
+            serviceScope.launch {
+                while (true) {
+                    delay(recheckInterval)
+                    subscriptions.reverifyActive()
                 }
             }
+            if (listen) serviceScope.launch { listenForBrowserRevocations(db) { subscriptions.reverifyActive(browserOnly = true) } }
+            block(fixture)
         } finally {
-            admin.transaction { exec("DROP SCHEMA \"$schema\" CASCADE") }
+            withContext(kotlinx.coroutines.NonCancellable) {
+                subscriptions.stop()
+                serviceScope.cancel()
+                engine.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                serviceScope.coroutineContext[kotlinx.coroutines.Job]?.join()
+                runCatching { fixture.subscriptionMultiplexer.close() }
+            }
         }
-    }
-    } finally {
-        runCatching { subscriptionMultiplexerClose?.invoke() }
-        redis.close()
     }
 }
 
 internal data class FixtureTls(val config: CloudTlsConfig, val clientContext: SSLContext)
 
 internal fun fixtureTls(temp: Path): FixtureTls {
-    val cert = temp.resolve("fixture.crt")
-    val key = temp.resolve("fixture.key")
-    val process = ProcessBuilder(
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", key.toString(), "-out", cert.toString(), "-days", "1",
-        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-    ).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-    check(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && process.exitValue() == 0) {
-        process.destroyForcibly()
-        "Could not generate a temporary TLS fixture key"
-    }
-    val certificate = Files.newInputStream(cert).use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
-    val trust = KeyStore.getInstance("PKCS12").apply { load(null, null); setCertificateEntry("fixture", certificate) }
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
-    val context = SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }
-    return FixtureTls(CloudTlsConfig(certificatePath = cert.toString(), privateKeyPath = key.toString()), context)
+    val cert = temp.resolve("fixture.crt").toFile()
+    val key = temp.resolve("fixture.key").toFile()
+    generateLoopbackSelfSignedCert(cert, key)
+    return FixtureTls(
+        config = CloudTlsConfig(certificatePath = cert.absolutePath, privateKeyPath = key.absolutePath),
+        clientContext = loadTrustingSslContext(cert),
+    )
 }
 
 /** Run through :app-cloud-backend:frontendHttpFixture. Credentials go only to a private temporary manifest. */

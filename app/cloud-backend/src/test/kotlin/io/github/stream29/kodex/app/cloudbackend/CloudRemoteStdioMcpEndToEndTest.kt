@@ -75,9 +75,11 @@ private val Pixel = Base64.getDecoder().decode(
 )
 
 val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("AgentCli on A routes stdio to B and HTTP to cloud across cancellation, disconnect and reconnect") {
-        val pg = requireCloudTestPostgres()
-        withMcpFixture(pg) { fixture ->
+        withMcpFixture(adminPool(), sharedRedis()) { fixture ->
             val cli = fixture.cli
             fixture.mcpState.awaitMcpState(StdioServer, StdioEnvironmentOffline)
             fixture.mcpState.awaitMcpState(HttpServerName, McpClientState.Healthy)
@@ -155,12 +157,11 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
     }
 
     test("native AgentCli invoked by A materializes B's image under the caller's Home") {
-        val pg = requireCloudTestPostgres()
         // :app-cli is a Native executable, not on the backend's JVM test classpath.
         val cliBinary = requireCloudTestCli()
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
-        withMcpFixture(pg) { fixture ->
+        withMcpFixture(adminPool(), sharedRedis()) { fixture ->
             fixture.withEnvironmentB { _, _ ->
                 val terminalOps = CloudTerminalOperations(
                     fixture.handle.environmentHub,
@@ -303,7 +304,8 @@ private class McpFixture(
 }
 
 private suspend fun withMcpFixture(
-    pg: Stage404PgEnv,
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
     block: suspend CoroutineScope.(McpFixture) -> Unit,
 ) = withTimeout(75.seconds) {
     val root = Files.createTempDirectory("kodex-remote-stdio-e2e-").toFile()
@@ -317,7 +319,13 @@ private suspend fun withMcpFixture(
         checkNotNull(McpFixture::class.java.getResourceAsStream("/remote-stdio-mcp.py")).use { input ->
             script.outputStream().use { input.copyTo(it) }
         }
-        withStage404LiveServer(pg, protocolVersion = CloudBackendBuildInfo.version) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
+        withStage404LiveServer(
+            env = adminPool.postgres,
+            protocolVersion = CloudBackendBuildInfo.version,
+            adminPool = adminPool,
+            sharedRedis = sharedRedis,
+            enableReadOnlyPool = false,
+        ) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
             val aToken = tokens.createToken("MCP caller node", TokenRole.EnvironmentAgent, EnvironmentA)
             val bToken = tokens.createToken("MCP stdio node", TokenRole.EnvironmentAgent, EnvironmentB)
             tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b")

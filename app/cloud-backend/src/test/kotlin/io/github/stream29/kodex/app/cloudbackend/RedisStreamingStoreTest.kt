@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
@@ -13,6 +12,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -30,10 +31,10 @@ import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -41,8 +42,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -55,9 +58,12 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 // Keep the existing Gradle storage-integration slice until T18c renames the suite selector.
-val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("independent subscribers replay typed frames, follow live and reconnect from any offset") {
-        withStreamingRedis {
+        withStreamingRedis(sharedRedis()) {
             val (lease, stream) = activate()
             val cursor = stream.streamingCursor()
             val frames = listOf(
@@ -113,7 +119,7 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("missed Pub/Sub wakeups are repaired by rereading canonical offsets") {
-        withStreamingRedis {
+        withStreamingRedis(sharedRedis()) {
             val (lease, stream) = activate()
             coroutineScope {
                 val ready = CompletableDeferred<Unit>()
@@ -140,7 +146,7 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("a missing retained offset cannot be skipped to a later frame") {
-        withStreamingRedis {
+        withStreamingRedis(sharedRedis()) {
             val (lease, stream) = activate()
             assertEquals(RedisTurnStreamAppendResult.Appended(1uL), store.append(agent, lease, stream.streamingCursor(), StreamingDelta.PartStarted(0u)))
             assertEquals(RedisTurnStreamAppendResult.Appended(2uL), store.append(agent, lease, stream.streamingCursor(1uL), StreamingDelta.PartEnded(0u)))
@@ -155,7 +161,7 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("active renewal preserves a quiet flow; ownership loss and eviction are distinct") {
-        withStreamingRedis(retention = 1.seconds) {
+        withStreamingRedis(sharedRedis(), retention = 1.seconds) {
             val (lease, stream) = activate()
             redis.connectStrings().use { raw ->
                 val commands = raw.async()
@@ -188,101 +194,100 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("CloudTurnStreaming multi-delta batch uses 1 Lua RTT, survives 64-bit clocks beyond 2^53, and closes cleanly under parallel PG writes") {
-        withIsolatedTurnPostgres { database ->
+        withStreamingRedisAndPostgres(adminPool(), sharedRedis(), agent = AgentId(1)) { database ->
             val pgWriter = database.seedTurnTestAgent(AgentId(1))
             val pgAsk = PostgresAgentStorage.open(database, pgWriter.agentId)
-            withStreamingRedis(agent = pgWriter.agentId) {
-                val now = Clock.System.now()
-                val epoch = pgWriter.currentHead().revertClock
-                pgWriter.commitInitial(epoch, listOf(watchdogSettings(), StableUserMessage(listOf(ContentItem.InputText("start")))), now)
-                val (_, frontier) = pgWriter.beginTurn()
-                val active = bindTurn(frontier.turnClock)
-                val lease = active.leaseId
-                val stream = TurnStream(frontier.revertClock, frontier.turnClock, UUID.randomUUID().toString(), frontier.mainTrackIndex)
+            val now = Clock.System.now()
+            val epoch = pgWriter.currentHead().revertClock
+            pgWriter.commitInitial(epoch, listOf(seedTurnTestSettings(), StableUserMessage(listOf(ContentItem.InputText("start")))), now)
+            val (_, frontier) = pgWriter.beginTurn()
+            val active = bindTurn(frontier.turnClock)
+            val lease = active.leaseId
+            val stream = TurnStream(frontier.revertClock, frontier.turnClock, UUID.randomUUID().toString(), frontier.mainTrackIndex)
 
-                CloudTurnStreaming(store).use { sink ->
-                    sink.openStream(agent, lease, stream)
-                    val published = active.copy(phase = TurnPhase.RequestLlm(stream))
-                    assertTrue(turns.transitionTurnState(agent, active, published))
-                    assertEquals(
-                        TurnStreamPublishResult.Appended(1uL),
-                        sink.publish(agent, lease, stream, AgentStreamEvent.MessageStarted(phase = MessagePhase.FinalAnswer)),
-                    )
-                    // Non-visible events short-circuit with zero Redis writes.
-                    assertEquals(TurnStreamPublishResult.NoDelta, sink.publish(agent, lease, stream, AgentStreamEvent.ToolStatusChanged("running")))
-                    assertEquals(TurnStreamPublishResult.NoDelta, sink.publish(agent, lease, stream, AgentStreamEvent.UnknownItem("noop")))
+            CloudTurnStreaming(store).use { sink ->
+                sink.openStream(agent, lease, stream)
+                val published = active.copy(phase = TurnPhase.RequestLlm(stream))
+                assertTrue(turns.transitionTurnState(agent, active, published))
+                assertEquals(
+                    TurnStreamPublishResult.Appended(1uL),
+                    sink.publish(agent, lease, stream, AgentStreamEvent.MessageStarted(phase = MessagePhase.FinalAnswer)),
+                )
+                // Non-visible events short-circuit with zero Redis writes.
+                assertEquals(TurnStreamPublishResult.NoDelta, sink.publish(agent, lease, stream, AgentStreamEvent.ToolStatusChanged("running")))
+                assertEquals(TurnStreamPublishResult.NoDelta, sink.publish(agent, lease, stream, AgentStreamEvent.UnknownItem("noop")))
 
-                    coroutineScope {
-                        val seen = CompletableDeferred<Unit>()
-                        val reader = async { collect(stream, 6, seen) }
-                        seen.await()
-                        val ask = async {
-                            pgAsk.createAskUser(
-                                RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Continue?"))),
-                                now, AskUserDeliveryMode.SynchronousCli, epoch,
-                            )
-                        }
-                        pgWriter.commitIfAt(epoch, frontier.turnClock, frontier.mainTrackIndex,
-                            listOf(UnstableSnapshot(emptyList()), LlmRequestMeta.Usage(12)), now)
-                        ask.await()
-                        assertTrue(pgWriter.currentHead().headIndex > frontier.mainTrackIndex)
-
-                        // Single event producing 3 deltas (PartEnded + PartStarted + ToolCallDelta) executes in 1 warm EVALSHA RTT.
-                        redis.connectStrings().use { raw ->
-                            val cmds = raw.async()
-                            suspend fun evalshaCalls(): Long =
-                                Regex("""(?m)^cmdstat_evalsha:calls=(\d+)""")
-                                    .find(cmds.info("commandstats").awaitRedisCancellable())?.groupValues?.get(1)?.toLong() ?: 0L
-                            val before = evalshaCalls()
-                            assertEquals(
-                                TurnStreamPublishResult.Appended(4uL),
-                                sink.publish(
-                                    agent, lease, stream,
-                                    AgentStreamEvent.ToolCallStarted(callId = "c1", name = "grep", initialInput = "{}"),
-                                ),
-                            )
-                            assertEquals(1L, evalshaCalls() - before, "Multi-delta event must execute in exactly 1 Redis Lua RTT")
-                        }
-                        assertEquals(
-                            TurnStreamPublishResult.Appended(5uL),
-                            sink.publish(agent, lease, stream, AgentStreamEvent.PartEnded),
-                        )
-                        val deltas = reader.await().filterIsInstance<StreamingContentFrame.Delta>().map { it.delta }
-                        assertEquals(
-                            listOf(
-                                StreamingDelta.PartStarted(0u),
-                                StreamingDelta.PartEnded(0u),
-                                StreamingDelta.PartStarted(1u),
-                                StreamingDelta.ToolCallDelta(1u, "c1", "grep", "{}"),
-                                StreamingDelta.PartEnded(1u),
-                            ),
-                            deltas,
+                coroutineScope {
+                    val seen = CompletableDeferred<Unit>()
+                    val reader = async { collect(stream, 6, seen) }
+                    seen.await()
+                    val ask = async {
+                        pgAsk.createAskUser(
+                            RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Continue?"))),
+                            now, AskUserDeliveryMode.SynchronousCli, epoch,
                         )
                     }
-                    val latest = pgWriter.currentMainTrackFrontier()
-                    pgWriter.commitIfAt(epoch, frontier.turnClock, latest.mainTrackIndex,
-                        listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)), now)
-                    assertTrue(pgWriter.currentMainTrackFrontier().mainTrackIndex > latest.mainTrackIndex)
-                    assertTrue(turns.transitionTurnState(agent, published, active))
-                    sink.closeStream(agent, lease)
-                    assertEquals(0, sink.activeStreamCount())
-                }
+                    pgWriter.commitIfAt(epoch, frontier.turnClock, frontier.mainTrackIndex,
+                        listOf(UnstableSnapshot(emptyList()), LlmRequestMeta.Usage(12)), now)
+                    ask.await()
+                    assertTrue(pgWriter.currentHead().headIndex > frontier.mainTrackIndex)
 
-                assertEquals(active, turns.getTurnState(agent))
-                assertEquals(
-                    RedisTurnStreamAppendResult.FencedRejected,
-                    store.append(agent, lease, stream.streamingCursor(5uL), StreamingDelta.PartEnded(1u)),
-                )
-                assertEquals(
-                    BusinessErrorCode.STREAM_NOT_CURRENT,
-                    assertFailsWith<BusinessRejected> { store.follow(agent, stream.streamingCursor()).first() }.code,
-                )
+                    // Single event producing 3 deltas (PartEnded + PartStarted + ToolCallDelta) executes in exactly 1 atomic Lua batch RTT.
+                    val beforeBatches = turnsCounter.appendBatchSizes.size
+                    assertEquals(
+                        TurnStreamPublishResult.Appended(4uL),
+                        sink.publish(
+                            agent, lease, stream,
+                            AgentStreamEvent.ToolCallStarted(callId = "c1", name = "grep", initialInput = "{}"),
+                        ),
+                    )
+                    assertEquals(
+                        listOf(3),
+                        turnsCounter.appendBatchSizes.drop(beforeBatches),
+                        "Multi-delta event must execute in exactly 1 Redis Lua RTT with all 3 deltas batched",
+                    )
+                    redis.connectStrings().use { raw ->
+                        assertEquals(5L, raw.async().xlen(key(stream)).awaitRedisCancellable())
+                    }
+                    assertEquals(
+                        TurnStreamPublishResult.Appended(5uL),
+                        sink.publish(agent, lease, stream, AgentStreamEvent.PartEnded),
+                    )
+                    val deltas = reader.await().filterIsInstance<StreamingContentFrame.Delta>().map { it.delta }
+                    assertEquals(
+                        listOf(
+                            StreamingDelta.PartStarted(0u),
+                            StreamingDelta.PartEnded(0u),
+                            StreamingDelta.PartStarted(1u),
+                            StreamingDelta.ToolCallDelta(1u, "c1", "grep", "{}"),
+                            StreamingDelta.PartEnded(1u),
+                        ),
+                        deltas,
+                    )
+                }
+                val latest = pgWriter.currentMainTrackFrontier()
+                pgWriter.commitIfAt(epoch, frontier.turnClock, latest.mainTrackIndex,
+                    listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)), now)
+                assertTrue(pgWriter.currentMainTrackFrontier().mainTrackIndex > latest.mainTrackIndex)
+                assertTrue(turns.transitionTurnState(agent, published, active))
+                sink.closeStream(agent, lease)
+                assertEquals(0, sink.activeStreamCount())
             }
+
+            assertEquals(active, turns.getTurnState(agent))
+            assertEquals(
+                RedisTurnStreamAppendResult.FencedRejected,
+                store.append(agent, lease, stream.streamingCursor(5uL), StreamingDelta.PartEnded(1u)),
+            )
+            assertEquals(
+                BusinessErrorCode.STREAM_NOT_CURRENT,
+                assertFailsWith<BusinessRejected> { store.follow(agent, stream.streamingCursor()).first() }.code,
+            )
         }
     }
 
     test("64-bit clocks beyond 2^53 stream cleanly and fence immediately on signalCancel without truncation") {
-        withStreamingRedis {
+        withStreamingRedis(sharedRedis()) {
             val bigEpoch = RevertClock(9_007_199_254_740_993L)
             val bigTurnClock = TurnClock(9_007_199_254_740_994L)
             val active = bindTurn(bigTurnClock)
@@ -326,12 +331,42 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 }
 
+private class CountingRedisTurnStoreHandle(
+    private val delegate: RedisTurnStoreHandle,
+) : RedisTurnStoreHandle by delegate {
+    val appendBatchSizes: CopyOnWriteArrayList<Int> = CopyOnWriteArrayList()
+
+    override suspend fun appendTurnStreamBatch(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        flowId: String,
+        streamKey: String,
+        wakeupChannel: String,
+        startOffset: ULong,
+        payloads: List<String>,
+        retentionMs: Long,
+    ): RedisTurnStreamAppendResult {
+        appendBatchSizes.add(payloads.size)
+        return delegate.appendTurnStreamBatch(
+            agentId = agentId,
+            leaseId = leaseId,
+            flowId = flowId,
+            streamKey = streamKey,
+            wakeupChannel = wakeupChannel,
+            startOffset = startOffset,
+            payloads = payloads,
+            retentionMs = retentionMs,
+        )
+    }
+}
+
 private class StreamingRedisFixture(
     val redis: SharedRedisClient,
     val turns: RedisTurnStoreHandle,
+    val turnsCounter: CountingRedisTurnStoreHandle,
     val store: RedisStreamingStore,
     val agent: AgentId,
-    private val prefix: String,
+    private val streamingKeyPrefix: String,
 ) {
     suspend fun bindTurn(clock: TurnClock): TurnState.Active {
         val initial = TurnState.Active(TurnLeaseId("lease"))
@@ -348,7 +383,7 @@ private class StreamingRedisFixture(
     }
 
     fun key(stream: TurnStream): String =
-        "$prefix:output:${agent.value}:${stream.revertClock.value}:${stream.turnClock.value}:${stream.flowId}"
+        "$streamingKeyPrefix:${agent.value}:${stream.revertClock.value}:${stream.turnClock.value}:${stream.flowId}"
 
     suspend fun collect(
         stream: TurnStream,
@@ -363,20 +398,55 @@ private class StreamingRedisFixture(
 }
 
 private suspend fun withStreamingRedis(
+    sharedRedis: CloudSharedRedisFixture,
     retention: Duration = 2.minutes,
     agent: AgentId = AgentId(1),
     test: suspend StreamingRedisFixture.() -> Unit,
 ) {
-    val prefix = "t16c:${UUID.randomUUID()}"
-    SharedRedisClient.open(RedisConnectionConfig(requireCloudTestRedis())).use { redis ->
-        try {
-            RedisTurnStore(redis, keyPrefix = "$prefix:turn", wakeupStreamKey = "$prefix:wake", leaseTtlMs = 60_000L).use { turns ->
-                RedisStreamingStore(redis, turns, "$prefix:output", retention, 80.milliseconds).use { store ->
-                    StreamingRedisFixture(redis, turns, store, agent, prefix).test()
-                }
+    withIsolatedRedisNamespaces(sharedRedis, prefix = "stream") { redis, namespaces ->
+        RedisTurnStore(
+            client = redis,
+            keyPrefix = namespaces.turnKeyPrefix,
+            wakeupStreamKey = namespaces.wakeupStreamKey,
+            leaseTtlMs = 60_000L,
+        ).use { turns ->
+            val countedTurns = CountingRedisTurnStoreHandle(turns)
+            RedisStreamingStore(redis, countedTurns, namespaces.streamingKeyPrefix, retention, 80.milliseconds).use { store ->
+                StreamingRedisFixture(redis, turns, countedTurns, store, agent, namespaces.streamingKeyPrefix).test()
             }
-        } finally {
-            redis.cleanupLegacyStreamKeys("$prefix:")
+        }
+    }
+}
+
+private suspend fun withStreamingRedisAndPostgres(
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
+    retention: Duration = 2.minutes,
+    agent: AgentId = AgentId(1),
+    test: suspend StreamingRedisFixture.(PostgresDatabase) -> Unit,
+) {
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        prefix = "stream_pg",
+        enableReadOnlyPool = false,
+        maxAppPoolSize = 4,
+        initializeCloudSchema = false,
+    ) { lease ->
+        withContext(Dispatchers.IO) {
+            initializeKodexPostgresSchema(lease.database)
+        }
+        RedisTurnStore(
+            client = lease.redis,
+            keyPrefix = lease.turnKeyPrefix,
+            wakeupStreamKey = lease.wakeupStreamKey,
+            leaseTtlMs = 60_000L,
+        ).use { turns ->
+            val countedTurns = CountingRedisTurnStoreHandle(turns)
+            RedisStreamingStore(lease.redis, countedTurns, lease.streamingKeyPrefix, retention, 80.milliseconds).use { store ->
+                StreamingRedisFixture(lease.redis, turns, countedTurns, store, agent, lease.streamingKeyPrefix)
+                    .test(lease.database)
+            }
         }
     }
 }

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -18,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -36,13 +36,15 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.jdbc.insert
-import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -51,12 +53,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 // The existing Gradle storage slice selects all cloudTurnControlEndToEndTest* suites.
-val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates() }
-    test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns() }
+val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
+    test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates(adminPool()) }
+    test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns(adminPool()) }
 
     test("outbox wakeups deliver background, schedule, and matching await timeouts to completed subagents without completion gating") {
-        withIsolatedTurnPostgres { database ->
+        withIsolatedTurnPostgres(adminPool()) { database ->
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 0L }, onWakeup = { wakeups += it }).use { turns ->
                 val root = database.seedTurnTestAgent(AgentId(100))
@@ -101,8 +105,11 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Test
     }
 }
 
-internal suspend fun postgresWatchdogSnapshotStates() = withIsolatedTurnPostgres { database ->
+internal suspend fun postgresWatchdogSnapshotStates(
+    adminPool: CloudPostgresAdminPool? = null,
+) = withIsolatedTurnPostgres(adminPool) { database ->
     val storage = database.seedTurnTestAgent(AgentId(1))
+    storage.initialize(seedTurnTestSettings())
     storage.beginTurn()
 
     suspend fun checkSnapshot(name: String, expectedPhase: WatchdogAgentPhase) {
@@ -158,7 +165,9 @@ internal suspend fun postgresWatchdogSnapshotStates() = withIsolatedTurnPostgres
     assertNull(recoveredSnap.lastErrorTurnClock)
 }
 
-internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurnPostgres { database ->
+internal suspend fun postgresWatchdogReconcilesExpiredTurns(
+    adminPool: CloudPostgresAdminPool? = null,
+) = withIsolatedTurnPostgres(adminPool) { database ->
     val parked = database.seedTurnTestAgent(AgentId(1))
     parked.appendWatchdogHistory(StableSummaryCompaction("summary"))
     val cancelling = database.seedTurnTestAgent(AgentId(2), parent = parked.agentId, completed = true)
@@ -166,7 +175,7 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurn
     cancelling.appendWatchdogHistory(request)
     val interrupted = database.seedTurnTestAgent(AgentId(3))
     interrupted.revertTo(interrupted.currentHead().revertClock, interrupted.currentMainTrackFrontier().turnClock, -1)
-    interrupted.appendWatchdogHistory(watchdogSettings(), request)
+    interrupted.appendWatchdogHistory(seedTurnTestSettings(), request)
     interrupted.createAskUser(WatchdogQuestions)
     val missing = AgentId(4)
     assertNull(inspectPostgresAgentSnapshot(database, missing))
@@ -258,19 +267,27 @@ internal suspend fun PostgresDatabase.seedTurnTestAgent(
     return PostgresAgentStorage.open(this, id)
 }
 
-internal suspend fun withIsolatedTurnPostgres(block: suspend (PostgresDatabase) -> Unit) {
-    val env = requireCloudTestPostgres()
-    val schema = "test_turn_${UUID.randomUUID().toString().replace("-", "")}"
-    val config = env.config
-    PostgresDatabase.open(config.copy(schema = "public"), env.credentials).use { admin ->
-        admin.transaction { exec("CREATE SCHEMA $schema") }
-        try {
-            PostgresDatabase.open(config.copy(schema = schema), env.credentials).use { database ->
+internal fun seedTurnTestSettings(): KodexAgentSettings = KodexAgentSettings(
+    cwd = AgentCwd("watchdog-test", "."),
+    runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))),
+    requestUserInputMode = RequestUserInputMode.AskUser,
+)
+
+internal suspend fun withIsolatedTurnPostgres(
+    adminPool: CloudPostgresAdminPool? = null,
+    block: suspend (PostgresDatabase) -> Unit,
+) {
+    withIsolatedPostgresSchema(
+        adminPool = adminPool,
+        schemaPrefix = "test_turn",
+        enableReadOnlyPool = false,
+        maxAppPoolSize = 4,
+        initializeSchema = { database ->
+            withContext(Dispatchers.IO) {
                 initializeKodexPostgresSchema(database)
-                block(database)
             }
-        } finally {
-            admin.transaction { exec("DROP SCHEMA $schema CASCADE") }
-        }
+        },
+    ) { database, _ ->
+        block(database)
     }
 }

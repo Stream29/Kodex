@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
@@ -22,10 +21,13 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("G115-G117 use credential-free RunOneShotCommand dispatch and multiplex usage state through G82/G83") {
         withTimeout(60_000L) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-fixture")
                 val probes = Channel<CompletableDeferred<OneShotCommandOutput>>(Channel.UNLIMITED)
                 val beforeTerminals = cloud.environmentHub.terminalStore!!.list()
@@ -142,7 +144,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { TestCompartment.
 
     test("G115-G117 evict usage slot, end multiplexed flow on in-place launch key edit, and resolve live waiter cleanly") {
         withTimeout(60_000L) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-edit")
                 val probes = Channel<Pair<String, CompletableDeferred<OneShotCommandOutput>>>(Channel.UNLIMITED)
                 daemon(id, "agy usage edit", usageShell = { agentId, operation, injected ->

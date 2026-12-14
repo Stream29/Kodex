@@ -20,6 +20,8 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -57,11 +59,11 @@ val passkeyAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime })
 
 }
 
-val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     test("HTTP WebAuthn registers a public key, verifies real assertions, and rejects replay, cross-origin and counter rollback") {
-        with(auth().database) {
-            val db = this
+        withIsolatedAuthDatabase(adminPool()) { db ->
+            withContext(Dispatchers.IO) {
             val rp = PasskeyRelyingParty("https://macbook-pro:8443", "macbook-pro")
             val admin = CloudAdminStore(db)
             assertTrue(admin.initialize("admin", AdminPasswordHash.hash("realistic admin password".toCharArray())))
@@ -144,6 +146,7 @@ val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }
                     send("passkeys/${authenticator.id}", token = operator.plaintextToken, method = HttpMethod.Delete).status,
                 )
                 assertTrue(store.list().isEmpty())
+            }
             }
         }
     }

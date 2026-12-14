@@ -4,7 +4,6 @@ import com.github.ajalt.clikt.core.main as cliktMain
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -18,10 +17,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -45,10 +41,6 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import io.lettuce.core.ScanArgs
-import io.lettuce.core.ScanCursor
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest
 import io.opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest
 import io.opentelemetry.proto.common.v1.KeyValue
@@ -70,7 +62,6 @@ import io.ktor.http.contentType
 import io.ktor.utils.io.readLine
 import io.ktor.utils.io.cancel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -81,7 +72,6 @@ import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.io.File
 import java.net.InetSocketAddress
-import java.nio.file.Files
 import java.time.Duration
 import java.util.HexFormat
 import java.util.UUID
@@ -124,71 +114,56 @@ internal object CloudTelemetryTestProcess {
 val cloudTelemetryProcessTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("dual OS processes export causal attempts, survive exporter failures, and keep private inputs local") {
-        withTimeout(150.seconds) { withTelemetryStack { fixture -> fixture.verify() } }
+        withTimeout(150.seconds) {
+            withTelemetryStack(adminPool(), sharedRedis()) { fixture -> fixture.verify() }
+        }
     }
 }
 
-private suspend fun withTelemetryStack(block: suspend (TelemetryFixture) -> Unit) {
-    val stack = ManagedTwoPieceStack.fromEnvironment()
-    val schema = "otel_${UUID.randomUUID().toString().replace("-", "")}"
-    val prefix = "kodex:test:$schema"
-    val scratch = Files.createTempDirectory(schema).toFile()
-    val config = PostgresConfig(stack.pgHost, stack.pgPort, stack.pgDb, sslMode = PostgresSslMode.Disable)
-    val credentials = PostgresCredentials(stack.pgUser, stack.pgPassword)
-    try {
-        PostgresDatabase.open(config, credentials).use { admin ->
-            admin.transaction { exec("""CREATE SCHEMA "$schema"""") }
-            try {
-                PostgresDatabase.open(config.copy(schema = schema), credentials).use { database ->
-                    ensureKodexCloudPostgresSchema(database)
-                    SharedRedisClient.open(RedisConnectionConfig(stack.redisUri)).use { redis ->
-                        try {
-                            RedisTurnStore(redis, keyPrefix = prefix, wakeupStreamKey = "$prefix:wakeups", leaseTtlMs = 6_000L).use { turns ->
-                                TelemetryLoopback().use { receiver ->
-                                    HttpClient(CIO).use { client ->
-                                        block(TelemetryFixture(stack, schema, prefix, scratch, database, turns, receiver, client))
-                                    }
-                                }
-                            }
-                        } finally {
-                            withContext(NonCancellable + Dispatchers.IO) {
-                                redis.connectStrings().use { connection ->
-                                    val command = connection.sync()
-                                    var cursor: ScanCursor = ScanCursor.INITIAL
-                                    do {
-                                        val page = command.scan(cursor, ScanArgs.Builder.matches("$prefix:*"))
-                                        if (page.keys.isNotEmpty()) command.del(*page.keys.toTypedArray())
-                                        cursor = page
-                                    } while (!cursor.isFinished)
-                                }
-                            }
-                        }
+private suspend fun withTelemetryStack(
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
+    block: suspend (TelemetryFixture) -> Unit,
+) {
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        prefix = "otel",
+        enableReadOnlyPool = false,
+    ) { lease ->
+        try {
+            RedisTurnStore(
+                lease.redis,
+                keyPrefix = lease.turnKeyPrefix,
+                wakeupStreamKey = lease.wakeupStreamKey,
+                leaseTtlMs = 6_000L,
+            ).use { turns ->
+                TelemetryLoopback().use { receiver ->
+                    HttpClient(CIO).use { client ->
+                        block(TelemetryFixture(lease, turns, receiver, client))
                     }
                 }
-            } finally {
-                withContext(NonCancellable) { admin.transaction { exec("""DROP SCHEMA "$schema" CASCADE""") } }
             }
+        } catch (failure: Throwable) {
+            val logs = lease.tempDir.listFiles { f -> f.extension == "log" }.orEmpty()
+                .joinToString("\n") { "${it.name}:\n${it.readText().takeLast(8000)}" }
+            throw AssertionError("Telemetry integration failed:\n$logs", failure)
         }
-    } catch (failure: Throwable) {
-        val logs = scratch.listFiles { f -> f.extension == "log" }.orEmpty()
-            .joinToString("\n") { "${it.name}:\n${it.readText().takeLast(8000)}" }
-        throw AssertionError("Telemetry integration failed:\n$logs", failure)
-    } finally {
-        scratch.deleteRecursively()
     }
 }
 
 private class TelemetryFixture(
-    private val stack: ManagedTwoPieceStack,
-    private val schema: String,
-    private val prefix: String,
-    private val scratch: File,
-    private val database: PostgresDatabase,
+    private val lease: IsolatedCloudStorageLease,
     private val turns: TurnStore,
     private val wire: TelemetryLoopback,
     private val http: HttpClient,
 ) {
+    private val scratch: File get() = lease.tempDir
+    private val database: PostgresDatabase get() = lease.database
     private val seq = AtomicInteger(10_000)
     private lateinit var token: String
     private lateinit var config: AgentProviderConfig.Responses
@@ -543,7 +518,7 @@ private class TelemetryFixture(
             }
         }
 
-    private fun start(role: String, enabled: Boolean = true) = BackendChild(stack, schema, prefix, scratch, wire.url, role, enabled)
+    private fun start(role: String, enabled: Boolean = true) = BackendChild(lease, wire.url, role, enabled)
 
     private suspend fun ready(child: BackendChild): String {
         var url: String? = null
@@ -570,9 +545,10 @@ private suspend fun waitFor(predicate: suspend () -> Boolean) = withTimeout(20.s
 }
 
 private class BackendChild(
-    stack: ManagedTwoPieceStack, schema: String, prefix: String, root: File, receiverUrl: String,
+    lease: IsolatedCloudStorageLease, receiverUrl: String,
     role: String, enabled: Boolean,
 ) : AutoCloseable {
+    private val root: File = lease.tempDir
     val output = File(root, "$role.log")
     private val process = ProcessBuilder(
         File(System.getProperty("java.home"), "bin/java").absolutePath,
@@ -580,14 +556,15 @@ private class BackendChild(
         "-cp", checkNotNull(System.getProperty("kodex.test.backend-classpath")),
         CloudTelemetryTestProcess::class.java.name, if (role == "ingress") "ingress" else "worker",
         "serve", "--insecure-http", "--host", "127.0.0.1", "--port", "0",
-        "--pg-host", stack.pgHost, "--pg-port", "${stack.pgPort}", "--pg-database", stack.pgDb,
-        "--pg-user", stack.pgUser, "--pg-schema", schema,
-        "--redis-uri", stack.redisUri, "--turn-key-prefix", prefix, "--command-admission-namespace", schema,
+        "--pg-host", lease.postgres.host, "--pg-port", "${lease.postgres.port}", "--pg-database", lease.postgres.db,
+        "--pg-user", lease.postgres.user, "--pg-schema", lease.schema,
+        "--redis-uri", lease.redisUri, "--turn-key-prefix", lease.turnKeyPrefix,
+        "--command-admission-namespace", lease.commandAdmissionNamespace,
         "--turn-lease-ttl-ms", "6000", "--turn-watchdog-interval-ms", "125",
     ).apply {
         directory(root)
         environment().keys.removeIf { it.startsWith("KODEX_") }
-        environment()["KODEX_PG_PASSWORD"] = stack.pgPassword
+        environment()["KODEX_PG_PASSWORD"] = lease.postgres.password
         environment()["KODEX_OTEL_ENABLED"] = "$enabled"
         environment()["KODEX_OTEL_EXPORTER_OTLP_ENDPOINT"] = receiverUrl
         environment()["KODEX_OTEL_DIAGNOSTIC_DIR"] = File(root, "diagnostics").absolutePath

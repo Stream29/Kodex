@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -104,11 +103,28 @@ private const val shared = "/work/shared"
 private const val sql = "select cast(9007199254740997 as bigint) as exact_number"
 
 val globalBusinessLiveTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
+    suspend fun withLiveFixture(
+        useRedisTurns: Boolean = false,
+        protocolVersion: String = TestBusinessProtocolVersion,
+        enableReadOnlyPool: Boolean = true,
+        block: suspend GlobalLiveFixture.() -> Unit,
+    ) = withGlobalBusinessLiveFixture(
+        useRedisTurns = useRedisTurns,
+        protocolVersion = protocolVersion,
+        adminPool = adminPool(),
+        sharedRedis = sharedRedis(),
+        enableReadOnlyPool = enableReadOnlyPool,
+        block = block,
+    )
+
     test("subagents G106 shares Tasks statuses and refreshes through multiplexed G87 without opening agents") {
         withTimeout(60.seconds) {
-            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+            withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
                 business(multiplexSubscriptions = true) { g ->
                     daemon(A, "subagents") {
@@ -203,7 +219,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
         withTimeout(60.seconds) {
-            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+            withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
                 business(multiplexSubscriptions = true) { g ->
                     val query = UnifiedSessionGroupQuery(A.value, shared)
@@ -325,7 +341,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("large archived tail does not truncate active buckets or pollute group partitions") {
         withTimeout(60.seconds) {
-            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+            withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
                 business { g ->
                     daemon(A, "archived-tail") {
@@ -430,7 +446,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("Directory selection, unified session groups, CLI fork, and real spawn receipt loss") {
         withTimeout(90.seconds) {
-            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
+            withLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 business { g ->
                     assertEquals(emptyList(), g.getEnvironments())
                     assertEquals(emptyList(), g.getEnvironmentsFlow().first())
@@ -610,7 +626,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("G01-G07 and G11-G28: settings CAS, snapshots, real Access, and current account owner") {
         withTimeout(65.seconds) {
-            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
+            withLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 business { g ->
                     val device = g.createDeviceToken(CreateAccessDeviceToken("new frontend", AccessDeviceRole.Frontend, expiresInDays = 1))
                     val daemonDevice = g.createDeviceToken(CreateAccessDeviceToken("new daemon", AccessDeviceRole.Agent, A.value))
@@ -701,7 +717,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("HTTP and CLI parity, SQL, cross-agent schedules, and individual MCP cancellation") {
         withTimeout(75.seconds) {
-            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
+            withLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 withGlobalMcpTestPeer { peer ->
                     daemon(A, "auth-probe") { a ->
                         business { g ->
@@ -831,7 +847,7 @@ val globalBusinessLiveTest by testSuite(
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withTimeout(90.seconds) {
-            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
+            withLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 val homeDir = Files.createTempDirectory("kodex-cli-live-home-").toFile()
                 val parentLease = TurnLeaseId("native-cli-parent")
                 var leasedParent: AgentId? = null

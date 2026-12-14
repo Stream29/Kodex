@@ -23,9 +23,10 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 
 val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
     test("strict PG settings load upgrades legacy title shapes exactly once") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val db = fixture.database
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "mig_title", enableReadOnlyPool = false) { db, _ ->
             val repository = PostgresProviderRepository(db)
             suspend fun provider(label: String, capability: ProviderCapability) = assertIs<ProviderMutationResult.Success>(
                 repository.upsertCodexApi(
@@ -82,8 +83,7 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("single-transaction PG migration moves custom_models_json into extra_models_json and model_overrides_json, drops old column, and stays idempotent") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val db = fixture.database
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "mig_prov", enableReadOnlyPool = true) { db, _ ->
             val repo = PostgresProviderRepository(db)
 
             fun hasLegacyColumn(): Boolean = db.transaction {
@@ -174,8 +174,7 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("PG settings migration idempotently strips legacy backend_json shell key without disturbing remaining fields") {
-        withFrontendHttpFixture(listen = false) { fixture ->
-            val db = fixture.database
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "mig_shell", enableReadOnlyPool = false) { db, _ ->
             val persistence = PostgresUnifiedSettingsPersistence(db)
             val defaults = UnifiedSettings(defaultBackendSettings(), CliFrontendSettings())
             persistence.load(defaults)

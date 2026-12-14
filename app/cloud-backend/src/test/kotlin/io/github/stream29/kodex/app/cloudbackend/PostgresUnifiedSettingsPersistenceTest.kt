@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
@@ -24,14 +22,16 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 val postgresUnifiedSettingsPersistenceTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
     test("legacy credential migration leaves a nested Responses preference and disabled routes intact") {
-        withFrontendHttpFixture(listen = false) { fix ->
-            val persistence = PostgresUnifiedSettingsPersistence(fix.database)
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "settings_mig", enableReadOnlyPool = false) { database, _ ->
+            val persistence = PostgresUnifiedSettingsPersistence(database)
             val defaults = UnifiedSettings(defaultBackendSettings(), CliFrontendSettings())
             persistence.load(defaults)
-            fix.database.transaction {
+            database.transaction {
                 exec("""UPDATE cloud_settings SET backend_json = (
                     backend_json::jsonb || '{"activeCredentialId":null,"toolRouting":{},"newSession":{
                         "providerConfig":{"type":"responses","providerId":"explicit","model":"fixture"}}}'::jsonb
@@ -46,8 +46,8 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
 
     test("Postgres cloud_settings initializes defaults, persists CAS updates, reloads, and denies read-only SQL") {
         withTimeout(45.seconds) {
-            withFrontendHttpFixture(listen = false) { fix ->
-                val persistence = PostgresUnifiedSettingsPersistence(fix.database)
+            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "settings", enableReadOnlyPool = true) { database, _ ->
+                val persistence = PostgresUnifiedSettingsPersistence(database)
                 val defaults = defaultBackendSettings()
                 val store = UnifiedSettingsStore.open(persistence, defaults)
                 assertEquals(defaults, store.current.backend)
@@ -98,7 +98,7 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
                 assertEquals("cred-from-db", store.current.backend.toolRouting.webSearchProviderId)
 
                 // Read-only Agent SQL role cannot read cloud_settings (contains MCP credentials).
-                val roSql = PostgresAgentSql(fix.database)
+                val roSql = PostgresAgentSql(database)
                 val rejected = roSql.query("SELECT * FROM cloud_settings")
                 assertEquals(PostgresAgentSqlError.DENIED, rejected.error?.code)
                 assertNull(rejected.rows)

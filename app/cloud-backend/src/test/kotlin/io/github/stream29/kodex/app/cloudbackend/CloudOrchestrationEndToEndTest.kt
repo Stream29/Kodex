@@ -7,8 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.openai.RequestUserInputMode
 
-import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -28,11 +26,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
@@ -56,7 +50,6 @@ import io.github.stream29.kodex.clientagent.ClientAgentSessionState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
-import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -73,15 +66,9 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
-import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -94,12 +81,8 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
-import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.get
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
@@ -141,15 +124,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.io.ByteArrayInputStream
 import java.io.File
-import java.nio.file.Files
-import java.security.KeyStore
-import java.security.cert.CertificateFactory
 import java.util.UUID
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
-import kotlin.random.Random
 import kotlin.test.assertContentEquals
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -162,23 +138,10 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
-private typealias OrchestrationCloudEnv = CloudTestServices
-
 private val OrchestrationJson: Json = Json { ignoreUnknownKeys = true }
 
 @OptIn(ExperimentalSerializationApi::class)
 private val AcpCliOutputJson: Json = Json { namingStrategy = JsonNamingStrategy.SnakeCase }
-
-private object OrchestrationStubLoginClient : OpenAiLoginClient {
-    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused in orchestration test")
-    override suspend fun exchangeAuthorizationCode(
-        request: OpenAiAuthorizationCodeExchange,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused in orchestration test")
-
-    override suspend fun refreshSubscriptionTokens(
-        refreshToken: String,
-    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused in orchestration test")
-}
 
 private data class LiveTlsCloudContext(
     val tempRoot: File,
@@ -193,56 +156,47 @@ private data class LiveTlsCloudContext(
 )
 
 private suspend fun withLiveTlsCloudBackend(
-    env: OrchestrationCloudEnv,
+    adminPool: CloudPostgresAdminPool,
+    sharedRedis: CloudSharedRedisFixture,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(
         heartbeatIntervalMillis = 500L,
         deadTimeoutMillis = 5_000L,
     ),
     responsesBaseUrl: String? = null,
+    enableReadOnlyPool: Boolean = false,
     block: suspend CoroutineScope.(LiveTlsCloudContext) -> Unit,
 ) {
-    val tempRoot = Files.createTempDirectory("kodex-c3-orchestration-").toFile()
-    val certFile = File(tempRoot, "server.crt")
-    val keyFile = File(tempRoot, "server.key")
-    generateOrchestrationLoopbackCert(certFile, keyFile)
-
-    val schemaName = "cloud_c3_${Random.nextLong().toULong().toString(16)}"
-    val adminConfig = PostgresConfig(
-        host = env.pgHost,
-        port = env.pgPort,
-        database = env.pgDb,
-        schema = "public",
-        sslMode = PostgresSslMode.Disable,
-    )
-    val appCreds = PostgresCredentials(env.pgUser, env.pgPassword)
-    val roCreds = PostgresCredentials(env.pgRoUser, env.pgRoPassword)
-    PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-        adminDb.transaction {
-            exec("""CREATE SCHEMA "$schemaName"""")
-        }
-    }
-
-    try {
-        PostgresDatabase.open(adminConfig.copy(schema = schemaName), appCreds, roCreds).use { database ->
-            ensureKodexCloudPostgresSchema(database)
-            grantReadOnlySqlRole(database, env.pgRoUser, enforceReadOnlyRole = false)
-
-            val tokenStore = PostgresDeviceTokenStore(database)
-            val oauthHub = CloudOAuthCallbackHub()
-            SharedRedisClient.open(RedisConnectionConfig(uri = env.redisUri)).use { sharedRedis ->
-                val turnPrefix = "kodex:test:$schemaName"
-                val wakeupStream = "$turnPrefix:wakeups"
-                RedisTurnStore(sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupStream).use { turns ->
-                RedisTurnWakeups(sharedRedis, streamKey = wakeupStream).use { wakeups ->
+    withIsolatedCloudStorage(
+        adminPool = adminPool,
+        sharedRedis = sharedRedis,
+        prefix = "cloud_c3",
+        enableReadOnlyPool = enableReadOnlyPool,
+    ) { lease ->
+        val cert = createLoopbackTlsCert(lease.tempDir)
+        val database = lease.database
+        val tokenStore = PostgresDeviceTokenStore(database)
+        val oauthHub = CloudOAuthCallbackHub()
+        RedisTurnStore(
+            lease.redis,
+            keyPrefix = lease.turnKeyPrefix,
+            wakeupStreamKey = lease.wakeupStreamKey,
+        ).use { turns ->
+            RedisTurnWakeups(
+                lease.redis,
+                streamKey = lease.wakeupStreamKey,
+                consumerGroup = lease.wakeupConsumerGroup,
+            ).use { wakeups ->
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                 lateinit var acpBridges: AcpBridgeRegistry
                 withBackendServicesWithPersistence(
-                    home = Path(File(tempRoot, "home").absolutePath),
-                    codexHome = Path(File(tempRoot, "codex").absolutePath),
-                    agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                    home = Path(File(lease.tempDir, "home").absolutePath),
+                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
+                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
-                        newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
+                        newSession = KodexNewSessionSettings(
+                            providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
+                        ),
                     ),
                     providerRepository = if (responsesBaseUrl == null) {
                         cloudTestProviderRepository()
@@ -260,7 +214,7 @@ private suspend fun withLiveTlsCloudBackend(
                             )
                         }
                     },
-                    createLoginClient = { OrchestrationStubLoginClient },
+                    createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turns,
                     createClient = { auth ->
                         if (responsesBaseUrl != null) OpenAiClient(auth)
@@ -281,15 +235,9 @@ private suspend fun withLiveTlsCloudBackend(
                         ).also { acpBridges = checkNotNull(it.acpBridgeRegistry) }
                     },
                 ) { services ->
-                    val serverConfig = CloudBackendServerConfig(
-                        host = "127.0.0.1",
-                        port = 0,
-                        tls = CloudTlsConfig(
-                            certificatePath = certFile.absolutePath,
-                            privateKeyPath = keyFile.absolutePath,
-                        ),
+                    val serverConfig = lease.namespaces.serverConfig(
+                        tls = cert.tlsConfig,
                         environmentHub = hubConfig,
-                        turnKeyPrefix = turnPrefix,
                     )
                     withCloudBackendServer(
                         protocolVersion = TestBusinessProtocolVersion,
@@ -298,22 +246,22 @@ private suspend fun withLiveTlsCloudBackend(
                         tokenStore = tokenStore,
                         services = services,
                         oauthCallbackHub = oauthHub,
-                        checkRedisReady = { sharedRedis.ping() },
+                        checkRedisReady = { lease.redis.ping() },
                         environmentBridge = environmentBridge,
                         acpBridges = acpBridges,
-                        sharedRedis = sharedRedis,
+                        sharedRedis = lease.redis,
                         turnStore = turns,
                         turnWakeupSource = wakeups.asTurnWakeupSource(),
                         drainSessionsOnShutdown = services::shutdownSessions,
                     ) { handle ->
                         assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
                         val baseHttps = "https://127.0.0.1:${handle.boundPort}"
-                        val httpClient = newOrchestrationTrustingClient(certFile)
+                        val httpClient = newTrustingHttpsClient(cert.certFile)
                         try {
                             block(
                                 LiveTlsCloudContext(
-                                    tempRoot = tempRoot,
-                                    certFile = certFile,
+                                    tempRoot = lease.tempDir,
+                                    certFile = cert.certFile,
                                     database = database,
                                     tokenStore = tokenStore,
                                     services = services,
@@ -328,19 +276,8 @@ private suspend fun withLiveTlsCloudBackend(
                         }
                     }
                 }
-                }
-                }
             }
         }
-    } finally {
-        runCatching {
-            PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
-                adminDb.transaction {
-                    exec("""DROP SCHEMA IF EXISTS "$schemaName" CASCADE""")
-                }
-            }
-        }
-        tempRoot.deleteRecursively()
     }
 }
 
@@ -368,40 +305,6 @@ private suspend fun fetchEnvironmentsApi(
     certFile: File,
 ): List<EnvironmentDescriptor> = withTestBearerBusiness(baseHttps, bearerToken, certFile) { ports ->
     ports.global.getEnvironments()
-}
-
-private fun generateOrchestrationLoopbackCert(certFile: File, keyFile: File) {
-    runOpenSsl(
-        "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-        "-keyout", keyFile.absolutePath,
-        "-out", certFile.absolutePath,
-        "-days", "1",
-        "-subj", "/CN=127.0.0.1",
-        "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
-    )
-}
-
-private fun newOrchestrationTrustingClient(certFile: File): HttpClient {
-    val cert = ByteArrayInputStream(certFile.readBytes()).use { stream ->
-        CertificateFactory.getInstance("X.509").generateCertificate(stream)
-    }
-    val trustStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-        load(null, null)
-        setCertificateEntry("c3-test-server", cert)
-    }
-    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-        init(trustStore)
-    }
-    val trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-    return HttpClient(CIO) {
-        followRedirects = false
-        install(WebSockets)
-        engine {
-            https {
-                this.trustManager = trustManager
-            }
-        }
-    }
 }
 
 private suspend fun awaitPidFromFile(pidFile: File): Long = withTimeout(10.seconds) {
@@ -476,12 +379,14 @@ private suspend fun <R> LiveTlsCloudContext.withBridgeBusiness(
 ) { block(it) }
 
 val cloudAcpNewSessionTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
-    val services = testFixture { CloudTestServices.fromEnvironment() }
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("cross-environment ACP bridge credentials follow the child host and completion wakes the parent") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(services()) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val environment = EnvironmentId("acp-delegation")
                 val childEnvironment = EnvironmentId("acp-delegation-child")
                 val daemon = ctx.tokenStore.createToken("ACP daemon", TokenRole.EnvironmentAgent, environment)
@@ -630,7 +535,7 @@ val cloudAcpNewSessionTest by testSuite(
         withTimeout(60.seconds) {
             lateinit var cloud: LiveTlsCloudContext
             val environmentId = EnvironmentId("new-session-acp")
-            withLiveTlsCloudBackend(services()) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 cloud = ctx
                 val daemon = ctx.tokenStore.createToken("acp-daemon", TokenRole.EnvironmentAgent, environmentId)
                 val operator = ctx.tokenStore.createToken("acp-operator", TokenRole.FrontendClient).plaintextToken
@@ -742,7 +647,7 @@ val cloudAcpNewSessionTest by testSuite(
 
     test("disconnecting an ACP child's environment leaves the other environment's active parent bridge intact") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(services()) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val alpha = EnvironmentId("isolation-parent")
                 val beta = EnvironmentId("isolation-child")
                 val alphaToken = ctx.tokenStore.createToken("parent daemon", TokenRole.EnvironmentAgent, alpha).plaintextToken
@@ -791,7 +696,7 @@ val cloudAcpNewSessionTest by testSuite(
 
     test("Session spawn, subagent spawn and A61 validate the registered ACP binding before writing") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(services()) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis(), enableReadOnlyPool = true) { ctx ->
                 val environment = EnvironmentId("acp-binding")
                 val other = EnvironmentId("acp-binding-other")
                 val daemon = ctx.tokenStore.createToken("binding daemon", TokenRole.EnvironmentAgent, environment)
@@ -884,7 +789,7 @@ val cloudAcpNewSessionTest by testSuite(
 
     test("in-place ACP client launch edit, cross-env 409, referenced-delete 409, mid-probe launch change, and CLI diagnostics work end-to-end") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(services()) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val envA = EnvironmentId("acp-edit-env-a")
                 val envB = EnvironmentId("acp-edit-env-b")
                 val daemonA = ctx.tokenStore.createToken("edit daemon a", TokenRole.EnvironmentAgent, envA)
@@ -1067,9 +972,11 @@ val cloudAcpNewSessionTest by testSuite(
     }
 }
 
-val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
     test("built-in Responses child sends persisted ancestry as developer input and omits top-level instructions") {
-        val env = CloudTestServices.fromEnvironment()
         val childRequest = CompletableDeferred<JsonObject>()
         val upstream = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             routing {
@@ -1093,7 +1000,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
             withTimeout(60.seconds) {
                 upstream.startSuspend()
                 val baseUrl = "http://127.0.0.1:${upstream.engine.resolvedConnectors().single().port}"
-                withLiveTlsCloudBackend(env, responsesBaseUrl = baseUrl) { ctx ->
+                withLiveTlsCloudBackend(adminPool(), sharedRedis(), responsesBaseUrl = baseUrl) { ctx ->
                     val environment = EnvironmentId("responses-delegation")
                     val daemon = ctx.tokenStore.createToken("delegation daemon", TokenRole.EnvironmentAgent, environment)
                     val operator = ctx.tokenStore.createToken("delegation operator", TokenRole.FrontendClient).plaintextToken
@@ -1181,9 +1088,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
     }
 
     test("Dual real ClientAgentDaemons over Direct TLS WSS isolate tools, context, patch, media, dirs, hooks, AgentCliToken PG SQL, and Browser Cookie SQL gate") {
-        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
-            withLiveTlsCloudBackend(env) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis(), enableReadOnlyPool = true) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")
                 val envBetaId = EnvironmentId("env-beta")
 
@@ -1679,9 +1585,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
     }
 
     test("Multi-frontend persistence continuity and independence keep frontend-2 and both ClientAgentDaemons operational after frontend-1 drops abruptly") {
-        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
-            withLiveTlsCloudBackend(env) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")
                 val envBetaId = EnvironmentId("env-beta")
 
@@ -1769,7 +1674,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         val (sessionId, latestIdx1) = fe1Ready.await()
 
                         // 2. frontend-2 connects independently via same-origin Browser Cookie HTTP/SSE to the SAME Cloud Backend.
-                        val fe2Client = newOrchestrationTrustingClient(ctx.certFile)
+                        val fe2Client = newTrustingHttpsClient(ctx.certFile)
                         try {
                             val fe2Cookie = loginForBrowserCookie(fe2Client, ctx.baseHttps, fe2Token.plaintextToken)
                             withTestCookieBusiness(ctx.baseHttps, fe2Cookie, ctx.certFile) { fe2 ->
@@ -1857,9 +1762,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
     }
 
     test("CancelCall terminates real shell process, abrupt daemon drop fails with FailedDisconnectedUnknownOutcome without failover or replay, and revoke permanently rejects env-beta") {
-        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
-            withLiveTlsCloudBackend(env) { ctx ->
+            withLiveTlsCloudBackend(adminPool(), sharedRedis()) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")
                 val envBetaId = EnvironmentId("env-beta")
 

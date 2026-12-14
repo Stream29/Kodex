@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -58,7 +56,6 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
-import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.http.content.OutgoingContent
 import io.ktor.utils.io.ByteReadChannel
@@ -124,10 +121,39 @@ private fun contentRequest(offset: ULong = 0uL, flowId: String = FixtureStream.f
     body(io.github.stream29.kodex.rpc.models.StreamingCursor.serializer(), FixtureStream.streamingCursor(offset).copy(flowId = flowId))
 
 val frontendHttpFoundationTest by testSuite(
-    compartment = { TestCompartment.RealTime },
+    compartment = { CloudStorageConcurrentCompartment },
 ) {
+    val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+
+    suspend fun <R> withFixture(
+        recheckInterval: kotlin.time.Duration = 15.seconds,
+        timing: BusinessIoTiming = BusinessIoTiming(),
+        perCredential: Int = CloudBackendServerConfig.DefaultSseMaxPerCredential,
+        perInstance: Int = CloudBackendServerConfig.DefaultSseMaxPerInstance,
+        frameBudget: Int = io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes,
+        listen: Boolean = true,
+        tls: Boolean = false,
+        dedicatedRedis: Boolean = false,
+        enableReadOnlyPool: Boolean = false,
+        block: suspend (FrontendHttpFixture) -> R,
+    ): R = withFrontendHttpFixture(
+        recheckInterval = recheckInterval,
+        timing = timing,
+        perCredential = perCredential,
+        perInstance = perInstance,
+        frameBudget = frameBudget,
+        listen = listen,
+        tls = tls,
+        adminPool = adminPool(),
+        sharedRedis = sharedRedis(),
+        dedicatedRedis = dedicatedRedis,
+        enableReadOnlyPool = enableReadOnlyPool,
+        block = block,
+    )
+
     test("AUTH-01 Cookie Origin and CSRF, no Bearer fallback, exact roles and PostgreSQL SQL") {
-        withFrontendHttpFixture { f ->
+        withFixture(enableReadOnlyPool = true) { f ->
             HttpClient(CIO).use { client ->
                 val browser = f.login(client)
                 val directory = body(DirectoryQuery.serializer(), DirectoryQuery(".", ".", "fixture"))
@@ -178,7 +204,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("Agent CLI authenticates its live host without rewriting explicit targets and invocations") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val cli = f.cli.plaintextToken
                 val complete = "/api/agents/${FixtureAgent.value}/complete"
@@ -204,7 +230,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("AUTH-01 Cookie same-origin works on real HTTP/2 authority without a separate Host header") {
-        withFrontendHttpFixture(tls = true) { f ->
+        withFixture(tls = true) { f ->
             val cookie = "$CloudSessionCookieName=${f.tokens.createBrowserSession(f.operator.record.tokenId, 60)}"
             JdkHttpClient.newBuilder().version(JdkHttpClient.Version.HTTP_2).sslContext(checkNotNull(f.tlsClientContext)).build().use { client ->
                 val req = JdkHttpRequest.newBuilder(URI(f.baseUrl + statePath))
@@ -230,7 +256,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("WIRE-01 explicit routes, separate login cap, request/response byte limits and safe observations") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 val uuid = UUID.randomUUID().toString()
@@ -284,7 +310,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("G08 G09 and A57 isolated wait cancellation and accepted command with lost receipt") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 coroutineScope {
                     val bearer = f.operator.plaintextToken
@@ -325,7 +351,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("D1 concurrent same nonce uses one Lua winner despite different request IDs, resource and operation") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val nonce = newNonce()
                 val bearer = f.operator.plaintextToken
@@ -361,7 +387,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("D1 real Redis expiry reaches end of age window, never extends on duplicate or resurrects") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 f.redis.connectStrings().use { redis ->
                     val commands = redis.async()
@@ -394,7 +420,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("D1 auth and validation precede Redis; CLI can delete any stored schedule") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val nonce = newNonce()
                 val bearer = f.operator.plaintextToken
@@ -437,7 +463,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("G72 G73 G74 share catalog reads and schedule edits between user Bearers") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val operator = f.operator.plaintextToken
                 val cli = f.cli.plaintextToken
@@ -487,12 +513,14 @@ val frontendHttpFoundationTest by testSuite(
 
     test("production G73 publishes joined PG snapshots and edited triggers hand off exactly once to Redis") {
         withTimeout(30.seconds) {
-            withFrontendHttpFixture(listen = false) { f ->
-                val namespace = "schedule-e2e-${UUID.randomUUID()}"
-                val prefix = "kodex:test:$namespace"
+            withFixture(listen = false) { f ->
                 val now = Instant.parse("2030-01-01T00:00:10Z")
                 val oauth = CloudOAuthCallbackHub()
-                RedisTurnStore(client = f.redis, keyPrefix = prefix, wakeupStreamKey = "$prefix:wakeups").use { turns ->
+                RedisTurnStore(
+                    client = f.redis,
+                    keyPrefix = f.namespaces.turnKeyPrefix,
+                    wakeupStreamKey = f.namespaces.wakeupStreamKey,
+                ).use { turns ->
                     lateinit var persistence: BackendPersistence
                     withBackendServicesWithPersistence(
                         home = Path(f.root.toString(), "schedule-home"),
@@ -514,13 +542,7 @@ val frontendHttpFoundationTest by testSuite(
                         }
                         withCloudBackendServer(
                             protocolVersion = TestBusinessProtocolVersion,
-                            config = CloudBackendServerConfig(
-                                host = "127.0.0.1",
-                                port = 0,
-                                insecureHttp = true,
-                                turnKeyPrefix = prefix,
-                                commandAdmissionNamespace = namespace,
-                            ),
+                            config = f.namespaces.serverConfig(),
                             database = f.database,
                             tokenStore = f.tokens,
                             services = services,
@@ -588,7 +610,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("D1 committed Lua reservation with lost receipt and disconnected Redis both fail closed") {
-        withFrontendHttpFixture { f ->
+        withFixture(dedicatedRedis = true) { f ->
             HttpClient(CIO).use { client ->
                 val nonce = newNonce()
                 val bearer = f.operator.plaintextToken
@@ -617,7 +639,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("D1 a committed browser revocation with lost HTTP receipt leaves replay 401 Unknown") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val cookie = f.login(client)
                 val nonce = newNonce()
@@ -638,7 +660,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("QS real HTTP deadline includes stalled handler and never asserts the absence of an effect") {
-        withFrontendHttpFixture { f ->
+        withFixture(enableReadOnlyPool = true) { f ->
             HttpClient(CIO).use { client ->
                 f.stallSql.set(true)
                 val started = TimeSource.Monotonic.markNow()
@@ -655,7 +677,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("A51 A53 structured pre/post headers and resume after real partial SSE frame") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 f.control("before-state-error")
@@ -712,7 +734,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("AUTH-01 register-before-recheck race shuts the exact CLI stream before its first value") {
-        withFrontendHttpFixture { f ->
+        withFixture { f ->
             HttpClient(CIO).use { client ->
                 coroutineScope {
                     val recheckEntered = CompletableDeferred<Unit>()
@@ -736,7 +758,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("AUTH-01 one authoritative check for two active readers on the same Agent CLI credential") {
-        withFrontendHttpFixture(listen = false) { f ->
+        withFixture(listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val key = f.cli.plaintextToken
                 client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(key) }.execute { a ->
@@ -760,7 +782,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("AUTH-01 active browser logout/password/all, durable device revoke, no notification and hard expiry") {
-        withFrontendHttpFixture(recheckInterval = 6.seconds, listen = true) { f ->
+        withFixture(recheckInterval = 6.seconds, listen = true) { f ->
             HttpClient(CIO).use { client ->
                 val keep = f.operator.plaintextToken
                 for (action in listOf("logout", "password", "logout-all", "device")) {
@@ -803,7 +825,7 @@ val frontendHttpFoundationTest by testSuite(
                 }
             }
         }
-        withFrontendHttpFixture(recheckInterval = 350.milliseconds, listen = false) { f ->
+        withFixture(recheckInterval = 350.milliseconds, listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
@@ -820,7 +842,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("SSE credential N/N+1 returns 429 while another credential opens; disconnect frees a slot") {
-        withFrontendHttpFixture(perCredential = 2, perInstance = 4) { f ->
+        withFixture(perCredential = 2, perInstance = 4) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 val other = f.tokens.createToken("fixture-other-credential").plaintextToken
@@ -842,7 +864,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("SSE instance N/N+1 returns 429 while unary calls remain usable; disconnect frees a slot") {
-        withFrontendHttpFixture(perCredential = 2, perInstance = 3) { f ->
+        withFixture(perCredential = 2, perInstance = 3) { f ->
             HttpClient(CIO).use { client ->
                 val bearers = listOf(f.operator.plaintextToken) +
                     List(3) { f.tokens.createToken("fixture-instance-$it").plaintextToken }
@@ -864,7 +886,7 @@ val frontendHttpFoundationTest by testSuite(
 
     test("SSE encoded-frame budget can be exhausted and reclaimed independently of the stream caps") {
         val budget = 1024
-        withFrontendHttpFixture(frameBudget = budget, perCredential = 2, perInstance = 4) { f ->
+        withFixture(frameBudget = budget, perCredential = 2, perInstance = 4) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 // Stand in for an encoded frame whose write is still in progress. Avoid relying
@@ -886,7 +908,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("SSE real HTTP/1.1 slow reader loses only its stream") {
-        withFrontendHttpFixture(timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)) { f ->
+        withFixture(timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { good ->
@@ -922,7 +944,7 @@ val frontendHttpFoundationTest by testSuite(
     }
 
     test("multiplexed SSE serves 10+ concurrent streams and unary calls under 3-connection HTTP/1.1 cap and perCredential = 1") {
-        withFrontendHttpFixture(perCredential = 1) { f ->
+        withFixture(perCredential = 1) { f ->
             val bearer = f.operator.plaintextToken
             withBearerBusinessHttpClient(
                 baseUrl = f.baseUrl,
