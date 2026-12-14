@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -613,11 +614,11 @@ private class FixtureAcpProvider(
     }
 
     override suspend fun requestLlm(
-        host: ProviderHost, turn: ProviderTurn, prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource,
     ) = host.sample(turn)
 
     override suspend fun compact(
-        host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+        host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
     ): Nothing = error("Unexpected compaction")
 
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Nothing =

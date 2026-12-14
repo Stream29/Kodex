@@ -91,6 +91,7 @@ public suspend fun createPostgresBackendPersistence(
         val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing agent $agentId." }
         sessions.getAgentAncestry(agent).map { it.value }
     }
+    val shellRepository = EnvironmentShellRepository(database, dependencies.clock)
     val acpBridges = DefaultAcpBridgeRegistry(
         persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
         injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
@@ -99,6 +100,7 @@ public suspend fun createPostgresBackendPersistence(
     val effectiveDependencies = activeBridge.wrapDependencies(
         dependencies, acpBridges, loadAgentPath = loadAgentPath,
         readCompletionStatus = { sessions.getAgentRecord(it)?.completionStatus },
+        shellRepository = shellRepository,
     )
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
@@ -154,6 +156,7 @@ public suspend fun createPostgresBackendPersistence(
         acpClientConfigService = acpClientConfigService,
         acpAccountUsageStore = acpUsage,
         acpBridgeRegistry = acpBridges,
+        shellRepository = shellRepository,
     )
 }
 
@@ -169,6 +172,7 @@ internal class PostgresBackendPersistence(
     override val acpClientConfigService: AcpClientConfigService,
     override val acpAccountUsageStore: AcpAccountUsageStore,
     override val acpBridgeRegistry: DefaultAcpBridgeRegistry,
+    private val shellRepository: EnvironmentShellRepository,
 ) : BackendPersistence {
     private val runnerMutex = Mutex()
     private val drainMutex = Mutex()
@@ -301,7 +305,7 @@ internal class PostgresBackendPersistence(
 
     override val workspaceFiles = CloudWorkspaceFiles(environmentBridge::currentHub)
     override val environmentShells: BackendEnvironmentShells = CloudEnvironmentShells(
-        repository = EnvironmentShellRepository(database, dependencies.clock),
+        repository = shellRepository,
         currentHub = environmentBridge::currentHub,
     )
 

@@ -4,13 +4,21 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedPersistentInstructions
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
+import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -33,8 +41,10 @@ class AcpV1BridgeSystemPromptTest {
              "_meta":{"antigravity":{"systemPrompt":{"append":true}}}}
         """))
         AcpV1Bridge(backgroundScope, wire).use { bridge ->
-            bridge.newSession("/repo", "Kodex guide")
-            repeat(2) { bridge.resumeSession("ext", "/repo", "Kodex guide") }
+            assertEquals(AcpSystemPromptDelivery.Applied, bridge.newSession("/repo", "Kodex guide").systemPromptDelivery)
+            repeat(2) {
+                assertEquals(AcpSystemPromptDelivery.Applied, bridge.resumeSession("ext", "/repo", "Kodex guide").systemPromptDelivery)
+            }
         }
         val append = """"systemPrompt":{"mode":"append","content":[{"type":"text","text":"Kodex guide"}]}"""
         assertEquals(listOf(
@@ -50,8 +60,8 @@ class AcpV1BridgeSystemPromptTest {
     fun antigravityAppendIsSentAsMetaOnNewAndResume() = runTest {
         val wire = PromptTransport(parse("""{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}"""))
         AcpV1Bridge(backgroundScope, wire).use { bridge ->
-            bridge.newSession("/repo", "Kodex guide")
-            bridge.resumeSession("ext", "/repo", "Kodex guide")
+            assertEquals(AcpSystemPromptDelivery.Applied, bridge.newSession("/repo", "Kodex guide").systemPromptDelivery)
+            assertEquals(AcpSystemPromptDelivery.Applied, bridge.resumeSession("ext", "/repo", "Kodex guide").systemPromptDelivery)
         }
         val append = """"_meta":{"antigravity":{"systemPrompt":{"append":"Kodex guide"}}}"""
         assertEquals(parse("""{"cwd":"/repo","mcpServers":[],$append}"""), wire.calls[1].second)
@@ -104,15 +114,25 @@ class AcpV1BridgeSystemPromptTest {
 
     @Test
     fun unsupportedOrOmittedPromptSendsOnlyBaseParams() = runTest {
-        for ((capabilities, text) in listOf(
-            """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"modes":["replace"]}}},
-                "_meta":{"antigravity":{"systemPrompt":{"append":false}}}}""" to "Kodex guide",
-            """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""" to null,
+        for ((capabilities, text, expectedDelivery) in listOf(
+            Triple(
+                """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"modes":["replace"]}}},
+                    "_meta":{"antigravity":{"systemPrompt":{"append":false}}}}""",
+                "Kodex guide",
+                AcpSystemPromptDelivery.FallbackRequired,
+            ),
+            Triple(
+                """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
+                null,
+                AcpSystemPromptDelivery.Disabled,
+            ),
         )) {
             val wire = PromptTransport(parse(capabilities))
             AcpV1Bridge(backgroundScope, wire).use { bridge ->
-                bridge.newSession("/repo", text)
-                bridge.resumeSession("ext", "/repo", text)
+                val created = bridge.newSession("/repo", text)
+                val resumed = bridge.resumeSession("ext", "/repo", text)
+                assertEquals(expectedDelivery, created.systemPromptDelivery)
+                assertEquals(expectedDelivery, resumed.systemPromptDelivery)
             }
             assertEquals(parse("""{"cwd":"/repo","mcpServers":[]}"""), wire.calls[1].second)
             assertEquals(parse("""{"sessionId":"ext","cwd":"/repo","mcpServers":[]}"""), wire.calls[2].second)
@@ -130,7 +150,10 @@ class AcpV1BridgeSystemPromptTest {
                 }
             }
             AcpV1Bridge(backgroundScope, wire).use { bridge ->
-                assertEquals("ext", bridge.resumeSession("ext", "/repo", "Kodex guide").externalSessionId)
+                val result = bridge.resumeSession("ext", "/repo", "Kodex guide")
+                assertEquals("ext", result.externalSessionId)
+                assertEquals(AcpSystemPromptDelivery.FallbackRequired, result.systemPromptDelivery)
+                assertFalse(result.systemPromptAppendApplied)
             }
             val expected = if (restoreMethod == "session/load") {
                 listOf("session/resume", "session/load", "session/load")
@@ -152,7 +175,8 @@ class AcpV1BridgeSystemPromptTest {
             }
         }
         AcpV1Bridge(backgroundScope, wire).use { bridge ->
-            bridge.resumeSession("ext", "/repo", "Kodex guide")
+            val result = bridge.resumeSession("ext", "/repo", "Kodex guide")
+            assertEquals(AcpSystemPromptDelivery.FallbackRequired, result.systemPromptDelivery)
         }
         assertEquals(listOf("initialize", "session/resume", "session/resume", "session/load"), wire.calls.map { it.first })
         assertEquals(listOf(true, false, false), wire.calls.drop(1).map { "_meta" in it.second })
@@ -225,9 +249,13 @@ class AcpV1BridgeSystemPromptTest {
         for (text in listOf(
             "KODEX_AGENT_ID", "KODEX_INVOCATION_ID", "KODEX_BACKEND_URL", "KODEX_BACKEND_TOKEN",
             "Do not use the ACP host's native subagent tools to delegate work",
-            "Your shell tool runs on this host", "kodex terminal spawn --env",
+            "Your shell tool runs on this host", "kodex terminal spawn --env <env> [--cwd <dir>] [--shell <shell>] <command>",
             "Backend MCP servers can also be hosted on other environments",
-            "kodex ask create --wait", "kodex schedule",
+            "kodex schedule",
+            "do not end your turn early or poll with `sleep`",
+            """`kodex event await --json '{"events":[{"type":"timeout","duration_ms":60000}]}'`""",
+            "Do not subscribe to `agent_stopped`",
+            "session/cancel",
             "`agent complete` and `agent reopen` apply only to subagents; root sessions use `kodex session archive` / `unarchive`.",
             "Before a new step or tool call, record a concise progress note in the conversation's language: " +
                 """`kodex agent commit -m "<note>"`""",
@@ -238,13 +266,88 @@ class AcpV1BridgeSystemPromptTest {
         )) {
             assertContains(runtime, text)
         }
-        for (text in listOf("kodex agent spawn", "kodex agent complete", "kodex session spawn")) {
+        for (text in listOf("kodex agent spawn", "kodex agent complete", "kodex session spawn", "kodex ask")) {
             assertFalse(text in runtime, text)
         }
-        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex terminal await",
-            "KODEX_ACP_SESSION_ID", "--acp-session")) {
+        for (text in listOf(
+            "await_event", "set_cwd", "read_media", "exec_command", "kodex terminal await",
+            "KODEX_ACP_SESSION_ID", "--acp-session", "kodex ask", "not for suspending a model turn", "--script-stdin",
+        )) {
             assertFalse(text in prompt, text)
         }
+    }
+
+    @Test
+    fun staticCoreProjectionIgnoresHostLoadedDocsAndDynamicRuntimeFields() {
+        val base = AgentContextPrefix(
+            cwd = "/repo",
+            requestUserInputMode = RequestUserInputMode.AskUser,
+            agentPath = listOf(1, 5),
+            availableShells = listOf("bash"),
+        )
+        val populated = base.copy(
+            agentMd = AgentsMdInstructions(
+                globalInstructions = listOf(AgentsMdInstruction(Path("/AGENTS.md"), "GLOBAL DOC")),
+                projectInstructions = listOf(AgentsMdInstruction(Path("/repo/AGENTS.md"), "PROJECT DOC")),
+            ),
+            availableSkills = listOf(
+                AvailableSkill(
+                    name = "demo-skill",
+                    description = "Demo skill",
+                    path = Path("/skills/demo/SKILL.md"),
+                    source = SkillSource("test", SkillScope.User, Path("/skills")),
+                ),
+            ),
+            requestUserInputMode = RequestUserInputMode.NoQuestion,
+            availableShells = listOf("bash", "python"),
+        )
+        val rendered = renderAcpSystemPromptAppend(populated)
+        assertEquals(renderAcpSystemPromptAppend(base), rendered)
+        assertFalse("GLOBAL DOC" in rendered)
+        assertFalse("PROJECT DOC" in rendered)
+        assertFalse("demo-skill" in rendered)
+        assertFalse("<current_date>" in rendered)
+        assertFalse("<shells>" in rendered)
+    }
+
+    @Test
+    fun runtimeStateDeltaAndSubagentPromptEnforceAskUserNoQuestionAndShellRevocation() {
+        val askDelta = renderAcpRuntimeStateDelta(
+            AgentContextPrefix(
+                cwd = "/repo",
+                requestUserInputMode = RequestUserInputMode.AskUser,
+                availableShells = listOf("bash", "conda&ml", "python"),
+            ),
+        )
+        assertContains(askDelta, "<acp_runtime_state>")
+        assertContains(askDelta, "`AskUser` mode")
+        assertContains(askDelta, "`kodex ask create --wait`")
+        assertContains(askDelta, "<shell>bash</shell>")
+        assertContains(askDelta, "<shell>conda&amp;ml</shell>")
+        assertContains(askDelta, "<shell>python</shell>")
+
+        val noQuestionEmptyShells = renderAcpRuntimeStateDelta(
+            AgentContextPrefix(
+                cwd = "/repo",
+                requestUserInputMode = RequestUserInputMode.NoQuestion,
+                availableShells = emptyList(),
+            ),
+        )
+        assertContains(noQuestionEmptyShells, "`NoQuestion` mode")
+        assertContains(noQuestionEmptyShells, "do NOT ask the user questions")
+        assertContains(noQuestionEmptyShells, "host-native question tool")
+        assertContains(noQuestionEmptyShells, "<shells>(none)</shells>")
+        assertFalse("kodex ask" in noQuestionEmptyShells)
+
+        val askReminder = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.AskUser)
+        assertContains(askReminder, "terminal, subagent, or user input")
+        assertContains(askReminder, "`kodex event await` or `kodex ask`")
+
+        val noQuestionReminder = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.NoQuestion)
+        assertContains(noQuestionReminder, "terminal or subagent")
+        assertContains(noQuestionReminder, "`kodex event await`")
+        assertFalse("or user input" in noQuestionReminder)
+        assertFalse("kodex ask" in noQuestionReminder)
     }
 
     @Test

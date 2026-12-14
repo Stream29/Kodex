@@ -47,6 +47,8 @@ public class KodexAgentDependencies(
     public val loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
     /** Reads the current subagent completion outcome (always `null` for root Sessions). */
     public val readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
+    public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

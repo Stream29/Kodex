@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
@@ -56,12 +60,23 @@ import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
+private val EmptyAgentContextPrefixSource: AgentContextPrefixSource = AgentContextPrefixSource { settings, _ ->
+    AgentContextPrefix(
+        cwd = settings.cwd.path,
+        agentMd = AgentsMdInstructions(),
+        availableSkills = emptyList(),
+        sessionMeta = AgentSessionMeta(agentId = null, name = settings.name),
+        requestUserInputMode = settings.requestUserInputMode,
+    )
+}
+
 /** The provider (when required) and fenced host selected by the runtime for this turn, not resident Agent state. */
 public class AgentStateExecution(
     public val provider: AgentLlmProvider?,
     public val host: ProviderHost,
     public val prepareSwitchSettlement: SwitchPendingSettlementPreparer? = null,
     public val switchCommitPreparation: SwitchCommitPreparation? = null,
+    public val prefixSource: AgentContextPrefixSource = EmptyAgentContextPrefixSource,
 )
 
 /**
@@ -147,7 +162,7 @@ private class KodexAgentStateImpl(
         check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
             "Cannot compact empty history or history with pending tools."
         }
-        return provider.compact(active.host, trigger, reason, phase)
+        return provider.compact(active.host, active.prefixSource, trigger, reason, phase)
     }
 
     override suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent) {

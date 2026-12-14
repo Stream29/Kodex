@@ -130,18 +130,23 @@ public sealed interface AcpAttachResult {
     public data class Reused(
         override val externalSessionId: String,
         override val configOptions: List<AcpConfigOption>,
+        public val systemPromptDelivery: AcpSystemPromptDelivery = AcpSystemPromptDelivery.Disabled,
     ) : AcpAttachResult
 
     public data class Resumed(
         override val externalSessionId: String,
         override val configOptions: List<AcpConfigOption>,
+        public val systemPromptDelivery: AcpSystemPromptDelivery = AcpSystemPromptDelivery.Disabled,
     ) : AcpAttachResult
 
     public data class Created(
         override val externalSessionId: String,
         override val configOptions: List<AcpConfigOption>,
-        public val systemPromptAppendApplied: Boolean,
-    ) : AcpAttachResult
+        public val systemPromptDelivery: AcpSystemPromptDelivery,
+    ) : AcpAttachResult {
+        public val systemPromptAppendApplied: Boolean
+            get() = systemPromptDelivery == AcpSystemPromptDelivery.Applied
+    }
 
     public data class ExternalMissing(
         override val externalSessionId: String,
@@ -149,6 +154,17 @@ public sealed interface AcpAttachResult {
     ) : AcpAttachResult {
         override val configOptions: List<AcpConfigOption> = emptyList()
     }
+}
+
+internal data class AcpPromptPrefixPlan(
+    val fallbackParts: List<String>,
+    val runtimeStateDelta: String?,
+) {
+    val allTextParts: List<AcpPromptPart.Text>
+        get() = buildList(fallbackParts.size + if (runtimeStateDelta != null) 1 else 0) {
+            fallbackParts.forEach { add(AcpPromptPart.Text(it)) }
+            runtimeStateDelta?.let { add(AcpPromptPart.Text(it)) }
+        }
 }
 
 /** A single reusable ACP binding; the registry owns its lifetime independently of Agent residency. */
@@ -196,6 +212,10 @@ public class AcpBridgeHandle(
         val externalSessionId: String,
         val bridge: AcpV1Bridge,
         val identity: Any,
+        val appliedSystemPromptAppend: String?,
+        val delivery: AcpSystemPromptDelivery,
+        var pendingFallbackParts: List<String>,
+        var lastDeliveredRuntimeState: String? = null,
     ) {
         var plannedRetirement: Boolean = false
         var disconnectedUnexpectedly: Boolean = false
@@ -267,6 +287,43 @@ public class AcpBridgeHandle(
     internal fun closeAttachmentIfMatches(expectedIdentity: Any?, planned: Boolean) {
         if (expectedIdentity == null) return
         closeAttachmentLocked(expectedIdentity = expectedIdentity, planned = planned)
+    }
+
+    internal fun planPromptPrefix(
+        expectedIdentity: Any?,
+        runtimeStateDelta: String?,
+    ): AcpPromptPrefixPlan = synchronized(attachmentStateLock) {
+        val active = attachment?.takeIf { expectedIdentity != null && it.identity === expectedIdentity }
+            ?: return AcpPromptPrefixPlan(emptyList(), null)
+        val deltaToSend = if (
+            active.delivery != AcpSystemPromptDelivery.Disabled &&
+            runtimeStateDelta != null &&
+            active.lastDeliveredRuntimeState != runtimeStateDelta
+        ) {
+            runtimeStateDelta
+        } else {
+            null
+        }
+        AcpPromptPrefixPlan(
+            fallbackParts = active.pendingFallbackParts,
+            runtimeStateDelta = deltaToSend,
+        )
+    }
+
+    internal fun markPromptPrefixSent(
+        expectedIdentity: Any?,
+        sentPlan: AcpPromptPrefixPlan,
+    ) {
+        if (expectedIdentity == null) return
+        synchronized(attachmentStateLock) {
+            val active = attachment?.takeIf { it.identity === expectedIdentity } ?: return
+            if (sentPlan.fallbackParts.isNotEmpty() && active.pendingFallbackParts == sentPlan.fallbackParts) {
+                active.pendingFallbackParts = emptyList()
+            }
+            if (sentPlan.runtimeStateDelta != null) {
+                active.lastDeliveredRuntimeState = sentPlan.runtimeStateDelta
+            }
+        }
     }
 
     private fun publishConfig(active: LiveAttachment, options: List<AcpConfigOption>) {
@@ -377,6 +434,7 @@ public class AcpBridgeHandle(
             val identity: Any,
             val bridge: AcpV1Bridge,
             val opened: AcpV1SessionOpenResult,
+            val appliedSystemPromptAppend: String?,
         ) : ColdAttachWorkResult
 
         data class ExternalMissing(
@@ -397,12 +455,14 @@ public class AcpBridgeHandle(
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
         newSessionHistoryPrompt: String? = null,
+        staticSystemPrompt: String? = null,
     ): AcpAttachResult = ensureAttached(
         clientConfig = clientConfig,
         cwd = cwd,
         expectedExternalSessionId = expectedExternalSessionId,
         configOverrides = configOverrides,
         newSessionHistoryPrompt = newSessionHistoryPrompt,
+        staticSystemPrompt = staticSystemPrompt,
         coldAttachRemaining = null,
         attemptNumber = 1,
         totalElapsed = Duration.ZERO,
@@ -414,6 +474,7 @@ public class AcpBridgeHandle(
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
         newSessionHistoryPrompt: String? = null,
+        staticSystemPrompt: String? = null,
         coldAttachRemaining: Duration?,
         attemptNumber: Int = 1,
         totalElapsed: Duration = Duration.ZERO,
@@ -426,6 +487,7 @@ public class AcpBridgeHandle(
                     expectedExternalSessionId = expectedExternalSessionId,
                     configOverrides = configOverrides,
                     newSessionHistoryPrompt = newSessionHistoryPrompt,
+                    staticSystemPrompt = staticSystemPrompt,
                     coldAttachRemaining = coldAttachRemaining,
                     attemptNumber = attemptNumber,
                     totalElapsed = totalElapsed,
@@ -443,6 +505,7 @@ public class AcpBridgeHandle(
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
         newSessionHistoryPrompt: String?,
+        staticSystemPrompt: String?,
         coldAttachRemaining: Duration?,
         attemptNumber: Int,
         totalElapsed: Duration,
@@ -453,6 +516,11 @@ public class AcpBridgeHandle(
         }
         val isAgy = isAgyCommand(clientConfig.command)
         val operation = if (expectedExternalSessionId == null) "newSession" else "resumeSession"
+        val desiredStaticAppend = if (injectKodexSystemPrompt) {
+            staticSystemPrompt ?: renderAcpSystemPromptAppend(loadAgentPath())
+        } else {
+            null
+        }
         val current = attachment
         if (current != null &&
             isAttachmentCurrent(current) &&
@@ -460,7 +528,8 @@ public class AcpBridgeHandle(
             current.client.launchKey() == clientConfig.launchKey() &&
             current.cwd == cwd &&
             expectedExternalSessionId != null &&
-            current.externalSessionId == expectedExternalSessionId
+            current.externalSessionId == expectedExternalSessionId &&
+            current.appliedSystemPromptAppend == desiredStaticAppend
         ) {
             // Reused fast path runs outside cold-attach timeout so existing live NonCancellable
             // config writes are never truncated by the cold-attach budget.
@@ -485,7 +554,7 @@ public class AcpBridgeHandle(
                 operation = "reusedSession",
                 beforeWrite = {},
             )
-            return AcpAttachResult.Reused(current.externalSessionId, options)
+            return AcpAttachResult.Reused(current.externalSessionId, options, current.delivery)
         }
 
         closeAttachmentLocked(planned = true)
@@ -584,7 +653,6 @@ public class AcpBridgeHandle(
         suspend fun executeColdAttachWork(): ColdAttachWorkResult {
             // Never mutate this.attachment, never call publishConfig, and never set delivered = true
             // inside the timed cold-attach work block.
-            val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend(loadAgentPath()) else null
             val invocationId = attempt.invocationId
             val (generation, transport) = if (agentId != null && invocationId != null) {
                 envProvider.openTransport(clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId, invocationId)
@@ -661,8 +729,13 @@ public class AcpBridgeHandle(
 
             stage = if (expectedExternalSessionId == null) "session_new" else "session_resume"
             val opened = if (expectedExternalSessionId == null) {
-                val append = listOfNotNull(systemPromptAppend, newSessionHistoryPrompt)
-                    .takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+                // When injectKodexSystemPrompt == false (Disabled), append MUST be strictly null;
+                // newSessionHistoryPrompt is delivered via pendingFallbackParts on the first prompt.
+                val append = if (desiredStaticAppend != null) {
+                    listOfNotNull(desiredStaticAppend, newSessionHistoryPrompt).joinToString("\n\n")
+                } else {
+                    null
+                }
                 try {
                     bridge.newSession(cwd, append)
                 } catch (failure: AcpRpcException) {
@@ -676,7 +749,7 @@ public class AcpBridgeHandle(
                 }
             } else {
                 try {
-                    bridge.resumeSession(expectedExternalSessionId, cwd, systemPromptAppend)
+                    bridge.resumeSession(expectedExternalSessionId, cwd, desiredStaticAppend)
                 } catch (failure: AcpRpcException) {
                     if (!isExternalMissingError(failure)) throw failure
                     return ColdAttachWorkResult.ExternalMissing(expectedExternalSessionId, failure)
@@ -719,7 +792,7 @@ public class AcpBridgeHandle(
                 afterWriteCheck = {},
                 onLiveTimeout = { timeout, _ -> throw timeout },
             )
-            return ColdAttachWorkResult.Ready(generation, identity, bridge, opened)
+            return ColdAttachWorkResult.Ready(generation, identity, bridge, opened, desiredStaticAppend)
         }
 
         try {
@@ -848,8 +921,28 @@ public class AcpBridgeHandle(
                     throw rejected
                 }
             }
+            val initialPendingFallbackParts = when (ready.opened.systemPromptDelivery) {
+                AcpSystemPromptDelivery.Applied -> emptyList()
+                AcpSystemPromptDelivery.Disabled ->
+                    if (expectedExternalSessionId == null) listOfNotNull(newSessionHistoryPrompt) else emptyList()
+                AcpSystemPromptDelivery.FallbackRequired ->
+                    if (expectedExternalSessionId == null) {
+                        listOfNotNull(ready.appliedSystemPromptAppend, newSessionHistoryPrompt)
+                    } else {
+                        listOfNotNull(ready.appliedSystemPromptAppend)
+                    }
+            }
             val active = LiveAttachment(
-                clientConfig, ready.generation, cwd, ready.opened.externalSessionId, ready.bridge, ready.identity,
+                client = clientConfig,
+                generation = ready.generation,
+                cwd = cwd,
+                externalSessionId = ready.opened.externalSessionId,
+                bridge = ready.bridge,
+                identity = ready.identity,
+                appliedSystemPromptAppend = ready.appliedSystemPromptAppend,
+                delivery = ready.opened.systemPromptDelivery,
+                pendingFallbackParts = initialPendingFallbackParts,
+                lastDeliveredRuntimeState = null,
             )
             val visible = synchronized(attachmentStateLock) {
                 if (retired) {
@@ -890,9 +983,9 @@ public class AcpBridgeHandle(
                 )
             }
             return if (expectedExternalSessionId == null) {
-                AcpAttachResult.Created(active.externalSessionId, visible, ready.opened.systemPromptAppendApplied)
+                AcpAttachResult.Created(active.externalSessionId, visible, ready.opened.systemPromptDelivery)
             } else {
-                AcpAttachResult.Resumed(active.externalSessionId, visible)
+                AcpAttachResult.Resumed(active.externalSessionId, visible, ready.opened.systemPromptDelivery)
             }
         } finally {
             if (!delivered) {
@@ -922,11 +1015,12 @@ public class AcpBridgeHandle(
      * attachment: ACP returns an ordinary `end_turn` prompt result even when it emits no text.
      */
     public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult =
-        compactNative(externalSessionId, expectedModelTarget = null)
+        compactNative(externalSessionId, expectedModelTarget = null, rearmStaticSystemPrompt = null)
 
     internal suspend fun compactNative(
         externalSessionId: String,
         expectedModelTarget: String?,
+        rearmStaticSystemPrompt: String? = null,
     ): AcpV1PromptResult {
         val active = mutex.withLock {
             attachment?.takeIf {
@@ -948,7 +1042,7 @@ public class AcpBridgeHandle(
             }
         }
         verifyAgyBeforeCompact()
-        return try {
+        val result = try {
             active.bridge.compactNative(externalSessionId) { verifyAgyBeforeCompact() }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -963,6 +1057,20 @@ public class AcpBridgeHandle(
             }
             throw failure
         }
+        if (result.stopReason == "end_turn") {
+            synchronized(attachmentStateLock) {
+                if (attachment === active) {
+                    active.lastDeliveredRuntimeState = null
+                    if (active.delivery == AcpSystemPromptDelivery.FallbackRequired) {
+                        val staticCore = rearmStaticSystemPrompt ?: active.appliedSystemPromptAppend
+                        if (staticCore != null && staticCore !in active.pendingFallbackParts) {
+                            active.pendingFallbackParts = listOf(staticCore) + active.pendingFallbackParts
+                        }
+                    }
+                }
+            }
+        }
+        return result
     }
 
     internal fun requireTransportReady(externalSessionId: String) {

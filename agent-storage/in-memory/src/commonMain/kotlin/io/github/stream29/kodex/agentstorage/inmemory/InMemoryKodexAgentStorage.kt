@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecuti
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -38,6 +39,7 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.currentCoroutineContext
@@ -487,6 +489,9 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
     ): AskUserEntry = access {
         requireRevertClock(expectedRevertClock)
+        if (latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser) {
+            throw AskUserDisabledException(agentId)
+        }
         val entries = askUsers()
         val lastId = entries.maxOfOrNull { it.askId.value } ?: 0
         check(lastId < Int.MAX_VALUE) { "Agent storage AskId is exhausted." }

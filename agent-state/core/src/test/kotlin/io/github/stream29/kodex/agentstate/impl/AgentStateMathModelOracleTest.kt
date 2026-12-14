@@ -317,7 +317,8 @@ private suspend fun assertInv01FrontierTracksAndGroupCounts(model: XaOracleModel
             assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] MessageCommit main delta")
         }
         is XaAction.CreateAskUser -> {
-            assertEquals(model.previousHeadIndex + 1, actual.head.headIndex, "[INV-01 frontier-and-tracks] CreateAskUser head delta")
+            val delta = if (model.lastOutcome.startsWith("ask_created:")) 1 else 0
+            assertEquals(model.previousHeadIndex + delta, actual.head.headIndex, "[INV-01 frontier-and-tracks] CreateAskUser head delta")
             assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] CreateAskUser main delta")
         }
         is XaAction.AnswerAskUser -> {

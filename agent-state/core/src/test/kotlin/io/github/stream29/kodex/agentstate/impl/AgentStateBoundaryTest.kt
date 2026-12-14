@@ -261,10 +261,11 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             val replay = requests[1]
             assertEquals(responseId.takeIf(String::isNotEmpty), replay.previousResponseId)
             val completion = completed.toResponseHistoryItems()
-            assertEquals(
-                if (responseId.isEmpty()) question.toResponseHistoryItems() + completion else completion.filterIsInstance<ResponseItem.ToolCallOutput>(),
-                replay.input,
-            )
+            if (responseId.isEmpty()) {
+                assertEquals(question.toResponseHistoryItems() + completion, replay.input.withoutRenderedPrefix())
+            } else {
+                assertEquals(completion.filterIsInstance<ResponseItem.ToolCallOutput>(), replay.input)
+            }
         }
     }
 

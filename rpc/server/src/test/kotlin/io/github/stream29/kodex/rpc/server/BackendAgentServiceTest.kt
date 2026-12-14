@@ -42,6 +42,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -699,16 +700,40 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
     test("NoQuestion and subagent rejection do not write history or allocate an entity") { runTest {
         withAgentServices(mode = RequestUserInputMode.NoQuestion, childMode = SubagentCreationMode.Reject) { f ->
             val head = f.agent.getHead(f.root)
-            assertFailsWith<AgentAskDisabled> {
+            val failure = assertFailsWith<AgentAskDisabled> {
                 f.agent.createAskUser(f.root, BusinessRequests.CreateAsk(
                     RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?"))),
                 ))
             }
+            assertTrue(failure.cause is AskUserDisabledException)
             assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.CreationRejected), f.agent.spawnSubagent(
                 SubagentSpawnRequest(SessionSpawnSource(f.root, "live"), "worker", "do work"),
             ))
             assertEquals(head, f.agent.getHead(f.root))
             assertEquals(1, f.repository.records.size)
+            assertEquals(emptyList(), f.repository.storage(f.root).getAskUsersAt(Int.MAX_VALUE))
+        }
+    } }
+
+    test("createAskUser maps atomic storage AskUserDisabledException after dynamic NoQuestion switch to AgentAskDisabled") { runTest {
+        withAgentServices(mode = RequestUserInputMode.AskUser) { f ->
+            val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
+            val first = f.agent.createAskUser(f.root, BusinessRequests.CreateAsk(args))
+            assertEquals(1, first.askId.value)
+
+            val storage = f.repository.storage(f.root)
+            val frontier = storage.currentMainTrackFrontier()
+            val updatedSettings = storage.getSettingsAt(storage.currentHead().headIndex)
+                .copy(requestUserInputMode = RequestUserInputMode.NoQuestion)
+            storage.commitIfAt(frontier.revertClock, frontier.turnClock, null, listOf(updatedSettings))
+
+            val headBefore = f.agent.getHead(f.root)
+            val failure = assertFailsWith<AgentAskDisabled> {
+                f.agent.createAskUser(f.root, BusinessRequests.CreateAsk(args))
+            }
+            assertTrue(failure.cause is AskUserDisabledException)
+            assertEquals(headBefore, f.agent.getHead(f.root))
+            assertEquals(listOf(first.askId), storage.getAskUsersAt(headBefore.headIndex).map { it.askId })
         }
     } }
 

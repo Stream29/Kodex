@@ -8,7 +8,8 @@ internal actual object SpawnTerminalToolImplementation {
     public actual val spec: ResponsesApiTool =
         ResponsesApiTool(
             name = SpawnTerminalTools.Name,
-            description = "Starts a command in a PTY and assigns a terminal_id. " +
+            description = "Starts a command in a PTY under the selected shell (or the environment's default shell) and assigns a terminal_id. " +
+                "`cmd` is interpreted directly by the chosen `shell` (for example, pass Python source directly for `python`, or target commands for a registered/derived shell without wrapping in a default POSIX shell). " +
                 "With a positive timeout, this call then awaits completion, interruption, or the timeout in seconds. " +
                 "A timeout returns a snapshot without stopping the process. " +
                 "For a daemon or server, use timeout = 0 and notify_on_exit = false " +

@@ -3,11 +3,16 @@ package io.github.stream29.kodex.agenteventbus
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
@@ -153,6 +158,7 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
                 )
             }
             val childStorage = PostgresAgentStorage.open(db, AgentId(18))
+            childStorage.initialize(pgTestSettings("child"))
             val ask = childStorage.createAskUser(pgQuestions, deliveryMode = AskUserDeliveryMode.SteerTurn)
             db.transaction {
                 exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 18")
@@ -177,6 +183,11 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
 
 private val pgQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Color", "Pick a color")))
 private val pgResponse = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("blue"))))
+private fun pgTestSettings(name: String): KodexAgentSettings = KodexAgentSettings(
+    cwd = AgentCwd("test-env", "/work"),
+    name = name,
+    runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("test-acp")),
+)
 
 private data class OutboxRow(
     val agentId: AgentId,
@@ -253,7 +264,9 @@ private suspend fun withPostgresAgent(block: suspend (PostgresDatabase, Postgres
                     )
                     exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (17, 'test-env', '/work')")
                 }
-                block(db, PostgresAgentStorage.open(db, AgentId(17)))
+                val storage = PostgresAgentStorage.open(db, AgentId(17))
+                storage.initialize(pgTestSettings("root"))
+                block(db, storage)
             }
         } finally {
             admin.transaction { exec("DROP SCHEMA $schema CASCADE") }

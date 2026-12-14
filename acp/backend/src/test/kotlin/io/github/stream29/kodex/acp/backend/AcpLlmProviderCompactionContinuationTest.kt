@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.acp.backend
 
-import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -31,6 +30,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -320,17 +320,17 @@ class AcpLlmProviderCompactionContinuationTest {
         host.storage.commit(listOf(user("Earlier private input")))
         host.storage.commit(listOf(assistant("Earlier answer")))
         val wire = ProviderWire(supportsAppend = true, onPrompt = { answer(it, "Done") })
-        withProvider(host, { wire }) { provider ->
+        withProvider(host, { wire }, injectKodexSystemPrompt = true) { provider ->
             request(provider, host, host.accept(user("The actual next task")))
             val args = wire.newSessionParams.single()
             val append = args.getValue("systemPrompt").jsonObject
             assertEquals("append", append.getValue("mode").jsonPrimitive.content)
-            assertEquals(
-                renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L)),
-                append.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content,
-            )
+            val appendText = append.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+            assertContains(appendText, renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L)))
             assertFalse("Earlier private input" in append.toString())
-            assertEquals(listOf("The actual next task"), wire.prompts.receive().texts)
+            val promptTexts = wire.prompts.receive().texts
+            assertEquals("The actual next task", promptTexts.last())
+            assertTrue(promptTexts.none { "kodex agent sql" in it })
             assertEquals(1, wire.methods.count { it == "session/prompt" })
         }
     }
@@ -371,7 +371,7 @@ class AcpLlmProviderCompactionContinuationTest {
 
     @Test
     fun completionRecoveryDeliversTheSharedPromptAndSealsAfterOnlyTheShellCall() = runTest {
-        val promptText = renderSubagentCompletionRequiredPrompt(isAcp = true)
+        val promptText = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.AskUser)
         assertContains(promptText, "`kodex agent complete --success`")
         assertContains(promptText, "`kodex agent complete --failure --reason \"<reason>\"`")
         assertContains(promptText, "`kodex event await` or `kodex ask`")

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
@@ -53,7 +54,6 @@ import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -452,7 +452,7 @@ val turnToolDispatchTest by testSuite {
                     val provider = object : AgentLlmProvider by responses {
                         override suspend fun requestLlm(
                             host: ProviderHost, turn: ProviderTurn,
-                            prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+                            prefix: AgentContextPrefixSource,
                         ): RequestFinish {
                             assertEquals(emptyList(), host.storage.getUnstableAtOrNull(host.storage.latestIndex()))
                             sampled += turn.resumeReason

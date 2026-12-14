@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
@@ -309,7 +310,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 RequestFinish.Finish
             }) {
                 override suspend fun compact(
-                    host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+                    host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
                 ): Int {
                     compactions++
                     return host.append(listOf(StableSummaryCompaction("summary")))

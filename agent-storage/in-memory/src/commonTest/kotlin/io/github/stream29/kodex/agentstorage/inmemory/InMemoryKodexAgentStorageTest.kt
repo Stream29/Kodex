@@ -27,6 +27,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchC
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -52,6 +53,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -482,5 +484,38 @@ val inMemoryKodexAgentStorageTest by testSuite {
                 turn.revertClock, turn.turnClock, trailingCommits = listOf(StableError("not patch")), timestamp = timestamp(4),
             ) { it }
         }
+    }
+
+    test("createAskUser atomically rejects uninitialized and NoQuestion timelines without allocating AskId or writing snapshots") {
+        val uninitialized = InMemoryKodexAgentStorage.empty(AgentId(42), settings().cwd, settings().runner.providerConfig)
+        val uninitEx = assertFailsWith<AskUserDisabledException> {
+            uninitialized.createAskUser(questions, timestamp(1))
+        }
+        assertEquals(AgentId(42), uninitEx.agentId)
+        assertEquals(-1, uninitialized.latestIndex())
+        assertFalse(uninitialized.hasPendingAsk())
+
+        val notifications = mutableListOf<IndexedAgentCommit?>()
+        val root = InMemoryKodexAgentStorage(settings(), agentId = AgentId(43))
+        val handle = root.withAccess(requireAccess = {}, onUnstableChanged = { notifications += it })
+        val first = handle.createAskUser(questions, timestamp(2))
+        assertEquals(AskId(1), first.askId)
+        assertTrue(root.hasPendingAsk())
+
+        root.append(settings().copy(requestUserInputMode = RequestUserInputMode.NoQuestion))
+        val before = root.currentHead()
+        notifications.clear()
+        val disabledEx = assertFailsWith<AskUserDisabledException> {
+            handle.createAskUser(questions, timestamp(3))
+        }
+        assertEquals(AgentId(43), disabledEx.agentId)
+        assertEquals(before, root.currentHead())
+        assertEquals(before.headIndex, root.latestIndexFlow.value)
+        assertEquals(listOf(first), root.getAskUsersAt(before.headIndex))
+        assertTrue(notifications.isEmpty())
+
+        root.append(settings().copy(requestUserInputMode = RequestUserInputMode.AskUser))
+        val second = handle.createAskUser(questions, timestamp(4))
+        assertEquals(AskId(2), second.askId)
     }
 }

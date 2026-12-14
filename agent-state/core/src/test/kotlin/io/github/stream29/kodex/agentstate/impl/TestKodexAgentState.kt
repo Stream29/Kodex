@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
@@ -28,13 +29,30 @@ import kotlinx.serialization.json.put
 import kotlin.time.Clock
 import kotlin.time.Instant
 
+internal val EmptyTestPrefixSource: AgentContextPrefixSource = AgentContextPrefixSource { settings, _ ->
+    AgentContextPrefix(
+        cwd = settings.cwd.path,
+        requestUserInputMode = settings.requestUserInputMode,
+    )
+}
+
+internal fun <T : ResponseItem> List<T>.withoutRenderedPrefix(): List<T> {
+    require(size >= 2) { "Expected rendered prefix messages ahead of history, got $size items" }
+    val dev = this[0] as? ResponseItem.Message
+    val env = this[1] as? ResponseItem.Message
+    require(dev?.role == MessageRole.Developer && env?.role == MessageRole.User) {
+        "Expected [Developer, User(<environment_context>)] prefix, got ${take(2)}"
+    }
+    return drop(2)
+}
+
 /** Offline provider factory forcing zero-delay [retryDelay] by default so Concurrent suites never sleep. */
 internal fun testResponsesProvider(
     client: OpenAiClient,
     toolSpecs: List<ToolSpec> = emptyList(),
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
+    prefixSource: AgentContextPrefixSource? = null,
     clock: Clock = Clock.System,
     storeResponses: Boolean = false,
     retryDelay: suspend (Long) -> Unit = {},
@@ -43,7 +61,7 @@ internal fun testResponsesProvider(
     toolSpecs = toolSpecs,
     providerResolver = providerResolver,
     contextBudgetTokens = contextBudgetTokens,
-    replayPrefix = replayPrefix,
+    prefixSource = prefixSource,
     clock = clock,
     storeResponses = storeResponses,
     retryDelay = retryDelay,
@@ -56,14 +74,20 @@ internal suspend fun testResponsesExecution(
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     toolSpecs: List<ToolSpec> = visibleToolSpecs(),
     contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
+    prefixSource: AgentContextPrefixSource? = null,
     storeResponses: Boolean = false,
     retryDelay: suspend (Long) -> Unit = {},
 ): TestResponsesExecution {
+    val effectivePrefix = prefixSource ?: EmptyTestPrefixSource
     val host = TestProviderHost(storage, clock).also { it.acquire() }
-    val provider = testResponsesProvider(client, toolSpecs, providerResolver, contextBudgetTokens, replayPrefix, clock, storeResponses, retryDelay)
-    val state = KodexAgentState(storage, { id, answer -> storage.answerAskUser(id, answer, clock.now()) }, AgentStateExecution(provider, host), clock)
-    return TestResponsesExecution(state, provider, host)
+    val provider = testResponsesProvider(client, toolSpecs, providerResolver, contextBudgetTokens, prefixSource, clock, storeResponses, retryDelay)
+    val state = KodexAgentState(
+        storage,
+        { id, answer -> storage.answerAskUser(id, answer, clock.now()) },
+        AgentStateExecution(provider, host, prefixSource = effectivePrefix),
+        clock,
+    )
+    return TestResponsesExecution(state, provider, host, effectivePrefix)
 }
 
 internal suspend fun <T> withTestExecution(
@@ -72,23 +96,24 @@ internal suspend fun <T> withTestExecution(
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     toolSpecs: List<ToolSpec> = visibleToolSpecs(),
     contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
+    prefixSource: AgentContextPrefixSource? = null,
     storeResponses: Boolean = false,
     retryDelay: suspend (Long) -> Unit = {},
     mock: MockOpenAiClientBuilder.() -> Unit = {},
     block: suspend TestResponsesExecution.() -> T,
 ): T = mockOpenAiClient(mock).use { client ->
-    testResponsesExecution(client, storage, clock, providerResolver, toolSpecs, contextBudgetTokens, replayPrefix, storeResponses, retryDelay).block()
+    testResponsesExecution(client, storage, clock, providerResolver, toolSpecs, contextBudgetTokens, prefixSource, storeResponses, retryDelay).block()
 }
 
 internal class TestResponsesExecution(
     val state: KodexAgentStateContract,
     val provider: ResponsesLlmProvider,
     val host: TestProviderHost,
+    private val defaultPrefix: AgentContextPrefixSource = EmptyTestPrefixSource,
 ) {
     suspend fun request(
         turn: ProviderTurn? = null,
-        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
+        prefix: AgentContextPrefixSource = defaultPrefix,
     ): RequestFinish = provider.requestLlm(host, turn ?: ProviderTurn(), prefix)
 }
 

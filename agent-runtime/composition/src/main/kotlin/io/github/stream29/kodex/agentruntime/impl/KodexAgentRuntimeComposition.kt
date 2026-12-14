@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
-import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentLlmProviderRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
@@ -15,6 +14,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
@@ -205,16 +205,20 @@ private class ComposedRuntime(
     override val spawnTerminalClient: SpawnTerminalClient get() = fixedTools.spawnTerminalClient
 
     private val prefixResolver = AgentContextPrefixResolver(
-        dependencies.contextSettings,
-        dependencies.remoteContextProvider?.let { remote ->
-            { id, path, sources ->
-                val frontier = storage.currentMainTrackFrontier()
-                val cwd = storage.getSettingsAt(frontier.mainTrackIndex).cwd
-                if (id == null) null else remote(id, cwd.copy(path = path), sources)
-            }
+        contextSettings = dependencies.contextSettings,
+        remoteContextProvider = dependencies.remoteContextProvider?.let { remote ->
+            { id, cwd, sources -> if (id == null) null else remote(id, cwd, sources) }
         },
         agentPathProvider = dependencies.loadAgentPath,
+        availableShellsProvider = dependencies.availableShellsProvider,
     )
+
+    private fun prefixSourceFor(targetAgentId: AgentId): AgentContextPrefixSource =
+        AgentContextPrefixSource { settings, includeWorkspaceDocs ->
+            prefixResolver.resolve(settings, targetAgentId, includeWorkspaceDocs)
+        }
+
+    private val prefixSource: AgentContextPrefixSource = prefixSourceFor(agentId)
 
     override val llmProviders: AgentLlmProviderRegistry = AgentLlmProviderRegistry { id, cwd, config ->
         when (config) {
@@ -228,7 +232,7 @@ private class ComposedRuntime(
                     (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
                         .compactionThreshold(sessionLimit)
                 },
-                replayPrefix = { prefixResolver.resolve(it, id).render() },
+                prefixSource = prefixSourceFor(id),
                 clock = dependencies.clock,
             )
         }
@@ -481,7 +485,10 @@ private class ComposedRuntime(
                                             val current = host.currentFrontier()
                                             val active = resolveProvider(current)
                                             KodexAgentState(
-                                                mutableStorage, state::answerAskUser, AgentStateExecution(active, host), dependencies.clock,
+                                                mutableStorage,
+                                                state::answerAskUser,
+                                                AgentStateExecution(active, host, prefixSource = prefixSource),
+                                                dependencies.clock,
                                             ).clearPending(includeAwaits = false)
                                         }
                                     } catch (e: Throwable) {
@@ -677,12 +684,18 @@ private class ComposedRuntime(
                 host = host,
                 prepareSwitchSettlement = prepareSwitchSettlement,
                 switchCommitPreparation = switchCommitPreparation,
+                prefixSource = prefixSource,
             ),
             dependencies.clock,
         )
 
         fun domainWithoutProvider(): KodexAgentState =
-            KodexAgentState(mutableStorage, state::answerAskUser, AgentStateExecution(provider = null, host = host), dependencies.clock)
+            KodexAgentState(
+                mutableStorage,
+                state::answerAskUser,
+                AgentStateExecution(provider = null, host = host, prefixSource = prefixSource),
+                dependencies.clock,
+            )
 
         suspend fun switch(request: SwitchLlmRequest, codec: SwitchCodec? = null): SwitchLlmResult =
             executeSwitch(
@@ -1290,9 +1303,7 @@ private class ComposedRuntime(
                     val before = host.currentFrontier()
                     val previouslyRanTurn = ranTurn
                     ranTurn = true
-                    val result = active.requestLlm(host, turn) {
-                        prefixResolver.resolve(it, agentId).render()
-                    }
+                    val result = active.requestLlm(host, turn, prefixSource)
                     if (result == RequestFinish.Deferred || result == RequestFinish.Skipped) {
                         ranTurn = previouslyRanTurn
                     }

@@ -2,6 +2,9 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -21,6 +24,7 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
@@ -79,7 +83,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                         val req = requests.single()
                         assertEquals(target.model, req.model)
                         assertNull(req.previousResponseId)
-                        assertEquals(window.flatMap { it.toResponseHistoryItems() }, req.input)
+                        assertEquals(window.flatMap { it.toResponseHistoryItems() }, req.input.withoutRenderedPrefix())
                         assertCacheIdentity(req)
                     }
                 }
@@ -136,7 +140,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 assertEquals(idx, switched.commitIndex)
                 assertEquals(RequestFinish.Finish, sample())
                 assertNull(requests.single().previousResponseId)
-                assertEquals(listOf(switchUser, switchAssistant).flatMap { it.toResponseHistoryItems() }, requests.single().input)
+                assertEquals(listOf(switchUser, switchAssistant).flatMap { it.toResponseHistoryItems() }, requests.single().input.withoutRenderedPrefix())
             }
         }
         withSwitchFixture(before = listOf(switchUser, switchAssistant), cursor = responsesCursor) {
@@ -204,11 +208,29 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
         withSwitchFixture(before = listOf(StableUserMessage(listOf(ContentItem.InputText("large history ".repeat(9_000))))), targetBudget = 10_000L) {
             assertRejected(sourceConfig.copy(model = OpenAiModelId("small")), SwitchReplayFailure.ContextBudgetExceeded)
         }
+        val oversizedPrefix = AgentContextPrefixSource { settings, _ ->
+            AgentContextPrefix(
+                cwd = settings.cwd.path,
+                agentMd = AgentsMdInstructions(
+                    globalInstructions = listOf(AgentsMdInstruction(Path("/AGENTS.md"), "p".repeat(24_000))),
+                ),
+                requestUserInputMode = settings.requestUserInputMode,
+            )
+        }
         withSwitchFixture(
             initial = sourceSettings.copy(instructions = "i".repeat(24_000)),
             before = listOf(switchUser, switchAssistant),
-            replayPrefix = listOf(ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("p".repeat(24_000))))),
+            prefixSource = oversizedPrefix,
             targetBudget = 10_000L,
+        ) {
+            assertRejected(sourceConfig.copy(model = OpenAiModelId("small")), SwitchReplayFailure.ContextBudgetExceeded)
+        }
+        // Prefix projection alone (even with empty top-level instructions) counts toward switchCodec budget.
+        withSwitchFixture(
+            initial = sourceSettings.copy(instructions = ""),
+            before = listOf(switchUser, switchAssistant),
+            prefixSource = oversizedPrefix,
+            targetBudget = 3_000L,
         ) {
             assertRejected(sourceConfig.copy(model = OpenAiModelId("small")), SwitchReplayFailure.ContextBudgetExceeded)
         }
@@ -245,7 +267,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             assertEquals(sourceSettings.windowNumber, settings().windowNumber)
             assertEquals(RequestFinish.Finish, sample())
             val req = requests.single()
-            assertEquals((listOf(switchNative, switchReasoning, switchAssistant) + readable).flatMap { it.toResponseHistoryItems() }, req.input)
+            assertEquals((listOf(switchNative, switchReasoning, switchAssistant) + readable).flatMap { it.toResponseHistoryItems() }, req.input.withoutRenderedPrefix())
             assertFalse(req.input.toString().contains("private-"))
         }
 
@@ -552,7 +574,7 @@ private class SwitchFixture(
     val host: TestProviderHost,
     val provider: ResponsesLlmProvider,
     val requests: List<ResponsesApiRequest>,
-    private val replayPrefix: List<ResponseItem.HistoryItem>,
+    private val prefixSource: AgentContextPrefixSource,
     private val initial: KodexAgentSettings,
     private val originalWindow: List<AgentCommit>,
     private val initialIndex: Int,
@@ -578,7 +600,7 @@ private class SwitchFixture(
     suspend fun sample(vararg inputs: AgentCommit.Steerable): RequestFinish {
         val before = if (inputs.isNotEmpty()) host.currentFrontier().mainTrackIndex else null
         state.consumeSteer(inputs.toList())
-        return provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before)) { replayPrefix }
+        return provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before), prefixSource)
     }
 
     fun assertCacheIdentity(request: ResponsesApiRequest) {
@@ -625,7 +647,7 @@ private suspend fun withSwitchFixture(
     before: List<AgentCommit>,
     cursor: ContinuationCursor? = null,
     targetBudget: Long = 128_000L,
-    replayPrefix: List<ResponseItem.HistoryItem> = emptyList(),
+    prefixSource: AgentContextPrefixSource? = null,
     storeResponses: Boolean = false,
     block: suspend SwitchFixture.() -> Unit,
 ) {
@@ -649,10 +671,15 @@ private suspend fun withSwitchFixture(
                 ProviderExecutionTarget(id, ProviderTarget("https://${if (id == "other-upstream") "different" else "same"}.invalid/v1", "test"), ResponsesCompactionMode.Disabled)
             },
             contextBudgetTokens = { _, _ -> targetBudget },
-            replayPrefix = { replayPrefix },
+            prefixSource = prefixSource,
             storeResponses = storeResponses,
         )
-        val state = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(provider, host))
-        SwitchFixture(state, storage, host, provider, requests, replayPrefix, seeded, storage.activeMessageWindowAt(originalIndex), originalIndex).block()
+        val effectivePrefix = prefixSource ?: EmptyTestPrefixSource
+        val state = KodexAgentState(
+            storage,
+            { id, ans -> storage.answerAskUser(id, ans) },
+            AgentStateExecution(provider, host, prefixSource = effectivePrefix),
+        )
+        SwitchFixture(state, storage, host, provider, requests, effectivePrefix, seeded, storage.activeMessageWindowAt(originalIndex), originalIndex).block()
     }
 }

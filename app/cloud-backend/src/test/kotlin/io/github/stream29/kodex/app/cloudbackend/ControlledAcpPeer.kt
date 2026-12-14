@@ -53,6 +53,9 @@ internal class ControlledAcpPeer(
         val params get() = message.getValue("params").jsonObject
         val sessionId get() = params.getValue("sessionId").jsonPrimitive.content
         val texts get() = params.getValue("prompt").jsonArray.map { it.jsonObject.getValue("text").jsonPrimitive.content }
+        val businessTexts get() = texts.filterNot {
+            it.startsWith("<tool_cli_instructions>") || it.startsWith("<acp_runtime_state>")
+        }
     }
 
     val requests = Channel<Request>(Channel.UNLIMITED)

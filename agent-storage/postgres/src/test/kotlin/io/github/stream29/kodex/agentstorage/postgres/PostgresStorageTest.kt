@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstorage.postgres
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -35,6 +36,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
@@ -52,6 +54,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -293,6 +296,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val child = AgentId(1)
             db.transaction { insertTestAgent(1, root = 0, parent = 0) }
             val storage = PostgresAgentStorage.open(db, child)
+            storage.initialize(pgSettings("child-error"))
             val pendingAsk = storage.createAskUser(questions)
             val (_, frontier) = storage.beginTurn()
             val reason = "First diagnostic line\n" + "full failure detail ".repeat(250) + "\nLast line"
@@ -347,6 +351,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             db.transaction { insertTestAgent(1, root = 0, parent = 0) }
             val notifications = mutableListOf<Set<AgentCommitType>?>()
             val storage = PostgresAgentStorage.open(db, childId, onHistoryChanged = { notifications += it })
+            storage.initialize(pgSettings("child-cancel"))
             val pending = storage.createAskUser(questions)
             val before = storage.currentHead()
             notifications.clear()
@@ -967,7 +972,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             // Completed child still permits createAskUser; answering reopens child without clearing root's archived_at,
             // and child revert recomputes child frontier_kind.
             val (_, childTurn) = childStorage.beginTurn()
-            childStorage.commitIfAt(childTurn.revertClock, childTurn.turnClock, null, listOf(message("child work")))
+            childStorage.commitIfAt(childTurn.revertClock, childTurn.turnClock, null, listOf(pgSettings("child-work"), message("child work")))
             db.transaction {
                 AgentsTable.update({ AgentsTable.agentId eq 1 }) { it[completionStatus] = "success" }
             }
@@ -1141,6 +1146,61 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             )
             assertEquals(partialIdx + 1, clearedIdx)
             assertEquals(setOf("schedule-wakeup:keep-me"), outboxCommandIds())
+        }
+    }
+
+    test("createAskUser atomically rejects uninitialized and NoQuestion agents under row lock without writing snapshots or notifications") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val historySignals = mutableListOf<Set<AgentCommitType>?>()
+            val groupSignals = mutableListOf<Set<AgentCwd>>()
+            val storage = PostgresAgentStorage.open(
+                db,
+                AgentId(0),
+                onHistoryChanged = { historySignals += it },
+                onSessionGroupsChanged = { groupSignals += it },
+            )
+            fun hasPendingAskCol(): Boolean = db.transaction {
+                AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq 0 }
+                    .single()[AgentsTable.hasPendingAsk]
+            }
+
+            // Uninitialized timeline must fail atomically with zero writes/notifications.
+            val uninitFailure = assertFailsWith<AskUserDisabledException> { storage.createAskUser(questions) }
+            assertEquals(AgentId(0), uninitFailure.agentId)
+            assertEquals(-1, storage.currentHead().headIndex)
+            assertFalse(hasPendingAskCol())
+            assertTrue(historySignals.isEmpty())
+            assertTrue(groupSignals.isEmpty())
+
+            // Initialized with AskUser succeeds and allocates AskId(1).
+            val askSettings = pgSettings("ask-gate")
+            storage.initialize(askSettings)
+            val first = storage.createAskUser(questions)
+            assertEquals(AskId(1), first.askId)
+            assertTrue(hasPendingAskCol())
+            storage.answerAskUser(first.askId, answer)
+            assertFalse(hasPendingAskCol())
+
+            // Switching to NoQuestion blocks createAskUser atomically without writing snapshots or notifications.
+            storage.commit(askSettings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion))
+            val before = storage.currentHead()
+            historySignals.clear()
+            groupSignals.clear()
+            val disabledFailure = assertFailsWith<AskUserDisabledException> {
+                storage.createAskUser(questions, expectedRevertClock = before.revertClock)
+            }
+            assertEquals(AgentId(0), disabledFailure.agentId)
+            assertEquals(before, storage.currentHead())
+            assertFalse(hasPendingAskCol())
+            assertEquals(listOf(first.askId), storage.getAskUsersAt(before.headIndex).map { it.askId })
+            assertTrue(historySignals.isEmpty())
+            assertTrue(groupSignals.isEmpty())
+
+            // Re-enabling AskUser allocates AskId(2) (rejected attempt consumed no AskId).
+            storage.commit(askSettings.copy(requestUserInputMode = RequestUserInputMode.AskUser))
+            val second = storage.createAskUser(questions)
+            assertEquals(AskId(2), second.askId)
         }
     }
 }

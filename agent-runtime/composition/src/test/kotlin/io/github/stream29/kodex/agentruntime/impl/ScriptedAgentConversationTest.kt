@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -50,7 +53,7 @@ import kotlin.time.Instant
 val scriptedAgentConversationTest by testSuite {
     test("a Responses child keeps sampling until explicit completion without persisting the injected User prompt") {
         val prompt = ResponseItem.Message(role = MessageRole.User,
-            content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))))
+            content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true))))
         val initialOutputs = listOf(
             ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.FinalAnswer,
                 content = listOf(ContentItem.OutputText("Completed the work."))),
@@ -92,7 +95,7 @@ val scriptedAgentConversationTest by testSuite {
     test("automatic compaction on a completion resume never sees the transient completion prompt") {
         coroutineScope {
             val requestOrder = mutableListOf<String>()
-            val prompt = ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))
+            val prompt = ContentItem.InputText(renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true))
             var samples = 0
             var outcome: AgentCompletionOutcome? = null
             val reply = ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.FinalAnswer,
@@ -222,5 +225,58 @@ val scriptedAgentConversationTest by testSuite {
                 }
             }
         }
+    }
+
+    test("cross-environment switchLlm preflight resolves target settings.cwd instead of stale frontier") {
+        val scope = CoroutineScope(currentCoroutineContext())
+        val oldCwd = AgentCwd("env-old", "/old")
+        val targetCwd = AgentCwd("env-new", "/new")
+        val storage = InMemoryKodexAgentStorage(
+            testSettings.copy(cwd = oldCwd, autoCompactionTokenLimit = 50_000L),
+            testAgent,
+        )
+        storage.append(
+            StableUserMessage(listOf(ContentItem.InputText("existing request"))),
+            StableAssistantMessage(listOf(ContentItem.OutputText("existing answer")), phase = MessagePhase.FinalAnswer),
+        )
+        val scannedCwds = mutableListOf<AgentCwd>()
+        val shellEnvs = mutableListOf<String>()
+        mockOpenAiClient {
+            listModels { OpenAiResult.Success(ModelsResponse()) }
+            createResponse { error("Preflight-only switch must not sample the model") }
+        }.use { client ->
+            scope.ownedOpenAiModelCatalog(client).use { catalog ->
+                InMemoryTurnStore().use { store ->
+                    val runtime = runtimeForTest(
+                        storage = storage,
+                        store = store,
+                        catalog = catalog,
+                        client = client,
+                        remoteContextProvider = { id, cwd, _ ->
+                            assertEquals(testAgent, id)
+                            scannedCwds += cwd
+                            RemoteContextScan.Available(emptyList())
+                        },
+                        availableShellsProvider = { envId ->
+                            shellEnvs += envId
+                            listOf("bash")
+                        },
+                    )
+                    val epoch = storage.currentHead().revertClock
+                    store.enqueueControl(
+                        testAgent,
+                        TurnControl.ReconfigureExecution(
+                            commandId = "cross-env-preflight",
+                            targetEpoch = epoch,
+                            intent = ExecutionConfigurationIntent.Patch.Workspace(targetCwd),
+                        ),
+                    )
+                    runtime.drainControls()
+                }
+            }
+        }
+        assertEquals(listOf(targetCwd), scannedCwds)
+        assertEquals(listOf("env-new"), shellEnvs)
+        assertEquals(targetCwd, storage.getSettingsAt(storage.latestIndex()).cwd)
     }
 }

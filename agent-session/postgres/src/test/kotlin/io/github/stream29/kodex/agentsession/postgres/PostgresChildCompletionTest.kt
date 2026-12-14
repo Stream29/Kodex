@@ -10,11 +10,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentCompletion
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
@@ -53,6 +56,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             }
 
             val storage = PostgresAgentStorage(db, child)
+            storage.initialize(completionSettings("child"))
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Proceed?")))
             val ask = storage.createAskUser(questions)
             val pending = terminalAwait("keep-pending")
@@ -171,6 +175,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             }
             val rootStorage = PostgresAgentStorage(db, root)
             val childStorage = PostgresAgentStorage(db, child)
+            childStorage.initialize(completionSettings("child-error"))
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Keep?")))
             childStorage.createAskUser(questions)
             childStorage.append(UnstableSnapshot(listOf(terminalAwait("child-term"))))
@@ -235,6 +240,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                 rootId to createChild(rootId, CompletionCwd, CompletionProvider).agentId
             }
             val storage = PostgresAgentStorage(db, child)
+            storage.initialize(completionSettings("child-unblocked"))
             val pending = terminalAwait("live-term")
             val at = storage.append(UnstableSnapshot(listOf(pending)))
 
@@ -268,6 +274,8 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
 
 private val CompletionCwd = AgentCwd("daemon", "/completion")
 private val CompletionProvider = AgentProviderConfig.Responses("fixture", OpenAiModelId("test"))
+private fun completionSettings(name: String): KodexAgentSettings =
+    KodexAgentSettings(CompletionCwd, name, AgentRunnerSettings.fresh(CompletionProvider))
 private val CompletionArguments = SpawnTerminalArguments("true", "complete", 1)
 
 private fun terminalAwait(callId: String) = PendingSpawnTerminalAwait(

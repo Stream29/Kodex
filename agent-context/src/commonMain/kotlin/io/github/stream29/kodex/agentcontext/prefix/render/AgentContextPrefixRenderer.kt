@@ -114,7 +114,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
             "If the wait times out, the process keeps running. With the default `notify_on_exit = true`, " +
             "a background terminal's exit is delivered automatically to your mailbox. " +
             "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`. " +
-            "Pass `shell` with a shell name from the target environment's catalog (inspect via `kodex shell list`) or omit it for the environment's default shell.",
+            "Pass `shell` with an available shell name from `<environment_context>` (`<shells>`) or `kodex shell list`, or omit it for the environment's default shell; `cmd` is interpreted directly by the selected `shell` (for example, pass Python source directly when `shell = \"python\"`, or commands for a registered/derived shell without wrapping in a default POSIX shell).",
     )
     appendLine(
         "  Use `workdir` or explicit paths to work in another directory without changing the Agent's persistent cwd. " +
@@ -125,6 +125,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
         "- Use `await_event(message, timeout)` to suspend the running turn until the next mailbox event " +
             "(background terminal exit, subagent completion, ask_user answer, or schedule trigger) or timeout. " +
             "Pass a short, single-line `message` and a positive integer `timeout` in seconds. " +
+            "Do not run `kodex event await` inside `spawn_terminal` to suspend your own turn; use the `await_event` model tool instead. " +
             "If you are only waiting for the user's next turn, end your response instead.",
     )
     when (mode) {
@@ -188,6 +189,13 @@ private fun AgentContextPrefix.renderEnvironmentContext(namedCwd: String?): Stri
             }
             namedCwd != null -> tag("cwd") { text(namedCwd) }
             else -> text("Current cwd is unavailable: its registered environment name or directory is unavailable.")
+        }
+        if (availableShells.isNotEmpty()) {
+            tag("shells") {
+                for (shell in availableShells) {
+                    tag("shell") { text(shell) }
+                }
+            }
         }
         render(TimeZone.currentSystemDefault())
         render(sessionMeta)

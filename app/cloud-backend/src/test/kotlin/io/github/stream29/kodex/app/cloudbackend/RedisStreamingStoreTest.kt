@@ -194,7 +194,7 @@ val activeTextDomainTest by testSuite(compartment = { TestCompartment.RealTime }
             withStreamingRedis(agent = pgWriter.agentId) {
                 val now = Clock.System.now()
                 val epoch = pgWriter.currentHead().revertClock
-                pgWriter.commitInitial(epoch, listOf(StableUserMessage(listOf(ContentItem.InputText("start")))), now)
+                pgWriter.commitInitial(epoch, listOf(watchdogSettings(), StableUserMessage(listOf(ContentItem.InputText("start")))), now)
                 val (_, frontier) = pgWriter.beginTurn()
                 val active = bindTurn(frontier.turnClock)
                 val lease = active.leaseId

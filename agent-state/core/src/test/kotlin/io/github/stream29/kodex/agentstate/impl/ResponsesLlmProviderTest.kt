@@ -2,6 +2,9 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -34,6 +37,7 @@ import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.io.files.Path
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
@@ -72,7 +76,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             mockOpenAiClient {
                 createResponse { flow { emit(ResponsesStreamEvent.OutputItemDone(0, providerAnswer)); entered.complete(Unit); finish.await(); emit(ResponsesStreamEvent.Completed(Response(id = "complete"))) } }
             }.use { client ->
-                val request = async { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } }
+                val request = async { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                 try {
                     entered.await()
                     val epoch = host.storage.currentHead().revertClock
@@ -104,10 +108,10 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             createRemoteCompactionV2Response { req -> assertTrue(req.input.containsAll(event.toResponseHistoryItems())); RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "checkpoint"), null) }
         }.use { client ->
             val provider = testResponsesProvider(client)
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn()) { emptyList() })
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             val tail = StableSubagentCreatedEvent(AgentId(43))
             state.recordSubagentCreation(tail)
-            provider.compact(host, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+            provider.compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
             assertEquals(listOf(event, tail), assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single()).retainedItems.filterIsInstance<StableSubagentCreatedEvent>())
 
             val switchTail = StableSubagentCreatedEvent(AgentId(44))
@@ -139,7 +143,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 val failingHost = object : ProviderHost by host {
                     override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T = throw failure
                 }
-                val thrown = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(failingHost, ProviderTurn()) { emptyList() } }
+                val thrown = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(failingHost, ProviderTurn(), EmptyTestPrefixSource) }
                 assertEquals(failure::class, thrown::class)
                 assertEquals(failure.message, thrown.message)
                 assertTrue(host.records(AgentCommitType.Error).isEmpty())
@@ -157,7 +161,15 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
         replayHost.appendCommits(StableMessageCommit("internal progress note"))
         val beforeReplayIdx = replayHost.storage.latestIndex()
         val requests = mutableListOf<ResponsesApiRequest>()
-        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+        val replayPrefixSource = AgentContextPrefixSource { settings, _ ->
+            AgentContextPrefix(
+                cwd = settings.cwd.path,
+                agentMd = AgentsMdInstructions(
+                    globalInstructions = listOf(AgentsMdInstruction(Path("/AGENTS.md"), "custom-replay-prefix")),
+                ),
+                requestUserInputMode = settings.requestUserInputMode,
+            )
+        }
         mockOpenAiClient {
             createResponse { req, headers ->
                 requests += req
@@ -168,12 +180,13 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 }
             }
         }.use { client ->
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(replayHost, ProviderTurn(beforeInputsIndex = beforeUser)) { listOf(prefix) })
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(replayHost, ProviderTurn(beforeInputsIndex = beforeUser), replayPrefixSource))
         }
         assertTrue(requests.all { it.store })
         assertEquals(listOf("expired", null), requests.map { it.previousResponseId })
         assertEquals(providerUser.toResponseHistoryItems(), requests[0].input)
-        assertEquals(listOf(prefix) + cp.toResponseHistoryItems() + comment.toResponseHistoryItems() + providerUser.toResponseHistoryItems(), requests[1].input)
+        assertContains(requests[1].input[1].toString(), "custom-replay-prefix")
+        assertEquals(cp.toResponseHistoryItems() + comment.toResponseHistoryItems() + providerUser.toResponseHistoryItems(), requests[1].input.withoutRenderedPrefix())
         for (req in requests) {
             assertEquals("test-thread", req.promptCacheKey)
             assertEquals("test-thread", req.clientMetadata?.threadId)
@@ -204,7 +217,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                         }
                     }
                 }.use { client ->
-                    val result = async { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } }
+                    val result = async { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                     streaming.await()
                     val control = when (controlKind) {
                         "ReconfigureExecution" -> TurnControl.ReconfigureExecution("reconfigure", before.revertClock, ExecutionConfigurationIntent.Patch.WorkingDirectory("/new"))
@@ -229,7 +242,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             host.appendCommits(providerUser)
             host.leadingControl.value = TurnControl.ReconfigureExecution("reconfigure", null, ExecutionConfigurationIntent.Patch.WorkingDirectory("/new"))
             mockOpenAiClient { createResponse { error("Must not open an HTTP stream when reconfiguration is already pending") } }.use { client ->
-                assertEquals(RequestFinish.Deferred, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Deferred, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             }
             assertTrue(host.streams.isEmpty())
         }
@@ -244,7 +257,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 }
             }
             mockOpenAiClient { createResponse { error("Must not call createResponse after tight pre-send preemption check") } }.use { client ->
-                assertEquals(RequestFinish.Deferred, testResponsesProvider(client).requestLlm(streamingHost, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Deferred, testResponsesProvider(client).requestLlm(streamingHost, ProviderTurn(), EmptyTestPrefixSource))
             }
         }
 
@@ -260,7 +273,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 }
             }
             mockOpenAiClient { createResponse { flowOf(ResponsesStreamEvent.OutputItemDone(0, providerAnswer), ResponsesStreamEvent.Completed(Response(id = "commit-win"))) } }.use { client ->
-                val result = async { testResponsesProvider(client).requestLlm(gatingHost, ProviderTurn()) { emptyList() } }
+                val result = async { testResponsesProvider(client).requestLlm(gatingHost, ProviderTurn(), EmptyTestPrefixSource) }
                 try { appendEntered.await(); host.leadingControl.value = TurnControl.Steer("after-commit-gate", events = listOf(providerUser)) }
                 finally { releaseAppend.complete(Unit) }
                 assertEquals(RequestFinish.Finish, result.await())
@@ -277,7 +290,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 createRemoteCompactionV2Response { compactEntered.complete(Unit); try { awaitCancellation() } finally { compactCancelled.complete(Unit) } }
                 createResponse { error("Must not open sampling stream after compaction preemption") }
             }.use { client ->
-                val result = async { testResponsesProvider(client, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(h1, ProviderTurn()) { emptyList() } }
+                val result = async { testResponsesProvider(client, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(h1, ProviderTurn(), EmptyTestPrefixSource) }
                 compactEntered.await()
                 h1.leadingControl.value = TurnControl.Steer("steer-during-compact", events = listOf(providerUser))
                 assertEquals(RequestFinish.Deferred, result.await())
@@ -298,7 +311,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 createRemoteCompactionV2Response { RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "preserved-checkpoint"), null) }
                 createResponse { error("Must not open sampling stream when preempted after checkpoint commit") }
             }.use { client ->
-                assertEquals(RequestFinish.Deferred, testResponsesProvider(client, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(postCompactHost, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Deferred, testResponsesProvider(client, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(postCompactHost, ProviderTurn(), EmptyTestPrefixSource))
             }
             assertEquals(1, h2.records(AgentCommitType.CompactionReplay).size)
         }
@@ -311,7 +324,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             mockOpenAiClient {
                 createResponse { attempts++; flowOf(ResponsesStreamEvent.Failed(FailedResponse(error = ResponseError(code = "server_error")))) }
             }.use { client ->
-                val result = async { testResponsesProvider(client, retryDelay = { backoffEntered.complete(Unit); awaitCancellation() }).requestLlm(host, ProviderTurn()) { emptyList() } }
+                val result = async { testResponsesProvider(client, retryDelay = { backoffEntered.complete(Unit); awaitCancellation() }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                 backoffEntered.await()
                 host.leadingControl.value = TurnControl.Steer("steer-in-backoff", events = listOf(providerUser))
                 assertEquals(RequestFinish.Continue, result.await())
@@ -351,16 +364,22 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             host.appendCommits(providerUser, host.providerContinuation("stale"))
             host.appendCommits(invalidate)
             mockOpenAiClient {
-                createResponse { req -> assertNull(req.previousResponseId); assertEquals(providerUser.toResponseHistoryItems().first(), req.input.first()); flowOf(ResponsesStreamEvent.Completed(Response(id = ""))) }
+                createResponse { req -> assertNull(req.previousResponseId); assertEquals(providerUser.toResponseHistoryItems().first(), req.input.withoutRenderedPrefix().first()); flowOf(ResponsesStreamEvent.Completed(Response(id = ""))) }
             }.use { client ->
-                assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             }
             assertNull(host.activeContinuation())
             assertEquals(StableContinuationInvalid("missing_response_id"), host.records(AgentCommitType.ContinuationInvalid).last())
         }
 
         // Stateless default (store=false): full replay after tool, sticky turnState ignoring stored previousResponseId, empty no-op.
-        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+        val markerPrefix = AgentContextPrefixSource { settings, _ ->
+            AgentContextPrefix(
+                cwd = settings.cwd.path,
+                availableShells = listOf("marker-shell"),
+                requestUserInputMode = settings.requestUserInputMode,
+            )
+        }
         run {
             val host = openProviderHost()
             host.appendCommits(providerUser)
@@ -373,14 +392,16 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                 }
             }.use { client ->
                 val provider = testResponsesProvider(client)
-                assertEquals(RequestFinish.Continue, provider.requestLlm(host, ProviderTurn()) { listOf(prefix) })
+                assertEquals(RequestFinish.Continue, provider.requestLlm(host, ProviderTurn(), markerPrefix))
                 assertNull(host.activeContinuation())
                 val failed = StableInvalidToolCall(providerToolCall.callId, invocation = InvalidToolInvocation.Function(providerToolCall.name, arguments = providerToolCall.arguments), message = "unknown tool")
                 provider.completeToolCall(host, failed)
-                assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn()) { listOf(prefix) })
+                assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), markerPrefix))
                 assertTrue(requests.all { !it.store && it.previousResponseId == null })
-                assertEquals(listOf(prefix) + providerUser.toResponseHistoryItems(), requests[0].input)
-                assertEquals(listOf(prefix) + providerUser.toResponseHistoryItems() + failed.toResponseHistoryItems(), requests[1].input)
+                assertContains(requests[0].input[1].toString(), "<shell>marker-shell</shell>")
+                assertContains(requests[1].input[1].toString(), "<shell>marker-shell</shell>")
+                assertEquals(providerUser.toResponseHistoryItems(), requests[0].input.withoutRenderedPrefix())
+                assertEquals(providerUser.toResponseHistoryItems() + failed.toResponseHistoryItems(), requests[1].input.withoutRenderedPrefix())
             }
         }
         run {
@@ -390,12 +411,13 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             host.appendCommits(providerUser)
             val requests = mutableListOf<ResponsesApiRequest>()
             mockOpenAiClient { createResponse { req -> requests += req; flowOf(ResponsesStreamEvent.Completed(Response(id = "fresh", output = listOf(providerAnswer)))) } }.use { client ->
-                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { listOf(prefix) })
+                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), markerPrefix))
             }
             val req = requests.single()
             assertFalse(req.store)
             assertNull(req.previousResponseId)
-            assertEquals(listOf(prefix) + comment.toResponseHistoryItems() + providerUser.toResponseHistoryItems(), req.input)
+            assertContains(req.input[1].toString(), "<shell>marker-shell</shell>")
+            assertEquals(comment.toResponseHistoryItems() + providerUser.toResponseHistoryItems(), req.input.withoutRenderedPrefix())
             val cursor = assertIs<ContinuationCursor.Responses>(host.activeContinuation()?.cursor)
             assertEquals("sticky-turn", cursor.turnState)
             assertNull(cursor.previousResponseId)
@@ -405,7 +427,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             host.appendCommits(providerUser)
             val before = host.currentFrontier()
             mockOpenAiClient { createResponse { flowOf(ResponsesStreamEvent.Completed(Response(id = "empty"))) } }.use { client ->
-                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             }
             assertEquals(before, host.currentFrontier())
         }
@@ -416,7 +438,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             host.appendCommits(providerUser)
             val completed = ResponsesStreamEvent.Completed(Response(id = "finished"))
             mockOpenAiClient { createResponse { flowOf(ObservedResponseEvent(completed, ObservedResponseCompletion(20.milliseconds, 2, 12, ttftNanoseconds = ttft))).asObservedWireFlow() } }.use { client ->
-                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+                assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             }
             val meta = assertIs<LlmRequestMeta.Response>(host.records(AgentCommitType.LlmRequestMetaResponse).single())
             assertEquals(ttft, meta.ttftNanoseconds)
@@ -448,9 +470,15 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
 
     for (store in listOf(false, true)) {
         val reasoning = ResponseItem.Reasoning(summary = listOf(ReasoningItemReasoningSummary.SummaryText("Prior reasoning")), encryptedContent = "opaque-reasoning")
-        val promptText = renderSubagentCompletionRequiredPrompt(isAcp = false)
+        val promptText = renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true)
         val completionPrompt = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(promptText)))
-        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+        val completionPrefix = AgentContextPrefixSource { settings, _ ->
+            AgentContextPrefix(
+                cwd = settings.cwd.path,
+                availableShells = listOf("completion-shell"),
+                requestUserInputMode = settings.requestUserInputMode,
+            )
+        }
 
         for ((scenario, output, phase) in listOf(
             Triple("a final answer", listOf(providerAnswer), AgentState.AssistantFinal),
@@ -471,26 +499,35 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                     }
                 }.use { client ->
                     val provider = testResponsesProvider(client, storeResponses = store)
-                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn()) { listOf(prefix) })
+                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), completionPrefix))
                     val f = host.currentFrontier()
                     assertEquals(phase, host.storage.getStateAt(f.revertClock, f.mainTrackIndex))
                     val recovery = ProviderTurn(resumeReason = ResumeReason.SubagentCompletionRequired)
-                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, recovery) { listOf(prefix) })
+                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, recovery, completionPrefix))
                     assertEquals(listOf(providerUser), host.records(AgentCommitType.UserMessage))
 
                     val followUp = StableUserMessage(listOf(ContentItem.InputText("Fresh input")))
                     val beforeFollowUp = host.currentFrontier().mainTrackIndex
                     host.appendCommits(followUp)
-                    assertEquals(RequestFinish.Continue, provider.requestLlm(host, ProviderTurn(resumeReason = recovery.resumeReason, beforeInputsIndex = beforeFollowUp)) { listOf(prefix) })
+                    assertEquals(RequestFinish.Continue, provider.requestLlm(host, ProviderTurn(resumeReason = recovery.resumeReason, beforeInputsIndex = beforeFollowUp), completionPrefix))
                     assertEquals(listOf(providerUser, followUp), host.records(AgentCommitType.UserMessage))
 
                     val (initial, recovered, fresh) = requests
-                    val fullHistory = listOf(prefix) + providerUser.toResponseHistoryItems() + output
-                    assertEquals(listOf(prefix) + providerUser.toResponseHistoryItems(), initial.input)
+                    val fullHistory = providerUser.toResponseHistoryItems() + output
+                    assertContains(initial.input[1].toString(), "<shell>completion-shell</shell>")
+                    assertEquals(providerUser.toResponseHistoryItems(), initial.input.withoutRenderedPrefix())
                     assertEquals(if (store) "initial" else null, recovered.previousResponseId)
-                    assertEquals((if (store) emptyList() else fullHistory) + completionPrompt, recovered.input)
+                    if (store) {
+                        assertEquals(listOf(completionPrompt), recovered.input)
+                    } else {
+                        assertEquals(fullHistory + completionPrompt, recovered.input.withoutRenderedPrefix())
+                    }
                     assertEquals(if (store) "recovered" else null, fresh.previousResponseId)
-                    assertEquals((if (store) emptyList() else fullHistory) + followUp.toResponseHistoryItems(), fresh.input)
+                    if (store) {
+                        assertEquals(followUp.toResponseHistoryItems(), fresh.input)
+                    } else {
+                        assertEquals(fullHistory + followUp.toResponseHistoryItems(), fresh.input.withoutRenderedPrefix())
+                    }
                     assertTrue(requests.all { it.store == store })
                 }
             }
@@ -518,12 +555,101 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                     flowOf(ResponsesStreamEvent.Completed(Response(id = "recovered")))
                 }
             }.use { client ->
-                assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = store, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(host, ProviderTurn(resumeReason = ResumeReason.SubagentCompletionRequired)) { listOf(prefix) })
+                assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = store, contextBudgetTokens = { _, _ -> 1_000L }).requestLlm(host, ProviderTurn(resumeReason = ResumeReason.SubagentCompletionRequired), completionPrefix))
             }
             assertEquals(listOf("compact", "sample"), calls)
             assertEquals(listOf(providerUser), host.records(AgentCommitType.UserMessage))
             assertEquals(listOf(providerUser), assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single()).retainedItems.filterIsInstance<StableUserMessage>())
         }
+    }
+
+    test("storeResponses=true falls back to full window replay when resolved prefix changes") {
+        val host = openProviderHost()
+        val turn1 = StableUserMessage(listOf(ContentItem.InputText("turn 1")))
+        val turn2 = StableUserMessage(listOf(ContentItem.InputText("turn 2")))
+        val turn3 = StableUserMessage(listOf(ContentItem.InputText("turn 3")))
+        val turn4 = StableUserMessage(listOf(ContentItem.InputText("turn 4")))
+        var shells = listOf("bash")
+        val dynamicPrefix = AgentContextPrefixSource { settings, includeWorkspaceDocs ->
+            assertTrue(includeWorkspaceDocs)
+            AgentContextPrefix(
+                cwd = settings.cwd.path,
+                availableShells = shells,
+                requestUserInputMode = settings.requestUserInputMode,
+            )
+        }
+        val requests = mutableListOf<ResponsesApiRequest>()
+        mockOpenAiClient {
+            createResponse { req ->
+                requests += req
+                flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-${requests.size}", output = listOf(providerAnswer))))
+            }
+        }.use { client ->
+            val provider = testResponsesProvider(client, prefixSource = dynamicPrefix, storeResponses = true)
+
+            host.appendCommits(turn1)
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), dynamicPrefix))
+
+            // Unchanged prefix -> incremental previous_response_id continuation.
+            val before2 = host.currentFrontier().mainTrackIndex
+            host.appendCommits(turn2)
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before2), dynamicPrefix))
+
+            // Shell catalog change -> prefix changed -> falls back to full window replay with latest prefix.
+            shells = listOf("bash", "python")
+            val before3 = host.currentFrontier().mainTrackIndex
+            host.appendCommits(turn3)
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before3), dynamicPrefix))
+
+            // RequestUserInputMode flip -> prefix changed -> falls back to full window replay with NoQuestion instructions.
+            val currentSettings = host.storage.getSettingsAt(host.storage.latestIndex())
+            host.appendCommits(currentSettings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion))
+            val before4 = host.currentFrontier().mainTrackIndex
+            host.appendCommits(turn4)
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before4), dynamicPrefix))
+        }
+
+        assertEquals(listOf(null, "resp-1", null, null), requests.map { it.previousResponseId })
+        assertContains(requests[0].input[1].toString(), "<shell>bash</shell>")
+        assertEquals(turn1.toResponseHistoryItems(), requests[0].input.withoutRenderedPrefix())
+        assertEquals(turn2.toResponseHistoryItems(), requests[1].input)
+        assertContains(requests[2].input[1].toString(), "<shell>python</shell>")
+        assertEquals(
+            (listOf(turn1) + StableAssistantMessage(providerAnswer.content, phase = providerAnswer.phase) +
+                turn2 + StableAssistantMessage(providerAnswer.content, phase = providerAnswer.phase) + turn3)
+                .flatMap { it.toResponseHistoryItems() },
+            requests[2].input.withoutRenderedPrefix(),
+        )
+        assertFalse("kodex ask" in requests[3].input[0].toString())
+        assertContains(requests[3].input[0].toString(), "NoQuestion")
+        assertTrue(requests[3].input.withoutRenderedPrefix().containsAll(turn4.toResponseHistoryItems()))
+    }
+
+    test("SubagentCompletionRequired under NoQuestion omits user input and kodex ask from recovery prompt") {
+        val host = openProviderHost()
+        val noQuestion = host.storage.getSettingsAt(host.storage.latestIndex())
+            .copy(requestUserInputMode = RequestUserInputMode.NoQuestion)
+        host.appendCommits(noQuestion, providerUser)
+        val requests = mutableListOf<ResponsesApiRequest>()
+        mockOpenAiClient {
+            createResponse { req ->
+                requests += req
+                flowOf(ResponsesStreamEvent.Completed(Response(id = "r-${requests.size}")))
+            }
+        }.use { client ->
+            val provider = testResponsesProvider(client)
+            assertEquals(
+                RequestFinish.Finish,
+                provider.requestLlm(host, ProviderTurn(resumeReason = ResumeReason.SubagentCompletionRequired), EmptyTestPrefixSource),
+            )
+        }
+        val expectedText = renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = false)
+        assertFalse("or user input" in expectedText)
+        assertFalse("kodex ask" in expectedText)
+        assertEquals(
+            ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(expectedText))),
+            requests.single().input.last(),
+        )
     }
 }
 
@@ -564,11 +690,11 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             },
             onExit = { releaseStalledBody.complete(Unit); successPreview.complete(Unit) },
         ) { client, attempts ->
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             assertEquals(2, attempts.get())
         }
         assertEquals(2, requests.size)
-        assertTrue(requests.all { !it.store && it.previousResponseId == null && it.input == providerUser.toResponseHistoryItems() })
+        assertTrue(requests.all { !it.store && it.previousResponseId == null && it.input.withoutRenderedPrefix() == providerUser.toResponseHistoryItems() })
         assertEquals(2, host.streams.size)
         assertTrue(host.streams.first().any { it is AgentStreamEvent.TextReplace && it.text == "discard this partial response" })
         assertTrue(host.streams.first().any { it is AgentStreamEvent.ToolCallStarted && it.callId == providerToolCall.callId })
@@ -598,7 +724,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             response.header("x-request-id", "req-quota")
             respondText("""{"error":{"code":"previous_response_not_found","type":"usage_limit_reached","message":"Monthly quota exhausted"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
         }) { client, attempts ->
-            val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn()) { emptyList() } }
+            val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
             val diagnostic = assertNotNull((failure as OpenAiFailureDiagnosticCarrier).failureDiagnostic)
             assertEquals(429, diagnostic.httpStatus)
             assertEquals(OpenAiFailureReason.InsufficientQuota, diagnostic.reason)
@@ -619,7 +745,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             withResponsesEndpoint(respond = {
                 respondText("""{"error":{"type":"insufficient_quota","code":"api_key_spend_limit_exceeded","message":"Spend limit reached"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
             }) { client, attempts ->
-                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } }
+                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                 assertEquals(OpenAiFailureReason.SpendLimitExceeded, assertNotNull((failure as OpenAiFailureDiagnosticCarrier).failureDiagnostic).reason)
                 assertEquals(1, attempts.get())
             }
@@ -632,7 +758,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             mockOpenAiClient {
                 createResponse { attempts++; flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code, message = "Denied: $code"), id = "resp_fail"))) }
             }.use { client ->
-                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } }
+                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                 assertEquals(expectedReason, assertNotNull((failure as OpenAiFailureDiagnosticCarrier).failureDiagnostic).reason)
                 assertEquals(1, attempts)
             }
@@ -647,7 +773,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                     if (attempts == 1) flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code, message = "Temporary: $code"), id = "resp_retry")))
                     else flowOf(ResponsesStreamEvent.Completed(Response(id = "resp_ok", output = listOf(providerAnswer))))
                 }
-            }.use { client -> assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() }) }
+            }.use { client -> assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource)) }
             assertEquals(2, attempts)
             assertEquals(1, host.records(AgentCommitType.Retry).size)
         }
@@ -660,7 +786,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             if (attempt <= 2) respondText("""{"error":{"code":"vendor_throttle","message":"Slow down"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
             else respondText(sseFrame(ResponsesStreamEvent.Completed(Response(id = "ok", output = listOf(providerAnswer)))), ContentType.Text.EventStream)
         }) { client, attempts ->
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             assertEquals(3, attempts.get())
         }
         assertEquals(2, host.streams.size, "Two sends share the first provider attempt")
@@ -687,7 +813,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                     else -> flowOf(ResponsesStreamEvent.OutputItemDone(0, providerAnswer), ResponsesStreamEvent.Completed(Response(id = "final-resp")))
                 }
             }
-        }.use { client -> assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() }) }
+        }.use { client -> assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource)) }
         assertEquals(3, requests.size)
         assertTrue(requests[0].input.any { it is ResponseItem.Compaction })
         assertTrue(requests[1].input.none { it is ResponseItem.Compaction } && requests[2].input.none { it is ResponseItem.Compaction })
@@ -707,7 +833,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                 if (requests.size == 2) flowOf(ResponsesStreamEvent.OutputTextDelta("sum", 0, 0, "Healed once."), ResponsesStreamEvent.Completed(Response(id = "summary-resp")))
                 else flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError("The encrypted content could not be verified.", "invalid_encrypted_content", "invalid_request_error"))))
             }
-        }.use { client -> assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } } }
+        }.use { client -> assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) } }
         assertEquals(3, requests.size)
         assertEquals(1, host.records(AgentCommitType.SummaryCompaction).size)
         assertEquals(emptyList(), host.records(AgentCommitType.Error))
@@ -725,7 +851,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                 respondText(sseFrame(ResponsesStreamEvent.OutputTextDelta("sum", 0, 0, "Compaction fallback summary.")) + sseFrame(ResponsesStreamEvent.Completed(Response(id = "summary-compact"))), ContentType.Text.EventStream)
             }
         }) { client, attempts ->
-            testResponsesProvider(client).compact(host, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+            testResponsesProvider(client).compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
             assertEquals(2, attempts.get())
         }
         assertEquals(2, bodies.size)
@@ -742,7 +868,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
         var calls = 0
         mockOpenAiClient {
             createResponse { calls += 1; flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError("Encrypted reasoning item could not be verified.", "invalid_encrypted_content", "invalid_request_error")))) }
-        }.use { client -> assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn()) { emptyList() } } }
+        }.use { client -> assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) } }
         assertEquals(1, calls)
         assertEquals(emptyList(), host.records(AgentCommitType.SummaryCompaction, AgentCommitType.Error))
     }

@@ -4,7 +4,9 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
@@ -145,12 +147,36 @@ internal fun user(text: String) = StableUserMessage(listOf(ContentItem.InputText
 
 internal fun assistant(text: String) = StableAssistantMessage(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
 
-internal suspend fun request(provider: AcpLlmProvider, host: TestHost, turn: ProviderTurn): RequestFinish =
-    provider.requestLlm(host, turn) { error("ACP must not resolve the Responses prefix") }
+internal fun testAcpPrefixSource(
+    agentPath: List<Int> = listOf(1),
+    availableShells: () -> List<String> = { emptyList() },
+    onResolve: (KodexAgentSettings, Boolean) -> Unit = { _, includeWorkspaceDocs ->
+        require(!includeWorkspaceDocs) { "ACP must resolve with includeWorkspaceDocs = false" }
+    },
+): AgentContextPrefixSource = AgentContextPrefixSource { settings, includeWorkspaceDocs ->
+    onResolve(settings, includeWorkspaceDocs)
+    AgentContextPrefix(
+        cwd = settings.cwd.path,
+        requestUserInputMode = settings.requestUserInputMode,
+        agentPath = agentPath,
+        availableShells = availableShells(),
+    )
+}
 
-internal suspend fun compact(provider: AcpLlmProvider, host: TestHost): Int {
+internal suspend fun request(
+    provider: AcpLlmProvider,
+    host: TestHost,
+    turn: ProviderTurn,
+    prefix: AgentContextPrefixSource = testAcpPrefixSource(),
+): RequestFinish = provider.requestLlm(host, turn, prefix)
+
+internal suspend fun compact(
+    provider: AcpLlmProvider,
+    host: TestHost,
+    prefix: AgentContextPrefixSource = testAcpPrefixSource(),
+): Int {
     host.accept()
-    return provider.compact(host, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.MidTurn)
+    return provider.compact(host, prefix, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.MidTurn)
 }
 
 internal suspend fun TestScope.withProvider(
@@ -163,6 +189,7 @@ internal suspend fun TestScope.withProvider(
     idleTtl: Duration = 60.seconds,
     profileDefaults: Map<String, String> = emptyMap(),
     injectKodexSystemPrompt: Boolean = false,
+    loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     environmentDisplayName: String = "Dev",
     clientName: String = "ACP",
     monotonicTimeMs: () -> Long = { testScheduler.currentTime },
@@ -199,7 +226,8 @@ internal suspend fun TestScope.withProvider(
     onServiceReady(service)
     val registry = DefaultAcpBridgeRegistry(
         backgroundScope, service, env, storageForAgent = { host.storage },
-        injectKodexSystemPrompt = injectKodexSystemPrompt, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
+        injectKodexSystemPrompt = injectKodexSystemPrompt, loadAgentPath = loadAgentPath,
+        idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
     )
     try {
         registry.block(AcpLlmProvider(AgentId(1), registry, timeSource))
@@ -408,6 +436,7 @@ internal class ProviderWire(
     private val resumeUnsupportedFallbackToLoad: Boolean = false,
     private val resumeErrorMessage: String? = null,
     private val supportsAppend: Boolean = false,
+    private val supportsAntigravityAppend: Boolean = false,
     private val openConfigValue: String? = null,
     private val openConfigOptionsJson: String? = null,
     private val closeIncomingOnClose: Boolean = true,
@@ -508,9 +537,18 @@ internal class ProviderWire(
                 if (customInit != null && customInit(id, params)) {
                     return
                 }
-                reply(id, if (supportsAppend) parse(
-                    """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
-                ) else buildJsonObject {})
+                reply(
+                    id,
+                    when {
+                        supportsAppend -> parse(
+                            """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
+                        )
+                        supportsAntigravityAppend -> parse(
+                            """{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}""",
+                        )
+                        else -> buildJsonObject {}
+                    },
+                )
             }
             else -> reply(id, buildJsonObject {})
         }

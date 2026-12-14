@@ -4,7 +4,10 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -131,7 +134,7 @@ internal suspend fun postgresWatchdogSnapshotStates() = withIsolatedTurnPostgres
     checkSnapshot("AwaitPending", WatchdogAgentPhase.Parked)
     storage.appendWatchdogHistory(UnstableSnapshot(emptyList()))
     checkSnapshot("ToolCompleted", WatchdogAgentPhase.NeedsResume)
-    storage.appendWatchdogHistory(StableSummaryCompaction("summary"))
+    storage.appendWatchdogHistory(watchdogSettings(), StableSummaryCompaction("summary"))
     checkSnapshot("Compacted", WatchdogAgentPhase.Parked)
 
     val compacted = storage.currentMainTrackFrontier()
@@ -163,7 +166,7 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurn
     cancelling.appendWatchdogHistory(request)
     val interrupted = database.seedTurnTestAgent(AgentId(3))
     interrupted.revertTo(interrupted.currentHead().revertClock, interrupted.currentMainTrackFrontier().turnClock, -1)
-    interrupted.appendWatchdogHistory(request)
+    interrupted.appendWatchdogHistory(watchdogSettings(), request)
     interrupted.createAskUser(WatchdogQuestions)
     val missing = AgentId(4)
     assertNull(inspectPostgresAgentSnapshot(database, missing))
@@ -218,6 +221,11 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurn
 }
 
 private val WatchdogQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Continue?")))
+
+internal fun watchdogSettings(): KodexAgentSettings = KodexAgentSettings(
+    cwd = AgentCwd("watchdog-test", "."),
+    runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))),
+)
 
 private suspend fun PostgresAgentStorage.appendWatchdogHistory(vararg commits: AgentCommit) {
     val (revertClock, turnClock, index) = currentMainTrackFrontier()

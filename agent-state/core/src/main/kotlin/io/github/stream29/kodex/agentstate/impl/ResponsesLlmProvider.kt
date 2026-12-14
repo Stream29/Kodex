@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -61,26 +63,52 @@ public class ResponsesLlmProvider(
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     @Suppress("UNUSED_PARAMETER") environmentNames: () -> Map<String, String> = { emptyMap() },
     private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
+    private val prefixSource: AgentContextPrefixSource? = null,
     private val clock: Clock = Clock.System,
     private val storeResponses: Boolean = false,
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
 ) : AgentLlmProvider {
+    private val deliveredPrefixLock = Any()
+    private val deliveredPrefixByResponseId = LinkedHashMap<String, List<ResponseItem.HistoryItem>>()
+
     override val switchCodec: SwitchCodec = ResponsesSwitchCodec(
         providerResolver = providerResolver,
         contextBudgetTokens = contextBudgetTokens,
         storeResponses = storeResponses,
     ) { settings, replay, resolvedCursor ->
+        val resolvedPrefix = prefixSource?.let { projectPrefix(it, settings) }.orEmpty()
+        val prevId = resolvedCursor?.cursor?.previousResponseId?.takeIf { it.isNotBlank() }
+        val prefixChanged = prevId != null && deliveredPrefixFor(prevId)?.let { it != resolvedPrefix } == true
+        val effectiveCursor = if (prefixChanged) null else resolvedCursor
         val items = projectResponsesRequestInput(
             settings = settings,
             window = { replay.window },
-            incremental = resolvedCursor,
-            usePreviousResponseId = storeResponses,
-            prefix = replayPrefix,
+            incremental = effectiveCursor,
+            usePreviousResponseId = storeResponses && !prefixChanged,
+            prefix = { resolvedPrefix },
             project = ::project,
         )
         estimateResponsesInputTokens(items, settings.instructions, toolSpecs)
     }
+
+    private fun deliveredPrefixFor(responseId: String): List<ResponseItem.HistoryItem>? =
+        synchronized(deliveredPrefixLock) { deliveredPrefixByResponseId[responseId] }
+
+    private fun recordDeliveredPrefix(responseId: String, renderedPrefix: List<ResponseItem.HistoryItem>) {
+        synchronized(deliveredPrefixLock) {
+            deliveredPrefixByResponseId.remove(responseId)
+            deliveredPrefixByResponseId[responseId] = renderedPrefix
+            if (deliveredPrefixByResponseId.size > MAX_TRACKED_RESPONSE_PREFIXES) {
+                val oldest = deliveredPrefixByResponseId.keys.firstOrNull()
+                if (oldest != null) deliveredPrefixByResponseId.remove(oldest)
+            }
+        }
+    }
+
+    private suspend fun projectPrefix(
+        source: AgentContextPrefixSource,
+        settings: KodexAgentSettings,
+    ): List<ResponseItem.HistoryItem> = source.resolve(settings, includeWorkspaceDocs = true).render()
 
     private enum class PreemptionWinner {
         Preempted,
@@ -92,7 +120,7 @@ public class ResponsesLlmProvider(
     override suspend fun requestLlm(
         host: ProviderHost,
         turn: ProviderTurn,
-        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        prefix: AgentContextPrefixSource,
     ): RequestFinish = coroutineScope {
         if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Deferred
         val gateLock = Any()
@@ -173,7 +201,7 @@ public class ResponsesLlmProvider(
     private suspend fun request(
         host: ProviderHost,
         turn: ProviderTurn,
-        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        prefix: AgentContextPrefixSource,
         isPreempted: () -> Boolean,
         tryWinCommit: () -> Boolean,
         runPreemptable: suspend (suspend () -> Any?) -> Any?,
@@ -226,22 +254,40 @@ public class ResponsesLlmProvider(
                     continue
                 }
 
+                val renderedPrefix = projectPrefix(prefix, settings)
                 val result = try {
                     val headIndex = storage.contentHeadAt(frontier)
-                    val cursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
+                    val rawCursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
+                    val previousResponseId = rawCursor?.cursor?.previousResponseId?.takeIf { it.isNotBlank() }
+                    val prefixChanged = previousResponseId != null &&
+                        deliveredPrefixFor(previousResponseId)?.let { it != renderedPrefix } == true
+                    val cursor = if (prefixChanged) {
+                        rawCursor.cursor.turnState?.takeIf { it.isNotBlank() }?.let {
+                            rawCursor.copy(cursor = rawCursor.cursor.copy(previousResponseId = null))
+                        }
+                    } else {
+                        rawCursor
+                    }
                     val history = projectResponsesRequestInput(
                         settings = settings,
                         window = { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
                         incremental = cursor,
-                        usePreviousResponseId = storeResponses,
-                        prefix = prefix,
+                        usePreviousResponseId = storeResponses && !prefixChanged,
+                        prefix = { renderedPrefix },
                         project = ::project,
                     )
                     // Sampling only: a stored upstream response may retain this input in its response chain.
                     val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
                         history + ResponseItem.Message(
                             role = MessageRole.User,
-                            content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))),
+                            content = listOf(
+                                ContentItem.InputText(
+                                    renderSubagentCompletionRequiredPrompt(
+                                        waitingAction = "`await_event`",
+                                        allowUserInput = settings.requestUserInputMode == RequestUserInputMode.AskUser,
+                                    ),
+                                ),
+                            ),
                         )
                     } else history
                     preemptable {
@@ -322,6 +368,9 @@ public class ResponsesLlmProvider(
                     result.continuation(frontier, settings, runner, storeResponses),
                 )
                 if (commits.isNotEmpty()) host.append(commits)
+                if (storeResponses && result.response.id.isNotBlank()) {
+                    recordDeliveredPrefix(result.response.id, renderedPrefix)
+                }
                 return if (result.response.endTurn == false || commits.any { it is UnstableSnapshot }) {
                     RequestFinish.Continue
                 } else {
@@ -447,6 +496,7 @@ public class ResponsesLlmProvider(
 
     override suspend fun compact(
         host: ProviderHost,
+        prefix: AgentContextPrefixSource,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
@@ -621,6 +671,7 @@ public class ResponsesLlmProvider(
 
 private const val MAX_RETRIES = 6
 private const val MAX_RETRY_DELAY_MS = 30_000L
+private const val MAX_TRACKED_RESPONSE_PREFIXES = 64
 
 internal fun responsesRetryDelayMillis(
     retry: Int,

@@ -113,7 +113,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
                         ResponseItem.Message(role = MessageRole.User, content = prompt.content),
                         ResponseItem.Message(role = MessageRole.Assistant, content = commentary.content, phase = MessagePhase.Commentary),
                     ),
-                    req.input,
+                    req.input.withoutRenderedPrefix(),
                 )
                 flowOf(ResponsesStreamEvent.Completed(Response(id = "after-switch")))
             }
@@ -124,7 +124,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
             assertFalse(switched.continuationReused)
             val after = host.currentFrontier()
             assertEquals(AgentState.AssistantFinal, storage.getStateAt(after.revertClock, after.mainTrackIndex))
-            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn()) { emptyList() })
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
         }
         assertEquals(1, requests)
     }

@@ -64,12 +64,22 @@ public sealed interface AcpPromptPart {
     public data class Image(public val mimeType: String, public val dataBase64: String) : AcpPromptPart
 }
 
+/** Negotiated outcome for `systemPrompt.append` on one ACP session open or restore. */
+public enum class AcpSystemPromptDelivery {
+    Applied,
+    Disabled,
+    FallbackRequired,
+}
+
 /** Parsed `session/new` or `session/resume` result from `agy acp` v1. */
 public data class AcpV1SessionOpenResult(
     public val externalSessionId: String,
     public val configOptions: List<AcpConfigOption>,
-    public val systemPromptAppendApplied: Boolean = false,
-)
+    public val systemPromptDelivery: AcpSystemPromptDelivery = AcpSystemPromptDelivery.Disabled,
+) {
+    public val systemPromptAppendApplied: Boolean
+        get() = systemPromptDelivery == AcpSystemPromptDelivery.Applied
+}
 
 /** Parsed `session/prompt` terminal result from `agy acp` v1. */
 public data class AcpV1PromptResult(
@@ -343,10 +353,15 @@ public class AcpV1Bridge(
         }
         val sid = result["sessionId"]?.jsonPrimitive?.content
             ?: error("ACP session/new returned no sessionId")
+        val delivery = when {
+            systemPromptAppend == null -> AcpSystemPromptDelivery.Disabled
+            request != params -> AcpSystemPromptDelivery.Applied
+            else -> AcpSystemPromptDelivery.FallbackRequired
+        }
         return AcpV1SessionOpenResult(
             externalSessionId = sid,
             configOptions = observedConfigOptions(sid).orEmpty(),
-            systemPromptAppendApplied = request != params,
+            systemPromptDelivery = delivery,
         ).also {
             activeExternalSessionId = sid
         }
@@ -385,10 +400,15 @@ public class AcpV1Bridge(
         } catch (failure: AcpRpcException) {
             retryAfter(failure) { restore("session/load") }
         }
+        val delivery = when {
+            systemPromptAppend == null -> AcpSystemPromptDelivery.Disabled
+            request != params -> AcpSystemPromptDelivery.Applied
+            else -> AcpSystemPromptDelivery.FallbackRequired
+        }
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
             configOptions = observedConfigOptions(externalSessionId).orEmpty(),
-            systemPromptAppendApplied = request != params,
+            systemPromptDelivery = delivery,
         ).also {
             activeExternalSessionId = externalSessionId
         }

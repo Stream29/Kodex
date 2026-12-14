@@ -46,7 +46,10 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
             assertEquals(RequestFinish.Finish, request())
         }
         val limitInput = limitQ.toResponseHistoryItems()
-        assertEquals(listOf(limitInput, limitInput + ResponseItem.CompactionTrigger, limitInput + autoCompact), limitReqs.map { it.input })
+        assertEquals(3, limitReqs.size)
+        assertEquals(limitInput, limitReqs[0].input.withoutRenderedPrefix())
+        assertEquals(limitInput + ResponseItem.CompactionTrigger, limitReqs[1].input)
+        assertEquals(limitInput + autoCompact, limitReqs[2].input.withoutRenderedPrefix())
         val limitRetry = assertIs<StableRetry>(limitStorage.recordsOf(AgentCommitType.Retry).single())
         assertEquals(1, limitRetry.attempt)
         assertContains(limitRetry.message, "Context limit exceeded.")
@@ -105,7 +108,7 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
             createRemoteCompactionV2Response { RemoteCompactionV2Response(cp, null) }
             createResponse { req ->
                 assertNull(req.previousResponseId)
-                assertEquals(beforeQ.toResponseHistoryItems() + cp, req.input)
+                assertEquals(beforeQ.toResponseHistoryItems() + cp, req.input.withoutRenderedPrefix())
                 flowOf(ResponsesStreamEvent.Completed(Response(id = "r1", output = afterA.toResponseHistoryItems(), endTurn = true)))
             }
         }) {
@@ -208,7 +211,7 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         val answer = testAssistantMessage("Done.").copy(id = ResponseItemId("message_1"))
         withTestExecution(s, mock = {
             createResponse { req ->
-                assertEquals(q.toResponseHistoryItems(), req.input)
+                assertEquals(q.toResponseHistoryItems(), req.input.withoutRenderedPrefix())
                 flowOf(
                     ResponsesStreamEvent.Created(Response(id = "r1")),
                     ResponsesStreamEvent.OutputItemDone(0, reasoning),
@@ -359,7 +362,7 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         val pending = PendingServerToolSearch(testSearchCall())
         s1.appendTestCommits(q1, UnstableSnapshot(listOf(pending)))
         val failedEv = ResponsesStreamEvent.Failed(FailedResponse(ResponseError("vendor message", "vendor_code", "vendor_type"), id = "resp_failed_fixture"))
-        val f1 = withTestExecution(s1, mock = { createResponse { req -> assertEquals(q1.toResponseHistoryItems(), req.input); flowOf(failedEv) } }) {
+        val f1 = withTestExecution(s1, mock = { createResponse { req -> assertEquals(q1.toResponseHistoryItems(), req.input.withoutRenderedPrefix()); flowOf(failedEv) } }) {
             assertFailsWith<IllegalStateException> { request() }
         }
         assertEquals(emptyList(), s1.recordsOf(AgentCommitType.Retry, AgentCommitType.Error))
@@ -480,7 +483,7 @@ val responsesDefaultRetryScheduleTest by testSuite {
                 else flowOf(ResponsesStreamEvent.Completed(Response(id = "ok", endTurn = true)))
             }
         }.use { client ->
-            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, ProviderTurn()) { emptyList() })
+            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
         }
         assertEquals(3, attempts)
         assertEquals(listOf(1, 2), storage.recordsOf(AgentCommitType.Retry).filterIsInstance<StableRetry>().map { it.attempt })

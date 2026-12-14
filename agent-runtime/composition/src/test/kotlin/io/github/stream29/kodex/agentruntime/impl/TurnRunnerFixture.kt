@@ -1,11 +1,14 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
@@ -37,7 +40,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
@@ -103,16 +105,20 @@ internal fun runtimeForTest(
     streamSink: TurnStreamSink? = publisher as? TurnStreamSink,
     turnNotificationCallbacks: TurnNotificationCallbacks? = publisher as? TurnNotificationCallbacks,
     timeSource: TimeSource = TimeSource.Monotonic,
+    remoteContextProvider: (suspend (AgentId, AgentCwd, AgentContextSourceSettings) -> RemoteContextScan?)? = null,
+    availableShellsProvider: (suspend (String) -> List<String>)? = null,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
         client = client,
         modelCatalog = catalog,
         contextSettings = TestAgentContextSettings,
         toolSetFactory = { _, _, _ -> tools to execClient },
+        remoteContextProvider = remoteContextProvider,
         clock = clock,
         acpProviderFactory = acpFactory,
         loadAgentPath = loadAgentPath,
         readCompletionStatus = readCompletionStatus,
+        availableShellsProvider = availableShellsProvider,
     ),
     turnStore = store,
     responsesProvider = provider,
@@ -189,11 +195,11 @@ internal open class ScriptedProvider(
     }
 
     override suspend fun requestLlm(
-        host: ProviderHost, turn: ProviderTurn, prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource,
     ) = host.sample(turn)
 
     override suspend fun compact(
-        host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+        host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
     ): Int = error("Unexpected compaction.")
 
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =

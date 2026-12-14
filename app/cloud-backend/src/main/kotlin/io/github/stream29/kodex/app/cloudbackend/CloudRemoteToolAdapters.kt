@@ -26,6 +26,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.ContextWorkingDirectoryStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -227,6 +228,7 @@ public class CloudEnvironmentRuntimeBridge(
         acpBridgeRegistry: DefaultAcpBridgeRegistry,
         loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
         readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = base.readCompletionStatus,
+        shellRepository: EnvironmentShellRepository? = null,
     ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
@@ -235,6 +237,9 @@ public class CloudEnvironmentRuntimeBridge(
         turnStore = base.turnStore,
         loadAgentPath = loadAgentPath,
         readCompletionStatus = readCompletionStatus,
+        availableShellsProvider = base.availableShellsProvider ?: shellRepository?.let { repository ->
+            { environmentId -> readAvailableShellNames(repository, environmentId) }
+        },
         additionalToolSpecs = base.additionalToolSpecs,
         toolSetFactory = { state, dependencies, invocationId ->
             base.toolSetFactory?.invoke(state, dependencies, invocationId)
@@ -455,6 +460,31 @@ public class CloudEnvironmentRuntimeBridge(
                 DirectoryListResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
         }
     }
+}
+
+internal suspend fun readAvailableShellNames(
+    repository: EnvironmentShellRepository,
+    environmentId: String,
+): List<String> {
+    val parsedId = try {
+        EnvironmentId(environmentId)
+    } catch (_: IllegalArgumentException) {
+        return emptyList()
+    }
+    val catalog = try {
+        repository.getCatalog(parsedId)
+    } catch (rejected: BusinessRejected) {
+        if (rejected.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+            return emptyList()
+        }
+        throw rejected
+    }
+    return catalog.shells.asSequence()
+        .filter { it.available }
+        .map { it.name }
+        .distinct()
+        .sorted()
+        .toList()
 }
 
 internal fun RemoteCallState.canDegradeContextScan(): Boolean = when (this) {

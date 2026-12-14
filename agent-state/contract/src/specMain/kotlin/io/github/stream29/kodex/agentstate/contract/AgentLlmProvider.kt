@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.contract
 
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -13,7 +14,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.flow.Flow
 
@@ -54,6 +54,17 @@ public data class ProviderTurn(
     }
 }
 
+/** Resolves protocol-agnostic transient context for one provider sampling or compaction call. */
+public fun interface AgentContextPrefixSource {
+    public suspend fun resolve(
+        settings: KodexAgentSettings,
+        includeWorkspaceDocs: Boolean,
+    ): AgentContextPrefix
+
+    public suspend fun resolve(settings: KodexAgentSettings): AgentContextPrefix =
+        resolve(settings, includeWorkspaceDocs = true)
+}
+
 /** Protocol-specific transitions scoped to a Turn. The runtime owns the queue and lease. */
 public interface AgentLlmProvider {
     public val switchCodec: SwitchCodec
@@ -63,7 +74,8 @@ public interface AgentLlmProvider {
 
     /**
      * Runs sampling with bounded, provider-owned retries and automatic compaction. [prefix] is
-     * lazy so ACP need not resolve it. Return [RequestFinish.Deferred] if a preempting control
+     * resolved on demand by the provider (with `includeWorkspaceDocs = false` when the host owns
+     * workspace doc loading, such as ACP). Return [RequestFinish.Deferred] if a preempting control
      * arrived before sampling was attempted, [RequestFinish.Skipped] if there is nothing to
      * sample, [RequestFinish.Continue] if sampling was attempted and cooperatively cancelled or
      * requires continuation, and [RequestFinish.Finish] on normal completion. Only hand off tools
@@ -72,11 +84,12 @@ public interface AgentLlmProvider {
     public suspend fun requestLlm(
         host: ProviderHost,
         turn: ProviderTurn,
-        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        prefix: AgentContextPrefixSource,
     ): RequestFinish
 
     public suspend fun compact(
         host: ProviderHost,
+        prefix: AgentContextPrefixSource,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,

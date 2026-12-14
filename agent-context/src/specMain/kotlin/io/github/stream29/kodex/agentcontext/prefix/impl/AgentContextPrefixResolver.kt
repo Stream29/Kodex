@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import kotlinx.coroutines.flow.StateFlow
 
@@ -14,14 +15,20 @@ import kotlinx.coroutines.flow.StateFlow
  * Resolves application-wide and Agent-specific data into one request prefix.
  *
  * Each [resolve] call captures one [contextSettings] snapshot. Instructions and
- * skills come only from [remoteContextProvider]; without a provider the prefix
- * contains no external documents. A configured provider's failure propagates.
+ * skills come only from [remoteContextProvider] when `includeWorkspaceDocs` is `true`;
+ * without a provider or when `includeWorkspaceDocs` is `false`, the prefix contains
+ * no external documents. A configured provider's failure propagates.
  */
 public expect class AgentContextPrefixResolver(
     contextSettings: StateFlow<AgentContextSettings>,
-    remoteContextProvider: (suspend (agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
+    remoteContextProvider: (suspend (agentId: AgentId?, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     agentPathProvider: (suspend (AgentId) -> List<Int>)? = null,
+    availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
 ) {
-    /** Resolves context from cwd, name, and question policy. Provider and cache-routing state are not part of the prefix. */
-    public suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix
+    /** Resolves context from cwd, name, question policy, and optional workspace/shell providers. */
+    public suspend fun resolve(
+        settings: KodexAgentSettings,
+        agentId: AgentId?,
+        includeWorkspaceDocs: Boolean = true,
+    ): AgentContextPrefix
 }

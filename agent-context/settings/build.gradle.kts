@@ -11,6 +11,8 @@ kotlin {
         named("specMain") {
             dependencies {
                 api(libs.kotlinx.serialization.core)
+                api(project(":agent-storage-clean-models"))
+                api(project(":openai-models"))
                 api(project(":utils-shell-client"))
                 api(project(":env-workspace"))
                 api(libs.kotlinx.io.core)

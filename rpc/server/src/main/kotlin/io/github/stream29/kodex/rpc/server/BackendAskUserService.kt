@@ -9,14 +9,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -44,13 +43,13 @@ internal class BackendAskUserService(
         val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
-        val settings = storage.getLastCommitsIn(
-            0..head.headIndex, AgentCommitType.SettingsTypes, limit = 1, expectedRevertClock = head.revertClock,
-        ).lastOrNull()?.commit as? KodexAgentSettings
-        if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
-            throw AgentAskDisabled("Asking the user is disabled for this Agent.")
+        val entry = try {
+            storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
+        } catch (disabled: AskUserDisabledException) {
+            throw AgentAskDisabled(disabled.message ?: "Asking the user is disabled for this Agent.").apply {
+                initCause(disabled)
+            }
         }
-        val entry = storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
         try {
             onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
         } catch (failure: Exception) {

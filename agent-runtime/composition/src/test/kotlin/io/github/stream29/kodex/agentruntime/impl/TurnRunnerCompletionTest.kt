@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -663,7 +664,7 @@ private fun compactingProvider(sample: suspend ProviderHost.(ProviderTurn) -> Re
         var compactions = 0
 
         override suspend fun compact(
-            host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+            host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
         ): Int {
             ++compactions
             onCompact()

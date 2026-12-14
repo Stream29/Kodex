@@ -44,6 +44,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -389,6 +390,7 @@ private enum class FailureKind {
     RevertClockMismatch,
     MainTrackFrontierMismatch,
     PendingRecordMismatch,
+    AskUserDisabled,
     AskUserEntryNotFound,
     AskUserAlreadyAnswered,
     AskUserAlreadyCancelled,
@@ -649,19 +651,22 @@ private class StorageReferenceOracle {
 
             is StorageAction.CreateAskUser -> {
                 val expected = resolveOptionalRevertClock(action.revertTarget)
-                if (expected != null && expected.value != revertClock) {
-                    ActionOutcome.Failure(FailureKind.RevertClockMismatch)
-                } else {
-                    val entries = latestAskUsers()
-                    val nextAskId = (entries.maxOfOrNull { it.askId.value } ?: 0) + 1
-                    val created = AskUserEntry(
-                        askId = AskId(nextAskId),
-                        questions = ContractQuestions,
-                        createdAt = contractTs(action.stepTs),
-                        deliveryMode = action.deliveryMode,
-                    )
-                    appendGroup(listOf(AskUserSnapshot(entries + created)), contractTs(action.stepTs))
-                    ActionOutcome.AskResult(created)
+                when {
+                    expected != null && expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
+                    latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser ->
+                        ActionOutcome.Failure(FailureKind.AskUserDisabled)
+                    else -> {
+                        val entries = latestAskUsers()
+                        val nextAskId = (entries.maxOfOrNull { it.askId.value } ?: 0) + 1
+                        val created = AskUserEntry(
+                            askId = AskId(nextAskId),
+                            questions = ContractQuestions,
+                            createdAt = contractTs(action.stepTs),
+                            deliveryMode = action.deliveryMode,
+                        )
+                        appendGroup(listOf(AskUserSnapshot(entries + created)), contractTs(action.stepTs))
+                        ActionOutcome.AskResult(created)
+                    }
                 }
             }
 
@@ -842,6 +847,7 @@ private class SutRunner(val fixture: StorageContractFixture) {
                 is RevertClockMismatchException -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
                 is MainTrackFrontierMismatchException -> ActionOutcome.Failure(FailureKind.MainTrackFrontierMismatch)
                 is PendingRecordMismatchException -> ActionOutcome.Failure(FailureKind.PendingRecordMismatch)
+                is AskUserDisabledException -> ActionOutcome.Failure(FailureKind.AskUserDisabled)
                 is AskUserEntryNotFound -> ActionOutcome.Failure(FailureKind.AskUserEntryNotFound)
                 is AskUserAlreadyAnswered -> ActionOutcome.Failure(FailureKind.AskUserAlreadyAnswered)
                 is AskUserAlreadyCancelled -> ActionOutcome.Failure(FailureKind.AskUserAlreadyCancelled)
@@ -1674,6 +1680,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         try {
             val storage = fixture.primary
             val handle = fixture.openHandle()
+            storage.commitInitial(storage.currentHead().revertClock, listOf(contractSettings("replace-pending")), contractTs(0))
             val (_, turn) = storage.beginTurn()
             val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5)
             val spawn = PendingSpawnTerminal("spawn", arguments = args)
@@ -1917,9 +1924,14 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         val fixture = fixtureFactory().invoke()
         try {
             val handles = List(8) { if (it == 0) fixture.primary else fixture.openHandle() }
+            handles.first().commitInitial(
+                handles.first().currentHead().revertClock,
+                listOf(contractSettings("concurrent-asks")),
+                contractTs(0L),
+            )
             val (_, turnFrontier) = handles.first().beginTurn()
             assertEquals(
-                0,
+                1,
                 handles.first().commitIfAt(
                     turnFrontier.revertClock,
                     turnFrontier.turnClock,
@@ -1942,12 +1954,12 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                 }.awaitAll()
             }
             assertEquals((1..8).map(::AskId).toSet(), asks.map { it.askId }.toSet())
-            assertEquals(8, fixture.primary.currentHead().headIndex)
+            assertEquals(9, fixture.primary.currentHead().headIndex)
             assertEquals(preAskFrontier, fixture.primary.currentMainTrackFrontier())
 
-            // Active turn's main-track write still succeeds at preAskFrontier and allocates headIndex + 1 = 9.
+            // Active turn's main-track write still succeeds at preAskFrontier and allocates headIndex + 1 = 10.
             assertEquals(
-                9,
+                10,
                 handles.first().commitIfAt(
                     preAskFrontier.revertClock,
                     preAskFrontier.turnClock,
@@ -1956,7 +1968,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                     contractTs(30L),
                 ),
             )
-            assertEquals(9, fixture.primary.currentMainTrackFrontier().mainTrackIndex)
+            assertEquals(10, fixture.primary.currentMainTrackFrontier().mainTrackIndex)
 
             val targetAsk = asks.first().askId
             val answerResults = coroutineScope {
@@ -1975,8 +1987,8 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             }
             assertEquals(1, answerResults.count { it.isSuccess })
             assertEquals(5, answerResults.count { it.exceptionOrNull() is AskUserAlreadyAnswered })
-            assertEquals(10, fixture.primary.currentHead().headIndex)
-            assertEquals(9, fixture.primary.currentMainTrackFrontier().mainTrackIndex)
+            assertEquals(11, fixture.primary.currentHead().headIndex)
+            assertEquals(10, fixture.primary.currentMainTrackFrontier().mainTrackIndex)
         } finally {
             fixture.close()
         }
@@ -1986,6 +1998,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         val fixture = fixtureFactory().invoke()
         try {
             val storage = fixture.primary
+            storage.commitInitial(storage.currentHead().revertClock, listOf(contractSettings("cancel-ask")), contractTs(0L))
             val pending = storage.createAskUser(ContractQuestions, contractTs(1L))
             assertTrue(pending.isPending)
             val toAnswer = storage.createAskUser(ContractQuestions, contractTs(2L))
@@ -2036,6 +2049,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertTrue(storage.cancelPendingAskUsers(reason, contractTs(1L)).isEmpty())
             assertEquals(emptyHead, storage.currentHead())
 
+            storage.commitInitial(emptyHead.revertClock, listOf(contractSettings("cancel-pending-asks")), contractTs(1L))
             val first = storage.createAskUser(ContractQuestions, contractTs(2L))
             val toAnswer = storage.createAskUser(ContractQuestions, contractTs(3L))
             val answered = storage.answerAskUser(toAnswer.askId, contractAnswer("yes"), contractTs(4L))
@@ -2074,6 +2088,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         try {
             val storage = fixture.primary
             val other = fixture.openHandle()
+            storage.commitInitial(storage.currentHead().revertClock, listOf(contractSettings("concurrent-cancel")), contractTs(0L))
             val pending = storage.createAskUser(ContractQuestions, contractTs(1L))
             val before = storage.currentHead()
             val (answer, cancellation) = coroutineScope {
@@ -2205,6 +2220,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         try {
             val storage = fixture.primary
             val writer = fixture.openHandle()
+            storage.commitInitial(storage.currentHead().revertClock, listOf(contractSettings("replay-through")), contractTs(0))
             val (_, turn) = storage.beginTurn()
             val userIdx = storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(contractUser("base")), contractTs(1))
 
@@ -2266,6 +2282,53 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                 replayThrough = spawnIndex,
             )
             assertEquals(spawnIndex + 1, afterRetry)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("createAskUser atomically rejects uninitialized and NoQuestion timelines without allocating AskId or writing snapshots") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            assertFailsWith<AskUserDisabledException> {
+                storage.createAskUser(ContractQuestions, contractTs(1L))
+            }
+            assertEquals(-1, storage.currentHead().headIndex)
+            assertEquals(emptyList(), storage.getAskUsersAt(Int.MAX_VALUE))
+
+            val askSettings = contractSettings("ask-gate")
+            storage.commitInitial(storage.currentHead().revertClock, listOf(askSettings), contractTs(2L))
+            val first = storage.createAskUser(ContractQuestions, contractTs(3L))
+            assertEquals(AskId(1), first.askId)
+
+            val (_, turn) = storage.beginTurn()
+            storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                null,
+                listOf(askSettings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)),
+                contractTs(4L),
+            )
+            val headBeforeReject = storage.currentHead()
+            assertFailsWith<RevertClockMismatchException> {
+                storage.createAskUser(ContractQuestions, contractTs(5L), expectedRevertClock = RevertClock(headBeforeReject.revertClock.value + 1))
+            }
+            assertFailsWith<AskUserDisabledException> {
+                storage.createAskUser(ContractQuestions, contractTs(6L), expectedRevertClock = headBeforeReject.revertClock)
+            }
+            assertEquals(headBeforeReject, storage.currentHead())
+            assertEquals(listOf(first), storage.getAskUsersAt(headBeforeReject.headIndex))
+
+            storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                null,
+                listOf(askSettings.copy(requestUserInputMode = RequestUserInputMode.AskUser)),
+                contractTs(7L),
+            )
+            val second = storage.createAskUser(ContractQuestions, contractTs(8L))
+            assertEquals(AskId(2), second.askId)
         } finally {
             fixture.close()
         }

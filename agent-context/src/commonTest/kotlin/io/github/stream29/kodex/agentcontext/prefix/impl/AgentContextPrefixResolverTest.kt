@@ -37,13 +37,15 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         val agent = AgentId(8)
         val resolver = AgentContextPrefixResolver(context, remoteContextProvider = { id, cwd, sources ->
             assertEquals(agent, id)
+            assertEquals("test-env", cwd.environmentId)
             assertEquals(sourceSettings, sources)
+            val path = cwd.path
             RemoteContextScan.Available(listOf(
                 RemoteContextDocument("/daemon/home/AGENTS.md", "user", "agents_md", "user rules"),
-                RemoteContextDocument("$cwd/AGENTS.override.md", "project", "agents_override_md", "rules for $cwd"),
+                RemoteContextDocument("$path/AGENTS.override.md", "project", "agents_override_md", "rules for $path"),
                 RemoteContextDocument("/daemon/home/skill/SKILL.md", "user", "skill", "---\nname: tools\ndescription: User.\n---"),
-                RemoteContextDocument("$cwd/skill/SKILL.md", "project", "skill", "---\nname: tools\ndescription: >\n  Project\n  tools.\n---"),
-                RemoteContextDocument("$cwd/invalid/SKILL.md", "project", "skill", "not frontmatter"),
+                RemoteContextDocument("$path/skill/SKILL.md", "project", "skill", "---\nname: tools\ndescription: >\n  Project\n  tools.\n---"),
+                RemoteContextDocument("$path/invalid/SKILL.md", "project", "skill", "not frontmatter"),
             ))
         })
 
@@ -197,6 +199,85 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertEquals(prefix, resolver.resolve(after, agentId))
         assertEquals("project-agent", prefix.sessionMeta.name)
         assertEquals(RequestUserInputMode.NoQuestion, prefix.requestUserInputMode)
+    }
+
+    test("includeWorkspaceDocs=false skips remoteContextProvider while still resolving agentPath and availableShells") {
+        var scanCalls = 0
+        val shellQueries = mutableListOf<String>()
+        val resolver = AgentContextPrefixResolver(
+            MutableStateFlow(TestContext()),
+            remoteContextProvider = { _, _, _ ->
+                scanCalls++
+                error("remoteContextProvider must not be called when includeWorkspaceDocs is false")
+            },
+            agentPathProvider = { id -> listOf(1, id.value) },
+            availableShellsProvider = { envId ->
+                shellQueries += envId
+                listOf("bash", "python")
+            },
+        )
+        val targetSettings = KodexAgentSettings(
+            cwd = AgentCwd("remote-env", "/srv/app"),
+            name = "acp-agent",
+            requestUserInputMode = RequestUserInputMode.NoQuestion,
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("model"))),
+        )
+
+        val prefix = resolver.resolve(targetSettings, AgentId(9), includeWorkspaceDocs = false)
+
+        assertEquals(0, scanCalls)
+        assertEquals(listOf("remote-env"), shellQueries)
+        assertEquals("/srv/app", prefix.cwd)
+        assertEquals(listOf(1, 9), prefix.agentPath)
+        assertEquals(listOf("bash", "python"), prefix.availableShells)
+        assertTrue(prefix.agentMd.globalInstructions.isEmpty())
+        assertTrue(prefix.agentMd.projectInstructions.isEmpty())
+        assertTrue(prefix.availableSkills.isEmpty())
+        assertNull(prefix.offlineContext)
+        assertFalse(prefix.workingDirectoryMissing)
+        assertEquals(RequestUserInputMode.NoQuestion, prefix.requestUserInputMode)
+    }
+
+    test("offline scan clears availableShells even when availableShellsProvider returns cached shells") {
+        val resolver = AgentContextPrefixResolver(
+            MutableStateFlow(TestContext()),
+            remoteContextProvider = { _, _, _ ->
+                RemoteContextScan.Offline(QualifiedCwd("old-daemon", "/daemon/project"), listOf("spare"))
+            },
+            availableShellsProvider = { listOf("bash", "zsh") },
+        )
+
+        val prefix = resolver.resolve(settings("/daemon/project"), AgentId(8), includeWorkspaceDocs = true)
+
+        assertTrue(prefix.offlineContext != null)
+        assertEquals(emptyList(), prefix.availableShells)
+    }
+
+    test("passes full target AgentCwd to remoteContextProvider and environmentId to availableShellsProvider") {
+        val observedCwds = mutableListOf<AgentCwd>()
+        val observedEnvs = mutableListOf<String>()
+        val resolver = AgentContextPrefixResolver(
+            MutableStateFlow(TestContext()),
+            remoteContextProvider = { _, cwd, _ ->
+                observedCwds += cwd
+                RemoteContextScan.Available(emptyList(), QualifiedCwd(cwd.environmentId, cwd.path))
+            },
+            availableShellsProvider = { envId ->
+                observedEnvs += envId
+                listOf("$envId-shell")
+            },
+        )
+        val envACwd = AgentCwd("env-a", "/work/a")
+        val envBCwd = AgentCwd("env-b", "/work/b")
+        val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("model")))
+
+        val prefixA = resolver.resolve(KodexAgentSettings(cwd = envACwd, runner = runner), AgentId(4))
+        val prefixB = resolver.resolve(KodexAgentSettings(cwd = envBCwd, runner = runner), AgentId(4))
+
+        assertEquals(listOf(envACwd, envBCwd), observedCwds)
+        assertEquals(listOf("env-a", "env-b"), observedEnvs)
+        assertEquals(listOf("env-a-shell"), prefixA.availableShells)
+        assertEquals(listOf("env-b-shell"), prefixB.availableShells)
     }
 
     propertySuite(

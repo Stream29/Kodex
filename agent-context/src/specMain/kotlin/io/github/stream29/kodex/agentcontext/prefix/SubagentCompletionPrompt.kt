@@ -1,3 +1,6 @@
 package io.github.stream29.kodex.agentcontext.prefix
 
-public expect fun renderSubagentCompletionRequiredPrompt(isAcp: Boolean): String
+public expect fun renderSubagentCompletionRequiredPrompt(
+    waitingAction: String,
+    allowUserInput: Boolean,
+): String

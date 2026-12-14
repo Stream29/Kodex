@@ -143,6 +143,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         acpProviderFactory = dependencies.acpProviderFactory,
         loadAgentPath = dependencies.loadAgentPath,
         readCompletionStatus = { getAgentRecord(it)?.completionStatus },
+        availableShellsProvider = dependencies.availableShellsProvider,
     ).withTestToolSet()
     public val turnStore: TurnStore = dependencies.turnStore ?: store.turnStore
 

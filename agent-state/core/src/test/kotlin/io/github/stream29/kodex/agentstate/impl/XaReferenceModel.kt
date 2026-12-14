@@ -307,11 +307,16 @@ internal class XaOracleModel {
             is XaAction.CommitObservationOnly -> { appendGroup(listOf(buildObservationCommit(action.kind))); lastOutcome = "commit_obs:$headIndex" }
             XaAction.AttemptStaleTurnClockWrite -> lastOutcome = if (turnClock > 0L) "stale_turn_fenced" else "stale_turn_noop"
             is XaAction.CreateAskUser -> {
-                val existing = currentAskUsers()
-                val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
-                val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
-                appendGroup(listOf(AskUserSnapshot(existing + created)))
-                lastOutcome = "ask_created:${created.askId.value}"
+                val currentSettings = settingsAt(headIndex)
+                if (currentSettings == null || currentSettings.requestUserInputMode != RequestUserInputMode.AskUser) {
+                    lastOutcome = "ask_disabled"
+                } else {
+                    val existing = currentAskUsers()
+                    val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
+                    val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
+                    appendGroup(listOf(AskUserSnapshot(existing + created)))
+                    lastOutcome = "ask_created:${created.askId.value}"
+                }
             }
             is XaAction.AnswerAskUser -> {
                 val existing = currentAskUsers()

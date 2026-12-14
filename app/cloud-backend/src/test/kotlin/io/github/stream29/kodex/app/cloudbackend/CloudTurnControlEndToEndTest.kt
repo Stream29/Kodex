@@ -515,7 +515,12 @@ private suspend fun TurnStore.activeLease(id: AgentId) = assertIs<TurnState.Acti
 internal suspend fun ControlledAcpPeer.nextPrompt(vararg text: String): ControlledAcpPeer.Request =
     withTimeout(8.seconds) { requests.receive() }.also {
         assertEquals("session/prompt", it.method)
-        assertEquals(text.toList(), it.texts)
+        val expected = text.toList()
+        if (expected == listOf("/compact")) {
+            assertEquals(expected, it.texts)
+        } else {
+            assertEquals(expected, it.businessTexts)
+        }
     }
 
 internal suspend fun ControlledAcpPeer.nextCancel(a: ControlledAcpPeer.Request) {

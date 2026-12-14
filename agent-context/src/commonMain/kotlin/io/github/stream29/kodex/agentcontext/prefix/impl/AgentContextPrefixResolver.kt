@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
 import io.github.stream29.kodex.agentcontext.skill.parseFrontmatter
 import io.github.stream29.kodex.agentcontext.skill.rank
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
@@ -24,32 +25,47 @@ private const val RemoteProjectDocMaxBytes: Int = 32 * 1024
 
 public actual class AgentContextPrefixResolver actual constructor(
     private val contextSettings: StateFlow<AgentContextSettings>,
-    private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
+    private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
     private val agentPathProvider: (suspend (AgentId) -> List<Int>)?,
+    private val availableShellsProvider: (suspend (environmentId: String) -> List<String>)?,
 ) {
-    public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
+    public actual suspend fun resolve(
+        settings: KodexAgentSettings,
+        agentId: AgentId?,
+        includeWorkspaceDocs: Boolean,
+    ): AgentContextPrefix {
         val context = contextSettings.value
-        val cwd = settings.cwd.path
-        val scan = if (remoteContextProvider == null) null else checkNotNull(
-            remoteContextProvider.invoke(agentId, cwd, context.sources),
-        ) { "No daemon context available for agent $agentId." }
+        val cwd = settings.cwd
+        val scan = if (!includeWorkspaceDocs || remoteContextProvider == null) {
+            null
+        } else {
+            checkNotNull(
+                remoteContextProvider.invoke(agentId, cwd, context.sources),
+            ) { "No daemon context available for agent $agentId." }
+        }
+        val agentPath = agentId?.let { agentPathProvider?.invoke(it) }.orEmpty()
+        val availableShells = if (includeWorkspaceDocs && scan is RemoteContextScan.Offline) {
+            emptyList()
+        } else {
+            availableShellsProvider?.invoke(cwd.environmentId).orEmpty()
+        }
         return resolveRemotePrefix(
-            context = context,
-            cwd = cwd,
+            cwd = cwd.path,
             sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
             requestUserInputMode = settings.requestUserInputMode,
             scan = scan,
-            agentPath = agentId?.let { agentPathProvider?.invoke(it) }.orEmpty(),
+            agentPath = agentPath,
+            availableShells = availableShells,
         )
     }
 
     private fun resolveRemotePrefix(
-        context: AgentContextSettings,
         cwd: String,
         sessionMeta: AgentSessionMeta,
         requestUserInputMode: RequestUserInputMode,
         scan: RemoteContextScan?,
         agentPath: List<Int>,
+        availableShells: List<String>,
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
         val projectInstructions = mutableListOf<AgentsMdInstruction>()
@@ -129,6 +145,7 @@ public actual class AgentContextPrefixResolver actual constructor(
             qualifiedCwd = scan?.qualifiedCwd,
             workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,
             agentPath = agentPath,
+            availableShells = availableShells,
         )
     }
 }

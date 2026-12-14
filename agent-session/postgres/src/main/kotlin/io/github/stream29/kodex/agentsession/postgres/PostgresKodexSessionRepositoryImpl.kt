@@ -553,6 +553,7 @@ public class PostgresKodexSessionRepository internal constructor(
             acpProviderFactory = base.acpProviderFactory,
             loadAgentPath = base.loadAgentPath,
             readCompletionStatus = { id -> getAgentRecord(id)?.completionStatus },
+            availableShellsProvider = base.availableShellsProvider,
         )
     }
 

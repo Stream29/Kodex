@@ -168,7 +168,7 @@ private suspend fun PostgresAgentStorage.activeCursor(index: Int? = null): Conti
 
 private fun ControlledAcpPeer.Request.historyOnboardingSql(id: AgentId, input: String): String {
     assertEquals("session/prompt", method)
-    val (onboarding, prompt) = texts.also { assertEquals(2, it.size) }
+    val (onboarding, prompt) = businessTexts.also { assertEquals(2, it.size) }
     assertEquals(input, prompt)
     assertContains(onboarding, "kodex agent sql --stdin")
     assertContains(onboarding, "check `truncated`")

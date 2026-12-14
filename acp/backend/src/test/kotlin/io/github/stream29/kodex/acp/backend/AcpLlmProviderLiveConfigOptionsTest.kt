@@ -2,6 +2,7 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1423,7 +1425,16 @@ class AcpLlmProviderLiveConfigOptionsTest {
                 assertNotNull(wNewRecovered.newSessionParams.single()["systemPrompt"])
                 val prompt = wNewRecovered.prompts.receive()
                 assertEquals("ext-recovered-missing", prompt.sid)
-                assertEquals(listOf("After missing"), prompt.texts, "History instruction was carried via systemPrompt append")
+                assertEquals(
+                    listOf(
+                        renderAcpRuntimeStateDelta(
+                            AgentContextPrefix(cwd = "/repo", requestUserInputMode = RequestUserInputMode.AskUser, agentPath = listOf(1)),
+                        ),
+                        "After missing",
+                    ),
+                    prompt.texts,
+                    "History instruction was carried via systemPrompt append and runtime state delta precedes the first prompt",
+                )
                 assertTrue(host.history().none { it is StableError })
                 assertFalse(wResumeMissing.isOpen || wNewBadAfterAppendFallback.isOpen)
                 assertTrue(wNewRecovered.isOpen)

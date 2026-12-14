@@ -266,7 +266,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val askChild = repo.createChild(root, cwd, Provider)
                     val awaitChild = repo.createChild(root, cwd, Provider)
                     val askQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Confirm", "Ready?")))
-                    repo.fixtureStorage(askChild.agentId).createAskUser(askQuestions)
+                    val askChildStorage = repo.fixtureStorage(askChild.agentId)
+                    askChildStorage.initialize(settings("ask-child", cwd))
+                    askChildStorage.createAskUser(askQuestions)
                     repo.completeAgent(askChild.agentId, AgentCompletionOutcome.Success, null)
 
                     val awaitChildStorage = repo.fixtureStorage(awaitChild.agentId)
@@ -1107,6 +1109,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         val root = repo.createFixture()
                         val child = repo.createChild(root, AgentCwd(TestDaemonId, "."), Provider)
                         val storage = repo.fixtureStorage(child.agentId)
+                        storage.initialize(settings("ask-race"))
                         coroutineScope {
                             val askJob = async(Dispatchers.IO) { storage.createAskUser(questions) }
                             val completeJob = async(Dispatchers.IO) {

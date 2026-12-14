@@ -4,10 +4,34 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponsesApiRequest
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
@@ -21,6 +45,7 @@ import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.flowOf
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -428,6 +453,132 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { TestC
             val roQuery = PostgresAgentSql(db).query("SELECT * FROM cloud_environment_shells")
             assertNotNull(roQuery.error)
             assertNull(roQuery.rows)
+        }
+    }
+
+    test("availableShellsProvider injects only available shells sorted without ProbeShells RPC and returns empty for missing or revoked environments") {
+        withFrontendHttpFixture(listen = false) { fixture ->
+            val db = fixture.database
+            val tokenStore = PostgresDeviceTokenStore(db)
+            val repo = EnvironmentShellRepository(db)
+            val targetEnv = EnvironmentId("env-shells-inject")
+            tokenStore.upsertEnvironment(
+                environmentId = targetEnv,
+                displayName = "Shell Inject Box",
+                osPlatform = OsPlatform.Linux,
+                hostname = "inject-box",
+            )
+            repo.syncAutoDetectedShells(
+                environmentId = targetEnv,
+                discoveredShells = listOf(autoBash, autoPython),
+                hostDefaultShell = "bash",
+            )
+            repo.upsertShell(
+                UpsertEnvironmentShellRequest(
+                    environmentId = targetEnv,
+                    name = "alpha-bash",
+                    kind = ShellKind.Bash,
+                    spec = ShellLaunchSpec.Derived(base = "bash", script = "export ALPHA=1"),
+                    mode = UpsertEnvironmentShellMode.CreateOnly,
+                ),
+            )
+            repo.upsertShell(
+                UpsertEnvironmentShellRequest(
+                    environmentId = targetEnv,
+                    name = "broken-py",
+                    kind = ShellKind.Python,
+                    spec = ShellLaunchSpec.Derived(base = "python", script = "import sys"),
+                    mode = UpsertEnvironmentShellMode.CreateOnly,
+                ),
+            )
+            // Removing python leaves broken-py registered but available == false.
+            repo.syncAutoDetectedShells(
+                environmentId = targetEnv,
+                discoveredShells = listOf(autoBash),
+                hostDefaultShell = "bash",
+            )
+
+            assertEquals(listOf("alpha-bash", "bash"), readAvailableShellNames(repo, targetEnv.value))
+            assertEquals(emptyList(), readAvailableShellNames(repo, "missing-env"))
+            assertEquals(emptyList(), readAvailableShellNames(repo, "   "))
+
+            val requests = mutableListOf<ResponsesApiRequest>()
+            coroutineScope {
+                InMemoryTurnStore().use { turnStore ->
+                    mockOpenAiClient {
+                        listModels { OpenAiResult.Success(ModelsResponse()) }
+                        createResponse { req ->
+                            requests += req
+                            flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-${requests.size}", endTurn = true)))
+                        }
+                    }.use { client ->
+                        ownedOpenAiModelCatalog(client).use { catalog ->
+                            val baseDeps = KodexAgentDependencies(
+                                client = client,
+                                modelCatalog = catalog,
+                                contextSettings = TestAgentContextSettings,
+                                turnStore = turnStore,
+                                remoteContextProvider = { _, _, _ -> RemoteContextScan.Available(emptyList()) },
+                            )
+                            // environmentHub = null proves zero ProbeShells daemon RPC is issued.
+                            val persistence = createPostgresBackendPersistence(
+                                owner = this,
+                                database = db,
+                                dependencies = baseDeps,
+                                environmentHub = null,
+                            )
+                            try {
+                                val sessions = persistence.sessionRepository as PostgresKodexSessionRepository
+                                val providerCfg = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
+                                val cwd = AgentCwd(targetEnv.value, "/work")
+                                val agentId = sessions.create(cwd, providerCfg)
+                                val storage = checkNotNull(sessions.getAgentStorage(agentId)) as MutableKodexAgentStorage
+                                storage.initialize(KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(providerCfg)))
+
+                                turnStore.enqueueControl(
+                                    agentId,
+                                    TurnControl.Steer("turn-1", events = listOf(StableUserMessage(listOf(ContentItem.InputText("hello"))))),
+                                )
+                                checkNotNull(sessions.newRuntime(agentId)).drainControls()
+
+                                assertTrue(tokenStore.revokeEnvironment(targetEnv))
+                                assertEquals(emptyList(), readAvailableShellNames(repo, targetEnv.value))
+
+                                turnStore.enqueueControl(
+                                    agentId,
+                                    TurnControl.Steer("turn-2", events = listOf(StableUserMessage(listOf(ContentItem.InputText("after revoke"))))),
+                                )
+                                checkNotNull(sessions.newRuntime(agentId)).drainControls()
+                            } finally {
+                                persistence.closeAndDrain()
+                            }
+                        }
+                    }
+                }
+            }
+
+            assertEquals(2, requests.size)
+            fun environmentContextText(req: ResponsesApiRequest): String = req.input
+                .filterIsInstance<ResponseItem.Message>()
+                .first { it.role == MessageRole.User }
+                .content.filterIsInstance<ContentItem.InputText>()
+                .joinToString("\n") { it.text }
+
+            val firstEnv = environmentContextText(requests[0])
+            assertContains(
+                firstEnv,
+                """
+                <shells>
+                  <shell>alpha-bash</shell>
+                  <shell>bash</shell>
+                </shells>
+                """.trimIndent().prependIndent("  "),
+            )
+            assertFalse("broken-py" in firstEnv)
+
+            val secondEnv = environmentContextText(requests[1])
+            assertFalse("<shells>" in secondEnv)
+            assertFalse("<shell>" in secondEnv)
         }
     }
 }

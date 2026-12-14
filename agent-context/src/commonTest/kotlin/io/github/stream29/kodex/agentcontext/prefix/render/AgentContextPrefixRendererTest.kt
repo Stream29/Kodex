@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.ContentItem
@@ -191,25 +192,28 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(runtime, "`await_event(message, timeout)` to suspend the running turn until the next mailbox event")
             assertContains(runtime, "background terminal exit, subagent completion, ask_user answer, or schedule trigger")
             assertContains(runtime, "a positive integer `timeout` in seconds")
+            assertContains(runtime, "Do not run `kodex event await` inside `spawn_terminal` to suspend your own turn; use the `await_event` model tool instead.")
+            assertContains(runtime, "Pass `shell` with an available shell name from `<environment_context>` (`<shells>`) or `kodex shell list`")
             assertContains(runtime, "If you are only waiting for the user's next turn, end your response instead")
-            for (retired in listOf("\"events\"", "`events`", "agent_stopped", "terminal_exited", "ask_user_answered", "duration_ms", "kodex event await")) {
+            for (retired in listOf("\"events\"", "`events`", "agent_stopped", "terminal_exited", "ask_user_answered", "duration_ms")) {
                 assertFalse(retired in runtime, "Built-in guidance for $mode contains $retired")
             }
         }
     }
 
-    test("shares terminal management and reserves CLI event waits for scripts and external clients") {
+    test("shares terminal management and neutral CLI event waits across runners") {
         val shared = renderSharedKodexCliInstructions()
         assertContains(shared, "<tool_cli_instructions>")
         assertContains(shared, "`kodex environment (list | connect | rename | remove)`")
         assertContains(shared, "`kodex environment list`")
         assertContains(shared, "kodex terminal (spawn | list | details | read | write | kill)")
-        assertContains(shared, "`spawn --env <env> [--cwd <dir>] <command>`")
+        assertContains(shared, "`spawn --env <env> [--cwd <dir>] [--shell <shell>] <command>`")
         assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "`kodex terminal spawn --no-notify` to suppress exit notifications to the calling Agent")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
-        assertContains(shared, "For shell scripts and external clients without the model tool, not for suspending a model turn")
+        assertContains(shared, "Wait for one or more backend events.")
+        assertFalse("not for suspending a model turn" in shared)
         assertContains(shared, "List each event target at most once and specify at most one `timeout`")
         assertContains(shared, """{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"}""")
         assertFalse("shortest" in shared)
@@ -315,24 +319,56 @@ val agentContextPrefixRendererTest by testSuite {
         assertFalse("/workspace" in rendered)
     }
 
-    test("environment context omits legacy shell tags while static CLI instructions advertise kodex shell") {
+    test("environment context renders available shells only when non-empty and CLI uses --stdin") {
         val shared = renderSharedKodexCliInstructions()
         assertContains(shared, "`kodex shell (list | refresh | add | update | remove | set-default)`")
-        assertContains(shared, "--script-stdin")
+        assertContains(shared, "derived shells accept `--base` with `--script` or `--stdin`")
+        assertFalse("--script-stdin" in shared)
 
-        val rendered = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
-        val userText = rendered.single { it.role == MessageRole.User }
+        val emptyShellsRendered = contextPrefix(availableShells = emptyList()).render().filterIsInstance<ResponseItem.Message>()
+        val emptyUserText = emptyShellsRendered.single { it.role == MessageRole.User }
             .content.filterIsInstance<ContentItem.InputText>().joinToString("\n") { it.text }
-        assertFalse("<shell>" in userText)
-        assertFalse("<shells>" in userText)
-        assertFalse("<os>" in userText)
+        assertFalse("<shell>" in emptyUserText)
+        assertFalse("<shells>" in emptyUserText)
+        assertFalse("<os>" in emptyUserText)
+
+        val withShellsRendered = contextPrefix(availableShells = listOf("bash", "conda&ml", "python"))
+            .render().filterIsInstance<ResponseItem.Message>()
+        val shellsUserText = withShellsRendered.single { it.role == MessageRole.User }
+            .content.filterIsInstance<ContentItem.InputText>().joinToString("\n") { it.text }
+        assertContains(
+            shellsUserText,
+            """
+            <shells>
+              <shell>bash</shell>
+              <shell>conda&amp;ml</shell>
+              <shell>python</shell>
+            </shells>
+            """.trimIndent().prependIndent("  "),
+        )
 
         // Developer message stays byte-identical across repeated renders (static KV-cache invariant).
-        val firstDev = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
+        val firstDev = contextPrefix(availableShells = listOf("bash")).render().filterIsInstance<ResponseItem.Message>()
             .single { it.role == MessageRole.Developer }
-        val secondDev = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
+        val secondDev = contextPrefix(availableShells = listOf("zsh")).render().filterIsInstance<ResponseItem.Message>()
             .single { it.role == MessageRole.Developer }
         assertEquals(firstDev, secondDev)
+    }
+
+    test("subagent completion prompt respects allowUserInput and waitingAction") {
+        val withAsk = renderSubagentCompletionRequiredPrompt(waitingAction = "`await_event`", allowUserInput = true)
+        assertContains(withAsk, "terminal, subagent, or user input")
+        assertContains(withAsk, "use `await_event` instead.")
+        assertContains(withAsk, "kodex agent complete --success")
+
+        val noAsk = renderSubagentCompletionRequiredPrompt(
+            waitingAction = "`kodex event await` (in your shell)",
+            allowUserInput = false,
+        )
+        assertContains(noAsk, "terminal or subagent")
+        assertContains(noAsk, "use `kodex event await` (in your shell) instead.")
+        assertFalse("or user input" in noAsk)
+        assertFalse("kodex ask" in noAsk)
     }
 }
 
@@ -358,6 +394,7 @@ private fun contextPrefix(
         name = "Test session",
     ),
     qualifiedCwd: QualifiedCwd? = QualifiedCwd("local", "/workspace"),
+    availableShells: List<String> = emptyList(),
 ): AgentContextPrefix = AgentContextPrefix(
     cwd = "/workspace",
     agentMd = agentMd,
@@ -365,6 +402,7 @@ private fun contextPrefix(
     sessionMeta = sessionMeta,
     requestUserInputMode = requestUserInputMode,
     qualifiedCwd = qualifiedCwd,
+    availableShells = availableShells,
 )
 
 private fun message(role: MessageRole, vararg sections: String): ResponseItem.Message =

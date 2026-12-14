@@ -357,6 +357,7 @@ internal class TestInMemoryBackendPersistence(
         toolSetFactory = dependencies.toolSetFactory,
         loadAgentPath = ::loadAgentPath,
         readCompletionStatus = ::readCompletionStatus,
+        availableShellsProvider = dependencies.availableShellsProvider,
     ).withTestToolSet()
 
     internal val streamingStore: InMemoryStreamingStore = InMemoryStreamingStore(ownedTurnStore)

@@ -4,14 +4,18 @@ import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.PropertyBuilder
 
 internal const val SpawnTerminalShellDescription: String =
-    "Shell name from the target environment's shell catalog (see `kodex shell list`). Defaults to the environment's default shell."
+    "Shell name from the target environment's available shells (see `<shells>` in `<environment_context>` or `kodex shell list`). " +
+        "Defaults to the environment's default shell; derived or non-POSIX shells execute `cmd` directly in their target environment."
 
 public actual val SpawnTerminalParametersSchema: ObjectPropertyDefinition =
     PropertyBuilder().obj {
         additionalProperties = false
         property("cmd") {
             required = true
-            string { description = "Nonblank shell command to execute in a pseudoterminal." }
+            string {
+                description = "Nonblank command or source text to execute in a pseudoterminal, interpreted directly by the selected `shell` " +
+                    "(for example, Python source directly when `shell` is `python`, or target commands for a derived shell)."
+            }
         }
         property("name") {
             required = true
