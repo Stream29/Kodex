@@ -162,19 +162,24 @@ internal suspend fun TestScope.withProvider(
     generation: () -> Long = { 1L },
     idleTtl: Duration = 60.seconds,
     profileDefaults: Map<String, String> = emptyMap(),
+    injectKodexSystemPrompt: Boolean = false,
+    environmentDisplayName: String = "Dev",
+    clientName: String = "ACP",
     monotonicTimeMs: () -> Long = { testScheduler.currentTime },
     timeSource: TimeSource.WithComparableMarks = testTimeSource,
     onOpenTransport: (String, List<String>) -> Unit = { _, _ -> },
+    beforeOpenTransport: suspend (String, List<String>) -> Unit = { _, _ -> },
     onServiceReady: (AcpClientConfigService) -> Unit = {},
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
-        private fun descriptor() = AcpEnvironmentDescriptor("env-1", "Dev", online(), generation = generation())
+        private fun descriptor() = AcpEnvironmentDescriptor("env-1", environmentDisplayName, online(), generation = generation())
         override fun listAcpEnvironments() = listOf(descriptor())
         override fun resolveEnvironmentByName(name: String) = descriptor().takeIf { it.displayName == name }
         override fun resolveEnvironmentById(environmentId: String) = descriptor().takeIf { it.environmentId == environmentId }
         override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?): Pair<Long, AcpTransport> {
             onOpenTransport(command, args)
+            beforeOpenTransport(command, args)
             return generation() to transport()
         }
         override suspend fun openTransport(
@@ -185,15 +190,16 @@ internal suspend fun TestScope.withProvider(
             invocationId: String,
         ): Pair<Long, AcpTransport> {
             onOpenTransport(command, args)
+            beforeOpenTransport(command, args)
             return generation() to transport().also { it.invocationId = invocationId }
         }
     }
     val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), env)
-    service.upsertClientConfig("acp", "ACP", "env-1", command, args, profileDefaults)
+    service.upsertClientConfig("acp", clientName, "env-1", command, args, profileDefaults)
     onServiceReady(service)
     val registry = DefaultAcpBridgeRegistry(
         backgroundScope, service, env, storageForAgent = { host.storage },
-        injectKodexSystemPrompt = false, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
+        injectKodexSystemPrompt = injectKodexSystemPrompt, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
     )
     try {
         registry.block(AcpLlmProvider(AgentId(1), registry, timeSource))
@@ -212,6 +218,7 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     var active = true
     var leaseOwned = true
     var failInvalidate: Throwable? = null
+    var failRollback: Throwable? = null
     var onInvalidate: suspend (String, String) -> Unit = { _, _ -> }
     var beforeSettlePending: suspend () -> Unit = {}
     var beforeSettingsPatch: suspend () -> Unit = {}
@@ -317,6 +324,7 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         expectedNextWatermark: Int,
         previousWatermark: Int?,
     ): Boolean {
+        failRollback?.let { throw it }
         val frontier = ownedFrontier(cleanup = true)
         if (frontier.mainTrackIndex < 0) return false
         val settings = storage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
@@ -405,18 +413,22 @@ internal class ProviderWire(
     private val closeIncomingOnClose: Boolean = true,
     private val beforeNew: () -> Unit = {},
     private val onClose: () -> Unit = {},
+    private val failClose: (() -> Exception)? = null,
     private val onCancel: suspend () -> Unit = {},
     private val failPromptSendLine: (() -> Throwable)? = null,
+    private val onInitialize: (suspend ProviderWire.(JsonElement, JsonObject) -> Boolean)? = null,
     private val onOpenSession: (suspend ProviderWire.(String, JsonElement, String, JsonObject) -> Boolean)? = null,
     private val onSetConfigOption: (suspend ProviderWire.(JsonElement, JsonObject) -> Unit)? = null,
     private val onPromptSendLine: (suspend ProviderWire.(JsonObject) -> Unit)? = null,
     private val onPrompt: suspend ProviderWire.(Prompt) -> Unit = {},
 ) : AcpTransport {
     data class Prompt(val id: JsonElement, val sid: String, val texts: List<String>)
+    data class RecordedRpc(val method: String, val id: JsonElement?, val sid: String?, val params: JsonObject)
 
     private val incoming = Channel<String>(Channel.UNLIMITED)
     val prompts = Channel<Prompt>(Channel.UNLIMITED)
     val methods = mutableListOf<String>()
+    val recordedRpcs = mutableListOf<RecordedRpc>()
     val newSessionParams = mutableListOf<JsonObject>()
     val cancellations = mutableListOf<String>()
     var invocationId: String? = null
@@ -433,6 +445,7 @@ internal class ProviderWire(
         val params = request.getValue("params").jsonObject
         val sid = params["sessionId"]?.jsonPrimitive?.content ?: createdSessionId
         methods += method
+        recordedRpcs += RecordedRpc(method = method, id = request["id"], sid = params["sessionId"]?.jsonPrimitive?.content, params = params)
         if (method == "session/cancel") {
             cancellations += sid
             onCancel()
@@ -490,9 +503,15 @@ internal class ProviderWire(
                     ))
                 }
             }
-            "initialize" -> reply(id, if (supportsAppend) parse(
-                """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
-            ) else buildJsonObject {})
+            "initialize" -> {
+                val customInit = onInitialize
+                if (customInit != null && customInit(id, params)) {
+                    return
+                }
+                reply(id, if (supportsAppend) parse(
+                    """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
+                ) else buildJsonObject {})
+            }
             else -> reply(id, buildJsonObject {})
         }
     }
@@ -555,5 +574,6 @@ internal class ProviderWire(
         onClose()
         if (closeIncomingOnClose) incoming.close()
         prompts.close()
+        failClose?.invoke()?.let { throw it }
     }
 }

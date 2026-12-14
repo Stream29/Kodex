@@ -70,12 +70,17 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -84,6 +89,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.TimeSource
@@ -153,7 +160,7 @@ public class AcpLlmProvider internal constructor(
     ) {
         private var startedAt: ComparableTimeMark? = null
         private var attempts: Int = 0
-        private var firstEmptyFailure: AcpEmptyModelCatalogException? = null
+        private var firstRetryableFailure: AcpNonRecoverableAttachException? = null
 
         fun nextAttemptNumber(): Int = ++attempts
 
@@ -165,15 +172,15 @@ public class AcpLlmProvider internal constructor(
             return (budget - mark.elapsedNow()).coerceAtLeast(Duration.ZERO)
         }
 
-        fun canRetryEmptyCatalog(): Boolean = isAgy && extraOpensRemaining > 0
+        fun canRetry(): Boolean = isAgy && extraOpensRemaining > 0
 
-        fun recordEmptyCatalogRetry(failure: AcpEmptyModelCatalogException) {
-            if (firstEmptyFailure == null) firstEmptyFailure = failure
+        fun recordRetry(failure: AcpNonRecoverableAttachException) {
+            if (firstRetryableFailure == null) firstRetryableFailure = failure
             extraOpensRemaining--
         }
 
         fun exhaustedEmptyCatalog(last: AcpEmptyModelCatalogException): AcpEmptyModelCatalogException {
-            val first = firstEmptyFailure
+            val first = firstRetryableFailure
             return if (first == null) {
                 last
             } else {
@@ -186,8 +193,36 @@ public class AcpLlmProvider internal constructor(
             }
         }
 
+        fun exhaustedSessionNew(last: AcpSessionNewRejectedException): AcpSessionNewRejectedException {
+            val first = firstRetryableFailure
+            return if (first == null) {
+                last
+            } else {
+                buildExhaustedSessionNewRejectedException(
+                    first = first,
+                    last = last,
+                    attempts = attempts,
+                    elapsedMs = maxOf(last.elapsedMs, elapsed().inWholeMilliseconds),
+                )
+            }
+        }
+
+        fun exhaustedBudgetBeforeBackoff(last: AcpSessionNewRejectedException): AcpColdAttachTimeoutException {
+            val totalElapsedMs = maxOf(last.elapsedMs, elapsed().inWholeMilliseconds)
+            return buildColdAttachTimeoutException(
+                operation = "newSession",
+                stage = "session_new_retry_backoff",
+                client = client,
+                attempts = attempts,
+                elapsedMs = totalElapsedMs,
+                budgetMs = budget.inWholeMilliseconds,
+                cause = last,
+                priorFailure = firstRetryableFailure,
+            )
+        }
+
         fun enrichTimeout(timeout: AcpColdAttachTimeoutException): AcpColdAttachTimeoutException {
-            val first = firstEmptyFailure
+            val first = firstRetryableFailure
             val totalElapsedMs = maxOf(timeout.elapsedMs, elapsed().inWholeMilliseconds)
             if (first == null && totalElapsedMs == timeout.elapsedMs && attempts == timeout.attempts) {
                 return timeout
@@ -200,8 +235,101 @@ public class AcpLlmProvider internal constructor(
                 elapsedMs = totalElapsedMs,
                 budgetMs = timeout.budgetMs,
                 cause = timeout.cause,
-                priorEmptyCatalog = first,
+                priorFailure = first,
             )
+        }
+
+        fun attachPriorFailure(failure: AcpNonRecoverableAttachException): AcpNonRecoverableAttachException {
+            firstRetryableFailure?.let { failure.addSuppressedIfSafe(it) }
+            return failure
+        }
+    }
+
+    private sealed interface PreemptibleOutcome<out T> {
+        data class Completed<T>(val value: T) : PreemptibleOutcome<T>
+        data object Preempted : PreemptibleOutcome<Nothing>
+    }
+
+    private suspend fun <T> runPreemptible(
+        host: ProviderHost,
+        handle: AcpBridgeHandle,
+        client: AcpClientConfig,
+        requireCurrent: () -> Unit,
+        checkPreemption: Boolean,
+        block: suspend () -> T,
+    ): PreemptibleOutcome<T> {
+        if (!checkPreemption) {
+            return PreemptibleOutcome.Completed(block())
+        }
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        requireCurrent()
+        handle.requireExpectedGeneration(client)
+        if (host.hasValidPreemptingControl()) return PreemptibleOutcome.Preempted
+
+        return coroutineScope {
+            val preempted = AtomicBoolean(false)
+            val workJob = AtomicReference<Deferred<Result<T>>?>(null)
+            val observerJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                host.observePreemptingControl().collect {
+                    val running = workJob.get()
+                    if (running != null && running.isCompleted) return@collect
+                    val stillValid = try {
+                        currentCoroutineContext().ensureActive()
+                        host.requireActiveTurn()
+                        requireCurrent()
+                        handle.requireExpectedGeneration(client)
+                        host.hasValidPreemptingControl()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Lease loss, registry retirement, disconnect, or generation change must NOT
+                        // be converted into preemption deferral.
+                        return@collect
+                    }
+                    if (stillValid && preempted.compareAndSet(false, true)) {
+                        workJob.get()?.cancel(AcpAttachPreemptedCancellation())
+                        throw AcpAttachPreemptedCancellation()
+                    }
+                }
+            }
+            if (preempted.get()) {
+                withContext(NonCancellable) { observerJob.cancelAndJoin() }
+                return@coroutineScope PreemptibleOutcome.Preempted
+            }
+            val started = async {
+                try {
+                    Result.success(block())
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Result.failure(failure)
+                }
+            }
+            workJob.set(started)
+            if (preempted.get()) {
+                started.cancel(AcpAttachPreemptedCancellation())
+            }
+            try {
+                PreemptibleOutcome.Completed(started.await().getOrThrow())
+            } catch (cancelled: CancellationException) {
+                // Parent cancel, Stop, lease loss, registry retirement, and offline/generation change
+                // always take precedence over preemption deferral.
+                currentCoroutineContext().ensureActive()
+                host.requireActiveTurn()
+                requireCurrent()
+                handle.requireExpectedGeneration(client)
+                if (preempted.get() && cancelled.isAcpAttachPreemptedCancellation()) {
+                    PreemptibleOutcome.Preempted
+                } else {
+                    throw cancelled
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    observerJob.cancelAndJoin()
+                    if (!started.isCompleted) started.cancelAndJoin()
+                }
+            }
         }
     }
 
@@ -220,37 +348,105 @@ public class AcpLlmProvider internal constructor(
             currentCoroutineContext().ensureActive()
             host.requireActiveTurn()
             requireCurrent()
+            handle.requireExpectedGeneration(client)
             if (checkPreemption && host.hasValidPreemptingControl()) return null
-            registry.ensureEnvironmentOnline(client)
             val remaining = recovery.remainingColdAttachBudget()
             val attemptNumber = recovery.nextAttemptNumber()
             val elapsedBefore = recovery.elapsed()
-            val result = try {
-                handle.ensureAttached(
-                    clientConfig = client,
-                    cwd = settings.cwd.path,
-                    expectedExternalSessionId = expectedExternalSessionId,
-                    configOverrides = settings.acpRunner.providerConfig.configOverrides,
-                    newSessionHistoryPrompt = historyPrompt,
-                    coldAttachRemaining = remaining,
-                    attemptNumber = attemptNumber,
-                    totalElapsed = elapsedBefore,
-                )
+            val createdResult = AtomicReference<AcpAttachResult.Created?>(null)
+            val attachOutcome = try {
+                runPreemptible(
+                    host = host,
+                    handle = handle,
+                    client = client,
+                    requireCurrent = requireCurrent,
+                    checkPreemption = checkPreemption,
+                ) {
+                    handle.ensureAttached(
+                        clientConfig = client,
+                        cwd = settings.cwd.path,
+                        expectedExternalSessionId = expectedExternalSessionId,
+                        configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                        newSessionHistoryPrompt = historyPrompt,
+                        coldAttachRemaining = remaining,
+                        attemptNumber = attemptNumber,
+                        totalElapsed = elapsedBefore,
+                    ).also { attachedResult ->
+                        if (attachedResult is AcpAttachResult.Created) {
+                            createdResult.set(attachedResult)
+                        }
+                    }
+                }
             } catch (empty: AcpEmptyModelCatalogException) {
                 currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 requireCurrent()
-                registry.ensureEnvironmentOnline(client)
-                if (!recovery.canRetryEmptyCatalog()) {
+                handle.requireExpectedGeneration(client)
+                if (!recovery.canRetry()) {
                     throw recovery.exhaustedEmptyCatalog(empty)
                 }
                 if (checkPreemption && host.hasValidPreemptingControl()) {
                     return null
                 }
-                recovery.recordEmptyCatalogRetry(empty)
+                recovery.recordRetry(empty)
+                continue
+            } catch (rejected: AcpSessionNewRejectedException) {
+                currentCoroutineContext().ensureActive()
+                host.requireActiveTurn()
+                requireCurrent()
+                handle.requireExpectedGeneration(client)
+                if (!rejected.retryableAgyInternalError || !recovery.canRetry()) {
+                    throw recovery.exhaustedSessionNew(rejected)
+                }
+                if (checkPreemption && host.hasValidPreemptingControl()) {
+                    return null
+                }
+                val remainingBeforeBackoff = recovery.remainingColdAttachBudget()
+                if (remainingBeforeBackoff != null && remainingBeforeBackoff <= AgySessionNewRetryBackoff) {
+                    throw recovery.exhaustedBudgetBeforeBackoff(rejected)
+                }
+                recovery.recordRetry(rejected)
+                val backoffOutcome = runPreemptible(
+                    host = host,
+                    handle = handle,
+                    client = client,
+                    requireCurrent = requireCurrent,
+                    checkPreemption = checkPreemption,
+                ) {
+                    delay(AgySessionNewRetryBackoff)
+                }
+                if (backoffOutcome is PreemptibleOutcome.Preempted) {
+                    return null
+                }
+                currentCoroutineContext().ensureActive()
+                host.requireActiveTurn()
+                requireCurrent()
+                handle.requireExpectedGeneration(client)
+                if (checkPreemption && host.hasValidPreemptingControl()) {
+                    return null
+                }
                 continue
             } catch (timeout: AcpColdAttachTimeoutException) {
                 throw recovery.enrichTimeout(timeout)
+            } catch (nonRecoverable: AcpNonRecoverableAttachException) {
+                throw recovery.attachPriorFailure(nonRecoverable)
+            } catch (failure: Throwable) {
+                createdResult.get()?.let { created ->
+                    val id = handle.currentAttachmentIdentity(created.externalSessionId)
+                    handle.closeAttachmentIfMatches(id, planned = failure.isAcpAttachPreemptedCancellation())
+                }
+                throw failure
+            }
+
+            val result = when (attachOutcome) {
+                PreemptibleOutcome.Preempted -> {
+                    createdResult.get()?.let { created ->
+                        val id = handle.currentAttachmentIdentity(created.externalSessionId)
+                        handle.closeAttachmentIfMatches(id, planned = true)
+                    }
+                    return null
+                }
+                is PreemptibleOutcome.Completed -> attachOutcome.value
             }
 
             val createdNow = result is AcpAttachResult.Created
@@ -260,7 +456,7 @@ public class AcpLlmProvider internal constructor(
                 host.requireActiveTurn()
                 requireCurrent()
                 if (result !is AcpAttachResult.ExternalMissing) {
-                    registry.ensureEnvironmentOnline(client)
+                    handle.requireExpectedGeneration(client)
                     handle.requireAttachmentReady(client, settings.cwd, result.externalSessionId)
                 }
                 if (checkPreemption && host.hasValidPreemptingControl()) {
@@ -369,8 +565,10 @@ public class AcpLlmProvider internal constructor(
 
             val key = settings.bridgeKey()
             return registry.withBridgeChecked(key) { handle, client, requireCurrent ->
+                currentCoroutineContext().ensureActive()
                 host.requireActiveTurn()
                 requireCurrent()
+                handle.requireExpectedGeneration(client)
                 if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
 
                 val isAgy = isAgyCommand(client.command)
@@ -414,8 +612,10 @@ public class AcpLlmProvider internal constructor(
                         ) ?: return@withBridgeChecked RequestFinish.Deferred
                     }
                     is AcpAttachResult.ExternalMissing -> restored.keepCause {
+                        currentCoroutineContext().ensureActive()
                         host.requireActiveTurn()
                         requireCurrent()
+                        handle.requireExpectedGeneration(client)
                         if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
                         val refreshedCold = planColdStart(frozenFrontier, b)
                         coldPlan = refreshedCold
@@ -476,8 +676,11 @@ public class AcpLlmProvider internal constructor(
                 // Never publish a stream or send a prompt for a turn that lost ownership on attach.
                 var enteredPrompt = false
                 val executionResult = try {
+                    currentCoroutineContext().ensureActive()
                     host.requireActiveTurn()
                     requireCurrent()
+                    handle.requireExpectedGeneration(client)
+                    handle.requireAttachmentReady(client, settings.cwd, attached.externalSessionId)
                     if (host.hasValidPreemptingControl()) {
                         if (created) handle.closeAttachmentIfMatches(attachedIdentity, planned = true)
                         return@withBridgeChecked RequestFinish.Deferred
@@ -489,6 +692,7 @@ public class AcpLlmProvider internal constructor(
                             handle = handle,
                             client = client,
                             registry = registry,
+                            requireCurrent = requireCurrent,
                             sink = this,
                             continuation = continuation,
                             isAgy = isAgy,
@@ -545,6 +749,7 @@ public class AcpLlmProvider internal constructor(
         private val handle: AcpBridgeHandle,
         private val client: AcpClientConfig,
         private val registry: DefaultAcpBridgeRegistry,
+        private val requireCurrent: () -> Unit,
         private val sink: ProviderStreamSink,
         private val continuation: StableContinuation,
         private val isAgy: Boolean,
@@ -632,7 +837,9 @@ public class AcpLlmProvider internal constructor(
                                 parts = parts,
                                 preemptingControlChanges = host.observePreemptingControl(),
                                 beforePrompt = {
+                                    currentCoroutineContext().ensureActive()
                                     host.requireActiveTurn()
+                                    requireCurrent()
                                     handle.requireTransportReady(cursor.externalSessionId)
                                     if (host.hasValidPreemptingControl()) return@prompt false
                                     handle.requireAgyReadyBeforeSend(
@@ -652,7 +859,9 @@ public class AcpLlmProvider internal constructor(
                                             listOf(StableContinuationInvalid("legacy_watermark_unknown")),
                                         )
                                         val afterInvalidation = frozenFrontier.copy(mainTrackIndex = invIndex)
+                                        currentCoroutineContext().ensureActive()
                                         host.requireActiveTurn()
+                                        requireCurrent()
                                         handle.requireTransportReady(cursor.externalSessionId)
                                         if (host.hasValidPreemptingControl()) return@prompt false
                                         handle.requireAgyReadyBeforeSend(
@@ -691,7 +900,9 @@ public class AcpLlmProvider internal constructor(
                                     true
                                 },
                                 beforeSendFinalCheck = {
+                                    currentCoroutineContext().ensureActive()
                                     host.requireActiveTurn()
+                                    requireCurrent()
                                     handle.requireTransportReady(cursor.externalSessionId)
                                     if (host.hasValidPreemptingControl()) return@prompt false
                                     handle.requireAgyReadyBeforeSend(
@@ -1424,7 +1635,7 @@ private fun Throwable.acpDiagnostic(): String = formatMcpDiagnostic(this).withou
 private inline fun <T> AcpAttachResult.ExternalMissing.keepCause(action: () -> T): T = try {
     action()
 } catch (failure: Exception) {
-    if (failure !== cause) failure.addSuppressed(cause)
+    failure.addSuppressedIfSafe(cause)
     throw failure
 }
 
@@ -1432,7 +1643,7 @@ private suspend fun Exception.suppressCleanup(action: suspend () -> Unit) {
     try {
         action()
     } catch (cleanup: Exception) {
-        if (cleanup !== this) addSuppressed(cleanup)
+        addSuppressedIfSafe(cleanup)
     }
 }
 

@@ -6,8 +6,10 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
@@ -20,10 +22,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -33,6 +38,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -48,6 +57,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -1205,6 +1215,790 @@ class AcpLlmProviderLiveConfigOptionsTest {
             ) { provider ->
                 assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Non-agy default model"))))
                 assertEquals(listOf("Non-agy default model"), wire.prompts.receive().texts)
+            }
+        }
+    }
+
+    @Test
+    fun agySessionNewInternalErrorRecoversOnceWith100msBackoffAcrossArgsCwdReconfigureExternalMissingAndAppendFallback() = runTest {
+        // 1) Normal args cold start + data == null -> close bad bridge, backoff 100 ms, reopen once, succeed cleanly.
+        run {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val events = mutableListOf<Pair<Long, String>>()
+            val openedArgs = mutableListOf<Pair<String, List<String>>>()
+            val normalArgs = listOf("acp", "--dangerously-skip-permissions")
+            val w1 = ProviderWire(
+                createdSessionId = "ext-bad-1",
+                onClose = { events += testScheduler.currentTime to "close:1" },
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-good-1",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Recovered normal args") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    events += testScheduler.currentTime to "open:$opens"
+                    wires.removeFirst()
+                },
+                command = "agy",
+                args = normalArgs,
+                onOpenTransport = { cmd, args -> openedArgs += cmd to args },
+            ) { provider ->
+                val running = async { request(provider, host, host.accept(user("Cold normal args"))) }
+                runCurrent()
+                assertEquals(1, opens, "Must wait 100 ms backoff before opening replacement bridge")
+                assertFalse(w1.isOpen, "Bad bridge must close before 100 ms backoff")
+                advanceTimeBy(99.milliseconds)
+                runCurrent()
+                assertEquals(1, opens, "Replacement bridge must not open before 100 ms")
+                advanceTimeBy(1.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, running.await())
+
+                assertEquals(listOf("agy" to normalArgs, "agy" to normalArgs), openedArgs)
+                assertEquals(listOf(0L to "open:1", 0L to "close:1", 100L to "open:2"), events)
+                assertEquals(listOf("initialize", "session/new"), w1.methods)
+                assertEquals(listOf("initialize", "session/new", "session/prompt"), w2.methods)
+                assertNotEquals(assertNotNull(w1.invocationId), assertNotNull(w2.invocationId))
+                assertFalse(hasLiveBridge(AgentId(1), w1.invocationId!!, "env-1", 1L))
+                assertTrue(hasLiveBridge(AgentId(1), w2.invocationId!!, "env-1", 1L))
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-good-1", prompt.sid)
+                assertEquals(listOf("Cold normal args"), prompt.texts)
+                assertTrue(host.history().none { it is StableError })
+                val continuations = host.history().filterIsInstance<StableContinuation>()
+                assertEquals(2, continuations.size)
+                assertTrue(continuations.all { (it.cursor as? ContinuationCursor.Acp)?.externalSessionId == "ext-good-1" })
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
+        }
+
+        // 2) --process-per-session args + cwd switch (ExecutionReconfigured) + data == JsonNull +
+        // immediate peer EOF right after sending -32603 (simulating agy front retiring worker 1).
+        run {
+            val baseTime = testScheduler.currentTime
+            val host = TestHost(acpSettings())
+            host.accept(user("Prior work in /repo"))
+            host.storage.commit(listOf(assistant("Done in /repo")))
+            host.seedContinuation("ext-old-cwd", lastDispatchedCommitIndex = 1)
+            val newCwdSettings = host.settings().copy(cwd = AgentCwd("env-1", "/repo/DeviceManagement"))
+            host.storage.commit(listOf(newCwdSettings, StableContinuationInvalid("switch_llm")))
+
+            val ppsArgs = listOf("acp", "--process-per-session", "--dangerously-skip-permissions")
+            val openedArgs = mutableListOf<Pair<String, List<String>>>()
+            val openTimes = mutableListOf<Long>()
+            val w1 = ProviderWire(
+                createdSessionId = "ext-bad-eof",
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = JsonNull, code = -32603)
+                        // Peer closes transport / EOFs immediately after writing the JSON-RPC error frame.
+                        finishIncoming()
+                        yield()
+                        yield()
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-new-cwd",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Recovered after cwd switch and immediate EOF") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(
+                host,
+                {
+                    openTimes += testScheduler.currentTime - baseTime
+                    wires.removeFirst()
+                },
+                command = "agy",
+                args = ppsArgs,
+                onOpenTransport = { cmd, args -> openedArgs += cmd to args },
+            ) { provider ->
+                val turn = host.accept(user("Continue in DeviceManagement"))
+                    .copy(resumeReason = ResumeReason.ExecutionReconfigured)
+                val running = async { request(provider, host, turn) }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, running.await())
+
+                assertEquals(listOf("agy" to ppsArgs, "agy" to ppsArgs), openedArgs)
+                assertEquals(listOf(0L, 100L), openTimes)
+                assertFalse(w1.isOpen)
+                assertTrue(w2.isOpen)
+                assertEquals("/repo/DeviceManagement", w2.newSessionParams.single()["cwd"]?.jsonPrimitive?.content)
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-new-cwd", prompt.sid)
+                assertTrue(prompt.texts.any { "kodex agent sql --stdin" in it }, prompt.texts.toString())
+                assertTrue(prompt.texts.any { AcpLlmProvider.continuationPrompt(ResumeReason.ExecutionReconfigured) == it }, prompt.texts.toString())
+                assertTrue(prompt.texts.any { it == "Continue in DeviceManagement" }, prompt.texts.toString())
+                assertTrue(host.history().none { it is StableError })
+                assertEquals(1, host.history().count { it is StableContinuationInvalid && it.reason == "switch_llm" })
+            }
+        }
+
+        // 3) resume/load -> ExternalMissing -> new with injectKodexSystemPrompt + supportsAppend:
+        // Attempt 1 session/new rejects append (-32602), falls back without append and hits -32603 ->
+        // backoff 100 ms -> Attempt 2 succeeds with systemPromptAppendApplied=true (history instruction via append, not duplicated in prompt).
+        run {
+            val host = TestHost(acpSettings())
+            host.accept(user("Historical context"))
+            host.storage.commit(listOf(assistant("Historical reply")))
+            host.seedContinuation("ext-stale-missing", lastDispatchedCommitIndex = 1)
+
+            val wResumeMissing = ProviderWire(
+                resumeUnsupportedFallbackToLoad = true,
+                resumeMissing = true,
+            )
+            var firstNewAttempts = 0
+            val wNewBadAfterAppendFallback = ProviderWire(
+                createdSessionId = "ext-bad-append",
+                supportsAppend = true,
+                onOpenSession = { method, id, _, params ->
+                    if (method == "session/new") {
+                        firstNewAttempts++
+                        if (firstNewAttempts == 1) {
+                            assertNotNull(params["systemPrompt"], "First session/new must carry systemPrompt append")
+                            fail(id, "Invalid params: systemPrompt rejected", code = -32602)
+                        } else {
+                            assertNull(params["systemPrompt"], "Fallback session/new must omit systemPrompt")
+                            fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val wNewRecovered = ProviderWire(
+                createdSessionId = "ext-recovered-missing",
+                supportsAppend = true,
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Rebuilt after missing and -32603") },
+            )
+            val wires = ArrayDeque(listOf(wResumeMissing, wNewBadAfterAppendFallback, wNewRecovered))
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    wires.removeFirst()
+                },
+                command = "agy",
+                args = listOf("acp", "--process-per-session"),
+                injectKodexSystemPrompt = true,
+            ) { provider ->
+                val running = async { request(provider, host, host.accept(user("After missing"))) }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, running.await())
+
+                assertEquals(3, opens, "1 resume/load + 2 session/new (1 extra open)")
+                assertEquals(listOf("initialize", "session/resume", "session/load"), wResumeMissing.methods)
+                assertEquals(listOf("initialize", "session/new", "session/new"), wNewBadAfterAppendFallback.methods)
+                assertEquals(listOf("initialize", "session/new", "session/prompt"), wNewRecovered.methods)
+                assertEquals(
+                    listOf(StableContinuationInvalid("external_session_missing")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+                assertNotNull(wNewRecovered.newSessionParams.single()["systemPrompt"])
+                val prompt = wNewRecovered.prompts.receive()
+                assertEquals("ext-recovered-missing", prompt.sid)
+                assertEquals(listOf("After missing"), prompt.texts, "History instruction was carried via systemPrompt append")
+                assertTrue(host.history().none { it is StableError })
+                assertFalse(wResumeMissing.isOpen || wNewBadAfterAppendFallback.isOpen)
+                assertTrue(wNewRecovered.isOpen)
+            }
+        }
+    }
+
+    @Test
+    fun agySessionNewInternalErrorExhaustionImmediateEof45sBudgetUnder100msRemainingAndRedaction() = runTest {
+        // 1) Two consecutive -32603 errors (both followed by immediate EOF, first after -32602 append fallback,
+        // second with transport close failure) exhaust cleanly as ordinary non-recoverable failure with full diagnostics.
+        run {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            var w1NewCalls = 0
+            val w1 = ProviderWire(
+                supportsAppend = true,
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        w1NewCalls++
+                        if (w1NewCalls == 1) {
+                            fail(id, "Invalid params: Bearer sk-secret-append-111\u0000", code = -32602)
+                        } else {
+                            fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                            finishIncoming()
+                            yield()
+                            yield()
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                supportsAppend = true,
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = JsonNull, code = -32603)
+                        finishIncoming()
+                        yield()
+                        yield()
+                        true
+                    } else {
+                        false
+                    }
+                },
+                failClose = { IllegalStateException("close-cleanup-secret api_key=leak999\u0000") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    wires.removeFirst()
+                },
+                command = "agy",
+                args = listOf("acp", "--process-per-session"),
+                injectKodexSystemPrompt = true,
+            ) { provider ->
+                val running = async {
+                    val thrown: Throwable = assertFailsWith<Exception> {
+                        request(provider, host, host.accept(user("Double -32603")))
+                    }
+                    assertFalse(thrown is CancellationException)
+                    assertFalse(thrown is RecoverableTurnInterruptionException)
+                    assertFalse(AcpBridgeHandle.isDisconnectError(thrown))
+                    assertIs<AcpSessionNewRejectedException>(thrown)
+                }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                val failure = running.await()
+                assertEquals(2, opens)
+                assertFalse(w1.isOpen || w2.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure && w2.prompts.tryReceive().isFailure)
+                assertTrue(w1.cancellations.isEmpty() && w2.cancellations.isEmpty())
+                assertTrue(host.publishedAskCleanupHeads.isEmpty(), "Online exhaustion must NOT cancel pending Ask")
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+
+                val topMessage = failure.message.orEmpty()
+                assertTrue("acp" in topMessage && "env-1" in topMessage, topMessage)
+                assertTrue("session_new" in topMessage && "2 attempts" in topMessage, topMessage)
+                assertTrue("First failure:" in topMessage && "Final failure:" in topMessage, topMessage)
+                assertTrue("-32603" in topMessage && AgySessionNewInternalErrorMessage in topMessage, topMessage)
+                assertFalse('\u0000' in topMessage, topMessage)
+                assertFalse("sk-secret-append-111" in topMessage, topMessage)
+                assertFalse("leak999" in topMessage, topMessage)
+
+                val finalCause = assertIs<AcpSessionNewRejectedException>(failure.cause)
+                assertEquals("-32603", finalCause.rpcCause.code)
+                assertTrue(finalCause.suppressedExceptions.any { "close-cleanup-secret" in it.message.orEmpty() })
+                val firstSuppressed = assertIs<AcpSessionNewRejectedException>(
+                    failure.suppressedExceptions.first { it is AcpSessionNewRejectedException },
+                )
+                assertTrue(firstSuppressed.rpcCause.suppressedExceptions.any { it is AcpRpcException && it.code == "-32602" })
+            }
+        }
+
+        // 2) Attempt 1 takes 20 s -> -32603 -> 100 ms backoff -> Attempt 2 hangs -> total budget expires at 45 s (not reset).
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        delay(20.seconds)
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                onOpenSession = { method, _, _, _ -> method == "session/new" }, // Hang forever
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async {
+                    val thrown: Throwable = assertFailsWith<Exception> {
+                        request(provider, host, host.accept(user("Second hangs until 45s")))
+                    }
+                    assertFalse(thrown is RecoverableTurnInterruptionException)
+                    assertIs<AcpColdAttachTimeoutException>(thrown)
+                }
+                advanceTimeBy(44_999.milliseconds)
+                runCurrent()
+                assertFalse(running.isCompleted)
+                advanceTimeBy(1.milliseconds)
+                runCurrent()
+                val timeout = running.await()
+                assertEquals(2, timeout.attempts)
+                assertEquals(45_000L, timeout.elapsedMs)
+                assertTrue("session_new" in timeout.message.orEmpty(), timeout.message)
+                assertTrue("Prior attempt failure:" in timeout.message.orEmpty(), timeout.message)
+                assertTrue(timeout.suppressedExceptions.any { it is AcpSessionNewRejectedException })
+                assertFalse(w1.isOpen || w2.isOpen)
+                assertTrue(w2.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 3) Remaining budget <= 100 ms after Attempt 1 (both exact 100 ms and 50 ms remaining):
+        // MUST NOT delay 100 ms, MUST NOT open 2nd bridge, exhausts directly as ordinary timeout with -32603 cause.
+        for (attempt1DurationMs in listOf(44_900L, 44_950L)) {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val startTime = testScheduler.currentTime
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        // Split across openTransport + session/new below 30 s per-RPC timeout so we reach 44.9 s online.
+                        delay(20.seconds)
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(
+                host,
+                {
+                    opens++
+                    w1
+                },
+                command = "agy",
+                beforeOpenTransport = { _, _ ->
+                    delay((attempt1DurationMs - 20_000L).milliseconds)
+                },
+            ) { provider ->
+                val running = async {
+                    val thrown: Throwable = assertFailsWith<Exception> {
+                        request(provider, host, host.accept(user("Under 100ms remaining")))
+                    }
+                    assertFalse(thrown is CancellationException)
+                    assertFalse(thrown is RecoverableTurnInterruptionException)
+                    assertIs<AcpColdAttachTimeoutException>(thrown)
+                }
+                advanceTimeBy(attempt1DurationMs.milliseconds)
+                runCurrent()
+                assertTrue(running.isCompleted, "Must exhaust immediately without waiting 100 ms backoff")
+                val timeout = running.await()
+                assertEquals(attempt1DurationMs, testScheduler.currentTime - startTime)
+                assertEquals(1, opens, "Must NOT open a 2nd bridge when remaining <= 100 ms")
+                assertEquals("session_new_retry_backoff", timeout.stage)
+                val causeRejected = assertIs<AcpSessionNewRejectedException>(timeout.cause)
+                assertEquals("-32603", causeRejected.rpcCause.code)
+                assertFalse(w1.isOpen)
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
+        }
+    }
+
+    @Test
+    fun agySessionNewRetryExcludesNonAgyVariantsNonNullDataInitializeNotFoundAndOtherStages() = runTest {
+        // 1) Non-agy contrast with environment displayName AND client profile name containing "agy",
+        // but command = "test-acp": MUST NOT retry -32603 "Failed to start Antigravity conversation".
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(
+                host,
+                { opens++; wire },
+                command = "test-acp",
+                environmentDisplayName = "agy-thinkpad",
+                clientName = "agy-profile",
+            ) { provider ->
+                val err = assertFailsWith<AcpSessionNewRejectedException> {
+                    request(provider, host, host.accept(user("Non-agy display name")))
+                }
+                assertFalse(err.retryableAgyInternalError)
+                assertEquals(1, opens, "Environment/profile name containing agy must NOT trigger agy retry")
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 2) Same code different text, same text different code, non-null data (with credentials & NUL),
+        // "not found" / "bridge disconnected" text on session/new, and -32602 param error: ALL zero retry, zero Ask cleanup.
+        data class NonRetryableCase(
+            val label: String,
+            val code: Int,
+            val message: String,
+            val data: JsonElement? = null,
+        )
+        val nonRetryableCases = listOf(
+            NonRetryableCase("same-code-diff-text", -32603, "Failed to start Antigravity conversation."),
+            NonRetryableCase("same-code-case-variant", -32603, "failed to start antigravity conversation"),
+            NonRetryableCase("same-text-diff-code", -32000, AgySessionNewInternalErrorMessage),
+            NonRetryableCase("non-null-empty-string-data", -32603, AgySessionNewInternalErrorMessage, JsonPrimitive("")),
+            NonRetryableCase("non-null-empty-object-data", -32603, AgySessionNewInternalErrorMessage, JsonObject(emptyMap())),
+            NonRetryableCase(
+                "non-null-secret-data",
+                -32603,
+                AgySessionNewInternalErrorMessage,
+                JsonPrimitive("Authorization: Bearer sk-data-secret-42\u0000"),
+            ),
+            NonRetryableCase("not-found-text", -32000, "Session not found while creating"),
+            NonRetryableCase("bridge-disconnected-text", -32000, "bridge disconnected from backend"),
+            NonRetryableCase("param-rejection", -32602, "Invalid params"),
+        )
+        for (case in nonRetryableCases) {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val wire = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, case.message, data = case.data, code = case.code)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val thrown: Throwable = assertFailsWith<Exception>(case.label) {
+                    request(provider, host, host.accept(user("Case ${case.label}")))
+                }
+                assertFalse(thrown is RecoverableTurnInterruptionException, case.label)
+                val rejected = assertIs<AcpSessionNewRejectedException>(thrown, case.label)
+                assertFalse(rejected.retryableAgyInternalError, case.label)
+                assertEquals(1, opens, case.label)
+                assertFalse(AcpBridgeHandle.isDisconnectError(rejected), case.label)
+                assertTrue(wire.prompts.tryReceive().isFailure, case.label)
+                assertTrue(host.publishedAskCleanupHeads.isEmpty(), case.label)
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+                val rendered = rejected.message.orEmpty()
+                assertFalse("sk-data-secret-42" in rendered, rendered)
+                assertFalse('\u0000' in rendered, rendered)
+                if (case.label == "non-null-secret-data") {
+                    assertTrue("<redacted>" in rendered, rendered)
+                }
+            }
+        }
+
+        // 3) Missing sessionId in session/new response -> zero retry, non-recoverable failure.
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        reply(id, buildJsonObject {})
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val err = assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Missing sid")))
+                }
+                assertFalse(err is RecoverableTurnInterruptionException)
+                assertEquals(1, opens)
+                assertTrue("no sessionId" in err.message.orEmpty(), err.message)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+
+        // 4) With existing cursor + pending Ask, initialize returning "Session not found" (even with immediate EOF)
+        // MUST NOT invalidate cursor, MUST NOT clear Ask, MUST NOT fall back to session/new, zero retry.
+        run {
+            val host = seededHost("ext-keep-init")
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val wire = ProviderWire(
+                onInitialize = { id, _ ->
+                    fail(id, "Session not found: Authorization: Bearer sk-init-secret\u0000", code = -32000)
+                    finishIncoming()
+                    yield()
+                    yield()
+                    true
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val thrown: Throwable = assertFailsWith<Exception> {
+                    request(provider, host, host.accept(user("Init not found")))
+                }
+                assertFalse(thrown is RecoverableTurnInterruptionException)
+                val initErr = assertIs<AcpInitializeRejectedException>(thrown)
+                assertEquals(1, opens)
+                assertEquals(listOf("initialize"), wire.methods)
+                assertEquals("ext-keep-init", host.externalId(), "initialize not-found must NOT invalidate existing cursor")
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+                assertTrue(host.publishedAskCleanupHeads.isEmpty(), "initialize not-found must NOT cancel pending Ask")
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+                assertFalse("sk-init-secret" in initErr.message.orEmpty())
+                assertFalse('\u0000' in initErr.message.orEmpty())
+            }
+        }
+
+        // 5) Same -32603 "Failed to start Antigravity conversation" on initialize, resume, load, set_config_option, and prompt -> ALL zero retry.
+        // 5a) initialize
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                onInitialize = { id, _ ->
+                    fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                    true
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpInitializeRejectedException> {
+                    request(provider, host, host.accept(user("Init -32603")))
+                }
+                assertEquals(1, opens)
+                assertEquals(listOf("initialize"), wire.methods)
+            }
+        }
+        // 5b) resume & load
+        for (fallbackToLoad in listOf(false, true)) {
+            val host = seededHost("ext-keep-stage")
+            val wire = ProviderWire(
+                resumeUnsupportedFallbackToLoad = fallbackToLoad,
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/resume" || method == "session/load") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpRpcException> {
+                    request(provider, host, host.accept(user("Resume/load -32603")))
+                }
+                assertEquals(1, opens)
+                assertEquals("ext-keep-stage", host.externalId())
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+        // 5c) session/set_config_option
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "gemini-4-neon"))),
+            )
+            val host = TestHost(base)
+            val wire = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onSetConfigOption = { id, _ ->
+                    fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpConfigOptionRejectedException> {
+                    request(provider, host, host.accept(user("Set option -32603")))
+                }
+                assertEquals(1, opens)
+                assertTrue(wire.prompts.tryReceive().isFailure)
+            }
+        }
+        // 5d) session/prompt
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { prompt ->
+                    fail(prompt.id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                assertFailsWith<AcpRpcException> {
+                    request(provider, host, host.accept(user("Prompt -32603")))
+                }
+                assertEquals(1, opens)
+            }
+        }
+    }
+
+    @Test
+    fun agySessionNewAndEmptyCatalogShareSingleExtraOpenQuotaAnd45sBudget() = runTest {
+        // 1) Bidirectional interleave A: session/new -32603 (100 ms backoff) -> Attempt 2 empty catalog ->
+        // quota exhausted, zero 3rd open, preserves -32603 as suppressed.
+        run {
+            val start = testScheduler.currentTime
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<AcpEmptyModelCatalogException> {
+                        request(provider, host, host.accept(user("Interleave -32603 -> empty")))
+                    }
+                }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                val failure = running.await()
+                assertEquals(2, opens, "Shared 1 extra open quota must prevent 3rd bridge")
+                assertEquals(100L, testScheduler.currentTime - start)
+                assertTrue("2 attempts" in failure.message.orEmpty(), failure.message)
+                assertTrue("First failure:" in failure.message.orEmpty(), failure.message)
+                assertTrue(failure.suppressedExceptions.any { it is AcpSessionNewRejectedException })
+                assertFalse(w1.isOpen || w2.isOpen)
+            }
+        }
+
+        // 2) Bidirectional interleave B: empty catalog (0 ms backoff) -> Attempt 2 session/new -32603 ->
+        // quota exhausted immediately with ZERO 100 ms backoff and zero 3rd open, preserves empty catalog as suppressed.
+        run {
+            val start = testScheduler.currentTime
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val failure = assertFailsWith<AcpSessionNewRejectedException> {
+                    request(provider, host, host.accept(user("Interleave empty -> -32603")))
+                }
+                assertEquals(2, opens)
+                assertEquals(0L, testScheduler.currentTime - start, "Empty catalog retry uses 0 ms backoff and exhausted -32603 must not delay")
+                assertTrue("2 attempts" in failure.message.orEmpty(), failure.message)
+                assertTrue(failure.suppressedExceptions.any { it is AcpEmptyModelCatalogException })
+                assertFalse(w1.isOpen || w2.isOpen)
+            }
+        }
+
+        // 3) Resume empty catalog consumes sole extra open (0 ms) -> Resume #2 hits ExternalMissing ->
+        // fallback session/new hits -32603 -> quota already exhausted (zero 100 ms backoff, zero 4th open),
+        // preserves BOTH empty catalog and ExternalMissing causes.
+        run {
+            val start = testScheduler.currentTime
+            val host = seededHost("ext-interleave-missing")
+            val w1 = ProviderWire(openConfigOptionsJson = """{"configOptions":[]}""")
+            val w2 = ProviderWire(resumeMissing = true)
+            val w3 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val failure = assertFailsWith<AcpSessionNewRejectedException> {
+                    request(provider, host, host.accept(user("Resume empty -> missing -> -32603")))
+                }
+                assertEquals(3, opens, "Resume empty consumed the sole retry quota; fallback new gets baseline 1 attempt only")
+                assertEquals(0L, testScheduler.currentTime - start)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("external_session_missing")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+                assertTrue(failure.suppressedExceptions.any { it is AcpEmptyModelCatalogException })
+                assertTrue(failure.suppressedExceptions.any { it is AcpRpcException })
+                assertFalse(w1.isOpen || w2.isOpen || w3.isOpen)
+            }
+        }
+
+        // 4) Shared 45 s monotonic budget across ExternalMissing + session/new -32603 + 100 ms backoff + hanging 2nd new.
+        run {
+            val host = seededHost("ext-shared-45s")
+            val w1 = ProviderWire(
+                resumeMissing = true,
+                onOpenSession = { method, _, _, _ ->
+                    if (method == "session/resume") delay(20.seconds)
+                    false
+                },
+            )
+            val w2 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        delay(15.seconds)
+                        fail(id, AgySessionNewInternalErrorMessage, data = null, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w3 = ProviderWire(
+                onOpenSession = { method, _, _, _ -> method == "session/new" }, // Hang until 45 s
+            )
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<AcpColdAttachTimeoutException> {
+                        request(provider, host, host.accept(user("Shared 45s budget across missing and -32603")))
+                    }
+                }
+                advanceTimeBy(44_999.milliseconds)
+                runCurrent()
+                assertFalse(running.isCompleted)
+                advanceTimeBy(1.milliseconds)
+                runCurrent()
+                val timeout = running.await()
+                assertEquals(3, timeout.attempts)
+                assertEquals(45_000L, timeout.elapsedMs)
+                assertTrue(timeout.suppressedExceptions.any { it is AcpSessionNewRejectedException })
+                assertTrue(timeout.suppressedExceptions.any { it is AcpRpcException })
+                assertFalse(w1.isOpen || w2.isOpen || w3.isOpen)
             }
         }
     }

@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -44,14 +47,17 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
@@ -813,6 +819,586 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
                 assertEquals(RequestFinish.Finish, running.await())
                 assertTrue(host.publishedAskCleanupHeads.isEmpty())
                 assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
+        }
+    }
+
+    @Test
+    fun blockingColdAttachAndBackoffActivePreemptionReturnsDeferredAcrossOpenNewBackoffConfigAndSteerContracts() = runTest {
+        // 1) Preemption during blocked openTransport -> observePreemptingControl() actively aborts open and returns Deferred (Steer A).
+        run {
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val openEntered = CompletableDeferred<Unit>()
+            val w2 = ProviderWire(
+                createdSessionId = "ext-after-open-defer",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Merged after open defer") },
+            )
+            var opens = 0
+            withProvider(
+                host,
+                { w2 },
+                command = "agy",
+                beforeOpenTransport = { _, _ ->
+                    if (++opens == 1) {
+                        openEntered.complete(Unit)
+                        awaitCancellation()
+                    }
+                },
+            ) { provider ->
+                val turn1 = host.accept(user("S1-open"))
+                val running = async { request(provider, host, turn1) }
+                openEntered.await()
+                host.leading = user("S2-open")
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, running.await())
+                assertEquals(1, opens)
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+
+                // Steer A: original b preserved; after consuming S2, next request delivers [S1-open, S2-open] once.
+                host.leading = null
+                host.storage.commit(listOf(user("S2-open")))
+                assertEquals(RequestFinish.Finish, request(provider, host, turn1))
+                val delivered = w2.prompts.receive()
+                assertEquals(listOf("S1-open", "S2-open"), delivered.texts)
+            }
+        }
+
+        // 2) Preemption during blocked session/new reply -> active abort, closes bad bridge, returns Deferred (with ReconfigureExecution).
+        run {
+            val host = TestHost(acpSettings())
+            val newEntered = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, _, _, _ ->
+                    if (method == "session/new") {
+                        newEntered.complete(Unit)
+                        true // Hang indefinitely until actively preempted
+                    } else {
+                        false
+                    }
+                },
+            )
+            withProvider(host, { w1 }, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Blocked in new"))) }
+                newEntered.await()
+                host.leadingReconfigure = TurnControl.ReconfigureExecution(
+                    "reconf-1",
+                    host.currentFrontier().revertClock,
+                    ExecutionConfigurationIntent.Patch.WorkingDirectory("/other"),
+                )
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, running.await())
+                assertFalse(w1.isOpen, "Aborted un-delivered bridge must be closed")
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                assertTrue(w1.cancellations.isEmpty())
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+            }
+        }
+
+        // 3) Preemption during 100 ms retry backoff (at t = 30 ms) -> immediately aborts delay at 30 ms (does NOT wait 100 ms),
+        // opens == 1 (no 2nd bridge), returns Deferred, preserves Ask.
+        run {
+            val startTime = testScheduler.currentTime
+            val host = TestHost(acpSettings())
+            val pendingAsk = host.createAskUser(testAskQuestion, AskUserDeliveryMode.SteerTurn)
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Backoff preempt"))) }
+                advanceTimeBy(30.milliseconds)
+                runCurrent()
+                assertFalse(running.isCompleted)
+                assertFalse(w1.isOpen)
+                host.leading = user("Arrived during 100ms backoff")
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, running.await())
+                assertEquals(30L, testScheduler.currentTime - startTime, "Preemption must interrupt 100 ms backoff immediately")
+                assertEquals(1, opens, "Preemption during backoff must prevent 2nd bridge open")
+                assertTrue(w1.prompts.tryReceive().isFailure)
+                assertTrue(w1.cancellations.isEmpty())
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+                assertTrue(host.publishedAskCleanupHeads.isEmpty())
+                assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single { it.askId == pendingAsk.askId }.isPending)
+            }
+        }
+
+        // 4) Preemption during 2nd attempt config option write -> active abort with valid Revert, closes undelivered 2nd bridge, returns Deferred.
+        run {
+            val base = acpSettings().copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "gemini-4-neon"))),
+            )
+            val host = TestHost(base)
+            val configEntered = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-config-preempt",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onSetConfigOption = { _, _ ->
+                    configEntered.complete(Unit)
+                    awaitCancellation()
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Second config preempt"))) }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                configEntered.await()
+                host.leadingRevert = TurnControl.Revert(
+                    commandId = "rev-1",
+                    targetEpoch = host.currentFrontier().revertClock,
+                    untilExclusive = 0,
+                )
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, running.await())
+                assertFalse(w1.isOpen || w2.isOpen, "Undelivered 2nd bridge aborted during config must be closed")
+                assertTrue(w2.prompts.tryReceive().isFailure)
+                assertTrue(host.history().none { it is StableContinuation || it is StableContinuationInvalid })
+            }
+        }
+
+        // 5) Invalid preemption signal (stale Revert epoch) during new & 100 ms backoff MUST NOT abort attach;
+        // also claimed Compact MUST NOT be preempted by ordinary Steer signal during blocking resume.
+        run {
+            val host = TestHost(acpSettings())
+            val newEntered = CompletableDeferred<Unit>()
+            val releaseNew = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        newEntered.complete(Unit)
+                        releaseNew.await()
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-invalid-signal-ok",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Completed despite stale revert signal") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async { request(provider, host, host.accept(user("Stale signal test"))) }
+                newEntered.await()
+                host.leadingRevert = TurnControl.Revert("stale-rev", RevertClock(999L), untilExclusive = 0)
+                host.signalControl()
+                runCurrent()
+                assertFalse(running.isCompleted, "Invalid stale-epoch Revert must not preempt session/new")
+                releaseNew.complete(Unit)
+                advanceTimeBy(40.milliseconds)
+                runCurrent()
+                host.signalControl()
+                runCurrent()
+                assertFalse(running.isCompleted, "Invalid stale-epoch Revert must not preempt 100 ms backoff")
+                advanceTimeBy(60.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, running.await())
+                assertEquals(listOf("Stale signal test"), w2.prompts.receive().texts)
+            }
+        }
+        run {
+            val host = seededHost("ext-compact-no-preempt", lastDispatchedCommitIndex = 0)
+            val resumeEntered = CompletableDeferred<Unit>()
+            val releaseResume = CompletableDeferred<Unit>()
+            val wire = ProviderWire(
+                advertiseCompact = true,
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onOpenSession = { method, _, _, _ ->
+                    if (method == "session/resume") {
+                        resumeEntered.complete(Unit)
+                        releaseResume.await()
+                    }
+                    false
+                },
+                onPrompt = { prompt -> complete(prompt, "end_turn") },
+            )
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val compacting = async { compact(provider, host) }
+                resumeEntered.await()
+                host.leading = user("Ordinary steer must NOT preempt claimed compact")
+                host.signalControl()
+                runCurrent()
+                assertFalse(compacting.isCompleted)
+                releaseResume.complete(Unit)
+                compacting.await()
+                assertEquals(listOf("/compact"), wire.prompts.receive().texts)
+            }
+        }
+
+        // 6) Steer D1: Hot session w < b < h preempted while resume is blocked -> preserves w,
+        // next turn delivers exact I(w, h] inbound commits once (excluding assistant messages).
+        run {
+            val host = TestHost(acpSettings())
+            host.storage.commit(listOf(user("Prior sent"))) // 1
+            host.storage.commit(listOf(assistant("Old assistant reply"))) // 2 (in (w, h], excluded by I(w, h])
+            host.seedContinuation("ext-d1", lastDispatchedCommitIndex = 1) // 3 (active continuation with w=1)
+            val queuedSchedule = StableScheduleEvent(77L, "missed-schedule")
+            host.storage.commit(listOf(queuedSchedule)) // 4
+            val resumeEntered = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, _, _, _ ->
+                    if (method == "session/resume") {
+                        resumeEntered.complete(Unit)
+                        true // Hang until actively preempted
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "D1 delivered") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val turn = host.accept(user("S1-d1"))
+                val deferred = async { request(provider, host, turn) }
+                resumeEntered.await()
+                host.leading = user("S2-d1")
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, deferred.await())
+                assertFalse(w1.isOpen)
+                assertEquals(1, host.storage.activeAcpContinuation(host.settings(), host.currentFrontier())?.lastDispatchedCommitIndex)
+
+                host.leading = null
+                host.storage.commit(listOf(user("S2-d1")))
+                assertEquals(RequestFinish.Finish, request(provider, host, turn))
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-d1", prompt.sid)
+                val expected = formatSteerAsPromptParts(listOf(queuedSchedule, user("S1-d1"), user("S2-d1")))
+                    .filterIsInstance<AcpPromptPart.Text>()
+                    .map { it.text }
+                assertEquals(expected, prompt.texts)
+                assertTrue(prompt.texts.none { "Old assistant reply" in it })
+            }
+        }
+
+        // 7) Steer D6-升级: Legacy w=null + S1 -> session/new -32603 -> preempted mid-100ms-backoff by S2 ->
+        // ZERO legacy_watermark_unknown written, b preserved, next turn sends [S1, S2] once.
+        run {
+            val host = TestHost(acpSettings())
+            host.accept(user("Legacy v8 prior"))
+            host.seedContinuation("ext-v8-d6", lastDispatchedCommitIndex = null)
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-v9-d6",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "D6 upgraded cleanly") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val turn1 = host.accept(user("S1-d6"))
+                val running = async { request(provider, host, turn1) }
+                advanceTimeBy(25.milliseconds)
+                runCurrent()
+                host.leading = user("S2-d6")
+                host.signalControl()
+                runCurrent()
+                assertEquals(RequestFinish.Deferred, running.await())
+                assertTrue(host.history().filterIsInstance<StableContinuationInvalid>().isEmpty())
+
+                host.leading = null
+                host.storage.commit(listOf(user("S2-d6")))
+                assertEquals(RequestFinish.Finish, request(provider, host, turn1))
+                val prompt = w2.prompts.receive()
+                assertEquals("ext-v9-d6", prompt.sid)
+                assertTrue(prompt.texts.any { "S1-d6" in it } && prompt.texts.any { "S2-d6" in it }, prompt.texts.toString())
+                assertEquals(
+                    listOf(StableContinuationInvalid("legacy_watermark_unknown")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // 8) Steer G: Attempt 1 -32603 -> 100 ms backoff -> Attempt 2 succeeds -> preempted AFTER PG pre-commit ->
+        // rollbackAcpContinuationIfPresent writes prompt_not_attempted once, closes Created, returns Deferred;
+        // when rollback itself fails, throws instead of returning Deferred.
+        for (failRollback in listOf(false, true)) {
+            val host = TestHost(acpSettings())
+            if (failRollback) host.failRollback = IllegalStateException("pg-rollback-boom")
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-steer-g",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var preempted = false
+            host.afterAppend = { commits, _ ->
+                if (!preempted && commits.any { it is StableContinuation }) {
+                    preempted = true
+                    host.leading = user("Preempt after pre-commit")
+                }
+            }
+            withProvider(host, wires::removeFirst, command = "agy") { provider ->
+                val running = async {
+                    runCatching { request(provider, host, host.accept(user("Steer G"))) }
+                }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                val outcome = running.await()
+                assertFalse(w1.isOpen)
+                assertFalse(w2.isOpen)
+                assertTrue(w2.prompts.tryReceive().isFailure)
+                if (failRollback) {
+                    val err = assertIs<IllegalStateException>(outcome.exceptionOrNull())
+                    assertTrue("pg-rollback-boom" in err.message.orEmpty())
+                } else {
+                    assertEquals(RequestFinish.Deferred, outcome.getOrThrow())
+                    assertNull(host.externalId())
+                    assertEquals(
+                        listOf(StableContinuationInvalid("prompt_not_attempted")),
+                        host.history().filterIsInstance<StableContinuationInvalid>(),
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sessionNewRetryRespectsStopParentCancelLeaseLossDisconnectGenerationChangeEntryRemovalLateReaderAndConcurrency() = runTest {
+        // 1) Parent cancel / Stop during 100 ms backoff wins immediately even if a leading Steer also exists.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                var caught: Throwable? = null
+                val job = launch {
+                    try {
+                        request(provider, host, host.accept(user("Stop in backoff")))
+                    } catch (t: Throwable) {
+                        caught = t
+                        throw t
+                    }
+                }
+                advanceTimeBy(20.milliseconds)
+                runCurrent()
+                host.active = false
+                host.leading = user("Concurrent steer must lose to Stop")
+                job.cancelAndJoin()
+                assertIs<CancellationException>(caught)
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+            }
+        }
+
+        // 2) Lease loss during 100 ms backoff aborts without opening 2nd bridge.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<Exception> { request(provider, host, host.accept(user("Lease lost in backoff"))) }
+                }
+                advanceTimeBy(30.milliseconds)
+                runCurrent()
+                host.storage.beginTurn()
+                advanceTimeBy(70.milliseconds)
+                runCurrent()
+                running.await()
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+            }
+        }
+
+        // 3) Real disconnect / generation change during 100 ms backoff wins over concurrent Steer and never retries across generations.
+        run {
+            val host = TestHost(acpSettings())
+            var online = true
+            var generation = 1L
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, online = { online }, command = "agy", generation = { generation }) { provider ->
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> {
+                        request(provider, host, host.accept(user("Disconnect in backoff")))
+                    }
+                }
+                advanceTimeBy(40.milliseconds)
+                runCurrent()
+                online = false
+                onEnvironmentDisconnected("env-1", 1L)
+                generation = 2L
+                online = true
+                // Even if a Steer signal arrives after disconnect/gen-change, disconnect MUST win (never Deferred).
+                host.leading = user("Late steer after disconnect")
+                host.signalControl()
+                advanceTimeBy(60.milliseconds)
+                runCurrent()
+                running.await()
+                assertEquals(1, opens, "Must never retry across environment generation change")
+            }
+        }
+
+        // 4) Registry entry removal (closeAgent) during 100 ms backoff aborts cleanly with zero 2nd open.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; w1 }, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> {
+                        request(provider, host, host.accept(user("Entry removed in backoff")))
+                    }
+                }
+                advanceTimeBy(50.milliseconds)
+                runCurrent()
+                closeAgent(AgentId(1))
+                advanceTimeBy(50.milliseconds)
+                runCurrent()
+                running.await()
+                assertEquals(1, opens)
+                assertFalse(w1.isOpen)
+            }
+        }
+
+        // 5) Late reader frames/EOF from failed Attempt 1 bridge cannot corrupt Attempt 2 replacement,
+        // AND a concurrent same-binding operation (reconcileLiveConfigOptions) serializes strictly on Entry.promptMutex
+        // without opening a duplicate bridge.
+        run {
+            val host = TestHost(acpSettings())
+            val setCalls = mutableListOf<String>()
+            val w1 = ProviderWire(
+                closeIncomingOnClose = false,
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-concurrent-winner",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onSetConfigOption = { id, params ->
+                    setCalls += params.toString()
+                    reply(
+                        id,
+                        AcpContractJson.parseToJsonElement(
+                            agyCatalogJson(activeModel = "gemini-4-neon", models = listOf("gemini-pro", "gemini-4-neon")),
+                        ).jsonObject,
+                    )
+                },
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val req1 = async { request(provider, host, host.accept(user("Op 1"))) }
+                advanceTimeBy(50.milliseconds)
+                runCurrent()
+                // Concurrent operation on the exact same binding queues on Entry.promptMutex while Op 1 is in backoff.
+                val concurrentReconcile = async {
+                    reconcileLiveConfigOptions(host.bridgeKey(), "ext-concurrent-winner", mapOf("model" to "gemini-4-neon"))
+                }
+                runCurrent()
+                assertFalse(concurrentReconcile.isCompleted, "Concurrent same-binding operation must wait on Entry.promptMutex")
+                assertTrue(setCalls.isEmpty())
+
+                advanceTimeBy(50.milliseconds)
+                runCurrent()
+
+                val p1 = w2.prompts.receive()
+                assertEquals("ext-concurrent-winner", p1.sid)
+                assertFalse(concurrentReconcile.isCompleted, "Concurrent reconcile must remain serialized while Op 1 prompt is active")
+                // Late frame and EOF from dead w1 must not touch w2.
+                w1.update("ext-concurrent-winner", """{"sessionUpdate":"config_option_update","configOptions":[]}""")
+                w1.finishIncoming()
+                runCurrent()
+                assertTrue(w2.isOpen)
+                w2.answer(p1, "Op 1 done")
+                assertEquals(RequestFinish.Finish, req1.await())
+
+                val reconciled = assertNotNull(concurrentReconcile.await())
+                assertEquals("gemini-4-neon", reconciled.single { it.id == "model" }.currentValue)
+                assertEquals(1, setCalls.size)
+                assertEquals(2, opens, "Same-binding concurrency must serialize and reuse the single recovered bridge")
             }
         }
     }

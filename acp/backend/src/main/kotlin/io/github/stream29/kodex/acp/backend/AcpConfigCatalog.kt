@@ -4,11 +4,16 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
+import kotlinx.serialization.json.JsonNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 internal const val AgyColdAttachBudgetMs: Long = 45_000L
 internal val AgyColdAttachBudget: Duration = AgyColdAttachBudgetMs.milliseconds
+internal const val AgySessionNewRetryBackoffMs: Long = 100L
+internal val AgySessionNewRetryBackoff: Duration = AgySessionNewRetryBackoffMs.milliseconds
+internal const val AgySessionNewInternalErrorCode: String = "-32603"
+internal const val AgySessionNewInternalErrorMessage: String = "Failed to start Antigravity conversation"
 private const val MaxDiagnosticDataChars = 512
 private const val MaxDiagnosticChoiceCount = 24
 
@@ -76,6 +81,30 @@ internal fun isAgyModelParamRejection(failure: AcpRpcException): Boolean {
         raw.contains("plan model not specified", ignoreCase = true)
 }
 
+internal fun isRetryableAgySessionNewInternalError(
+    client: AcpClientConfig,
+    failure: AcpRpcException,
+): Boolean = isAgyCommand(client.command) &&
+    failure.code == AgySessionNewInternalErrorCode &&
+    failure.rpcMessage == AgySessionNewInternalErrorMessage &&
+    (failure.data == null || failure.data == JsonNull)
+
+internal fun Throwable.addSuppressedIfSafe(candidate: Throwable) {
+    if (candidate === this) return
+    var cursor: Throwable? = this
+    while (cursor != null) {
+        if (cursor === candidate) return
+        cursor = cursor.cause
+    }
+    var candCursor: Throwable? = candidate
+    while (candCursor != null) {
+        if (candCursor === this) return
+        candCursor = candCursor.cause
+    }
+    if (suppressedExceptions.any { it === candidate }) return
+    addSuppressed(candidate)
+}
+
 /**
  * Base type for classified online ACP attach/config/catalog/timeout failures that must NOT be
  * treated as transport disconnects, external-session missing, Ask cleanup triggers, or
@@ -121,6 +150,27 @@ internal class AcpColdAttachTimeoutException(
     val budgetMs: Long?,
     message: String,
     cause: Throwable? = null,
+) : AcpNonRecoverableAttachException(message, cause)
+
+internal class AcpInitializeRejectedException(
+    val operation: String,
+    val clientId: String,
+    val environmentId: String,
+    val attempts: Int,
+    val elapsedMs: Long,
+    val rpcCause: AcpRpcException,
+    message: String,
+) : AcpNonRecoverableAttachException(message, rpcCause)
+
+internal class AcpSessionNewRejectedException(
+    val clientId: String,
+    val environmentId: String,
+    val attempts: Int,
+    val elapsedMs: Long,
+    val retryableAgyInternalError: Boolean,
+    val rpcCause: AcpRpcException,
+    message: String,
+    cause: Throwable = rpcCause,
 ) : AcpNonRecoverableAttachException(message, cause)
 
 internal fun formatAvailableChoices(values: List<String>, maxCount: Int = MaxDiagnosticChoiceCount): String {
@@ -204,7 +254,7 @@ internal fun buildEmptyModelCatalogException(
 }
 
 internal fun buildExhaustedEmptyModelCatalogException(
-    first: AcpEmptyModelCatalogException,
+    first: AcpNonRecoverableAttachException,
     last: AcpEmptyModelCatalogException,
     attempts: Int,
     elapsedMs: Long,
@@ -238,7 +288,107 @@ internal fun buildExhaustedEmptyModelCatalogException(
         message = message,
         cause = last,
     ).also { exhausted ->
-        if (first !== last) exhausted.addSuppressed(first)
+        exhausted.addSuppressedIfSafe(first)
+    }
+}
+
+internal fun buildInitializeRejectedException(
+    operation: String,
+    client: AcpClientConfig,
+    attempts: Int,
+    elapsedMs: Long,
+    rpcCause: AcpRpcException,
+): AcpInitializeRejectedException {
+    val message = buildString {
+        append("ACP ")
+        append(operation)
+        append(" failed at stage 'initialize' for client '")
+        append(client.id)
+        append("' on environment '")
+        append(client.environmentId)
+        append("' (attempts=")
+        append(attempts)
+        append(", elapsedMs=")
+        append(elapsedMs)
+        append("): ")
+        append(formatRpcDiagnosticSummary(rpcCause))
+        append('.')
+    }
+    return AcpInitializeRejectedException(
+        operation = operation,
+        clientId = client.id,
+        environmentId = client.environmentId,
+        attempts = attempts,
+        elapsedMs = elapsedMs,
+        rpcCause = rpcCause,
+        message = message,
+    )
+}
+
+internal fun buildSessionNewRejectedException(
+    client: AcpClientConfig,
+    attempts: Int,
+    elapsedMs: Long,
+    rpcCause: AcpRpcException,
+    retryableAgyInternalError: Boolean,
+): AcpSessionNewRejectedException {
+    val message = buildString {
+        append("ACP newSession failed at stage 'session_new' for client '")
+        append(client.id)
+        append("' on environment '")
+        append(client.environmentId)
+        append("' (attempts=")
+        append(attempts)
+        append(", elapsedMs=")
+        append(elapsedMs)
+        append("): ")
+        append(formatRpcDiagnosticSummary(rpcCause))
+        append('.')
+    }
+    return AcpSessionNewRejectedException(
+        clientId = client.id,
+        environmentId = client.environmentId,
+        attempts = attempts,
+        elapsedMs = elapsedMs,
+        retryableAgyInternalError = retryableAgyInternalError,
+        rpcCause = rpcCause,
+        message = message,
+    )
+}
+
+internal fun buildExhaustedSessionNewRejectedException(
+    first: AcpNonRecoverableAttachException,
+    last: AcpSessionNewRejectedException,
+    attempts: Int,
+    elapsedMs: Long,
+): AcpSessionNewRejectedException {
+    val firstSummary = first.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(first).withoutNul()
+    val lastSummary = last.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(last).withoutNul()
+    val message = buildString {
+        append("ACP newSession failed at stage 'session_new' after ")
+        append(attempts)
+        append(" attempts (")
+        append(elapsedMs)
+        append(" ms) for client '")
+        append(last.clientId)
+        append("' on environment '")
+        append(last.environmentId)
+        append("'. First failure: ")
+        append(firstSummary)
+        append(" Final failure: ")
+        append(lastSummary)
+    }
+    return AcpSessionNewRejectedException(
+        clientId = last.clientId,
+        environmentId = last.environmentId,
+        attempts = attempts,
+        elapsedMs = elapsedMs,
+        retryableAgyInternalError = last.retryableAgyInternalError,
+        rpcCause = last.rpcCause,
+        message = message,
+        cause = last,
+    ).also { exhausted ->
+        exhausted.addSuppressedIfSafe(first)
     }
 }
 
@@ -305,7 +455,7 @@ internal fun buildColdAttachTimeoutException(
     elapsedMs: Long,
     budgetMs: Long?,
     cause: Throwable? = null,
-    priorEmptyCatalog: AcpEmptyModelCatalogException? = null,
+    priorFailure: AcpNonRecoverableAttachException? = null,
 ): AcpColdAttachTimeoutException {
     val message = buildString {
         append("ACP ")
@@ -329,9 +479,9 @@ internal fun buildColdAttachTimeoutException(
             append(": ")
             append(formatMcpDiagnostic(cause).withoutNul())
         }
-        if (priorEmptyCatalog != null) {
+        if (priorFailure != null && priorFailure !== cause) {
             append(". Prior attempt failure: ")
-            append(priorEmptyCatalog.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(priorEmptyCatalog).withoutNul())
+            append(priorFailure.message?.takeIf(String::isNotBlank) ?: formatMcpDiagnostic(priorFailure).withoutNul())
         }
     }
     return AcpColdAttachTimeoutException(
@@ -345,8 +495,8 @@ internal fun buildColdAttachTimeoutException(
         message = message,
         cause = cause,
     ).also { timeoutEx ->
-        if (priorEmptyCatalog != null && priorEmptyCatalog !== cause) {
-            timeoutEx.addSuppressed(priorEmptyCatalog)
+        if (priorFailure != null) {
+            timeoutEx.addSuppressedIfSafe(priorFailure)
         }
     }
 }

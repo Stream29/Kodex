@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
@@ -33,8 +34,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -48,6 +51,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderCompactionContinuationTest {
@@ -639,6 +643,221 @@ class AcpLlmProviderCompactionContinuationTest {
                 assertTrue(wire.prompts.tryReceive().isFailure)
                 assertEquals("ext-agy-unactivated", host.externalId())
                 assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+    }
+
+    @Test
+    fun manualCompactPreservesCursorOnInitializeNotFoundDoesNotRetryPromptInternalErrorAndNeverCallsNewSession() = runTest {
+        // 1) initialize returning "Session not found" (even with immediate EOF) during manual compact
+        // MUST throw AcpInitializeRejectedException, zero retry, and MUST NOT invalidate the existing cursor.
+        run {
+            val host = seededHost("ext-compact-keep", lastDispatchedCommitIndex = 0)
+            val wire = ProviderWire(
+                advertiseCompact = true,
+                onInitialize = { id, _ ->
+                    fail(id, "Session not found during compact init", code = -32000)
+                    finishIncoming()
+                    yield()
+                    yield()
+                    true
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val thrown: Throwable = assertFailsWith<Exception> { compact(provider, host) }
+                assertFalse(thrown is RecoverableTurnInterruptionException)
+                val initErr = assertIs<AcpInitializeRejectedException>(thrown)
+                assertEquals("resumeSession", initErr.operation)
+                assertEquals(1, opens)
+                assertEquals(listOf("initialize"), wire.methods)
+                assertEquals("ext-compact-keep", host.externalId(), "initialize not-found must NOT drop cursor on compact")
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+                assertFalse(wire.isOpen)
+            }
+        }
+
+        // 2) /compact prompt returning -32603 "Failed to start Antigravity conversation" does NOT retry and preserves cursor.
+        run {
+            val host = seededHost("ext-compact-prompt-err", lastDispatchedCommitIndex = 0)
+            val wire = ProviderWire(
+                advertiseCompact = true,
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { prompt ->
+                    fail(prompt.id, AgySessionNewInternalErrorMessage, code = -32603)
+                },
+            )
+            var opens = 0
+            withProvider(host, { opens++; wire }, command = "agy") { provider ->
+                val err = assertFailsWith<AcpRpcException> { compact(provider, host) }
+                assertEquals("-32603", err.code)
+                assertEquals(1, opens)
+                assertEquals("ext-compact-prompt-err", host.externalId())
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
+        }
+
+        // 3) Manual compact with no cursor or with ExternalMissing writes summary checkpoint directly and NEVER calls session/new.
+        run {
+            val noCursorHost = TestHost(acpSettings())
+            noCursorHost.accept(user("No cursor history"))
+            var opens = 0
+            withProvider(noCursorHost, { opens++; ProviderWire() }, command = "agy") { provider ->
+                compact(provider, noCursorHost)
+                assertEquals(0, opens)
+                assertTrue(noCursorHost.history().any { it is StableSummaryCompaction })
+            }
+        }
+        run {
+            val missingHost = seededHost("ext-compact-missing", lastDispatchedCommitIndex = 0)
+            val wire = ProviderWire(resumeMissing = true)
+            var opens = 0
+            withProvider(missingHost, { opens++; wire }, command = "agy") { provider ->
+                compact(provider, missingHost)
+                assertEquals(1, opens)
+                assertFalse("session/new" in wire.methods)
+                assertNull(missingHost.externalId())
+                assertTrue(missingHost.history().any { it is StableSummaryCompaction })
+                assertTrue(missingHost.history().any { it is StableContinuationInvalid && it.reason == "external_session_missing" })
+            }
+        }
+    }
+
+    @Test
+    fun inPlaceClientConfigEditChangingLaunchKeyMidAttachOrBackoffIsolatesOperationAAndAppliesBOnNextOperation() = runTest {
+        // 1) Operation A hits -32603 and enters 100 ms backoff; mid-backoff config B edits args (changes K):
+        // A keeps snapshot K_A for its retry, does NOT pollute B's cache, and next operation B retires A's bridge and opens K_B.
+        run {
+            val host = TestHost(acpSettings())
+            val opened = mutableListOf<Pair<String, List<String>>>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-op-a",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Done under A") },
+            )
+            val w3 = ProviderWire(
+                openConfigOptionsJson = agyCatalogJson(activeModel = "gemini-4-neon", models = listOf("gemini-4-neon")),
+                onPrompt = { answer(it, "Done under B") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            lateinit var configService: AcpClientConfigService
+            withProvider(
+                host,
+                wires::removeFirst,
+                command = "agy",
+                args = listOf("acp", "--v1"),
+                onOpenTransport = { cmd, args -> opened += cmd to args },
+                onServiceReady = { configService = it },
+            ) { provider ->
+                val opA = async { request(provider, host, host.accept(user("Operation A"))) }
+                // Wait 30 ms into the 100 ms retry backoff, then edit K in place to B.
+                advanceTimeBy(30.milliseconds)
+                runCurrent()
+                assertEquals(listOf("agy" to listOf("acp", "--v1")), opened)
+                assertFalse(w1.isOpen)
+                configService.upsertClientConfig("acp", "Agy v2", "env-1", "agy", listOf("acp", "--v2"), emptyMap())
+                assertTrue(assertNotNull(configService.getClientConfig("acp")).cachedConfigOptions.isEmpty())
+
+                // Finish remaining 70 ms backoff: A must still reopen with K_A and MUST NOT pollute B's cache.
+                advanceTimeBy(70.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, opA.await())
+                assertEquals(
+                    listOf("agy" to listOf("acp", "--v1"), "agy" to listOf("acp", "--v1")),
+                    opened,
+                    "Operation A must remain pinned to its original launch snapshot K_A",
+                )
+                assertTrue(w2.isOpen)
+                assertEquals(listOf("Operation A"), w2.prompts.receive().texts)
+                assertTrue(
+                    assertNotNull(configService.getClientConfig("acp")).cachedConfigOptions.isEmpty(),
+                    "CAS cache write for K_A must not pollute edited config K_B",
+                )
+
+                // Next operation reads K_B, retires K_A's bridge, opens K_B, and caches K_B's options.
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Operation B"))))
+                assertFalse(w2.isOpen, "Operation B must not reuse bridge opened under K_A")
+                assertTrue(w3.isOpen)
+                assertEquals(
+                    listOf(
+                        "agy" to listOf("acp", "--v1"),
+                        "agy" to listOf("acp", "--v1"),
+                        "agy" to listOf("acp", "--v2"),
+                    ),
+                    opened,
+                )
+                assertEquals("ext-op-a", w3.prompts.receive().sid)
+                assertEquals(
+                    listOf("gemini-4-neon"),
+                    assertNotNull(configService.getClientConfig("acp")).cachedConfigOptions.single().validChoiceValues(),
+                )
+            }
+        }
+
+        // 2) Operation A blocked waiting for session/new reply; mid-attach config B changes command from agy to non-agy codex-acp:
+        // A finishes its agy retry using its own snapshot K_A without being polluted, and next operation runs under codex-acp.
+        run {
+            val host = TestHost(acpSettings())
+            val opened = mutableListOf<Pair<String, List<String>>>()
+            val newEntered = CompletableDeferred<Unit>()
+            val releaseNew = CompletableDeferred<Unit>()
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        newEntered.complete(Unit)
+                        releaseNew.await()
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-agy-snap",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "A finished as agy") },
+            )
+            val w3 = ProviderWire(
+                onPrompt = { answer(it, "B finished as codex") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            lateinit var configService: AcpClientConfigService
+            withProvider(
+                host,
+                wires::removeFirst,
+                command = "agy",
+                args = listOf("acp"),
+                onOpenTransport = { cmd, args -> opened += cmd to args },
+                onServiceReady = { configService = it },
+            ) { provider ->
+                val opA = async { request(provider, host, host.accept(user("Op A mid-new"))) }
+                newEntered.await()
+                configService.upsertClientConfig("acp", "Codex", "env-1", "codex-acp", listOf("--stdio"), emptyMap())
+                releaseNew.complete(Unit)
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                assertEquals(RequestFinish.Finish, opA.await())
+                assertEquals(listOf("agy" to listOf("acp"), "agy" to listOf("acp")), opened)
+                assertTrue(assertNotNull(configService.getClientConfig("acp")).cachedConfigOptions.isEmpty())
+
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Op B codex"))))
+                assertFalse(w2.isOpen)
+                assertTrue(w3.isOpen)
+                assertEquals(
+                    listOf("agy" to listOf("acp"), "agy" to listOf("acp"), "codex-acp" to listOf("--stdio")),
+                    opened,
+                )
             }
         }
     }

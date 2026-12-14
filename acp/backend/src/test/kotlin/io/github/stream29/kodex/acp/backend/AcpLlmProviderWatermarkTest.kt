@@ -22,16 +22,19 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderWatermarkTest {
@@ -378,6 +381,109 @@ class AcpLlmProviderWatermarkTest {
                     listOf(StableContinuationInvalid("compaction_summary")),
                     host.history().filterIsInstance<StableContinuationInvalid>(),
                 )
+            }
+        }
+    }
+
+    @Test
+    fun sessionNewRetryPreservesWatermarkRollbackOnceBeforeSendAndNeverReentersAttachAfterPossiblySent() = runTest {
+        // 1) Attempt 1 hits -32603 -> 100 ms backoff -> Attempt 2 creates session ->
+        // transport dies AFTER PG pre-commit and BEFORE sendLine -> rolls back exactly once, closes unattempted Created.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-rollback-after-retry",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+            )
+            val wires = ArrayDeque(listOf(w1, w2))
+            var killed = false
+            host.afterAppend = { commits, _ ->
+                if (!killed && commits.any { it is StableContinuation }) {
+                    killed = true
+                    w2.exit(IOException("died before sendLine after retry"))
+                    runCurrent()
+                }
+            }
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> {
+                        request(provider, host, host.accept(user("Rollback once after retry")))
+                    }
+                }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                val err = running.await()
+                assertIs<AcpPromptNotAttemptedException>(err.cause)
+                assertEquals(2, opens)
+                assertFalse(w1.isOpen || w2.isOpen)
+                assertTrue(w2.prompts.tryReceive().isFailure)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("prompt_not_attempted")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // 2) Once prompt sendLine is entered (PossiblySent) after a recovered session/new retry,
+        // write failure MUST NOT re-enter the attach retry loop and MUST retain nextWatermark without replay.
+        run {
+            val host = TestHost(acpSettings())
+            val w1 = ProviderWire(
+                onOpenSession = { method, id, _, _ ->
+                    if (method == "session/new") {
+                        fail(id, AgySessionNewInternalErrorMessage, code = -32603)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+            val w2 = ProviderWire(
+                createdSessionId = "ext-possibly-sent",
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                failPromptSendLine = { IOException("broken pipe after sendEntered") },
+            )
+            val w3 = ProviderWire(
+                openConfigOptionsJson = HealthyAgyConfigOptionsJson,
+                onPrompt = { answer(it, "Continued without replaying PossiblySent") },
+            )
+            val wires = ArrayDeque(listOf(w1, w2, w3))
+            var opens = 0
+            withProvider(host, { opens++; wires.removeFirst() }, command = "agy") { provider ->
+                val turn = host.accept(user("PossiblySent after retry"))
+                val inputIndex = host.currentFrontier().mainTrackIndex
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> { request(provider, host, turn) }
+                }
+                advanceTimeBy(100.milliseconds)
+                runCurrent()
+                running.await()
+                assertEquals(2, opens, "PossiblySent write failure must NEVER loop back into attach retry")
+                val active = host.storage.activeAcpContinuation(host.settings(), host.currentFrontier())
+                assertEquals("ext-possibly-sent", active?.externalSessionId)
+                assertEquals(inputIndex, active?.lastDispatchedCommitIndex)
+
+                // Subsequent Resume continues on ext-possibly-sent without replaying the possibly-sent input.
+                assertEquals(
+                    RequestFinish.Finish,
+                    request(provider, host, host.accept().copy(resumeReason = ResumeReason.RecoveryAfterDisconnect)),
+                )
+                assertEquals(3, opens)
+                val nextPrompt = w3.prompts.receive()
+                assertEquals("ext-possibly-sent", nextPrompt.sid)
+                assertEquals(listOf(AcpRecoveryContinuationPrompt), nextPrompt.texts)
             }
         }
     }

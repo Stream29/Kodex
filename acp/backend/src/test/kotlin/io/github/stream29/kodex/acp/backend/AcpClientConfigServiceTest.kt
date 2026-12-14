@@ -14,7 +14,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -28,6 +31,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class AcpClientConfigServiceTest {
     @Test
@@ -393,6 +397,90 @@ class AcpClientConfigServiceTest {
         assertEquals(nonceBeforeCancel, service.streamCatalogNonce().first())
         assertEquals(seeded.cachedConfigOptions, store.getClientConfig(agy.id)!!.cachedConfigOptions)
     }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun probeNeverRetriesAgySessionNewInternalErrorAndClosesBridgeOnErrorAnd25sTimeout() = runTest {
+        val store = InMemoryAcpClientConfigStore()
+        var opens = 0
+        var nextTransport: () -> ProbeTransport = { ProbeTransport() }
+        val envProvider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
+                listOf(AcpEnvironmentDescriptor("env-1", "MacBook", online = true, generation = 1L))
+
+            override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+                listAcpEnvironments().firstOrNull { it.displayName == name }
+
+            override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
+                listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId?,
+            ): Pair<Long, AcpTransport> {
+                opens++
+                return 1L to nextTransport()
+            }
+        }
+        val service = AcpClientConfigService(backgroundScope, store, envProvider)
+        val agy = service.upsertClientConfig(
+            id = "agy-probe",
+            name = "Agy",
+            environmentId = "env-1",
+            command = "agy",
+            args = listOf("acp", "--process-per-session"),
+            defaults = emptyMap(),
+        )
+        // Seed healthy cached options first so we can prove failures leave cache and nonce intact.
+        val healthy = ProbeTransport()
+        nextTransport = { healthy }
+        val seeded = service.probeClientConfigOptions(agy.id, cwd = "/repo")
+        assertEquals(1, opens)
+        assertEquals(listOf("model"), seeded.cachedConfigOptions.map { it.id })
+        val nonceBeforeFailures = service.streamCatalogNonce().first()
+
+        // 1) agy session/new returns -32603 "Failed to start Antigravity conversation":
+        // single bridge open & close, zero retry, no session/close (no sid), zero CAS/nonce bump.
+        opens = 0
+        val internalErrorTransport = ProbeTransport(
+            onNewSessionWithId = { id ->
+                replyError(id, -32603, AgySessionNewInternalErrorMessage)
+            },
+        )
+        nextTransport = { internalErrorTransport }
+        val rpcFailure = assertFailsWith<AcpRpcException> {
+            service.probeClientConfigOptions(agy.id, cwd = "/repo")
+        }
+        assertEquals("-32603", rpcFailure.code)
+        assertEquals(AgySessionNewInternalErrorMessage, rpcFailure.rpcMessage)
+        assertEquals(1, opens, "Probe must NEVER retry agy session/new internal error")
+        assertEquals(listOf("initialize", "session/new"), internalErrorTransport.methods)
+        assertFalse(internalErrorTransport.isOpen)
+        assertEquals(nonceBeforeFailures, service.streamCatalogNonce().first())
+        assertEquals(seeded.cachedConfigOptions, store.getClientConfig(agy.id)!!.cachedConfigOptions)
+
+        // 2) Probe hanging past 25 s outer timeout closes the single bridge, throws IllegalStateException, zero CAS/nonce bump.
+        opens = 0
+        val slowTransport = ProbeTransport(
+            onNewSession = { awaitCancellation() },
+        )
+        nextTransport = { slowTransport }
+        val timedOut = async {
+            assertFailsWith<IllegalStateException> {
+                service.probeClientConfigOptions(agy.id, cwd = "/repo")
+            }
+        }
+        advanceTimeBy(25.seconds)
+        runCurrent()
+        val timeoutErr = timedOut.await()
+        assertTrue("timed out" in timeoutErr.message.orEmpty(), timeoutErr.message)
+        assertEquals(1, opens)
+        assertFalse(slowTransport.isOpen)
+        assertEquals(nonceBeforeFailures, service.streamCatalogNonce().first())
+        assertEquals(seeded.cachedConfigOptions, store.getClientConfig(agy.id)!!.cachedConfigOptions)
+    }
 }
 
 private class ProbeTransport(
@@ -407,6 +495,7 @@ private class ProbeTransport(
     """.trimIndent(),
     private val failCloseMessage: String? = null,
     private val onNewSession: (suspend () -> Unit)? = null,
+    private val onNewSessionWithId: (suspend ProbeTransport.(JsonElement) -> Unit)? = null,
 ) : AcpTransport {
     private val incoming = Channel<String>(Channel.UNLIMITED)
     val methods = mutableListOf<String>()
@@ -420,6 +509,10 @@ private class ProbeTransport(
         val method = message.getValue("method").jsonPrimitive.content
         methods += method
         val id = message["id"] ?: return
+        if (method == "session/new" && onNewSessionWithId != null) {
+            onNewSessionWithId.invoke(this, id)
+            return
+        }
         if (method == "session/new" && onNewSession != null) {
             onNewSession.invoke()
             return
@@ -450,6 +543,22 @@ private class ProbeTransport(
                 put("jsonrpc", "2.0")
                 put("id", id)
                 put("result", result)
+            }.toString(),
+        )
+    }
+
+    suspend fun replyError(id: JsonElement, code: Int, message: String) {
+        incoming.send(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", id)
+                put(
+                    "error",
+                    buildJsonObject {
+                        put("code", code)
+                        put("message", message)
+                    },
+                )
             }.toString(),
         )
     }

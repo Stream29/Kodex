@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -19,7 +20,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -725,6 +728,254 @@ class AcpBridgeHandleTest {
             }
         }
     }
+
+    @Test
+    fun sessionNewErrorFollowedByImmediateEofPreservesOnlineRejectionWhileRawEofStillInterrupts() = runTest {
+        // 1) session/new returns -32603 and peer immediately EOFs (!isOpen + onReaderEnd clears process)
+        // while environment stays online on same generation -> MUST remain AcpSessionNewRejectedException
+        // (and collect transport close cleanup exception safely).
+        val t1 = HandleCompactTransport(
+            advertiseCompact = false,
+            onCustomRpc = { method, id ->
+                if (method == "session/new") {
+                    replyError(id, -32603, AgySessionNewInternalErrorMessage)
+                    finishIncomingAndMarkClosed()
+                    // Yield so readerJob processes both the error frame and EOF (onReaderEnd clears process)
+                    // before rpcCall inspects the result.
+                    yield()
+                    yield()
+                    true
+                } else {
+                    false
+                }
+            },
+            failClose = { IllegalStateException("cleanup-close-boom") },
+        )
+        val t2 = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1")),
+        )
+        // 2) Raw EOF without any RPC error frame MUST still produce AcpEnvironmentOfflineException.
+        val t3 = HandleCompactTransport(
+            advertiseCompact = false,
+            onCustomRpc = { method, _ ->
+                if (method == "session/new") {
+                    finishIncomingAndMarkClosed()
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        // 3) initialize returning "Session not found" (even with immediate EOF) MUST throw
+        // AcpInitializeRejectedException rather than ExternalMissing or AcpEnvironmentOfflineException.
+        val t4 = HandleCompactTransport(
+            advertiseCompact = false,
+            onCustomRpc = { method, id ->
+                if (method == "initialize") {
+                    replyError(id, -32000, "Session not found during init")
+                    finishIncomingAndMarkClosed()
+                    yield()
+                    yield()
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        val queue = ArrayDeque(listOf(t1, t2, t3, t4))
+        val provider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments() = listOf(AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L))
+            override fun resolveEnvironmentByName(name: String) = listAcpEnvironments().firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String) = listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
+                1L to queue.removeFirst()
+        }
+        val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), provider)
+        val agy = AcpClientConfig(
+            id = "agy-cfg",
+            name = "Agy",
+            environmentId = "env",
+            command = "agy",
+            args = listOf("acp"),
+            updatedAt = kotlin.time.Clock.System.now(),
+        )
+        val handle = AcpBridgeHandle(
+            scope = backgroundScope,
+            agentId = null,
+            configService = service,
+            envProvider = provider,
+            injectKodexSystemPrompt = false,
+            expectedGeneration = 1L,
+            monotonicTimeMs = { testScheduler.currentTime },
+        )
+        handle.use {
+            val thrown1: Throwable = assertFailsWith<Exception> {
+                handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 45.seconds)
+            }
+            assertFalse(thrown1 is AcpEnvironmentOfflineException, "Immediate EOF after -32603 must NOT rewrite to offline")
+            val rejected = assertIs<AcpSessionNewRejectedException>(thrown1)
+            assertTrue(rejected.retryableAgyInternalError)
+            assertEquals("-32603", rejected.rpcCause.code)
+            assertFalse(t1.isOpen)
+            assertFalse(handle.isAttached)
+            assertTrue(
+                rejected.suppressedExceptions.any { "cleanup-close-boom" in it.message.orEmpty() },
+                rejected.suppressedExceptions.toString(),
+            )
+
+            // Handle is not retired and recovers cleanly on next attach.
+            val created = assertIs<AcpAttachResult.Created>(
+                handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 45.seconds),
+            )
+            assertEquals("m1", created.configOptions.single().currentValue)
+
+            // Raw EOF without error frame still maps to AcpEnvironmentOfflineException.
+            handle.closeBridge()
+            assertFailsWith<AcpEnvironmentOfflineException> {
+                handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 45.seconds)
+            }
+
+            // initialize error containing "not found" throws AcpInitializeRejectedException (not ExternalMissing).
+            val thrownInit: Throwable = assertFailsWith<Exception> {
+                handle.ensureAttached(agy, "/repo", "ext-keep", emptyMap(), coldAttachRemaining = 45.seconds)
+            }
+            assertFalse(thrownInit is AcpEnvironmentOfflineException)
+            val initErr = assertIs<AcpInitializeRejectedException>(thrownInit)
+            assertEquals("resumeSession", initErr.operation)
+            assertTrue("initialize" in initErr.message.orEmpty())
+            assertFalse(t4.isOpen)
+        }
+    }
+
+    @Test
+    fun createdReadyRacingColdAttachDeadlinePublishesNothingWhenDeadlineWinsAndDeliversOutsideTimeoutWhenReadyWins() = runTest {
+        val tDeadlineWins = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1")),
+            onCustomRpc = { method, _ ->
+                if (method == "session/new") {
+                    delay(10.seconds)
+                    // Reply only after 10 s virtual time: deadline at 10 s wins or races same tick.
+                    delay(1.milliseconds)
+                    false
+                } else {
+                    false
+                }
+            },
+        )
+        val tReadyWins = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1")),
+            onCustomRpc = { method, _ ->
+                if (method == "session/new") {
+                    delay(9_900.milliseconds)
+                    false
+                } else {
+                    false
+                }
+            },
+        )
+        val tSameTick = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "accept-edits", "model" to "m1"),
+            optionChoices = mapOf("model" to listOf("m1")),
+            onCustomRpc = { method, _ ->
+                if (method == "session/new") {
+                    delay(10.seconds)
+                    false
+                } else {
+                    false
+                }
+            },
+        )
+        val queue = ArrayDeque(listOf(tDeadlineWins, tSameTick, tReadyWins))
+        val invocations = mutableListOf<String>()
+        val provider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments() = listOf(AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L))
+            override fun resolveEnvironmentByName(name: String) = listAcpEnvironments().firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String) = listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
+                error("Expected invocation-bound launch")
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId,
+                invocationId: String,
+            ): Pair<Long, AcpTransport> {
+                invocations += invocationId
+                return 1L to queue.removeFirst()
+            }
+        }
+        val store = InMemoryAcpClientConfigStore()
+        val service = AcpClientConfigService(backgroundScope, store, provider)
+        val agy = service.upsertClientConfig("agy-cfg", "Agy", "env", "agy", listOf("acp"), emptyMap())
+        val handle = AcpBridgeHandle(
+            scope = backgroundScope,
+            agentId = AgentId(11),
+            configService = service,
+            envProvider = provider,
+            injectKodexSystemPrompt = false,
+            registryManaged = true,
+            expectedGeneration = 1L,
+            monotonicTimeMs = { testScheduler.currentTime },
+        )
+        handle.use {
+            val timedOut = async {
+                assertFailsWith<AcpColdAttachTimeoutException> {
+                    handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 10.seconds)
+                }
+            }
+            advanceTimeBy(10.seconds)
+            runCurrent()
+            timedOut.await()
+            assertFalse(tDeadlineWins.isOpen)
+            assertFalse(handle.isAttached)
+            assertNull(handle.sessionConfig.value)
+            assertTrue(store.getClientConfig("agy-cfg")!!.cachedConfigOptions.isEmpty(), "Deadline win must not cacheOptions")
+            assertFalse(handle.hasLiveProcess(invocations[0], "env", 1L))
+
+            // Exact same-tick race at 10 s: whichever side wins, state MUST remain atomic (no leaked bridge/cache on timeout).
+            val sameTick = async {
+                runCatching {
+                    handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 10.seconds)
+                }
+            }
+            advanceTimeBy(10.seconds)
+            runCurrent()
+            val sameTickOutcome = sameTick.await()
+            if (sameTickOutcome.isFailure) {
+                assertIs<AcpColdAttachTimeoutException>(sameTickOutcome.exceptionOrNull())
+                assertFalse(tSameTick.isOpen)
+                assertFalse(handle.isAttached)
+                assertNull(handle.sessionConfig.value)
+                assertTrue(store.getClientConfig("agy-cfg")!!.cachedConfigOptions.isEmpty())
+                assertFalse(handle.hasLiveProcess(invocations[1], "env", 1L))
+            } else {
+                val createdSameTick = assertIs<AcpAttachResult.Created>(sameTickOutcome.getOrThrow())
+                assertEquals("m1", createdSameTick.configOptions.single().currentValue)
+                assertTrue(handle.isAttached)
+                handle.closeBridge()
+            }
+
+            val delivered = async {
+                assertIs<AcpAttachResult.Created>(
+                    handle.ensureAttached(agy, "/repo", null, emptyMap(), coldAttachRemaining = 10.seconds),
+                )
+            }
+            advanceTimeBy(10.seconds)
+            runCurrent()
+            val created = delivered.await()
+            assertEquals("m1", created.configOptions.single().currentValue)
+            assertTrue(handle.isAttached)
+            assertTrue(handle.hasLiveProcess(invocations[2], "env", 1L))
+            assertEquals(listOf("model"), store.getClientConfig("agy-cfg")!!.cachedConfigOptions.map { it.id })
+        }
+    }
 }
 
 private class HandleCompactTransport(
@@ -737,6 +988,8 @@ private class HandleCompactTransport(
     private val optionChoices: Map<String, List<String>> = emptyMap(),
     private val manualConfig: Boolean = false,
     private val closeIncomingOnClose: Boolean = true,
+    private val onCustomRpc: (suspend HandleCompactTransport.(String, JsonElement) -> Boolean)? = null,
+    private val failClose: (() -> Exception)? = null,
 ) : AcpTransport {
     data class ConfigCall(val id: kotlinx.serialization.json.JsonElement, val params: JsonObject)
     private val incoming = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -766,6 +1019,10 @@ private class HandleCompactTransport(
             promptSent.complete(Unit)
             onPrompt()
             if (hangPrompt) return
+        }
+        val custom = onCustomRpc
+        if (custom != null && custom(method, request.getValue("id"))) {
+            return
         }
         if ((method == "session/new" || method == "session/resume" || method == "session/load") && hangOpen) {
             return
@@ -864,12 +1121,29 @@ private class HandleCompactTransport(
         }.toString())
     }
 
+    suspend fun replyError(id: JsonElement, code: Int, message: String) {
+        incoming.send(buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("error", buildJsonObject {
+                put("code", code)
+                put("message", message)
+            })
+        }.toString())
+    }
+
     fun finishIncoming() {
+        incoming.close()
+    }
+
+    fun finishIncomingAndMarkClosed() {
+        isOpen = false
         incoming.close()
     }
 
     override fun close() {
         isOpen = false
         if (closeIncomingOnClose) incoming.close()
+        failClose?.invoke()?.let { throw it }
     }
 }
