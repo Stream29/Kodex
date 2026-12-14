@@ -37,12 +37,18 @@ public class RevertClockMismatchException(
     public val actual: RevertClock,
 ) : IllegalStateException("Revert clock mismatch: expected ${expected.value}, actual ${actual.value}.")
 
-/** A turn's fenced write no longer matches the requested turn or main-track position. */
+/** A turn's fenced write no longer matches the requested turn, main-track position, or replay window. */
 public class MainTrackFrontierMismatchException(
     public val expectedTurnClock: TurnClock,
     public val expectedMainTrackIndex: MainTrackCommitIndex?,
     public val actual: MainTrackFrontier,
+    public val expectedReplayThrough: Int? = null,
+    public val actualHeadIndex: Int? = null,
 ) : IllegalStateException(
-    "Main-track frontier mismatch: expected turn ${expectedTurnClock.value}, " +
-        "index $expectedMainTrackIndex; actual $actual.",
+    if (expectedReplayThrough != null) {
+        "Replay frontier drifted after index $expectedReplayThrough (actual head $actualHeadIndex) at $actual."
+    } else {
+        "Main-track frontier mismatch: expected turn ${expectedTurnClock.value}, " +
+            "index $expectedMainTrackIndex; actual $actual."
+    },
 )

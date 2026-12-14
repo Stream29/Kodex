@@ -4,7 +4,9 @@ import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
@@ -24,6 +26,7 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -57,6 +60,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
@@ -138,6 +143,83 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         assertTrue("InjectPendingTool(callId=tool-1)" in minimal, report)
         assertTrue("EnqueueSteer(id=s1)" in minimal, report)
         assertTrue("EnqueueClearPending(id=cp1)" in minimal, report)
+    }
+
+    test("R7: [R, Steer], [Steer, R], consecutive R, stale timeout penetration, and valid barrier preserve order and E") {
+        // 1. [R (settles await), Steer]: single sample under new model with E preserved and Steer input visible via beforeInputsIndex.
+        run {
+            val turns = mutableListOf<ProviderTurn>()
+            val seenModels = mutableListOf<OpenAiModelId>()
+            val seenInputs = mutableListOf<List<String>>()
+            fixture(ScriptedProvider { turn ->
+                turns += turn
+                val frontier = currentFrontier()
+                seenModels += (storage.getSettingsAt(frontier.mainTrackIndex).runner as AgentRunnerSettings.Responses).providerConfig.model
+                val b = turn.beforeInputsIndex
+                seenInputs += if (b != null) {
+                    storage.getCommitsIn((b + 1)..frontier.mainTrackIndex, setOf(AgentCommitType.UserMessage), frontier.revertClock)
+                        .map { (it.commit as StableUserMessage).content.filterIsInstance<ContentItem.InputText>().single().text }
+                } else emptyList()
+                commit(frontier, listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
+                RequestFinish.Finish
+            }) { f ->
+                f.storage.append(UnstableSnapshot(listOf(pendingAwait("aw-r7"))))
+                val epoch = f.storage.currentHead().revertClock
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, Patch.Model(OpenAiModelId("m-new"))))
+                f.store.enqueueControl(testAgent, steer("after-r"))
+                f.runtime.drainControls()
+                assertEquals(1, turns.size)
+                assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
+                assertEquals(ContinuationObligation.SettledWork, turns.single().continuationObligation)
+                assertNotNull(turns.single().beforeInputsIndex)
+                assertEquals(listOf(OpenAiModelId("m-new")), seenModels)
+                assertEquals(listOf(listOf("after-r")), seenInputs)
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+
+        // 2. [Steer, R1, R2]: single sample under R2 model with E and original Steer preserved once.
+        run {
+            val turns = mutableListOf<ProviderTurn>()
+            val seenModels = mutableListOf<OpenAiModelId>()
+            val seenInputs = mutableListOf<List<String>>()
+            fixture(ScriptedProvider { turn ->
+                turns += turn
+                val frontier = currentFrontier()
+                seenModels += (storage.getSettingsAt(frontier.mainTrackIndex).runner as AgentRunnerSettings.Responses).providerConfig.model
+                val b = requireNotNull(turn.beforeInputsIndex)
+                seenInputs += storage.getCommitsIn((b + 1)..frontier.mainTrackIndex, setOf(AgentCommitType.UserMessage), frontier.revertClock)
+                    .map { (it.commit as StableUserMessage).content.filterIsInstance<ContentItem.InputText>().single().text }
+                commit(frontier, listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
+                RequestFinish.Finish
+            }) { f ->
+                val epoch = f.storage.currentHead().revertClock
+                f.store.enqueueControl(testAgent, steer("before-r"))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1", epoch, Patch.Model(OpenAiModelId("m-1"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r2", epoch, Patch.Model(OpenAiModelId("m-2"))))
+                f.runtime.drainControls()
+                assertEquals(1, turns.size)
+                assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
+                assertEquals(listOf(OpenAiModelId("m-2")), seenModels)
+                assertEquals(listOf(listOf("before-r")), seenInputs)
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+
+        // 3. Stale AwaitTimeout penetrates observation to reveal R, while valid ClearPending keeps its barrier before R.
+        run {
+            val checks = mutableListOf<Pair<String, Boolean>>()
+            fixture(ScriptedProvider { RequestFinish.Finish }) { f ->
+                val frontier = f.storage.currentMainTrackFrontier()
+                val staleTimeout = TurnControl.AwaitTimeout("stale-to", frontier.revertClock, "missing-call")
+                val validClear = TurnControl.ClearPending("valid-clear", frontier.revertClock)
+                val reconf = TurnControl.ReconfigureExecution("r", frontier.revertClock, Patch.Model(OpenAiModelId("m-x")))
+                checks += "stale-timeout-penetrated" to f.storage.hasValidPreemptingHead(listOf(staleTimeout, reconf), frontier)
+                checks += "valid-barrier-kept" to f.storage.hasValidPreemptingHead(listOf(validClear, reconf), frontier)
+                assertEquals(listOf("stale-timeout-penetrated" to true, "valid-barrier-kept" to false), checks)
+                assertFalse(f.storage.hasValidPreemptingHead(listOf(staleTimeout), frontier))
+            }
+        }
     }
 }
 
@@ -407,10 +489,17 @@ private class SafepointOracleModel(
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
-                        if (phase == ObservedPhase.ToolPending || phase == ObservedPhase.AwaitPending) {
-                            errorCodes += cmd.id to "PendingTools"
-                        } else {
+                        if (cmd.model != activeModel) {
+                            val hadPending = pendingTools.isNotEmpty() || pendingAwait != null
+                            val hadAwait = pendingAwait != null
+                            if (hadPending) {
+                                pendingTools.clear()
+                                pendingAwait = null
+                                basePhase = ObservedPhase.ToolCompleted
+                                lastNonErrorBasePhase = ObservedPhase.ToolCompleted
+                            }
                             activeModel = cmd.model
+                            continuation = continuation || hadAwait
                         }
                         continue
                     }
@@ -768,12 +857,31 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.Drain(),
         TurnRunnerAction.WatchdogEvict,
     ),
-    "toolpending-head-reconfigure-and-clearpending-run-strict-fifo" to listOf(
+    "toolpending-head-reconfigure-settles-legacy-pending-and-runs-strict-fifo" to listOf(
         TurnRunnerAction.InjectPendingTool("t1"),
-        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-rejected"),
+        TurnRunnerAction.EnqueueReconfigure("cfg1", "m-settled-legacy"),
         TurnRunnerAction.EnqueueClearPending("cp1"),
         TurnRunnerAction.EnqueueSteer("s1"),
         TurnRunnerAction.EnqueueReconfigure("cfg2", "m-applied"),
+        TurnRunnerAction.Drain(),
+    ),
+    "awaitpending-reconfigure-settles-and-resumes-strict-fifo" to listOf(
+        TurnRunnerAction.InjectPendingAwait("aw-reconf"),
+        TurnRunnerAction.EnqueueReconfigure("cfg-aw", "m-after-aw"),
+        TurnRunnerAction.Drain(),
+    ),
+    "mixed-legacy-tool-and-await-reconfigure-restores-continuation" to listOf(
+        TurnRunnerAction.InjectPendingTool("legacy-t"),
+        TurnRunnerAction.InjectPendingAwait("legacy-aw"),
+        TurnRunnerAction.EnqueueReconfigure("cfg-mixed", "m-mixed"),
+        TurnRunnerAction.Drain(),
+    ),
+    "reconfigure-steer-and-steer-reconfigure-and-consecutive-reconfigure" to listOf(
+        TurnRunnerAction.InjectPendingAwait("aw-seq"),
+        TurnRunnerAction.EnqueueReconfigure("cfg-a", "m-a"),
+        TurnRunnerAction.EnqueueSteer("s-mid"),
+        TurnRunnerAction.EnqueueReconfigure("cfg-b", "m-b"),
+        TurnRunnerAction.EnqueueReconfigure("cfg-b-noop", "m-b"),
         TurnRunnerAction.Drain(),
     ),
     "toolpending-mixed-await-resume-transitions-to-awaitpending-and-releases-lease" to listOf(

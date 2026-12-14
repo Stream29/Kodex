@@ -224,19 +224,20 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.OverByOne),
         XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameBindingReasoning, BudgetBoundary.OverByOne),
     ),
-    "switchLlm rejects unreadable native checkpoint and PendingTools and StaleEpoch" to listOf(
+    "switchLlm rejects unreadable native checkpoint and StaleEpoch and atomically settles pending tools and awaits" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.CompactionNative(1)),
         XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.Unlimited),
         XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameUpstreamAlias, BudgetBoundary.Unlimited),
         XaAction.SwitchLlm(SwitchTargetKind.StaleEpochAcp, BudgetBoundary.Unlimited),
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(2, 3)),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.Unlimited),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesProviderA, BudgetBoundary.OverByOne),
         XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
-        XaAction.ClearPending(includeAwaits = false),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
-        XaAction.ClearPending(includeAwaits = true),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
+        XaAction.CommitMainTrack(MainTrackBatchKind.PendingAwaitOnly(4)),
         XaAction.SwitchLlm(SwitchTargetKind.ResponsesProviderA, BudgetBoundary.Exact),
+        XaAction.CommitMainTrack(MainTrackBatchKind.LegacyDirtyErrorWithPending(5, 6)),
+        XaAction.SwitchLlm(SwitchTargetKind.Acp2, BudgetBoundary.Unlimited),
     ),
     "out-of-order tool completions and mixed multi-row commits" to listOf(
         XaAction.BeginTurn,
@@ -341,7 +342,16 @@ private suspend fun assertInv02OrderedActiveWindowAndSwitchNoMutation(model: XaO
     assertEquals(expected.activeWindow, actual.activeWindow, "[INV-02 ordered-active-window] Active window content/order diverged")
 
     val action = model.lastAction as? XaAction.SwitchLlm ?: return
-    assertEquals(model.previousWindow, actual.activeWindow, "[INV-02 ordered-active-window] switchLlm($action) mutated W")
+    assertEquals(
+        model.previousWindow,
+        actual.activeWindow.take(model.previousWindow.size),
+        "[INV-02 ordered-active-window] switchLlm($action) mutated prior W prefix",
+    )
+    assertEquals(
+        model.previousWindow + model.lastSwitchDelta,
+        actual.activeWindow,
+        "[INV-02 ordered-active-window] switchLlm($action) active window diverged from W ++ delta",
+    )
     val checkpointCountNow = actual.allRows.count {
         it.commit is StableContextCompaction || it.commit is StableSummaryCompaction
     }

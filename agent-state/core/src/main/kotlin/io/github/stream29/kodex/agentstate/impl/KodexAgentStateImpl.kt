@@ -6,11 +6,17 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchCommitPreparation
+import io.github.stream29.kodex.agentstate.contract.SwitchCommitPreparationResult
+import io.github.stream29.kodex.agentstate.contract.SwitchIncrementalReplay
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.SwitchPendingSettlementPreparer
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -18,29 +24,45 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 /** The provider (when required) and fenced host selected by the runtime for this turn, not resident Agent state. */
-public class AgentStateExecution(public val provider: AgentLlmProvider?, public val host: ProviderHost)
+public class AgentStateExecution(
+    public val provider: AgentLlmProvider?,
+    public val host: ProviderHost,
+    public val prepareSwitchSettlement: SwitchPendingSettlementPreparer? = null,
+    public val switchCommitPreparation: SwitchCommitPreparation? = null,
+)
 
 /**
  * Creates domain operations over durable storage. Turn transitions require [execution]; this
@@ -152,12 +174,21 @@ private class KodexAgentStateImpl(
     }
 
     override suspend fun switchLlm(request: SwitchLlmRequest, targetCodec: SwitchCodec): SwitchLlmResult {
-        val host = execution?.host ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
+        val activeExecution = execution ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
+        val host = activeExecution.host
         return try {
-            switchAt(host, host.ownedFrontier(), request, targetCodec)
+            switchAt(
+                host = host,
+                frontier = host.ownedFrontier(),
+                request = request,
+                targetCodec = targetCodec,
+                settlementPreparer = activeExecution.prepareSwitchSettlement,
+                commitPreparation = activeExecution.switchCommitPreparation,
+            )
         } catch (failure: RevertClockMismatchException) {
             SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
         } catch (failure: MainTrackFrontierMismatchException) {
+            if (failure.isProviderWriteOwnershipLost()) throw failure
             SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
         } catch (failure: ProviderUnavailableException) {
             SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
@@ -169,6 +200,8 @@ private class KodexAgentStateImpl(
         frontier: MainTrackFrontier,
         request: SwitchLlmRequest,
         targetCodec: SwitchCodec,
+        settlementPreparer: SwitchPendingSettlementPreparer?,
+        commitPreparation: SwitchCommitPreparation?,
     ): SwitchLlmResult {
         val index = frontier.mainTrackIndex
         val revertClock = frontier.revertClock
@@ -179,21 +212,31 @@ private class KodexAgentStateImpl(
                 "Timeline epoch mismatch: expected ${expectedEpoch.value}, actual ${revertClock.value}.",
             )
         }
-        when (storage.getStateAt(revertClock, index)) {
-            is AgentState.ToolPending, is AgentState.AwaitPending ->
-                return SwitchLlmResult.Rejected(SwitchLlmRejection.PendingTools)
-            else -> Unit
+        val source = if (index >= 0) storage.settingsAtOrNull(frontier) else null
+        if (source == null) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.InvalidState, "Execution switching requires initialized settings.",
+            )
         }
-        val source = storage.settingsAtOrNull(frontier) ?: return SwitchLlmResult.Rejected(
-            SwitchLlmRejection.InvalidState, "Execution switching requires initialized settings.",
-        )
+        val head = storage.currentHead()
+        if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
+        val replayThrough = head.headIndex
+        if (replayThrough < index) {
+            throw MainTrackFrontierMismatchException(frontier.turnClock, index, frontier)
+        }
+        val pending: List<PendingRecord> = when (val phase = storage.getStateAt(revertClock, index)) {
+            is AgentState.ToolPending -> phase.events
+            is AgentState.AwaitPending -> phase.events
+            else -> emptyList()
+        }
         val target = source.copy(cwd = request.cwd, runner = source.switchRunner(request))
-        val continuation = storage.latestActiveContinuation(revertClock.value, index)
-        val reuse = continuation != null && targetCodec.canReuseContinuation(source, continuation.cursor, request)
-        if (target == source && (reuse || continuation == null)) {
+        val activeContinuation = storage.activeContinuationWithOrdinalAt(revertClock, index)
+        val canReuseWithoutDelta = activeContinuation != null &&
+            targetCodec.canReuseContinuation(source, activeContinuation.cursor, request)
+        if (target == source && (canReuseWithoutDelta || activeContinuation == null)) {
             val actual = host.ownedFrontier()
             return if (actual == frontier) {
-                SwitchLlmResult.Applied(index, compacted = false, continuationReused = reuse)
+                SwitchLlmResult.Applied(index, compacted = false, continuationReused = canReuseWithoutDelta)
             } else {
                 SwitchLlmResult.Rejected(
                     SwitchLlmRejection.FrontierChanged, "Main-track frontier mismatch: expected $frontier, actual $actual.",
@@ -201,30 +244,96 @@ private class KodexAgentStateImpl(
             }
         }
 
-        // A new ACP binding onboards history on its first turn. The Responses target preflights
-        // the same active window it will replay. A refusal never changes settings or compacts.
-        if (!reuse && request.providerConfig is AgentProviderConfig.Responses) {
-            val head = storage.currentHead()
-            if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
-            val window = storage.activeMessageWindowAt(head.headIndex, revertClock)
-            val checkpointProviderId = if (window.any { it is StableContextCompaction }) {
-                storage.getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, 1, revertClock)
-                    .lastOrNull()?.index
-                    ?.let { storage.settingsAtOrNull(frontier.copy(mainTrackIndex = it)) }
-                    ?.let { (it.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId }
-            } else {
-                null
-            }
-            targetCodec.validateReplay(window, request, target, checkpointProviderId)?.let {
-                return SwitchLlmResult.Rejected(SwitchLlmRejection.MigrationFailed, it.detail, it.reason)
-            }
-        }
-        val commits = if (!reuse && continuation != null) {
-            listOf(target, StableContinuationInvalid(reason = "switch_llm"))
+        val delta: List<AgentCommit> = if (pending.isEmpty()) {
+            emptyList()
         } else {
-            listOf(target)
+            val prepared = if (settlementPreparer != null) {
+                settlementPreparer.prepare(frontier, pending)
+            } else {
+                prepareDefaultSwitchSettlement(pending)
+            }
+            require(prepared.none { it is UnstableSnapshot || it is KodexAgentSettings || it is StableError }) {
+                "Prepared switch settlement must contain only stable settlement records."
+            }
+            prepared
         }
-        return SwitchLlmResult.Applied(host.commit(frontier, commits), compacted = false, continuationReused = reuse)
+        val deltaInvalidatesContinuation = delta.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes }
+        val reuse = canReuseWithoutDelta && !deltaInvalidatesContinuation
+
+        val deltaClean = delta.filter { it.commitType in AgentCommitType.CleanEventTypes }
+        val projectedWindow = storage.activeMessageWindowAt(replayThrough, revertClock) + deltaClean
+        val incremental = if (reuse) {
+            val suffixBeforeDelta = storage.getCommitsIn(
+                activeContinuation.index..replayThrough,
+                AgentCommitType.CleanEventTypes,
+                revertClock,
+            ).filter {
+                it.index > activeContinuation.index || it.ordinal > activeContinuation.ordinal
+            }.map { it.commit }
+            val continuationTurnId = storage.settingsAtOrNull(
+                frontier.copy(mainTrackIndex = activeContinuation.index),
+            )?.turnId
+            SwitchIncrementalReplay(
+                continuation = activeContinuation.cursor,
+                continuationTurnId = continuationTurnId,
+                suffix = suffixBeforeDelta + deltaClean,
+            )
+        } else {
+            null
+        }
+        val checkpointProviderId = if (projectedWindow.any { it is StableContextCompaction }) {
+            storage.getLastCommitsIn(0..replayThrough, AgentCommitType.CompactionCheckpointTypes, 1, revertClock)
+                .lastOrNull()?.index
+                ?.let { storage.settingsAtOrNull(frontier.copy(mainTrackIndex = it)) }
+                ?.let { (it.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId }
+        } else {
+            null
+        }
+        targetCodec.validateReplay(
+            SwitchReplayInput(window = projectedWindow, incremental = incremental),
+            request,
+            target,
+            checkpointProviderId,
+        )?.let {
+            return SwitchLlmResult.Rejected(SwitchLlmRejection.MigrationFailed, it.detail, it.reason)
+        }
+
+        var onCommitFailed: (suspend (Boolean) -> Unit)? = null
+        if (commitPreparation != null) {
+            when (val prep = commitPreparation.beforeCommit(source, target, activeContinuation?.cursor, reuse)) {
+                is SwitchCommitPreparationResult.Ready -> onCommitFailed = prep.onCommitFailed
+                is SwitchCommitPreparationResult.Rejected ->
+                    return SwitchLlmResult.Rejected(prep.reason, prep.detail)
+            }
+        }
+
+        val commits = buildList {
+            if (pending.isNotEmpty()) {
+                add(UnstableSnapshot(emptyList()))
+                addAll(delta)
+            }
+            add(target)
+            if (!reuse && activeContinuation != null) {
+                add(StableContinuationInvalid(reason = "switch_llm"))
+            }
+        }
+        val commitIndex = try {
+            host.commit(frontier, commits, replayThrough = replayThrough)
+        } catch (failure: Throwable) {
+            val outcomeUnknown = failure !is RevertClockMismatchException &&
+                failure !is MainTrackFrontierMismatchException
+            onCommitFailed?.let { compensate ->
+                withContext(NonCancellable) {
+                    try {
+                        compensate(outcomeUnknown)
+                    } catch (compensationFailure: Throwable) {
+                        if (compensationFailure !== failure) failure.addSuppressed(compensationFailure)
+                    }
+                }
+            }
+            throw failure
+        }
+        return SwitchLlmResult.Applied(commitIndex, compacted = false, continuationReused = reuse)
     }
 
     override suspend fun createAskUser(
@@ -243,6 +352,49 @@ private class KodexAgentStateImpl(
 
     private fun requireProvider(active: AgentStateExecution): AgentLlmProvider =
         checkNotNull(active.provider) { "This operation requires an active LLM provider." }
+}
+
+private data class ActiveContinuationRecord(
+    val index: Int,
+    val ordinal: Int,
+    val cursor: ContinuationCursor,
+)
+
+private suspend fun KodexAgentStorage.activeContinuationWithOrdinalAt(
+    revertClock: RevertClock,
+    throughIndex: Int,
+): ActiveContinuationRecord? {
+    if (throughIndex < 0) return null
+    val contextStart = getLastCommitsIn(
+        0..throughIndex, AgentCommitType.CompactionCheckpointTypes, 1, revertClock,
+    ).lastOrNull()?.index ?: 0
+    val latest = getLastCommitsIn(
+        contextStart..throughIndex, AgentCommitType.ContinuationTypes, 1, revertClock,
+    ).lastOrNull() ?: return null
+    val continuation = latest.commit as? StableContinuation ?: return null
+    if (continuation.revertClock != revertClock.value) return null
+    if (latest.index < throughIndex && countCommitsIn(
+            (latest.index + 1)..throughIndex,
+            AgentCommitType.ContinuationInvalidatingTypes,
+            revertClock,
+        ) > 0
+    ) {
+        return null
+    }
+    return ActiveContinuationRecord(latest.index, latest.ordinal, continuation.cursor)
+}
+
+private fun prepareDefaultSwitchSettlement(pending: List<PendingRecord>): List<AgentCommit> {
+    check(pending.none { it is PendingSpawnTerminalAwait }) {
+        "Settling PendingSpawnTerminalAwait during switch requires an explicit SwitchPendingSettlementPreparer."
+    }
+    return pending.mapNotNull { record ->
+        val message = when (record) {
+            is PendingAwait -> "await interrupted due to execution reconfiguration"
+            else -> "tool execution interrupted due to execution reconfiguration"
+        }
+        record.toFailedCommitOrNull(message)
+    }
 }
 
 private suspend fun ProviderHost.ownedFrontier(): MainTrackFrontier {

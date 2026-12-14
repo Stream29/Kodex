@@ -58,6 +58,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
@@ -686,12 +687,21 @@ public class InMemoryKodexSessionRepository internal constructor(
 
         override suspend fun commitIfAt(
             revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-            commits: List<AgentCommit>, timestamp: Instant,
+            commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
         ): Int {
-            suspend fun commit() =
-                storage.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also {
-                    scheduleTimeouts(revertClock, commits)
+            suspend fun commit(): Int {
+                val snapshot = commits.filterIsInstance<UnstableSnapshot>().lastOrNull()
+                val previousPending = if (snapshot != null) {
+                    storage.currentHead().headIndex.takeIf { it >= 0 }?.let { storage.getUnstableAtOrNull(it) }.orEmpty()
+                } else {
+                    null
                 }
+                return storage.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also {
+                    if (snapshot != null) {
+                        syncTimeouts(revertClock, checkNotNull(previousPending), snapshot.events)
+                    }
+                }
+            }
             val failure = commits.filterIsInstance<StableError>().lastOrNull()
             if (failure == null) return mutation { node.pendingMutex.withLock { commit() } }
             val (index, group) = mutation {
@@ -710,6 +720,29 @@ public class InMemoryKodexSessionRepository internal constructor(
             }
             group?.let { onSessionGroupsChanged(setOf(it)) }
             return index
+        }
+
+        private fun syncTimeouts(
+            revertClock: RevertClock,
+            previousPending: List<PendingRecord>,
+            nextPending: List<PendingRecord>,
+        ) {
+            val previousAwaits = previousPending.filterIsInstance<PendingAwaitRecord>()
+            val nextAwaits = nextPending.filterIsInstance<PendingAwaitRecord>()
+            val previousByCallId = previousAwaits.associateBy { it.callId }
+            val nextByCallId = nextAwaits.associateBy { it.callId }
+            for (previous in previousAwaits) {
+                val next = nextByCallId[previous.callId]
+                if (next == null || next.timeoutAt == null || next.timeoutAt != previous.timeoutAt) {
+                    node.timeouts.remove(awaitTimeoutId(revertClock, previous.callId))?.cancel()
+                }
+            }
+            for (next in nextAwaits) {
+                val previous = previousByCallId[next.callId]
+                if (next.timeoutAt != null && (previous == null || previous.timeoutAt != next.timeoutAt)) {
+                    scheduleTimeout(revertClock, next)
+                }
+            }
         }
 
         private fun scheduleTimeouts(revertClock: RevertClock, commits: List<AgentCommit>) {
@@ -734,8 +767,18 @@ public class InMemoryKodexSessionRepository internal constructor(
         ): Int? {
             val before = storage.getWorkspace()
             return node.pendingMutex.withLock {
+                val snapshot = trailingCommits.filterIsInstance<UnstableSnapshot>().lastOrNull()
+                val previousPending = if (snapshot != null) {
+                    storage.currentHead().headIndex.takeIf { it >= 0 }?.let { storage.getUnstableAtOrNull(it) }.orEmpty()
+                } else {
+                    null
+                }
                 storage.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
-                    ?.also { scheduleTimeouts(expectedRevertClock, trailingCommits) }
+                    ?.also {
+                        if (snapshot != null) {
+                            syncTimeouts(expectedRevertClock, checkNotNull(previousPending), snapshot.events)
+                        }
+                    }
             }?.also { notifyChange(setOf(before, storage.getWorkspace())) }
         }
 

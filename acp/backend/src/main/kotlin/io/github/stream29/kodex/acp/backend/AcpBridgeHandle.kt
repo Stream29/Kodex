@@ -298,6 +298,24 @@ public class AcpBridgeHandle(
         }
     }
 
+    internal suspend fun closeAttachmentIfSessionMatches(
+        clientConfigId: String,
+        cwd: AgentCwd,
+        externalSessionId: String,
+    ): Boolean = mutex.withLock {
+        val active = attachment ?: return@withLock false
+        if (active.client.id == clientConfigId &&
+            active.client.environmentId == cwd.environmentId &&
+            active.cwd == cwd.path &&
+            active.externalSessionId == externalSessionId
+        ) {
+            closeAttachmentLocked(expectedIdentity = active.identity, planned = true)
+            true
+        } else {
+            false
+        }
+    }
+
     internal fun currentSessionConfig(
         clientConfigId: String,
         cwd: AgentCwd,

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -389,6 +390,45 @@ val turnRunnerCompletionTest by testSuite {
         }
     }
 
+    test("R10: reconfigure settling an await revokes any pending completion reminder and resumes with ExecutionReconfigured") {
+        coroutineScope {
+            val turns = mutableListOf<ProviderTurn>()
+            var outcome: AgentCompletionOutcome? = null
+            lateinit var f: RuntimeFixture
+            val provider = ScriptedProvider { turn ->
+                turns += turn
+                when (turns.size) {
+                    1 -> {
+                        append(listOf(finalAnswer()))
+                        RequestFinish.Finish
+                    }
+                    2 -> {
+                        // Reminder deferred after parking a real await, then ReconfigureExecution settles the await.
+                        append(listOf(UnstableSnapshot(listOf(pendingAwait("await-revokes-reminder")))))
+                        f.store.enqueueControl(testAgent, reconfigureCompletionTest())
+                        RequestFinish.Deferred
+                    }
+                    3 -> {
+                        outcome = AgentCompletionOutcome.Success
+                        append(listOf(finalAnswer()))
+                        RequestFinish.Finish
+                    }
+                    else -> error("Unexpected extra sample after reminder revocation")
+                }
+            }
+            fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { runtime ->
+                f = runtime
+                f.drain(steer("initial"))
+                assertEquals(
+                    listOf(null, completionRequired, ResumeReason.ExecutionReconfigured),
+                    turns.map { it.resumeReason },
+                )
+                assertEquals(ContinuationObligation.SettledWork, turns.last().continuationObligation)
+                f.assertCompletionQuiet()
+            }
+        }
+    }
+
     test("completedLlmFinish resets after skipped idle check and on ClearPending so later maintenance does not re-trigger reminder") {
         coroutineScope {
             // Case 1: Idle check skips because of an open AskUser and resets completedLlmFinish = false.
@@ -526,8 +566,8 @@ val turnRunnerCompletionTest by testSuite {
             val storage = object : MutableKodexAgentStorage by backing {
                 override suspend fun commitIfAt(
                     revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant,
-                ): Int = backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also {
+                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
+                ): Int = backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also {
                     // Simulate a subagent concurrently marked completed when StableError lands.
                     if (commits.any { it is StableError }) outcome = AgentCompletionOutcome.Failure
                 }

@@ -192,6 +192,28 @@ public class DefaultAcpBridgeRegistry(
         }
     }
 
+    /**
+     * Retires only the exact matching live attachment when a pre-commit option reconciliation
+     * cannot be safely restored after a failed or unknown-outcome storage commit. Never closes a
+     * replacement attachment or a different external session.
+     */
+    public suspend fun retireLiveAttachmentIfMatches(
+        key: AcpBridgeKey,
+        externalSessionId: String,
+    ): Boolean {
+        val entry = synchronized(lock) {
+            entries.value[key]?.also { pin(it) }
+        } ?: return false
+        try {
+            return entry.promptMutex.withLock {
+                if (entries.value[key] !== entry) return@withLock false
+                entry.handle.closeAttachmentIfSessionMatches(key.clientConfigId, key.cwd, externalSessionId)
+            }
+        } finally {
+            release(key, entry)
+        }
+    }
+
     private suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey): ObservedBinding? =
         try {
             readBinding(key)

@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
@@ -39,6 +40,7 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -65,6 +67,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -442,7 +445,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("switchLlm rejects a parked await until ClearPending disarms its outbox deadline") {
+    test("switchLlm preserves parked await on real rejection, then atomically settles, disarms timeout, and resumes only on the new provider") {
         val peer = ControlledAcpPeer()
         val responsesCalls = AtomicInteger()
         withTimeout(45.seconds) {
@@ -480,32 +483,60 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 assertTrue(hasTimeout())
 
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
-                    val request = TurnControlRequests.SwitchLlm(
+                    val missingProfile = TurnControlRequests.SwitchLlm(
                         UUID.randomUUID().toString(), head.revertClock,
-                        switchTarget(onlineCwd, AgentProviderConfig.Acp("controlled-acp")),
+                        switchTarget(onlineCwd, AgentProviderConfig.Acp("missing-acp-profile")),
                     )
-                    val failure = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, request)
+                    val targetFailure = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, missingProfile)
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
-                    assertEquals("PendingTools", failure.code)
+                    assertEquals("AcpEnvironmentMismatch", targetFailure.code)
                     assertEquals(head, storage.currentHead())
                     assertEquals(listOf(pending), storage.getUnstableAtOrNull(parked))
                     assertTrue(hasTimeout())
 
-                    api.turns.clearPending(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), head.revertClock))
+                    val staleEpoch = TurnControlRequests.SwitchLlm(
+                        UUID.randomUUID().toString(), RevertClock(head.revertClock.value + 1),
+                        switchTarget(onlineCwd, AgentProviderConfig.Acp("controlled-acp")),
+                    )
+                    val epochFailure = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, staleEpoch)
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
-                }
+                    assertEquals("STALE_EPOCH", epochFailure.code)
+                    assertEquals(head, storage.currentHead())
+                    assertEquals(listOf(pending), storage.getUnstableAtOrNull(parked))
+                    assertTrue(hasTimeout())
+                    assertEquals(0, responsesCalls.get())
+                    peer.expectNoRequest()
 
-                val switched = ctx.switch(id, AgentProviderConfig.Acp("controlled-acp"))
-                val settled = storage.acpHistory().single { it.commit is StableAwait }
-                val cleared = assertIs<StableAwait>(settled.commit)
-                assertEquals(pending.callId, cleared.callId)
-                assertIs<StableAwaitEventResult.Failure>(cleared.result)
-                assertTrue(settled.index > parked)
-                storage.assertSwitchIndex(settled.index, switched, expectCheckpoint = false)
-                assertTrue(storage.getUnstableAtOrNull(switched).orEmpty().isEmpty())
-                assertFalse(hasTimeout())
-                assertEquals(0, responsesCalls.get())
-                peer.expectNoRequest()
+                    val validSwitch = TurnControlRequests.SwitchLlm(
+                        UUID.randomUUID().toString(), head.revertClock,
+                        switchTarget(onlineCwd, AgentProviderConfig.Acp("controlled-acp")),
+                    )
+                    assertEquals(validSwitch.commandId, api.turns.switchLlm(id, validSwitch).commandId)
+
+                    val resumed = withTimeout(8.seconds) { peer.requests.receive() }
+                    resumed.historyOnboardingSql(id, AcpLlmProvider.continuationPrompt(ResumeReason.ExecutionReconfigured))
+                    val switched = parked + 1
+                    val group = storage.at(switched)
+                    assertTrue(group.filterIsInstance<UnstableSnapshot>().single().events.isEmpty())
+                    val cleared = group.filterIsInstance<StableAwait>().single()
+                    assertEquals(pending.callId, cleared.callId)
+                    assertIs<StableAwaitEventResult.Failure>(cleared.result)
+                    val switchedSettings = group.filterIsInstance<KodexAgentSettings>().single()
+                    assertEquals(AgentProviderConfig.Acp("controlled-acp"), switchedSettings.runner.providerConfig)
+                    assertEquals(onlineCwd, switchedSettings.cwd)
+                    assertTrue(group.none { it is CompactionCheckpoint })
+                    assertTrue(storage.getUnstableAtOrNull(switched).orEmpty().isEmpty())
+                    assertFalse(hasTimeout())
+                    assertEquals(0, responsesCalls.get())
+
+                    peer.message(resumed, "resumed after parked await switch")
+                    peer.finish(resumed)
+                    ctx.nodeA.turnStore.awaitQueueDrain(id)
+                    assertEquals(0, responsesCalls.get())
+                    assertEquals(resumed.sessionId, assertIs<ContinuationCursor.Acp>(storage.activeCursor()).externalSessionId)
+                    assertTrue(storage.acpHistory().none { it.commit is StableTurnAborted })
+                    peer.expectNoRequest()
+                }
             }
         }
     }
@@ -831,6 +862,157 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             ctx.nodeA.turnStore.awaitSwitchIdle(id)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    test("ACP live option reconciliation failure rejects without committing config or losing continuation, and retry succeeds") {
+        val peer = ControlledAcpPeer(confirmConfigWrites = true, rejectConfigWriteOnce = "fixture-option")
+        withTimeout(45.seconds) {
+            withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
+                val id = ctx.createAcpRoot()
+                val storage = PostgresAgentStorage(ctx.database, id)
+                HttpClient(CIO).use { http ->
+                    http.submitToA15(ctx, id, "establish live acp bridge")
+                    val prompt = peer.nextPrompt("establish live acp bridge")
+                    peer.message(prompt, "ready")
+                    peer.finish(prompt)
+                    ctx.nodeB.turnStore.awaitSwitchIdle(id)
+
+                    val before = storage.currentHead()
+                    withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
+                        val rejected = TurnControlRequests.SwitchLlm(
+                            UUID.randomUUID().toString(), before.revertClock,
+                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "rejected-first"),
+                        )
+                        val failure = api.turns.expectSwitchError(ctx.nodeB.turnStore, id, rejected)
+                        ctx.nodeB.turnStore.awaitQueueDrain(id)
+                        assertEquals("TargetUnavailable", failure.code)
+                        assertContains(failure.message, "reconcile")
+                        assertEquals(before, storage.currentHead())
+                        assertTrue(
+                            assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(before.headIndex).runner)
+                                .providerConfig.configOverrides.isEmpty(),
+                        )
+                        assertEquals(prompt.sessionId, assertIs<ContinuationCursor.Acp>(storage.activeCursor()).externalSessionId)
+                        peer.expectNoRequest()
+
+                        val retried = TurnControlRequests.SwitchLlm(
+                            UUID.randomUUID().toString(), before.revertClock,
+                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "applied-second"),
+                        )
+                        assertEquals(retried.commandId, api.turns.switchLlm(id, retried).commandId)
+                        ctx.nodeB.turnStore.awaitQueueDrain(id)
+                        val after = storage.latestIndex()
+                        storage.assertSwitchIndex(before.headIndex, after, expectCheckpoint = false)
+                        assertEquals(
+                            mapOf("fixture-option" to "applied-second"),
+                            assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(after).runner).providerConfig.configOverrides,
+                        )
+                        assertEquals(prompt.sessionId, assertIs<ContinuationCursor.Acp>(storage.activeCursor(after)).externalSessionId)
+                        peer.expectNoRequest()
+                    }
+                }
+            }
+        }
+    }
+
+    test("cross-provider ACP to Responses switch honors natural Final without ghost resume and resumes once after cooperative cancel") {
+        val peer = ControlledAcpPeer()
+        val responsesRequests = Channel<ResponsesApiRequest>(Channel.UNLIMITED)
+        withTimeout(50.seconds) {
+            withDualCloudBackend(stack(), acpPeer = peer, clientB = {
+                mockOpenAiClient {
+                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    createResponse { request ->
+                        responsesRequests.send(request)
+                        val message = ResponseItem.Message(
+                            id = ResponseItemId("handoff-message"),
+                            role = MessageRole.Assistant,
+                            content = listOf(ContentItem.OutputText("responses resumed cleanly")),
+                        )
+                        flowOf(
+                            ResponsesStreamEvent.OutputItemAdded(0, message.copy(content = emptyList())),
+                            ResponsesStreamEvent.OutputItemDone(0, message),
+                            ResponsesStreamEvent.Completed(Response(id = "handoff-response", endTurn = true)),
+                        )
+                    }
+                }
+            }) { ctx ->
+                val id = ctx.createAcpRoot()
+                val storage = PostgresAgentStorage(ctx.database, id)
+                val acpSettings = storage.getSettingsAt(0)
+                val responses = AgentProviderConfig.Responses(
+                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), OpenAiModelId("test-model"),
+                )
+                withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
+                    // 1) Active ACP prompt wins naturally with end_turn while a switch to Responses is queued:
+                    //    the final answer stays intact and Responses must not ghost-resume.
+                    api.turns.submit(id, TurnControlRequests.Submit(
+                        UUID.randomUUID().toString(), listOf(ContentItem.InputText("finish naturally before switch")),
+                    ))
+                    val naturalPrompt = peer.nextPrompt("finish naturally before switch")
+                    delay(120)
+                    val switchAfterFinal = TurnControlRequests.SwitchLlm(
+                        UUID.randomUUID().toString(), storage.currentHead().revertClock,
+                        switchTarget(acpSettings.cwd, responses),
+                    )
+                    assertEquals(switchAfterFinal.commandId, api.turns.switchLlm(id, switchAfterFinal).commandId)
+                    val naturalCancel = withTimeout(8.seconds) { peer.requests.receive() }
+                    assertEquals("session/cancel", naturalCancel.method)
+                    peer.message(naturalPrompt, "acp finished naturally")
+                    peer.finish(naturalPrompt, "end_turn")
+                    ctx.nodeB.turnStore.awaitQueueDrain(id)
+
+                    val afterNatural = storage.latestIndex()
+                    assertEquals(responses, storage.getSettingsAt(afterNatural).runner.providerConfig)
+                    val assistantTextsAfterNatural = storage.acpHistory()
+                        .mapNotNull { it.commit as? StableAssistantMessage }
+                        .flatMap { it.content }
+                        .filterIsInstance<ContentItem.OutputText>()
+                        .map { it.text }
+                    assertEquals(listOf("acp finished naturally"), assistantTextsAfterNatural)
+                    assertTrue(storage.acpHistory().none { it.commit is StableTurnAborted })
+                    assertTrue(responsesRequests.tryReceive().isFailure, "Natural Final switch must not ghost-resume Responses")
+                    peer.expectNoRequest()
+
+                    // 2) Switch back to ACP while idle, then cooperatively cancel an active ACP prompt to hand off to Responses.
+                    ctx.switch(id, acpSettings.runner.providerConfig, acpSettings.cwd)
+                    peer.expectNoRequest()
+                    api.turns.submit(id, TurnControlRequests.Submit(
+                        UUID.randomUUID().toString(), listOf(ContentItem.InputText("hand off active prompt to responses")),
+                    ))
+                    val activePrompt = withTimeout(8.seconds) { peer.requests.receive() }
+                    activePrompt.historyOnboardingSql(id, "hand off active prompt to responses")
+                    delay(120)
+                    val handoffSwitch = TurnControlRequests.SwitchLlm(
+                        UUID.randomUUID().toString(), storage.currentHead().revertClock,
+                        switchTarget(acpSettings.cwd, responses),
+                    )
+                    assertEquals(handoffSwitch.commandId, api.turns.switchLlm(id, handoffSwitch).commandId)
+                    val handoffCancel = withTimeout(8.seconds) { peer.requests.receive() }
+                    assertEquals("session/cancel", handoffCancel.method)
+                    assertEquals(activePrompt.bridgeId, handoffCancel.bridgeId)
+                    assertEquals(activePrompt.sessionId, handoffCancel.sessionId)
+                    peer.finish(activePrompt, "cancelled")
+
+                    val resumedRequest = withTimeout(10.seconds) { responsesRequests.receive() }
+                    ctx.nodeB.turnStore.awaitQueueDrain(id)
+                    val resumedInputs = resumedRequest.input.filterIsInstance<ResponseItem.Message>()
+                        .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }
+                        .joinToString("\n") { it.text }
+                    assertContains(resumedInputs, "hand off active prompt to responses")
+                    assertTrue(responsesRequests.tryReceive().isFailure, "Cooperative cancel handoff must sample Responses once")
+                    assertEquals(responses, storage.getSettingsAt(storage.latestIndex()).runner.providerConfig)
+                    val allAssistantTexts = storage.acpHistory()
+                        .mapNotNull { it.commit as? StableAssistantMessage }
+                        .flatMap { it.content }
+                        .filterIsInstance<ContentItem.OutputText>()
+                        .map { it.text }
+                    assertEquals(listOf("acp finished naturally", "responses resumed cleanly"), allAssistantTexts)
+                    assertTrue(storage.acpHistory().none { it.commit is StableTurnAborted })
+                    peer.expectNoRequest()
                 }
             }
         }

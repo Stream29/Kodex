@@ -127,8 +127,12 @@ public interface ProviderHost {
         block: suspend ProviderStreamSink.() -> T,
     ): T
 
-    /** Commits a closed history boundary with both clocks and the captured main-track position. */
-    public suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int
+    /** Commits a closed history boundary with both clocks, the captured main-track position, and optional replay fence. */
+    public suspend fun commit(
+        expected: MainTrackFrontier,
+        commits: List<AgentCommit>,
+        replayThrough: Int? = null,
+    ): Int
 
     /** Appends under both durable clocks, merging any settings patch with the current settings. */
     public suspend fun append(

@@ -67,10 +67,19 @@ public class ResponsesLlmProvider(
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
 ) : AgentLlmProvider {
     override val switchCodec: SwitchCodec = ResponsesSwitchCodec(
-        providerResolver,
-        contextBudgetTokens,
-    ) { settings, window ->
-        estimateResponsesInputTokens(replayPrefix(settings) + project(window), settings.instructions, toolSpecs)
+        providerResolver = providerResolver,
+        contextBudgetTokens = contextBudgetTokens,
+        storeResponses = storeResponses,
+    ) { settings, replay, resolvedCursor ->
+        val items = projectResponsesRequestInput(
+            settings = settings,
+            window = { replay.window },
+            incremental = resolvedCursor,
+            usePreviousResponseId = storeResponses,
+            prefix = replayPrefix,
+            project = ::project,
+        )
+        estimateResponsesInputTokens(items, settings.instructions, toolSpecs)
     }
 
     private enum class PreemptionWinner {
@@ -220,10 +229,14 @@ public class ResponsesLlmProvider(
                 val result = try {
                     val headIndex = storage.contentHeadAt(frontier)
                     val cursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
-                    val history = when {
-                        storeResponses && cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
-                        else -> prefix(settings) + project(storage.activeMessageWindowAt(headIndex, frontier.revertClock))
-                    }
+                    val history = projectResponsesRequestInput(
+                        settings = settings,
+                        window = { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
+                        incremental = cursor,
+                        usePreviousResponseId = storeResponses,
+                        prefix = prefix,
+                        project = ::project,
+                    )
                     // Sampling only: a stored upstream response may retain this input in its response chain.
                     val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
                         history + ResponseItem.Message(
@@ -831,42 +844,29 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     return if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
 }
 
-private data class ReplayCursor(
-    val cursor: ContinuationCursor.Responses,
-    val suffix: List<AgentCommit>,
-)
-
 private suspend fun KodexAgentStorage.replayCursor(
     frontier: MainTrackFrontier,
     headIndex: Int,
     settings: KodexAgentSettings,
     usePreviousResponseId: Boolean,
-): ReplayCursor? {
+): ResponsesReplayCursor? {
     val active = latestActiveContinuation(frontier.revertClock.value, headIndex) ?: return null
-    var cursor = (active.cursor as? ContinuationCursor.Responses)
-        ?.takeIf { it.matchesResponsesBinding(settings.runner.providerConfig, settings.cwd) } ?: return null
+    if (active.cursor !is ContinuationCursor.Responses) return null
     val position = getLastCommitsIn(
         0..headIndex, AgentCommitType.ContinuationTypes, 1, frontier.revertClock,
     ).lastOrNull() ?: return null
     val suffix = getCommitsIn(
         position.index..headIndex, AgentCommitType.CleanEventTypes, frontier.revertClock,
     ).filter { it.index > position.index || it.ordinal > position.ordinal }.map { it.commit }
-    if (suffix.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes || it is StableServerToolSearch }) return null
-    if (!usePreviousResponseId) {
-        if (cursor.turnState.isNullOrBlank()) return null
-        cursor = cursor.copy(previousResponseId = null)
-    }
-    if (cursor.turnState != null && responsesSettings(frontier.copy(mainTrackIndex = position.index)).turnId != settings.turnId) {
-        if (cursor.previousResponseId.isNullOrBlank()) return null
-        cursor = cursor.copy(turnState = null)
-    }
-    if (cursor.previousResponseId.isNullOrBlank() && cursor.turnState.isNullOrBlank()) return null
-    return ReplayCursor(cursor, suffix)
+    val continuationTurnId = responsesSettings(frontier.copy(mainTrackIndex = position.index)).turnId
+    return resolveResponsesReplayCursor(
+        cursor = active.cursor,
+        continuationTurnId = continuationTurnId,
+        suffix = suffix,
+        settings = settings,
+        usePreviousResponseId = usePreviousResponseId,
+    )
 }
-
-/** The response ID already carries the tool calls; only their newly committed results are input. */
-private fun List<ResponseItem.HistoryItem>.dropSeenToolCalls(): List<ResponseItem.HistoryItem> =
-    filterNot { it is ResponseItem.ToolCall }
 
 private data class CompletedAttempt(
     val response: Response,

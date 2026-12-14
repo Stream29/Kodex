@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -287,7 +288,7 @@ class AcpLlmProviderCompactionContinuationTest {
         val window = listOf(opaque, observedTool)
         val targetSettings = KodexAgentSettings(cwd = target.cwd, runner = AgentRunnerSettings.fresh(target.providerConfig))
         for (history in listOf(listOf(user, assistant("Plain reply")), window, listOf(user("x".repeat(20_000))))) {
-            assertNull(AcpSwitchCodec.validateReplay(history, target, targetSettings, nativeCheckpointProviderId = "source"))
+            assertNull(AcpSwitchCodec.validateReplay(SwitchReplayInput(history), target, targetSettings, nativeCheckpointProviderId = "source"))
         }
         val host = TestHost(targetSettings)
         for (commit in window + assistant("Work completed")) host.storage.commit(listOf(commit))

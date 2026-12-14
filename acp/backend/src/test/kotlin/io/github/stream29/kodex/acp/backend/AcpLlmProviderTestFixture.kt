@@ -266,9 +266,9 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
 
     override suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Int?): Int {
         requireActiveTurn()
-        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
+        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, replayThrough = replayThrough)
     }
 
     override suspend fun append(

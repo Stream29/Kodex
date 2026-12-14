@@ -10,13 +10,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 /** Host-side validation and resource lifecycle for a reconfiguration at an owned Turn safe point. */
 public interface ExecutionReconfigureHooks {
     /**
-     * Validates the resolved target without writing Agent history. [previous] and [continuation]
-     * come from the same durable frontier. For a changed workspace, validate the directory on the
-     * target daemon and fence its connection generation under the admission lock through the
-     * commit. For ACP, verify the client binding belongs to the target environment and reconcile
-     * changed options on the matching live session only when its continuation can be reused.
+     * Validates and normalizes the resolved target without writing Agent history or mutating live
+     * ACP sessions. [previous] and [continuation] come from the same durable frontier. For a
+     * changed workspace, validate the directory on the target daemon and fence its connection
+     * generation under the admission lock through the commit. For ACP, verify the client binding
+     * belongs to the target environment.
      *
-     * The caller owns the fenced history commit; this hook is not a side-effect-free CLI preflight.
+     * Live bridge option reconciliation belongs to [reconcileBeforeCommit], which runs only after
+     * target normalization, pending settlement preparation, and replay validation succeed.
      */
     public suspend fun validateAndNormalize(
         agentId: AgentId,
@@ -25,6 +26,20 @@ public interface ExecutionReconfigureHooks {
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
     ): Validation
+
+    /**
+     * Reconciles live execution bindings (such as active ACP session config options) after target
+     * normalization and replay validation have passed, immediately before the single fenced
+     * storage commit. Returns [ReconcileResult.Ready] with an optional compensation action run in
+     * `NonCancellable` if the storage commit fails, is cancelled, or has an unknown outcome.
+     */
+    public suspend fun reconcileBeforeCommit(
+        agentId: AgentId,
+        previous: KodexAgentSettings,
+        target: KodexAgentSettings,
+        continuation: ContinuationCursor?,
+        continuationReused: Boolean,
+    ): ReconcileResult = ReconcileResult.Ready()
 
     /**
      * Called after a successful commit in `NonCancellable`, with any admission guard released.
@@ -53,6 +68,17 @@ public interface ExecutionReconfigureHooks {
             public val reason: SwitchLlmRejection,
             public val detail: String,
         ) : Validation
+    }
+
+    public sealed interface ReconcileResult {
+        public data class Ready(
+            public val onCommitFailed: (suspend (commitOutcomeUnknown: Boolean) -> Unit)? = null,
+        ) : ReconcileResult
+
+        public data class Rejected(
+            public val reason: SwitchLlmRejection,
+            public val detail: String,
+        ) : ReconcileResult
     }
 
     /** Pass-through for runtimes and tests without live host resources. */

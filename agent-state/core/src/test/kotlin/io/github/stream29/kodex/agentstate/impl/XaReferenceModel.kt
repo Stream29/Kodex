@@ -15,6 +15,8 @@ import io.github.stream29.kodex.tool.readmedia.*
 import io.github.stream29.kodex.tool.requestuserinput.*
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Clock
@@ -261,6 +263,7 @@ internal class XaOracleModel {
     var previousHeadBeforeStep: TimelineHead = TimelineHead(RevertClock(1L), -1)
     var previousFrontierBeforeStep: MainTrackFrontier = MainTrackFrontier(RevertClock(1L), TurnClock(0L), -1)
     var lastSwitchRejected: Boolean = false
+    var lastSwitchDelta: List<AgentCommit> = emptyList()
     var lastOutcome: String = "init"
     var steerTurnWakeupCount: Int = 0
     var cancelledByAction: List<AskUserEntry> = emptyList()
@@ -291,6 +294,7 @@ internal class XaOracleModel {
         previousWindow = activeWindowAt(headIndex)
         previousCheckpointCount = hState.count { it.commit is StableContextCompaction || it.commit is StableSummaryCompaction }
         lastSwitchRejected = false
+        lastSwitchDelta = emptyList()
         cancelledByAction = emptyList()
 
         when (action) {
@@ -409,24 +413,42 @@ internal class XaOracleModel {
         if (turnState !is TurnState.Active) return reject("switch_rejected:InvalidState")
         val request = buildSwitchRequest(action.target, RevertClock(revertClock))
         if (request.expectedRevertClock != null && request.expectedRevertClock?.value != revertClock) return reject("switch_rejected:StaleEpoch")
-        when (projectStateAt(mainTrackIndex)) {
-            is AgentState.ToolPending, is AgentState.AwaitPending -> return reject("switch_rejected:PendingTools")
-            else -> Unit
-        }
         val source = settingsAt(mainTrackIndex) ?: return reject("switch_rejected:InvalidState")
+        val pending = when (val phase = projectStateAt(mainTrackIndex)) {
+            is AgentState.ToolPending -> phase.events
+            is AgentState.AwaitPending -> phase.events
+            else -> emptyList()
+        }
         val targetSettings = computeSwitchedSettings(source, request)
         val activeCursor = activeContinuationAt(mainTrackIndex)
-        val reuse = activeCursor != null && canReuseContinuation(source, activeCursor, request)
-        if (targetSettings == source && (reuse || activeCursor == null)) { lastOutcome = "switch_noop:reuse=$reuse"; return }
+        val canReuseWithoutDelta = activeCursor != null && canReuseContinuation(source, activeCursor, request)
+        if (targetSettings == source && (canReuseWithoutDelta || activeCursor == null)) {
+            lastOutcome = "switch_noop:reuse=$canReuseWithoutDelta"
+            return
+        }
+        val delta = oracleSwitchSettlement(pending)
+        val reuse = canReuseWithoutDelta && delta.none { isContinuationInvalidatingCommit(it) }
         val targetCfg = request.providerConfig
-        if (!reuse && targetCfg is AgentProviderConfig.Responses) {
-            val nativeCps = activeWindowAt(headIndex).filterIsInstance<StableContextCompaction>()
-            if (nativeCps.isNotEmpty() && (nativeCps.any { it.encryptedContent.isBlank() } || !sameUpstream(latestCheckpointProviderId(mainTrackIndex), targetCfg.providerId))) {
+        if (targetCfg is AgentProviderConfig.Responses) {
+            val projectedWindow = activeWindowAt(headIndex) + delta
+            val nativeCps = projectedWindow.filterIsInstance<StableContextCompaction>()
+            if (nativeCps.isNotEmpty() && (nativeCps.any { it.encryptedContent.isBlank() } || !sameUpstream(latestCheckpointProviderId(headIndex), targetCfg.providerId))) {
                 return reject("switch_rejected:MigrationFailed:UnreadableNativeCheckpoint")
             }
             if (action.budget == BudgetBoundary.OverByOne) return reject("switch_rejected:MigrationFailed:ContextBudgetExceeded")
         }
-        appendGroup(if (!reuse && activeCursor != null) listOf(targetSettings, StableContinuationInvalid("switch_llm")) else listOf(targetSettings))
+        lastSwitchDelta = delta
+        val commits = buildList {
+            if (pending.isNotEmpty()) {
+                add(UnstableSnapshot(emptyList()))
+                addAll(delta)
+            }
+            add(targetSettings)
+            if (!reuse && activeCursor != null) {
+                add(StableContinuationInvalid("switch_llm"))
+            }
+        }
+        appendGroup(commits)
         lastOutcome = "switch_applied:$headIndex:reuse=$reuse"
     }
 
@@ -630,5 +652,30 @@ internal fun oracleSpawnAwait(tag: Int) = PendingSpawnTerminalAwait(
     terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"), startedAt = OracleTimestamp,
     timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 5),
 )
+internal fun oracleSwitchSettlement(pending: List<PendingRecord>): List<AgentCommit> =
+    pending.mapNotNull { record ->
+        when (record) {
+            is PendingSpawnTerminalAwait -> StableSpawnTerminal(
+                callId = record.callId,
+                itemId = record.itemId,
+                arguments = record.arguments,
+                result = StableSpawnTerminalResult.Output(
+                    SpawnTerminalOutput(
+                        chunkId = "oracle-chunk-${record.callId}",
+                        wallTimeSeconds = 1.0,
+                        exitCode = null,
+                        originalTokenCount = 4L,
+                        output = "running-${record.callId}",
+                        terminalId = record.terminalId,
+                        status = TerminalExecutionStatus.Running,
+                        shell = "bash",
+                    ),
+                ),
+            )
+            is PendingAwait -> record.toFailedCommitOrNull("await interrupted due to execution reconfiguration")
+            else -> record.toFailedCommitOrNull("tool execution interrupted due to execution reconfiguration")
+        }
+    }
+
 internal fun oracleAskQuestions(id: Int) = RequestUserInputArgs(listOf(RequestUserInputQuestion("q-$id", "Q$id", "Proceed with $id?")))
 internal fun oracleAskResponse(id: Int) = RequestUserInputResponse(mapOf("q-$id" to RequestUserInputAnswer(answers = listOf("yes-$id"))))

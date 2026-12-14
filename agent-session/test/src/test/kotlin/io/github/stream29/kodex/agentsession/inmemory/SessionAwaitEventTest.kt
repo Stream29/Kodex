@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -411,6 +412,28 @@ val sessionAwaitEventTest by testSuite {
             }
         }
     }
+
+    test("ReconfigureExecution over parked spawn_terminal atomically settles snapshot, cancels scheduled timeout, and resumes") {
+        runTest {
+            val terminal = FixtureTerminal()
+            sessionFixture(spawnCall(timeout = 5, notifyOnExit = false), terminal) {
+                begin()
+                parked()
+                enqueue(TurnControl.ReconfigureExecution("reconf-parked", epoch(), Patch.WorkingDirectory("/switched")))
+                drain()
+                assertEquals("/switched", workspace().path)
+                val output = commandOutput()
+                assertEquals(TerminalExecutionStatus.Running, output.status)
+                assertFalse(output.timedOut)
+                assertEquals(listOf(false), terminal.snapshots)
+                assertFinished()
+                // Original 5s timeout must have been cancelled when commitIfAt wrote UnstableSnapshot(emptyList()).
+                elapse(5_000)
+                assertTrue(controls().isEmpty())
+                assertNoErrors()
+            }
+        }
+    }
 }
 
 private fun spawnCall(timeout: Long = 5, notifyOnExit: Boolean = true) = ResponseItem.FunctionCall(
@@ -584,7 +607,7 @@ private class FixtureAcpProvider(
         ) = false
 
         override suspend fun validateReplay(
-            window: List<AgentCommit>, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
+            replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
             nativeCheckpointProviderId: String?,
         ) = null
     }

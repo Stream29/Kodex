@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentruntime.impl
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -28,6 +29,14 @@ import kotlinx.coroutines.ensureActive
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
+internal enum class ToolDispatchOutcome {
+    /** All dispatchable ordinary calls in the current pending batch have been processed. */
+    BatchCompleted,
+
+    /** Yielded before dispatching the next ordinary call because an actionable control candidate exists. */
+    YieldedForControl,
+}
+
 /**
  * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
@@ -38,38 +47,48 @@ internal class KodexToolRuntime(
     private val clock: Clock,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
+    private val hasActionableControl: suspend () -> Boolean = { false },
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
 
-    suspend fun handlePendingTools(pending: AgentState.ToolPending) {
-        for (pendingEvent in pending.events) {
-            if (pendingEvent is PendingAwaitRecord) continue
+    suspend fun handlePendingTools(): ToolDispatchOutcome {
+        while (true) {
             host.requireActiveTurn()
-            when (pendingEvent) {
+            val frontier = host.currentFrontier()
+            val phase = host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
+            if (phase !is AgentState.ToolPending) return ToolDispatchOutcome.BatchCompleted
+            val nextOrdinary = phase.events.asSequence()
+                .filterIsInstance<PendingToolCall>()
+                .firstOrNull { it !is PendingAwaitRecord }
+                ?: return ToolDispatchOutcome.BatchCompleted
+            if (hasActionableControl()) return ToolDispatchOutcome.YieldedForControl
+            host.requireActiveTurn()
+            when (nextOrdinary) {
                 is PendingInvalidToolCall -> {
                     logger
-                        .tool(pendingEvent.toolName, pendingEvent.callId)
+                        .tool(nextOrdinary.toolName, nextOrdinary.callId)
                         .runToolCall {
                             warn { "Tool call input is invalid." }
-                            completeToolCall(pendingEvent.completedEvent())
+                            completeToolCall(nextOrdinary.completedEvent())
                         }
                 }
 
-                is PendingToolCall -> {
-                    val toolName = ToolRouting.requireName(pendingEvent)
-                    val toolLogger = logger.tool(toolName.toString(), pendingEvent.callId)
-                    toolLogger.runToolCall {
-                        if (pendingEvent is PendingSpawnTerminal) {
-                            spawnTerminal(pendingEvent)
-                        } else {
-                            handleToolCall(pendingEvent) {
-                                toolsByName[toolName]?.handle(pendingEvent)
-                                    ?: pendingEvent.toFailedToolEvent("Unsupported tool call: $toolName")
-                            }
+                is PendingSpawnTerminal -> {
+                    val toolName = ToolRouting.requireName(nextOrdinary)
+                    logger.tool(toolName.toString(), nextOrdinary.callId).runToolCall {
+                        spawnTerminal(nextOrdinary)
+                    }
+                }
+
+                else -> {
+                    val toolName = ToolRouting.requireName(nextOrdinary)
+                    logger.tool(toolName.toString(), nextOrdinary.callId).runToolCall {
+                        handleToolCall(nextOrdinary) {
+                            toolsByName[toolName]?.handle(nextOrdinary)
+                                ?: nextOrdinary.toFailedToolEvent("Unsupported tool call: $toolName")
                         }
                     }
                 }
-                else -> Unit
             }
         }
     }

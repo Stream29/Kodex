@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -19,10 +21,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -192,6 +197,59 @@ val turnTerminalCompletionTest by testSuite {
                     assertIs<StableSpawnTerminalResult.Failure>(f.terminalResults().single().result)
                     assertTrue(f.storage.getAskUsersAt(f.storage.latestIndex()).single { it.askId == ask.askId }.isPending)
                     assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                    f.assertCompletionQuiet()
+                }
+            }
+        }
+    }
+
+    test("R6: completed subagent parked in PendingSpawnTerminalAwait reconfigures cleanly and honors notify_on_exit dedup") {
+        for (notifyOnExit in listOf(false, true)) coroutineScope {
+            val awaited = terminalAwait("reconf-sub-$notifyOnExit", notifyOnExit = notifyOnExit)
+            val terminal = OrthogonalTerminalClient().apply { snapshotStatus = TerminalExecutionStatus.Running }
+            val turns = mutableListOf<ProviderTurn>()
+            val sample = ScriptedProvider { turn ->
+                turns += turn
+                append(listOf(finalAnswer()))
+                RequestFinish.Finish
+            }
+            mockOpenAiClient {}.use { client ->
+                fixture(
+                    orthogonalProvider(ResponsesLlmProvider(client), sample),
+                    execClient = terminal,
+                    clock = testClock(),
+                    isSubagent = true,
+                    readCompletionStatus = { AgentCompletionOutcome.Success },
+                ) { f ->
+                    f.storage.append(UnstableSnapshot(listOf(awaited)))
+                    val epoch = f.storage.currentHead().revertClock
+                    f.drain(TurnControl.ReconfigureExecution("reconf-$notifyOnExit", epoch, Patch.Model(OpenAiModelId("m-$notifyOnExit"))))
+                    assertEquals(1, turns.size)
+                    assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
+                    assertEquals(ContinuationObligation.SettledWork, turns.single().continuationObligation)
+                    assertEquals(OpenAiModelId("m-$notifyOnExit"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                    assertEquals(if (!notifyOnExit) listOf(awaited.terminalId) else emptyList(), terminal.disabled)
+
+                    // Subsequent TerminalExited(ref): suppressed when notifyOnExit=false, delivered when notifyOnExit=true.
+                    val lateExit = TurnControl.Steer(
+                        "late-exit-$notifyOnExit",
+                        targetEpoch = null,
+                        events = listOf(
+                            StableTerminalExitedEvent(
+                                terminalId = awaited.terminalId,
+                                name = awaited.arguments.name,
+                                command = awaited.arguments.cmd,
+                                exitCode = 0,
+                            ),
+                        ),
+                    )
+                    f.drain(lateExit)
+                    assertEquals(if (notifyOnExit) 2 else 1, turns.size)
+                    assertEquals(
+                        if (notifyOnExit) 1 else 0,
+                        f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.EventTerminalExited)).size,
+                    )
+                    assertTrue(turns.none { it.resumeReason == ResumeReason.SubagentCompletionRequired })
                     f.assertCompletionQuiet()
                 }
             }

@@ -218,7 +218,18 @@ internal class XaSut(
         val delta = action.budget.deltaFromEstimated
         val source = if (delta != null && request.providerConfig is AgentProviderConfig.Responses && f.mainTrackIndex >= 0) storage.getSettingsAtOrNull(f.mainTrackIndex) else null
         if (source != null && delta != null) {
-            val estimated = estimateResponsesInputTokens(ModelHistoryProjection().project(storage.activeMessageWindowAt(storage.currentHead().headIndex, f.revertClock)), source.instructions, emptyList())
+            val activePending = when (val phase = storage.getStateAt(f.revertClock, f.mainTrackIndex)) {
+                is AgentState.ToolPending -> phase.events
+                is AgentState.AwaitPending -> phase.events
+                else -> emptyList()
+            }
+            val projectedWindow = storage.activeMessageWindowAt(storage.currentHead().headIndex, f.revertClock) +
+                oracleSwitchSettlement(activePending)
+            val estimated = estimateResponsesInputTokens(
+                ModelHistoryProjection().project(projectedWindow),
+                source.instructions,
+                emptyList(),
+            )
             val budget = (estimated + delta).coerceAtLeast(0L)
             budgetBox.budget = budget
             lastBudgetCheck = Triple(action.budget, estimated, budget)
@@ -280,11 +291,11 @@ internal class XaSut(
             val storage: MutableKodexAgentStorage = when (mutant) {
                 MutantKind.BrokenTurnClockFence -> object : MutableKodexAgentStorage by baseStorage {
                     override suspend fun commitIfAt(
-                        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?, commits: List<AgentCommit>, timestamp: Instant,
+                        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?, commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
                     ): Int {
                         val actual = baseStorage.currentMainTrackFrontier()
                         val effective = if (revertClock == actual.revertClock && mainTrackIndex == actual.mainTrackIndex) actual.turnClock else turnClock
-                        return baseStorage.commitIfAt(revertClock, effective, mainTrackIndex, commits, timestamp)
+                        return baseStorage.commitIfAt(revertClock, effective, mainTrackIndex, commits, timestamp, replayThrough)
                     }
                 }
                 MutantKind.ATrackAdvancesMainTrack -> object : MutableKodexAgentStorage by baseStorage {
@@ -311,10 +322,11 @@ internal class XaSut(
                     contextBudgetTokens = { _, _ -> budgetBox.budget }, clock = OracleClock,
                 )
                 val answerFn: suspend (AskId, RequestUserInputResponse) -> AskUserEntry = { id, response -> storage.answerAskUser(id, response, OracleTimestamp) }
+                val settlementPreparer = SwitchPendingSettlementPreparer { _, pending -> oracleSwitchSettlement(pending) }
                 return XaSut(
                     storage, turnStore,
                     KodexAgentState(storage, answerFn, execution = null, clock = OracleClock),
-                    KodexAgentState(storage, answerFn, execution = AgentStateExecution(provider, host), clock = OracleClock),
+                    KodexAgentState(storage, answerFn, execution = AgentStateExecution(provider, host, settlementPreparer), clock = OracleClock),
                     provider, host, createdClient, budgetBox, mutant,
                 )
             } catch (error: Throwable) {

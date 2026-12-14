@@ -10,17 +10,32 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.channels.Channel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -79,6 +94,8 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -87,6 +104,12 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesApiRequest
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -96,6 +119,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
@@ -128,6 +153,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -144,7 +170,9 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
+import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -225,6 +253,11 @@ internal suspend fun withStage404LiveServer(
     useRedisTurns: Boolean = false,
     enableTurnWakeups: Boolean = false,
     protocolVersion: String = TestBusinessProtocolVersion,
+    createClient: () -> OpenAiClient = {
+        mockOpenAiClient {
+            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+        }
+    },
     block: suspend (
         database: PostgresDatabase,
         tokenStore: PostgresDeviceTokenStore,
@@ -269,11 +302,7 @@ internal suspend fun withStage404LiveServer(
                 ),
                 providerRepository = cloudTestProviderRepository(),
                 createLoginClient = { Stage404StubLoginClient },
-                createClient = {
-                    mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-                    }
-                },
+                createClient = { _ -> createClient() },
                 turnStore = turnStore,
                 mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
                 openOAuthListener = { scope, target, candidates ->
@@ -2513,6 +2542,266 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         runCatching { daemonWs?.close() }
                     }
                 }
+            }
+        }
+    }
+
+    for (notifyOnExit in listOf(false, true)) {
+        test("real built-in terminal self-switch separates accepted from applied and keeps same-env terminal running (notify_on_exit=$notifyOnExit)") {
+            val env = requireCloudTestPostgres()
+            val workRoot = Files.createTempDirectory("kodex-r11-self-switch-").toFile().canonicalFile
+            val workDir = File(workRoot, "work").apply { check(mkdir()) }
+            val userDir = File(workRoot, "user").apply { check(mkdir()) }
+            val envTmp = File(workDir, "cli_env.tmp")
+            val envFile = File(workDir, "cli_env")
+            val releaseFile = File(workDir, "release_script")
+            val afterFile = File(workDir, "after_file")
+            val script = "printf 'URL=%s\\nAGENT=%s\\nINVOCATION=%s\\nTOKEN=%s\\n' " +
+                "\"\$KODEX_BACKEND_URL\" \"\$KODEX_AGENT_ID\" \"\$KODEX_INVOCATION_ID\" \"\$KODEX_BACKEND_TOKEN\" " +
+                "> '${envTmp.path}' && mv '${envTmp.path}' '${envFile.path}' && " +
+                "printf 'BEFORE_SWITCH\\n' && " +
+                "while [ ! -f '${releaseFile.path}' ]; do sleep 0.02; done && " +
+                "printf 'AFTER_SWITCH_DONE\\n' > '${afterFile.path}' && " +
+                "printf 'AFTER_SWITCH_DONE\\n'"
+            val callCounter = AtomicInteger()
+            val llmRequests = Channel<ResponsesApiRequest>(Channel.UNLIMITED)
+            try {
+                withTimeout(75.seconds) {
+                    withStage404LiveServer(
+                        env = env,
+                        useRedisTurns = true,
+                        enableTurnWakeups = true,
+                        createClient = {
+                            mockOpenAiClient {
+                                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                                createResponse { request ->
+                                    llmRequests.send(request)
+                                    when (val index = callCounter.incrementAndGet()) {
+                                        1 -> {
+                                            val arguments = buildJsonObject {
+                                                put("cmd", script)
+                                                put("name", "self-switch-$notifyOnExit")
+                                                put("timeout", 60)
+                                                put("notify_on_exit", notifyOnExit)
+                                            }.toString()
+                                            flowOf(
+                                                ResponsesStreamEvent.OutputItemDone(
+                                                    0,
+                                                    ResponseItem.FunctionCall(
+                                                        id = ResponseItemId("fc-self-switch-$notifyOnExit"),
+                                                        callId = "call-self-switch-$notifyOnExit",
+                                                        name = "spawn_terminal",
+                                                        arguments = arguments,
+                                                    ),
+                                                ),
+                                                ResponsesStreamEvent.Completed(
+                                                    Response(id = "resp-1-$notifyOnExit", endTurn = false),
+                                                ),
+                                            )
+                                        }
+                                        else -> {
+                                            val msg = ResponseItem.Message(
+                                                id = ResponseItemId("msg-$index-$notifyOnExit"),
+                                                role = MessageRole.Assistant,
+                                                content = listOf(ContentItem.OutputText("response-$index")),
+                                            )
+                                            flowOf(
+                                                ResponsesStreamEvent.OutputItemAdded(0, msg.copy(content = emptyList())),
+                                                ResponsesStreamEvent.OutputItemDone(0, msg),
+                                                ResponsesStreamEvent.Completed(
+                                                    Response(id = "resp-$index-$notifyOnExit", endTurn = true),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    ) { database, tokens, services, handle, http, baseHttp, _ ->
+                        val envId = EnvironmentId("env-r11-$notifyOnExit")
+                        val feToken = tokens.createToken("r11-fe-$notifyOnExit", TokenRole.FrontendClient)
+                        val daemonToken = tokens.createToken("r11-daemon-$notifyOnExit", TokenRole.EnvironmentAgent, envId)
+                        withTrackOneCloudTestDaemon(
+                            backendUrl = baseHttp,
+                            handle = handle,
+                            daemonId = envId,
+                            token = daemonToken.plaintextToken,
+                            httpClient = http,
+                            executorFactory = {
+                                PipeShellFixtureExecutor(
+                                    DefaultClientAgentExecutor(
+                                        userContextRoots = listOf(Path(userDir.canonicalPath)),
+                                        userHomeOverride = Path(userDir.canonicalPath),
+                                        defaultWorkingDirectory = Path(workDir.canonicalPath),
+                                    ),
+                                )
+                            },
+                        ) {
+                            try {
+                                withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
+                                    val agentId = ports.global.spawnTestSession(workDir.canonicalPath, envId.value)
+                                    val storage = PostgresAgentStorage(database, agentId)
+                                    ports.turns.submit(
+                                        agentId,
+                                        TurnControlRequests.Submit(
+                                            UUID.randomUUID().toString(),
+                                            listOf(ContentItem.InputText("Run long terminal and self-switch")),
+                                        ),
+                                    )
+                                    val firstReq = withTimeout(15.seconds) { llmRequests.receive() }
+                                    assertEquals(OpenAiModelId("test-model"), firstReq.model)
+
+                                    withTimeout(15.seconds) {
+                                        while (!envFile.isFile) delay(20.milliseconds)
+                                    }
+                                    ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+
+                                    val parkedHead = storage.currentHead()
+                                    val parkedPending = assertIs<PendingSpawnTerminalAwait>(
+                                        storage.getUnstableAtOrNull(parkedHead.headIndex).orEmpty().single(),
+                                    )
+                                    val termRef = parkedPending.terminalId
+                                    val terminalStore = checkNotNull(handle.environmentHub.terminalStore)
+                                    ports.global.followEnvironmentTerminalOutput(termRef, 0uL).first {
+                                        "BEFORE_SWITCH" in it.slice.renderedBytes().decodeToString()
+                                    }
+
+                                    fun hasTimeout(): Boolean = database.jdbcDataSource.connection.use { c ->
+                                        c.prepareStatement(
+                                            "select 1 from pg_wakeup_outbox where agent_id = ? and command_id = ?",
+                                        ).use { statement ->
+                                            statement.setInt(1, agentId.value)
+                                            statement.setString(
+                                                2,
+                                                "await-timeout:${parkedHead.revertClock.value}:${parkedPending.callId}",
+                                            )
+                                            statement.executeQuery().use { it.next() }
+                                        }
+                                    }
+                                    assertTrue(hasTimeout())
+
+                                    val injected = envFile.readText().lineSequence()
+                                        .mapNotNull { line ->
+                                            val idx = line.indexOf('=')
+                                            if (idx <= 0) null else line.substring(0, idx) to line.substring(idx + 1).trim()
+                                        }
+                                        .toMap()
+                                    assertEquals(baseHttp, injected["URL"])
+                                    assertEquals(agentId.value.toString(), injected["AGENT"])
+                                    val injectedInvocationId = assertNotNull(injected["INVOCATION"])
+                                    val injectedToken = assertNotNull(injected["TOKEN"])
+                                    val source = SessionSpawnSource(agentId, injectedInvocationId)
+                                    val cli = TestCloudCliCommands(http, baseHttp, injectedToken)
+
+                                    // Accepted returns immediately without waiting for the long script or 60s timeout.
+                                    val setReply = cli.run("agent", "config", "set", "--model", "switched-model", source = source)
+                                    assertEquals(HttpStatusCode.Accepted, setReply.status, setReply.body)
+                                    assertEquals(0, setReply.exitCode, setReply.body)
+                                    val setEnvelope = Stage404Json.parseToJsonElement(setReply.body).jsonObject
+                                    assertTrue(setEnvelope.getValue("ok").jsonPrimitive.boolean, setReply.body)
+                                    assertTrue(
+                                        setEnvelope.getValue("result").jsonObject.getValue("accepted").jsonPrimitive.boolean,
+                                        setReply.body,
+                                    )
+
+                                    // An immediate follow-up `config get` succeeds without waiting and may read old or new model.
+                                    val immediateGet = cli.run("agent", "config", "get", source = source)
+                                    val immediateModel = Stage404Json.parseToJsonElement(immediateGet.requireSuccess())
+                                        .jsonObject.getValue("responses").jsonObject.getValue("model").jsonPrimitive.content
+                                    assertTrue(
+                                        immediateModel == "test-model" || immediateModel == "switched-model",
+                                        "Unexpected immediate config get model: $immediateModel",
+                                    )
+
+                                    // Switch applies and resumes on the new model while the same-env terminal stays Running.
+                                    val resumedReq = withTimeout(15.seconds) { llmRequests.receive() }
+                                    assertEquals(OpenAiModelId("switched-model"), resumedReq.model)
+                                    ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+
+                                    assertFalse(releaseFile.exists(), "Switch must not wait for the long script to exit")
+                                    assertEquals(TerminalLifecycle.Running, terminalStore.get(termRef)?.lifecycle)
+                                    assertFalse(hasTimeout(), "Switch must disarm await-timeout atomically")
+
+                                    val switchedIndex = parkedHead.headIndex + 1
+                                    val switchedGroup = storage.getFirstCommitsIn(
+                                        switchedIndex..switchedIndex, AgentCommitType.All,
+                                    ).map { it.commit }
+                                    assertTrue(switchedGroup.filterIsInstance<UnstableSnapshot>().single().events.isEmpty())
+                                    val settledTerminal = switchedGroup.filterIsInstance<StableSpawnTerminal>().single()
+                                    assertEquals(parkedPending.callId, settledTerminal.callId)
+                                    val output = assertIs<StableSpawnTerminalResult.Output>(settledTerminal.result).value
+                                    assertEquals(termRef, output.terminalId)
+                                    assertEquals(TerminalExecutionStatus.Running, output.status)
+                                    assertFalse(output.timedOut)
+                                    assertContains(output.output, "BEFORE_SWITCH")
+                                    assertFalse("AFTER_SWITCH_DONE" in output.output)
+                                    val switchedSettings = switchedGroup.filterIsInstance<KodexAgentSettings>().single()
+                                    assertEquals(
+                                        OpenAiModelId("switched-model"),
+                                        assertIs<AgentRunnerSettings.Responses>(switchedSettings.runner).providerConfig.model,
+                                    )
+                                    assertEquals(
+                                        OpenAiModelId("switched-model"),
+                                        assertIs<AgentRunnerSettings.Responses>(
+                                            storage.getSettingsAt(storage.latestIndex()).runner,
+                                        ).providerConfig.model,
+                                    )
+
+                                    // The still-running same-env terminal credential remains valid and now observes the applied model.
+                                    val appliedGet = cli.run("agent", "config", "get", source = source)
+                                    val appliedModel = Stage404Json.parseToJsonElement(appliedGet.requireSuccess())
+                                        .jsonObject.getValue("responses").jsonObject.getValue("model").jsonPrimitive.content
+                                    assertEquals("switched-model", appliedModel)
+
+                                    // Release the long follow-up command in the SAME terminal process and observe real exit semantics.
+                                    releaseFile.writeText("go")
+                                    val exitedSummary = withTimeout(15.seconds) {
+                                        terminalStore.observe(termRef).first { it?.lifecycle is TerminalLifecycle.Exited }
+                                    }
+                                    assertEquals(TerminalLifecycle.Exited(0), exitedSummary?.lifecycle)
+                                    assertTrue(afterFile.isFile)
+                                    assertContains(afterFile.readText(), "AFTER_SWITCH_DONE")
+
+                                    if (notifyOnExit) {
+                                        val exitReq = withTimeout(15.seconds) { llmRequests.receive() }
+                                        assertEquals(OpenAiModelId("switched-model"), exitReq.model)
+                                        ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                        val exitEvents = storage.getFirstCommitsIn(
+                                            0..storage.latestIndex(), AgentCommitType.All,
+                                        ).mapNotNull { it.commit as? StableTerminalExitedEvent }
+                                        val exitEvent = exitEvents.single()
+                                        assertEquals(termRef, exitEvent.terminalId)
+                                        assertEquals(0, exitEvent.exitCode)
+                                        assertEquals(3, callCounter.get())
+                                    } else {
+                                        delay(400.milliseconds)
+                                        ports.turns.observeTurnState(agentId).first { it == TurnState.NotActive }
+                                        assertTrue(
+                                            llmRequests.tryReceive().isFailure,
+                                            "notify_on_exit=false must not wake the new model on later exit",
+                                        )
+                                        val exitEvents = storage.getFirstCommitsIn(
+                                            0..storage.latestIndex(), AgentCommitType.All,
+                                        ).mapNotNull { it.commit as? StableTerminalExitedEvent }
+                                        assertTrue(exitEvents.isEmpty(), "notify_on_exit=false must not commit terminal exit event")
+                                        assertTrue(services.sessionRepository.turnStore.listControlsWithVersion(agentId).commands.isEmpty())
+                                        assertEquals(2, callCounter.get())
+                                    }
+
+                                    val allCommits = storage.getFirstCommitsIn(
+                                        0..storage.latestIndex(), AgentCommitType.All,
+                                    ).map { it.commit }
+                                    assertTrue(allCommits.none { it is StableTurnAborted })
+                                }
+                            } finally {
+                                releaseFile.writeText("cleanup")
+                            }
+                        }
+                    }
+                }
+            } finally {
+                llmRequests.close()
+                workRoot.deleteRecursively()
             }
         }
     }

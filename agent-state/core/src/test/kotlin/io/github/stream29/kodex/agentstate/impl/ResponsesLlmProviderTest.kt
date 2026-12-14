@@ -115,8 +115,8 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val execution = KodexAgentState(host.storage, { _, _ -> error("unexpected ask") }, AgentStateExecution(provider, host))
             var checked = false
             val codec = object : SwitchCodec by provider.switchCodec {
-                override suspend fun validateReplay(window: List<AgentCommit>, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?): SwitchReplayRejection? {
-                    assertTrue(switchTail in window); checked = true; return null
+                override suspend fun validateReplay(replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?): SwitchReplayRejection? {
+                    assertTrue(switchTail in replay.window); checked = true; return null
                 }
             }
             assertIs<SwitchLlmResult.Applied>(execution.switchLlm(SwitchLlmRequest(providerSettings.cwd, providerConfig.copy(model = OpenAiModelId("other"))), codec))
@@ -288,8 +288,8 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val h2 = openProviderHost()
             h2.appendCommits(providerUser, LlmRequestMeta.Usage(totalTokens = 2_000))
             val postCompactHost = object : ProviderHost by h2 {
-                override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
-                    val idx = h2.commit(expected, commits)
+                override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Int?): Int {
+                    val idx = h2.commit(expected, commits, replayThrough)
                     if (commits.any { it is StableContextCompaction }) h2.leadingControl.value = TurnControl.Steer("steer-after-compact", events = listOf(providerUser))
                     return idx
                 }

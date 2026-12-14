@@ -4,6 +4,7 @@ import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.ReconcileResult
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -102,35 +103,73 @@ internal class CloudExecutionReconfigureHooks(
         targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
-    ): Validation {
-        val accepted = when (val result = validator.validate(previous, targetCwd, targetConfig)) {
-            is Validation.Rejected -> return result
-            is Validation.Accepted -> result
+    ): Validation = validator.validate(previous, targetCwd, targetConfig)
+
+    override suspend fun reconcileBeforeCommit(
+        agentId: AgentId,
+        previous: KodexAgentSettings,
+        target: KodexAgentSettings,
+        continuation: ContinuationCursor?,
+        continuationReused: Boolean,
+    ): ReconcileResult {
+        if (!continuationReused) return ReconcileResult.Ready()
+        val old = previous.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
+        val next = target.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
+        val cursor = continuation as? ContinuationCursor.Acp ?: return ReconcileResult.Ready()
+        if (old.clientConfigId != next.clientConfigId ||
+            previous.cwd != target.cwd ||
+            cursor.clientConfigId != next.clientConfigId ||
+            cursor.cwd != target.cwd ||
+            old.configOverrides == next.configOverrides
+        ) {
+            return ReconcileResult.Ready()
         }
-        var handoff = false
-        try {
-            val old = previous.runner.providerConfig as? AgentProviderConfig.Acp
-            val next = accepted.normalizedConfig as? AgentProviderConfig.Acp
-            val cursor = continuation as? ContinuationCursor.Acp
-            if (next != null && old?.clientConfigId == next.clientConfigId && previous.cwd == accepted.normalizedCwd &&
-                cursor?.clientConfigId == next.clientConfigId && cursor.cwd == accepted.normalizedCwd &&
-                old.configOverrides != next.configOverrides
-            ) {
-                acpBridges.reconcileLiveConfigOptions(
-                    AcpBridgeKey(agentId, accepted.normalizedCwd, next.clientConfigId),
-                    cursor.externalSessionId, next.configOverrides,
-                )
-            }
-            handoff = true
-            return accepted
+        val key = AcpBridgeKey(agentId, target.cwd, next.clientConfigId)
+        val reconciled = try {
+            acpBridges.reconcileLiveConfigOptions(key, cursor.externalSessionId, next.configOverrides)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            return Validation.Rejected(SwitchLlmRejection.TargetUnavailable,
-                "Could not reconcile live ACP options: ${failure.businessDiagnostic()}")
-        } finally {
-            if (!handoff) accepted.releaseGuard?.invoke()
+            return ReconcileResult.Rejected(
+                SwitchLlmRejection.TargetUnavailable,
+                "Could not reconcile live ACP options: ${failure.businessDiagnostic()}",
+            )
         }
+        return ReconcileResult.Ready(
+            onCommitFailed = if (reconciled != null) {
+                { commitOutcomeUnknown ->
+                    compensateLiveAcpOptions(
+                        key = key,
+                        externalSessionId = cursor.externalSessionId,
+                        previousOverrides = old.configOverrides,
+                        nextOverrides = next.configOverrides,
+                        commitOutcomeUnknown = commitOutcomeUnknown,
+                    )
+                }
+            } else {
+                null
+            },
+        )
+    }
+
+    private suspend fun compensateLiveAcpOptions(
+        key: AcpBridgeKey,
+        externalSessionId: String,
+        previousOverrides: Map<String, String>,
+        nextOverrides: Map<String, String>,
+        commitOutcomeUnknown: Boolean,
+    ) {
+        if (!commitOutcomeUnknown && previousOverrides.keys.containsAll(nextOverrides.keys)) {
+            try {
+                acpBridges.reconcileLiveConfigOptions(key, externalSessionId, previousOverrides)
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Fall through to retiring only the affected exact attachment.
+            }
+        }
+        acpBridges.retireLiveAttachmentIfMatches(key, externalSessionId)
     }
 
     override suspend fun onReconfigured(

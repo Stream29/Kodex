@@ -2190,11 +2190,82 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val answered = storage.answerAskUser(asyncAsk.askId, contractAnswer("ok"), contractTs(6L), reverted.revertClock)
             assertEquals("ok", answered.answer?.response?.answers?.get("q1")?.answers?.single())
 
-            // When no pending SynchronousCli ask remains (only answered/cancelled or SteerTurn), revert appends nothing.
+            // Case 3: no pending sync asks -> zero append, headIndex stays unchanged.
             val beforeNoSync = storage.currentHead()
             val afterNoSync = storage.revertTo(beforeNoSync.revertClock, turn.turnClock, beforeNoSync.headIndex)
             assertEquals(RevertClock(beforeNoSync.revertClock.value + 1L), afterNoSync.revertClock)
             assertEquals(beforeNoSync.headIndex, afterNoSync.headIndex)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("commitIfAt replayThrough fences non-main-track clean event drift without rejecting AskUser or message commits") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val writer = fixture.openHandle()
+            val (_, turn) = storage.beginTurn()
+            val userIdx = storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(contractUser("base")), contractTs(1))
+
+            // Non-null replayThrough requires a non-null mainTrackIndex and replayThrough >= mainTrackIndex.
+            assertFailsWith<IllegalArgumentException> {
+                storage.commitIfAt(turn.revertClock, turn.turnClock, null, listOf(contractUser("bad")), contractTs(2), replayThrough = userIdx)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                storage.commitIfAt(turn.revertClock, turn.turnClock, userIdx, listOf(contractUser("bad")), contractTs(2), replayThrough = userIdx - 1)
+            }
+
+            // Unrelated AskUser and message commits after replayThrough must NOT trigger false drift rejection.
+            val frozenHead1 = storage.currentHead()
+            writer.createAskUser(ContractQuestions, contractTs(3), AskUserDeliveryMode.SteerTurn, frozenHead1.revertClock)
+            writer.appendMessageCommit("progress note", contractTs(4), frozenHead1.revertClock)
+            assertTrue(storage.currentHead().headIndex > frozenHead1.headIndex)
+            val afterNonClean = storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                userIdx,
+                listOf(contractUser("allowed-after-ask-and-note")),
+                contractTs(5),
+                replayThrough = frozenHead1.headIndex,
+            )
+            assertTrue(afterNonClean > frozenHead1.headIndex)
+
+            // A concurrent EventSubagentCreated (CleanEventTypes intersect NonMainTrackTypes) after replayThrough MUST reject.
+            val frozenHead2 = storage.currentHead()
+            val spawnIndex = writer.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                null,
+                listOf(StableSubagentCreatedEvent(AgentId(92), "Worker")),
+                contractTs(6),
+            )
+            assertEquals(afterNonClean, storage.currentMainTrackFrontier().mainTrackIndex)
+            assertEquals(spawnIndex, storage.currentHead().headIndex)
+            val driftError = assertFailsWith<MainTrackFrontierMismatchException> {
+                storage.commitIfAt(
+                    turn.revertClock,
+                    turn.turnClock,
+                    afterNonClean,
+                    listOf(contractUser("must-reject-on-subagent-drift")),
+                    contractTs(7),
+                    replayThrough = frozenHead2.headIndex,
+                )
+            }
+            assertEquals(frozenHead2.headIndex, driftError.expectedReplayThrough)
+            assertEquals(spawnIndex, driftError.actualHeadIndex)
+            assertEquals(spawnIndex, storage.currentHead().headIndex)
+
+            // Retrying with the refreshed replayThrough succeeds.
+            val afterRetry = storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                afterNonClean,
+                listOf(contractUser("retry-with-fresh-replay-bound")),
+                contractTs(8),
+                replayThrough = spawnIndex,
+            )
+            assertEquals(spawnIndex + 1, afterRetry)
         } finally {
             fixture.close()
         }

@@ -127,6 +127,8 @@ public fun correlatedLatestCommitIndexExpression(): org.jetbrains.exposed.v1.cor
     )
 
 private val NonMainTrackWireTypes = AgentCommitType.NonMainTrackTypes.map { it.wireName }
+private val ReplayDriftWireTypes =
+    (AgentCommitType.CleanEventTypes intersect AgentCommitType.NonMainTrackTypes).map { it.wireName }
 private val StateHistoryWireTypes = AgentCommitType.StateHistoryTypes.map { it.wireName }
 
 private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead {
@@ -724,23 +726,59 @@ public class PostgresAgentStorage private constructor(
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant,
-    ): Int = writeTimeline { locked ->
-        checkWriteFrontier(locked, revertClock, turnClock, mainTrackIndex)
-        val index = nextIndex(tailUnsafe(sqlAgentId))
-        val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
-        enqueueSnapshotTimeouts(revertClock, commits)
-        val failure = commits.filterIsInstance<StableError>().lastOrNull()
-        if (failure == null) outcome else {
-            exec(
-                "DELETE FROM pg_wakeup_outbox WHERE agent_id = ? AND command_id LIKE 'await-timeout:%'",
-                args = listOf(AgentsTable.agentId.columnType to sqlAgentId),
-            )
-            if (!locked.isRoot) {
-                checkNotNull(
-                    markAgentCompletedInTransaction(agentId, AgentCompletionOutcome.Failure, failure.message),
-                )
+        replayThrough: Int?,
+    ): Int {
+        if (replayThrough != null) {
+            val expectedMain = requireNotNull(mainTrackIndex) {
+                "replayThrough requires a non-null mainTrackIndex."
             }
-            outcome
+            require(replayThrough >= expectedMain) {
+                "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
+            }
+        }
+        return writeTimeline { locked ->
+            checkWriteFrontier(locked, revertClock, turnClock, mainTrackIndex)
+            val currentHead = tailUnsafe(sqlAgentId)
+            if (replayThrough != null && currentHead > replayThrough && ReplayDriftWireTypes.isNotEmpty()) {
+                val drifted = AgentCommitsTable
+                    .select(AgentCommitsTable.commitIndex)
+                    .where {
+                        (AgentCommitsTable.agentId eq sqlAgentId) and
+                            AgentCommitsTable.commitIndex.between(replayThrough + 1, currentHead) and
+                            (AgentCommitsTable.type inList ReplayDriftWireTypes)
+                    }
+                    .limit(1)
+                    .singleOrNull() != null
+                if (drifted) {
+                    throw MainTrackFrontierMismatchException(
+                        turnClock,
+                        mainTrackIndex,
+                        MainTrackFrontier(locked.revertClock, locked.turnClock, checkNotNull(mainTrackIndex)),
+                        expectedReplayThrough = replayThrough,
+                        actualHeadIndex = currentHead,
+                    )
+                }
+            }
+            val snapshot = commits.filterIsInstance<UnstableSnapshot>().lastOrNull()
+            val previousPending = if (snapshot != null) latestPending() else null
+            val index = nextIndex(currentHead)
+            val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
+            if (snapshot != null) {
+                syncSnapshotTimeouts(revertClock, checkNotNull(previousPending), snapshot.events)
+            }
+            val failure = commits.filterIsInstance<StableError>().lastOrNull()
+            if (failure == null) outcome else {
+                exec(
+                    "DELETE FROM pg_wakeup_outbox WHERE agent_id = ? AND command_id LIKE 'await-timeout:%'",
+                    args = listOf(AgentsTable.agentId.columnType to sqlAgentId),
+                )
+                if (!locked.isRoot) {
+                    checkNotNull(
+                        markAgentCompletedInTransaction(agentId, AgentCompletionOutcome.Failure, failure.message),
+                    )
+                }
+                outcome
+            }
         }
     }
 
@@ -769,9 +807,10 @@ public class PostgresAgentStorage private constructor(
     ): Int = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock)
         val index = nextIndex(tailUnsafe(sqlAgentId))
-        val snapshot = UnstableSnapshot(latestPending() + pending)
-        val outcome = appendBatch(sqlAgentId, locked, index, listOf(snapshot), timestamp, index)
-        if (pending is PendingAwaitRecord) enqueueAwaitTimeout(revertClock, pending)
+        val previous = latestPending()
+        val updated = previous + pending
+        val outcome = appendBatch(sqlAgentId, locked, index, listOf(UnstableSnapshot(updated)), timestamp, index)
+        syncSnapshotTimeouts(revertClock, previous, updated)
         outcome
     }
 
@@ -787,13 +826,16 @@ public class PostgresAgentStorage private constructor(
         require(trailingCommits.none { it is StableError }) { "StableError must only be written through commitIfAt." }
         return writeTimeline { locked ->
             checkWriteFrontier(locked, revertClock, turnClock)
-            val remaining = editLatestPending(pending) { removeAt(it) }
+            val previous = latestPending()
+            val position = previous.indexOf(pending)
+            if (position < 0) throw PendingRecordMismatchException()
+            val remaining = previous.toMutableList().apply { removeAt(position) }
             val settings = settingsPatch(patchSettings, trailingCommits)
             val commits = listOfNotNull(UnstableSnapshot(remaining), completed, settings) + trailingCommits
             require(commits.none { it is StableError }) { "StableError must only be written through commitIfAt." }
             val index = nextIndex(tailUnsafe(sqlAgentId))
             val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
-            if (pending is PendingAwaitRecord) deleteAwaitTimeout(revertClock, pending.callId)
+            syncSnapshotTimeouts(revertClock, previous, remaining)
             outcome
         }
     }
@@ -806,30 +848,18 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
     ): Int = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock)
-        val records = editLatestPending(oldPending) { this[it] = newPending }
+        val previous = latestPending()
+        val position = previous.indexOf(oldPending)
+        if (position < 0) throw PendingRecordMismatchException()
+        val records = previous.toMutableList().apply { this[position] = newPending }
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val outcome = appendBatch(sqlAgentId, locked, index, listOf(UnstableSnapshot(records)), timestamp, index)
-        if (oldPending is PendingAwaitRecord &&
-            (newPending !is PendingAwaitRecord || newPending.callId != oldPending.callId || newPending.timeoutAt == null)
-        ) {
-            deleteAwaitTimeout(revertClock, oldPending.callId)
-        }
-        if (newPending is PendingAwaitRecord) enqueueAwaitTimeout(revertClock, newPending)
+        syncSnapshotTimeouts(revertClock, previous, records)
         outcome
     }
 
     private fun latestPending(): List<PendingRecord> =
         (latestSnapshot(sqlAgentId, AgentCommitType.UnstableSnapshot) as? UnstableSnapshot)?.events.orEmpty()
-
-    private fun editLatestPending(
-        pending: PendingRecord,
-        edit: MutableList<PendingRecord>.(Int) -> Unit,
-    ): List<PendingRecord> {
-        val records = latestPending().toMutableList()
-        val position = records.indexOf(pending)
-        if (position < 0) throw PendingRecordMismatchException()
-        return records.apply { edit(position) }
-    }
 
     public override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
@@ -845,9 +875,13 @@ public class PostgresAgentStorage private constructor(
             val commits = listOfNotNull(settingsPatch(transform, trailingCommits)) + trailingCommits
             require(commits.none { it is StableError }) { "StableError must only be written through commitIfAt." }
             if (commits.isEmpty()) return@writeTimeline WriteOutcome(head = null, result = null)
+            val snapshot = commits.filterIsInstance<UnstableSnapshot>().lastOrNull()
+            val previousPending = if (snapshot != null) latestPending() else null
             val index = nextIndex(tailUnsafe(sqlAgentId))
             val outcome = appendBatch<Int?>(sqlAgentId, locked, index, commits, timestamp, index)
-            enqueueSnapshotTimeouts(expectedRevertClock, commits)
+            if (snapshot != null) {
+                syncSnapshotTimeouts(expectedRevertClock, checkNotNull(previousPending), snapshot.events)
+            }
             outcome
         }
     }
@@ -868,9 +902,26 @@ public class PostgresAgentStorage private constructor(
         return updated.takeUnless { it == current }
     }
 
-    private fun JdbcTransaction.enqueueSnapshotTimeouts(revertClock: RevertClock, commits: List<AgentCommit>) {
-        commits.filterIsInstance<UnstableSnapshot>().forEach { snapshot ->
-            snapshot.events.filterIsInstance<PendingAwaitRecord>().forEach { enqueueAwaitTimeout(revertClock, it) }
+    private fun JdbcTransaction.syncSnapshotTimeouts(
+        revertClock: RevertClock,
+        previousPending: List<PendingRecord>,
+        nextPending: List<PendingRecord>,
+    ) {
+        val previousAwaits = previousPending.filterIsInstance<PendingAwaitRecord>()
+        val nextAwaits = nextPending.filterIsInstance<PendingAwaitRecord>()
+        val previousByCallId = previousAwaits.associateBy { it.callId }
+        val nextByCallId = nextAwaits.associateBy { it.callId }
+        for (previous in previousAwaits) {
+            val next = nextByCallId[previous.callId]
+            if (next == null || next.timeoutAt == null || next.timeoutAt != previous.timeoutAt) {
+                deleteAwaitTimeout(revertClock, previous.callId)
+            }
+        }
+        for (next in nextAwaits) {
+            val previous = previousByCallId[next.callId]
+            if (next.timeoutAt != null && (previous == null || previous.timeoutAt != next.timeoutAt)) {
+                enqueueAwaitTimeout(revertClock, next)
+            }
         }
     }
 

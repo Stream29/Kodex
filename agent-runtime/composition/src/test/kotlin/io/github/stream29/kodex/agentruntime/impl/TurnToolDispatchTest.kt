@@ -1,17 +1,23 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -44,8 +50,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -223,6 +230,99 @@ val turnToolDispatchTest by testSuite {
                         withTimeout(5_000) { worker.await() }
                         assertEquals(2, samples)
                         assertTrue(f.errors.isEmpty())
+                    }
+                }
+            }
+        }
+    }
+
+    test("R3: reconfiguration arriving during tool A yields before B; B skips on success, runs once on rejection, and obeys Steer prefix") {
+        for (mode in listOf("accept", "reject", "behind_steer")) coroutineScope {
+            val toolA = pendingPlan("tool-a")
+            val toolB = pendingPlan("tool-b")
+            val enteredA = CompletableDeferred<Unit>()
+            val finishA = CompletableDeferred<Unit>()
+            val dispatched = mutableListOf<String>()
+            val turns = mutableListOf<ProviderTurn>()
+            var samples = 0
+            mockOpenAiClient {}.use { client ->
+                val responses = ResponsesLlmProvider(client)
+                val provider = object : ScriptedProvider({ turn ->
+                    turns += turn
+                    if (++samples == 1) {
+                        commit(currentFrontier(), listOf(UnstableSnapshot(listOf(toolA, toolB))))
+                        RequestFinish.Continue
+                    } else {
+                        RequestFinish.Finish
+                    }
+                }) {
+                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+                        responses.completeToolCall(host, completed)
+                }
+                val hooks = object : ExecutionReconfigureHooks {
+                    override suspend fun validateAndNormalize(
+                        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
+                        targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
+                    ) = if (mode == "reject") {
+                        ExecutionReconfigureHooks.Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "rejected")
+                    } else {
+                        ExecutionReconfigureHooks.Validation.Accepted(targetCwd, targetConfig)
+                    }
+                }
+                updatePlanTool().use { delegate ->
+                    val tool = object : Tool by delegate {
+                        override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
+                            dispatched += pending.callId
+                            if (pending.callId == "tool-a") {
+                                enteredA.complete(Unit)
+                                finishA.await()
+                            }
+                            return delegate.handle(pending)
+                        }
+                    }
+                    fixture(provider, tools = listOf(tool), reconfigureHooks = hooks) { f ->
+                        f.store.enqueueControl(testAgent, steer("start-batch"))
+                        val worker = async { f.runtime.drainControls() }
+                        withTimeout(5_000) { enteredA.await() }
+                        val epoch = f.storage.currentHead().revertClock
+                        if (mode == "behind_steer") {
+                            f.store.enqueueControl(testAgent, steer("prefix-steer"))
+                        }
+                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-$mode", epoch, Patch.Model(OpenAiModelId("m-$mode"))))
+                        finishA.complete(Unit)
+                        withTimeout(5_000) { worker.await() }
+
+                        val results = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate))
+                            .map { assertIs<StablePlanUpdate>(it.commit) }
+                        assertEquals(listOf("tool-a", "tool-b"), results.map { it.callId })
+                        assertIs<StablePlanUpdateResult.Success>(results[0].result)
+                        when (mode) {
+                            "accept" -> {
+                                assertEquals(listOf("tool-a"), dispatched)
+                                assertContains(assertIs<StablePlanUpdateResult.Failure>(results[1].result).message, "before dispatch")
+                                assertEquals(2, samples)
+                                assertEquals(ResumeReason.ExecutionReconfigured, turns.last().resumeReason)
+                                assertEquals(ContinuationObligation.SettledWork, turns.last().continuationObligation)
+                                assertEquals(OpenAiModelId("m-accept"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                                assertTrue(f.errors.isEmpty())
+                            }
+                            "reject" -> {
+                                assertEquals(listOf("tool-a", "tool-b"), dispatched)
+                                assertIs<StablePlanUpdateResult.Success>(results[1].result)
+                                assertEquals(2, samples)
+                                assertEquals(listOf(SwitchLlmRejection.InvalidWorkspace.name), f.errors.map { it.code })
+                                assertEquals(OpenAiModelId("test-model"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                            }
+                            "behind_steer" -> {
+                                // R behind Steer does NOT jump ahead during ToolPending; B completes normally before Steer + R run in FIFO.
+                                assertEquals(listOf("tool-a", "tool-b"), dispatched)
+                                assertIs<StablePlanUpdateResult.Success>(results[1].result)
+                                assertEquals(2, samples)
+                                assertEquals(ResumeReason.ExecutionReconfigured, turns.last().resumeReason)
+                                assertEquals(OpenAiModelId("m-behind_steer"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                                assertTrue(f.errors.isEmpty())
+                            }
+                        }
                     }
                 }
             }
@@ -458,13 +558,14 @@ val turnToolDispatchTest by testSuite {
                     mainTrackIndex: MainTrackCommitIndex?,
                     commits: List<AgentCommit>,
                     timestamp: Instant,
+                    replayThrough: Int?,
                 ): Int {
                     if (commits.any { it is StableError }) {
                         cleanupEntered.complete(Unit)
                         retryQueued.await()
                         throw PendingSettlementFailure("terminal")
                     }
-                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
+                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough)
                 }
 
                 override suspend fun settlePendingIfAt(

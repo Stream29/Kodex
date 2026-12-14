@@ -134,9 +134,9 @@ internal class TestProviderHost(
         return ProviderStreamSink { event -> events += event; onStreamEvent(event) }.block()
     }
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>, replayThrough: Int?): Int {
         requireActiveTurn()
-        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now())
+        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough)
     }
 
     override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
@@ -205,8 +205,12 @@ internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : 
             continuation.cwd == target.cwd
 
     override suspend fun validateReplay(
-        window: List<AgentCommit>, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-    ) = error("ACP switch must not preflight Responses replay")
+        replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
+    ): SwitchReplayRejection? = if (target.providerConfig is AgentProviderConfig.Acp) {
+        null
+    } else {
+        SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
+    }
 }
 
 internal suspend fun MutableKodexAgentStorage.invalidateAcpContinuationAt(

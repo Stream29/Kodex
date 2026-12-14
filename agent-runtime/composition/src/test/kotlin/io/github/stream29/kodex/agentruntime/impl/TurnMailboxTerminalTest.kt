@@ -11,6 +11,9 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -20,9 +23,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.plan.updatePlanTool
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -40,6 +51,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -234,6 +246,201 @@ val turnMailboxTerminalTest by testSuite {
             }
         }
     }
+
+    test("R1: fresh lease with empty X receiving only ReconfigureExecution immediately snapshots parked spawn_terminal(timeout>0) and resumes") {
+        val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Running }
+        val spawn = PendingSpawnTerminal(
+            "spawn-r1",
+            arguments = SpawnTerminalArguments("sleep 30", "Long command", timeout = 30L, notifyOnExit = false, maxOutputTokens = 128),
+        )
+        scriptedBatch(listOf(spawn)) { provider, samples ->
+            fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                f.startBatch()
+                val parkedIdx = f.storage.latestIndex()
+                assertIs<AgentState.AwaitPending>(f.storage.getStateAt(f.storage.currentHead().revertClock, parkedIdx))
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+
+                // Snapshot exception must NOT fake "not found" and must preserve parked await intact.
+                terminal.snapshotFailure = IllegalStateException("transient terminal store error")
+                val epoch = f.storage.currentHead().revertClock
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-fail", epoch, Patch.Model(OpenAiModelId("m-r1"))))
+                f.runtime.drainControls()
+                assertEquals(parkedIdx, f.storage.latestIndex())
+                assertIs<AgentState.AwaitPending>(f.storage.getStateAt(epoch, parkedIdx))
+                assertEquals(listOf("EXECUTION_FAILED"), f.errors.map { it.code })
+                assertTrue(terminal.disabledNotifications.isEmpty())
+
+                // Clear failure: fresh lease with X=empty immediately snapshots Running(timedOut=false) without advancing clock.
+                terminal.snapshotFailure = null
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-ok", epoch, Patch.Model(OpenAiModelId("m-r1"))))
+                f.runtime.drainControls()
+
+                assertEquals(1, terminal.starts)
+                assertEquals(listOf(false), terminal.snapshots)
+                assertEquals(listOf(terminal.id), terminal.disabledNotifications)
+                val switchGroup = f.storage.getCommitExact(parkedIdx + 1).map { it.commit }
+                assertEquals(UnstableSnapshot(emptyList()), switchGroup[0])
+                val settled = assertIs<StableSpawnTerminal>(switchGroup[1])
+                val out = assertIs<StableSpawnTerminalResult.Output>(settled.result).value
+                assertEquals(TerminalExecutionStatus.Running, out.status)
+                assertFalse(out.timedOut)
+                assertEquals(OpenAiModelId("m-r1"), (assertIs<KodexAgentSettings>(switchGroup[2]).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                assertEquals(2, samples.size)
+                assertEquals(ResumeReason.ExecutionReconfigured, samples.last().resumeReason)
+                assertNull(samples.last().beforeInputsIndex)
+                assertEquals(ContinuationObligation.SettledWork, samples.last().continuationObligation)
+            }
+        }
+    }
+
+    test("R6: terminal exit deduplication across [R, exit], [exit, R], mixed Steer, cross-lease notify_on_exit=false/true, failure matching, and post-revert") {
+        // 1. [R (snapshots Exited), TerminalExited(ref)]: exit absorbed as no-op, single sample with E and b=null.
+        run {
+            val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Exited }
+            scriptedBatch(listOf(spawnCall())) { provider, samples ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-first", epoch, Patch.Model(OpenAiModelId("m-r6-1"))))
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("late-exit", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertEquals(ResumeReason.ExecutionReconfigured, samples.last().resumeReason)
+                    assertNull(samples.last().beforeInputsIndex)
+                    assertEquals(ContinuationObligation.SettledWork, samples.last().continuationObligation)
+                    assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
+                }
+            }
+        }
+
+        // 2. [TerminalExited(ref), R]: reverse order also absorbs exit once and samples once under new model with E.
+        run {
+            val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Exited }
+            scriptedBatch(listOf(spawnCall())) { provider, samples ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("exit-first", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-second", epoch, Patch.Model(OpenAiModelId("m-r6-2"))))
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertEquals(ResumeReason.ExecutionReconfigured, samples.last().resumeReason)
+                    assertEquals(ContinuationObligation.SettledWork, samples.last().continuationObligation)
+                    assertEquals(OpenAiModelId("m-r6-2"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                    assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
+                }
+            }
+        }
+
+        // 3. notify_on_exit=false settled Running -> cross-lease late TerminalExited is suppressed (no wake, no breaking sibling wait, no preemption),
+        //    and mixed Steer absorbs only the duplicate terminal exit while keeping the real user message.
+        run {
+            val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Running }
+            val spawnNoNotify = PendingSpawnTerminal(
+                "spawn-no-notify",
+                arguments = SpawnTerminalArguments("sleep 30", "Silent bg", timeout = 5L, notifyOnExit = false, maxOutputTokens = 128),
+            )
+            scriptedBatch(listOf(spawnNoNotify)) { provider, samples ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-silent", epoch, Patch.Model(OpenAiModelId("m-silent"))))
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertEquals(listOf(terminal.id), terminal.disabledNotifications)
+                    val settledHead = f.storage.currentHead()
+
+                    // Cross-lease late already-outboxed TerminalExited(ref) must be pure no-op and non-preempting.
+                    val lateExit = TurnControl.Steer("late-silent-exit", targetEpoch = null, events = listOf(terminalExit(terminal.id)))
+                    assertFalse(f.storage.hasValidPreemptingHead(listOf(lateExit), f.storage.currentMainTrackFrontier()))
+                    f.store.enqueueControl(testAgent, lateExit)
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertEquals(settledHead, f.storage.currentHead())
+
+                    // Must NOT break another unrelated parked AwaitPending either.
+                    val siblingAwait = pendingAwait("sibling-wait")
+                    val siblingIdx = f.storage.append(UnstableSnapshot(listOf(siblingAwait)))
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("late-silent-exit-2", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.runtime.drainControls()
+                    assertEquals(siblingIdx, f.storage.latestIndex())
+                    assertEquals(listOf(siblingAwait), f.storage.getUnstableAtOrNull(siblingIdx))
+                    assertEquals(2, samples.size)
+
+                    // Mixed Steer([duplicate exit, real user]) absorbs only the duplicate exit and commits real user.
+                    f.storage.append(UnstableSnapshot(emptyList()), StableAssistantMessage(listOf(ContentItem.OutputText("idle")), phase = MessagePhase.FinalAnswer))
+                    val realUser = steer("mixed-real").events.single()
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("mixed-steer", targetEpoch = null, events = listOf(terminalExit(terminal.id), realUser)))
+                    f.runtime.drainControls()
+                    assertEquals(3, samples.size)
+                    assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
+                    assertEquals(realUser, f.commits(AgentCommitType.UserMessage).last())
+                }
+            }
+        }
+
+        // 4. notify_on_exit=true settled Running -> does NOT disable notifications; later real exit wakes LLM once (second duplicate suppressed).
+        run {
+            val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Running }
+            scriptedBatch(listOf(spawnCall(timeout = 5))) { provider, samples ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-notify", epoch, Patch.Model(OpenAiModelId("m-notify"))))
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertTrue(terminal.disabledNotifications.isEmpty())
+
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("real-exit", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.runtime.drainControls()
+                    assertEquals(3, samples.size)
+                    assertEquals(1, f.commits(AgentCommitType.EventTerminalExited).size)
+
+                    // Second duplicate notice for the same already-recorded ref is absorbed as no-op.
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("dup-real-exit", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.runtime.drainControls()
+                    assertEquals(3, samples.size)
+                    assertEquals(1, f.commits(AgentCommitType.EventTerminalExited).size)
+                }
+            }
+        }
+
+        // 5. Failed spawn settlement (no ref in Failure output) with notify_on_exit=false matches historical PendingSpawnTerminalAwait by callId,
+        //    AND an epochless TerminalExited after Revert rewound past the spawn is conservatively retained.
+        run {
+            val terminal = TerminalFixture().apply { snapshotStatus = null }
+            val spawnFailNoNotify = PendingSpawnTerminal(
+                "spawn-fail-no-notify",
+                arguments = SpawnTerminalArguments("sleep 30", "Gone bg", timeout = 5L, notifyOnExit = false, maxOutputTokens = 128),
+            )
+            scriptedBatch(listOf(spawnFailNoNotify)) { provider, samples ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-fail", epoch, Patch.Model(OpenAiModelId("m-fail"))))
+                    f.runtime.drainControls()
+                    assertIs<StableSpawnTerminalResult.Failure>(f.commandResult())
+                    assertEquals(2, samples.size)
+
+                    // Absorbed via (callId, itemId) link to historical PendingSpawnTerminalAwait (never parsing failure string).
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("late-after-fail", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
+                    f.runtime.drainControls()
+                    assertEquals(2, samples.size)
+                    assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
+
+                    // After Revert rewinds past the spawn/settlement, retained history has no evidence -> conservatively retained!
+                    f.store.enqueueControl(testAgent, TurnControl.Revert("rewind-past-spawn", f.storage.currentHead().revertClock, untilExclusive = 1))
+                    f.runtime.drainControls()
+                    val epochlessAfterRevert = TurnControl.Steer("epochless-after-revert", targetEpoch = null, events = listOf(terminalExit(terminal.id)))
+                    assertTrue(f.storage.hasValidPreemptingHead(listOf(epochlessAfterRevert), f.storage.currentMainTrackFrontier()))
+                    f.store.enqueueControl(testAgent, epochlessAfterRevert)
+                    f.runtime.drainControls()
+                    assertEquals(3, samples.size)
+                    assertEquals(1, f.commits(AgentCommitType.EventTerminalExited).size)
+                }
+            }
+        }
+    }
 }
 
 private suspend fun scriptedBatch(
@@ -283,6 +490,7 @@ private class TerminalFixture : SpawnTerminalClient by NoopSpawnTerminalClient {
     val snapshots = mutableListOf<Boolean>()
     val disabledNotifications = mutableListOf<EnvironmentTerminalRef>()
     var snapshotStatus: TerminalExecutionStatus? = TerminalExecutionStatus.Running
+    var snapshotFailure: Exception? = null
     var start: suspend () -> SpawnTerminalStart = { SpawnTerminalStart(id, null) }
 
     override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {
@@ -301,6 +509,7 @@ private class TerminalFixture : SpawnTerminalClient by NoopSpawnTerminalClient {
         assertEquals(id, terminalId)
         assertEquals(args.maxOutputTokens, maxOutputTokens)
         assertEquals(testNow, startedAt)
+        snapshotFailure?.let { throw it }
         snapshots += timedOut
         return snapshotStatus?.let { output(it, timedOut) }
     }

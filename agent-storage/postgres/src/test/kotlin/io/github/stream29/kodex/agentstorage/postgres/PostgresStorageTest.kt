@@ -1045,4 +1045,102 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertFalse(hasPendingAskCol())
         }
     }
+
+    test("commitIfAt with UnstableSnapshot atomically deletes only removed await-timeout rows and rolls back on cleanup failure") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val storage = PostgresAgentStorage.open(db, AgentId(0))
+            val (_, turn) = storage.beginTurn()
+            storage.commitInitial(turn.revertClock, listOf(pgSettings("before-switch")), Clock.System.now())
+            val first = PendingAwait(
+                callId = "await-a",
+                arguments = AwaitEventArguments("wait-a", timeoutSeconds = 60),
+                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+            )
+            val second = PendingAwait(
+                callId = "await-b",
+                arguments = AwaitEventArguments("wait-b", timeoutSeconds = 120),
+                timeoutAt = Instant.parse("2040-01-02T00:00:00Z"),
+            )
+            val pendingIdx = storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                0,
+                listOf(UnstableSnapshot(listOf(first, second))),
+            )
+            db.transaction {
+                exec(
+                    """
+                    INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, deliver_after, created_at)
+                    VALUES (0, 'schedule-wakeup:keep-me', '{}', '2040-01-03T00:00:00Z', statement_timestamp())
+                    """.trimIndent(),
+                )
+            }
+            fun outboxCommandIds(): Set<String> = db.transaction {
+                buildSet {
+                    exec("SELECT command_id FROM pg_wakeup_outbox WHERE agent_id = 0") { rs ->
+                        while (rs.next()) add(rs.getString(1))
+                    }
+                }
+            }
+            assertEquals(
+                setOf("await-timeout:1:await-a", "await-timeout:1:await-b", "schedule-wakeup:keep-me"),
+                outboxCommandIds(),
+            )
+
+            // Inject delete failure: entire switch-style commit batch must roll back atomically.
+            db.transaction {
+                exec(
+                    """
+                    CREATE FUNCTION reject_switch_timeout_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'injected switch timeout cleanup failure'; END;
+                    $$
+                    """.trimIndent(),
+                )
+                exec("CREATE TRIGGER reject_switch_timeout_delete BEFORE DELETE ON pg_wakeup_outbox FOR EACH ROW EXECUTE FUNCTION reject_switch_timeout_delete()")
+            }
+            assertFailsWith<PostgresFailure> {
+                storage.commitIfAt(
+                    turn.revertClock,
+                    turn.turnClock,
+                    pendingIdx,
+                    listOf(UnstableSnapshot(emptyList()), pgSettings("after-switch")),
+                    replayThrough = pendingIdx,
+                )
+            }
+            assertEquals(TimelineHead(turn.revertClock, pendingIdx), storage.currentHead())
+            assertEquals(
+                setOf("await-timeout:1:await-a", "await-timeout:1:await-b", "schedule-wakeup:keep-me"),
+                outboxCommandIds(),
+            )
+
+            // Drop trigger: partial replacement deletes only the removed await timeout while keeping remaining and unrelated tasks.
+            db.transaction {
+                exec("DROP TRIGGER reject_switch_timeout_delete ON pg_wakeup_outbox")
+                exec("DROP FUNCTION reject_switch_timeout_delete()")
+            }
+            val partialIdx = storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                pendingIdx,
+                listOf(UnstableSnapshot(listOf(second))),
+                replayThrough = pendingIdx,
+            )
+            assertEquals(
+                setOf("await-timeout:1:await-b", "schedule-wakeup:keep-me"),
+                outboxCommandIds(),
+            )
+
+            // Empty snapshot clears remaining await-b timeout in the same commit without touching unrelated schedule outbox rows.
+            val clearedIdx = storage.commitIfAt(
+                turn.revertClock,
+                turn.turnClock,
+                partialIdx,
+                listOf(UnstableSnapshot(emptyList()), pgSettings("after-switch")),
+                replayThrough = partialIdx,
+            )
+            assertEquals(partialIdx + 1, clearedIdx)
+            assertEquals(setOf("schedule-wakeup:keep-me"), outboxCommandIds())
+        }
+    }
 }

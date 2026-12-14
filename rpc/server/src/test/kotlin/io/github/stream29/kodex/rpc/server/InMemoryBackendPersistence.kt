@@ -315,9 +315,10 @@ internal class StatelessTestSessionRepository(
             mainTrackIndex: MainTrackCommitIndex?,
             commits: List<AgentCommit>,
             timestamp: Instant,
+            replayThrough: Int?,
         ): Int {
             val prev = mutex.withLock { cwds[agentIdValue] }
-            val index = raw.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
+            val index = raw.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough)
             val next = raw.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev
             afterWrite(prev, next)
             return index

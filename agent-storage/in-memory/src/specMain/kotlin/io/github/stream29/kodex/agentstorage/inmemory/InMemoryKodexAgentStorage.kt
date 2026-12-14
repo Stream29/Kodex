@@ -64,6 +64,7 @@ public expect class InMemoryKodexAgentStorage(
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant,
+        replayThrough: Int?,
     ): Int
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,

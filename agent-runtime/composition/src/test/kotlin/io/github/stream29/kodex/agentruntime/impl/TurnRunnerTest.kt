@@ -10,10 +10,15 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -31,16 +36,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -49,13 +58,23 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -65,6 +84,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -423,16 +443,58 @@ val turnRunnerTest by testSuite {
         }
     }
 
-    test("reconfiguration cannot validate, settle, or resume a parked await") {
+    test("reconfiguration validates and atomically settles a parked await on success, and preserves it on rejection") {
         coroutineScope {
-            val hooks = testHooks { _, _, _, _ -> error("A parked await is not a reconfiguration safe point") }
-            fixture(ScriptedProvider { error("A parked await must not sample") }, reconfigureHooks = hooks) { f ->
-                f.storage.append(UnstableSnapshot(listOf(pendingAwait("parked"))))
+            // Rejection branch (R2): invalid workspace preserves parked await intact without invoking guard release or sampling.
+            var validationCalls = 0
+            val rejectingHooks = testHooks { _, _, _, _ ->
+                validationCalls++
+                ExecutionReconfigureHooks.Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "Not a directory")
+            }
+            fixture(ScriptedProvider { error("Rejected parked await must not sample") }, reconfigureHooks = rejectingHooks) { f ->
+                val parked = pendingAwait("parked-reject")
+                f.storage.append(UnstableSnapshot(listOf(parked)))
                 val before = f.storage.currentHead()
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-reject", before.revertClock, Patch.WorkingDirectory("new")))
                 f.runtime.drainControls()
                 assertEquals(before, f.storage.currentHead())
-                assertEquals(SwitchLlmRejection.PendingTools.name, f.errors.single().code)
+                assertEquals(listOf(parked), f.storage.getUnstableAtOrNull(before.headIndex))
+                assertEquals(SwitchLlmRejection.InvalidWorkspace.name, f.errors.single().code)
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                assertEquals(1, validationCalls)
+            }
+
+            // Success branch: settles parked await + settings at ONE index and resumes with ExecutionReconfigured & SettledWork.
+            var appliedReleases = 0
+            val turns = mutableListOf<ProviderTurn>()
+            val acceptingHooks = testHooks { _, cwd, config, _ ->
+                ExecutionReconfigureHooks.Validation.Accepted(cwd, config) { appliedReleases++ }
+            }
+            fixture(
+                ScriptedProvider { turn ->
+                    turns += turn
+                    assertEquals("/test/new", storage.getSettingsAt(storage.latestIndex()).cwd.path)
+                    append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("resumed")), phase = MessagePhase.FinalAnswer)))
+                    RequestFinish.Finish
+                },
+                reconfigureHooks = acceptingHooks,
+            ) { f ->
+                val parked = pendingAwait("parked-apply")
+                val parkedIndex = f.storage.append(UnstableSnapshot(listOf(parked)))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-apply", f.storage.currentHead().revertClock, Patch.WorkingDirectory("new")))
+                f.runtime.drainControls()
+                val switchGroup = f.storage.getCommitExact(parkedIndex + 1).map { it.commit }
+                assertEquals(UnstableSnapshot(emptyList()), switchGroup[0])
+                val settled = assertIs<StableAwait>(switchGroup[1])
+                assertEquals(parked.callId, settled.callId)
+                assertContains(assertIs<StableAwaitEventResult.Failure>(settled.result).message, "reconfiguration")
+                assertEquals("/test/new", assertIs<KodexAgentSettings>(switchGroup[2]).cwd.path)
+                assertEquals(1, turns.size)
+                assertEquals(ResumeReason.ExecutionReconfigured, turns.single().resumeReason)
+                assertNull(turns.single().beforeInputsIndex)
+                assertEquals(ContinuationObligation.SettledWork, turns.single().continuationObligation)
+                assertEquals(1, appliedReleases)
+                assertTrue(f.errors.isEmpty())
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
             }
         }
@@ -454,10 +516,10 @@ val turnRunnerTest by testSuite {
             val storage = object : MutableKodexAgentStorage by backing {
                 override suspend fun commitIfAt(
                     revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant,
+                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
                 ): Int {
                     assertEquals(listOf("validate"), calls)
-                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also { calls += "commit" }
+                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also { calls += "commit" }
                 }
             }
             val hooks = object : ExecutionReconfigureHooks by testHooks({ previous, cwd, _, continuation ->
@@ -526,7 +588,7 @@ val turnRunnerTest by testSuite {
             val provider = object : AgentLlmProvider by delegate {
                 override val switchCodec = object : SwitchCodec by delegate.switchCodec {
                     override suspend fun validateReplay(
-                        window: List<AgentCommit>, target: SwitchLlmRequest,
+                        replay: SwitchReplayInput, target: SwitchLlmRequest,
                         targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
                     ): Nothing {
                         entered.complete(Unit)
@@ -878,6 +940,153 @@ val turnRunnerTest by testSuite {
                     val persisted = (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model
                     assertEquals(OpenAiModelId("applied-model"), persisted)
                     assertEquals(listOf("EXECUTION_FAILED"), f.errors.map { it.code })
+                    assertContains(f.errors.single().message, "committed")
+                    assertContains(f.errors.single().message, "handoff failed")
+                }
+            }
+
+            // R2 + R9: Direct switchLlm rejection leaves ToolPending intact; live publishTurnError failure on rejected
+            // ReconfigureExecution must NOT escalate into failActiveTurn or clear pending waits.
+            run {
+                val pendingTool = PendingPlanUpdate("plan-keep", arguments = UpdatePlanArgs(plan = listOf(PlanItemArg("Keep", StepStatus.InProgress))))
+                val rejectingCodec = object : SwitchCodec {
+                    override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest) = false
+                    override suspend fun validateReplay(
+                        replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
+                    ) = SwitchReplayRejection(SwitchReplayFailure.ContextBudgetExceeded, "over budget")
+                }
+                fixture(ScriptedProvider { error("Direct switch must not sample") }) { f ->
+                    val parkedIdx = f.storage.append(UnstableSnapshot(listOf(pendingTool)))
+                    val rejected = assertIs<SwitchLlmResult.Rejected>(
+                        f.runtime.switchLlm(
+                            SwitchLlmRequest(testSettings.cwd, (testSettings.runner as AgentRunnerSettings.Responses).providerConfig.copy(model = OpenAiModelId("other"))),
+                            rejectingCodec,
+                        ),
+                    )
+                    assertEquals(SwitchLlmRejection.MigrationFailed, rejected.reason)
+                    assertEquals(listOf(pendingTool), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
+                    assertEquals(parkedIdx, f.storage.latestIndex())
+                }
+
+                InMemoryTurnStore().use { rawStore ->
+                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedOpenAiModelCatalog(client).use { catalog ->
+                            val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+                            val awaitRecord = pendingAwait("await-keep-on-error-publish-fail")
+                            val parkedIdx = storage.append(UnstableSnapshot(listOf(awaitRecord)))
+                            val failingErrorStore = object : TurnStore by rawStore {
+                                override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
+                                    throw IllegalStateException("live turn error bus down")
+                                }
+                            }
+                            val rejectingHooks = testHooks { _, _, _, _ ->
+                                ExecutionReconfigureHooks.Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "bad dir")
+                            }
+                            val runtime = runtimeForTest(
+                                storage = storage,
+                                store = failingErrorStore,
+                                catalog = catalog,
+                                client = client,
+                                provider = ScriptedProvider { error("Rejected switch must not sample") },
+                                reconfigureHooks = rejectingHooks,
+                            )
+                            rawStore.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-err", storage.currentHead().revertClock, Patch.WorkingDirectory("bad")))
+                            runtime.drainControls()
+                            assertEquals(parkedIdx, storage.latestIndex())
+                            assertEquals(listOf(awaitRecord), storage.getUnstableAtOrNull(parkedIdx))
+                            assertTrue(storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.Error)).isEmpty())
+                        }
+                    }
+                }
+            }
+
+            // R9: reconcileBeforeCommit runs strictly AFTER validateReplay and invokes onCommitFailed compensation when commit fails.
+            run {
+                val calls = mutableListOf<String>()
+                var releases = 0
+                val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
+                val failingStorage = object : MutableKodexAgentStorage by backing {
+                    override suspend fun commitIfAt(
+                        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
+                        commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
+                    ): Int {
+                        calls += "commit-fail"
+                        throw io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException(
+                            turnClock, mainTrackIndex, backing.currentMainTrackFrontier(), expectedReplayThrough = replayThrough, actualHeadIndex = backing.currentHead().headIndex + 1,
+                        )
+                    }
+                }
+                val delegate = ScriptedProvider { error("Rejected switch must not sample") }
+                val provider = object : AgentLlmProvider by delegate {
+                    override val switchCodec = object : SwitchCodec by delegate.switchCodec {
+                        override suspend fun validateReplay(
+                            replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
+                        ): SwitchReplayRejection? {
+                            calls += "validateReplay"
+                            return null
+                        }
+                    }
+                }
+                val hooks = object : ExecutionReconfigureHooks by testHooks({ _, cwd, cfg, _ ->
+                    calls += "validateAndNormalize"
+                    ExecutionReconfigureHooks.Validation.Accepted(cwd, cfg) { releases++; calls += "releaseGuard" }
+                }) {
+                    override suspend fun reconcileBeforeCommit(
+                        agentId: AgentId, previous: KodexAgentSettings, target: KodexAgentSettings,
+                        continuation: ContinuationCursor?, continuationReused: Boolean,
+                    ): ExecutionReconfigureHooks.ReconcileResult {
+                        calls += "reconcileBeforeCommit"
+                        return ExecutionReconfigureHooks.ReconcileResult.Ready(
+                            onCommitFailed = { unknown -> calls += "compensate:unknown=$unknown" },
+                        )
+                    }
+                }
+                fixture(provider, storage = failingStorage, reconfigureHooks = hooks) { f ->
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-drift", backing.currentHead().revertClock, Patch.Model(OpenAiModelId("m2"))))
+                    f.runtime.drainControls()
+                    assertEquals(
+                        listOf("validateAndNormalize", "validateReplay", "reconcileBeforeCommit", "commit-fail", "compensate:unknown=false", "releaseGuard"),
+                        calls,
+                    )
+                    assertEquals(1, releases)
+                    assertEquals(listOf(SwitchLlmRejection.FrontierChanged.name), f.errors.map { it.code })
+                }
+            }
+
+            // R10: Idle AssistantFinal, Compacted, Error, and equivalent no-op on AwaitPending never self-activate or break waits.
+            run {
+                for (idleCommit in listOf<AgentCommit>(
+                    StableAssistantMessage(listOf(ContentItem.OutputText("final")), phase = MessagePhase.FinalAnswer),
+                    StableSummaryCompaction("compacted summary"),
+                    StableError("prior failure"),
+                )) {
+                    fixture(ScriptedProvider { error("Idle $idleCommit must not self-activate on reconfigure") }) { f ->
+                        f.storage.append(idleCommit)
+                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-idle", f.storage.currentHead().revertClock, Patch.Model(OpenAiModelId("m-idle"))))
+                        f.runtime.drainControls()
+                        assertEquals(OpenAiModelId("m-idle"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
+                        assertTrue(f.errors.isEmpty())
+                    }
+                }
+
+                // Equivalent no-op ReconfigureExecution on parked AwaitPending preserves wait, writes nothing, skips onReconfigured.
+                var onReconfiguredCalls = 0
+                val hooks = object : ExecutionReconfigureHooks by ExecutionReconfigureHooks.NoOp {
+                    override suspend fun onReconfigured(
+                        agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+                    ) {
+                        onReconfiguredCalls++
+                    }
+                }
+                fixture(ScriptedProvider { error("No-op reconfigure must not sample") }, reconfigureHooks = hooks) { f ->
+                    val parked = pendingAwait("noop-await")
+                    val beforeIdx = f.storage.append(UnstableSnapshot(listOf(parked)))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-noop", f.storage.currentHead().revertClock, Patch.Model(OpenAiModelId("test-model"))))
+                    f.runtime.drainControls()
+                    assertEquals(beforeIdx, f.storage.latestIndex())
+                    assertEquals(listOf(parked), f.storage.getUnstableAtOrNull(beforeIdx))
+                    assertEquals(0, onReconfiguredCalls)
+                    assertTrue(f.errors.isEmpty())
                 }
             }
         }

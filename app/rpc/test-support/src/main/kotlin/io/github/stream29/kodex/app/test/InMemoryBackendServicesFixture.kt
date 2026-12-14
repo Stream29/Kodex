@@ -822,7 +822,8 @@ private class PublishingStorage(
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant,
-    ): Int = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also { publish() }
+        replayThrough: Int?,
+    ): Int = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also { publish() }
 
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,

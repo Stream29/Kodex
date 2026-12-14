@@ -52,6 +52,9 @@ import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
+private val ReplayDriftTypes: Set<AgentCommitType> =
+    AgentCommitType.CleanEventTypes intersect AgentCommitType.NonMainTrackTypes
+
 private class CommitGroup(val index: Int, val records: List<IndexedAgentCommit>) {
     val isMainTrack = records.any { it.commit.commitType in AgentCommitType.MainTrackTypes }
 }
@@ -87,10 +90,37 @@ private class InMemoryTimeline(
         if (expected != null && expected != actual) throw RevertClockMismatchException(expected, actual)
     }
 
-    fun requireFrontier(revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?) {
+    fun requireFrontier(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        replayThrough: Int? = null,
+    ) {
+        if (replayThrough != null) {
+            val expectedMain = requireNotNull(mainTrackIndex) {
+                "replayThrough requires a non-null mainTrackIndex."
+            }
+            require(replayThrough >= expectedMain) {
+                "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
+            }
+        }
         requireRevertClock(revertClock)
         if (turnClock != turn || (mainTrackIndex != null && mainTrackIndex != mainIndex)) {
             throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier())
+        }
+        if (replayThrough != null && headIndex > replayThrough && ReplayDriftTypes.isNotEmpty()) {
+            val drifted = positionsIn((replayThrough + 1)..headIndex).any { position ->
+                groups[position].records.any { it.commit.commitType in ReplayDriftTypes }
+            }
+            if (drifted) {
+                throw MainTrackFrontierMismatchException(
+                    turnClock,
+                    mainTrackIndex,
+                    frontier(),
+                    expectedReplayThrough = replayThrough,
+                    actualHeadIndex = headIndex,
+                )
+            }
         }
     }
 
@@ -348,8 +378,9 @@ public actual class InMemoryKodexAgentStorage private constructor(
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant,
+        replayThrough: Int?,
     ): Int = access {
-        requireFrontier(revertClock, turnClock, mainTrackIndex)
+        requireFrontier(revertClock, turnClock, mainTrackIndex, replayThrough)
         appendNotifying(commits, timestamp, turnClockForError = turnClock)
     }
 

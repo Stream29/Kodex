@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -182,7 +183,7 @@ internal open class ScriptedProvider(
         ): Boolean = false
 
         override suspend fun validateReplay(
-            window: List<AgentCommit>, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
+            replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
             nativeCheckpointProviderId: String?,
         ) = null
     }

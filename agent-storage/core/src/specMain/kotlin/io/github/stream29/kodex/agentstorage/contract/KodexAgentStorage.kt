@@ -165,14 +165,21 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     )
 
     /**
-     * Atomically checks the revert and turn clocks and, when supplied, [mainTrackIndex], then
-     * appends [commits] at `actual.headIndex + 1`. Assign zero-based ordinals in the supplied order.
-     * A batch containing a [AgentCommitType.MainTrackTypes] record advances the main-track index. A write with
-     * `null` for [mainTrackIndex] still checks both clocks; use [settlePendingIfAt] for parallel
-     * completions that must merge into the current pending snapshot.
+     * Atomically checks the revert and turn clocks and, when supplied, [mainTrackIndex] and
+     * [replayThrough], then appends [commits] at `actual.headIndex + 1`. Assign zero-based ordinals
+     * in the supplied order. A batch containing a [AgentCommitType.MainTrackTypes] record advances
+     * the main-track index. A write with `null` for [mainTrackIndex] still checks both clocks; use
+     * [settlePendingIfAt] for parallel completions that must merge into the current pending snapshot.
+     *
+     * When [replayThrough] is non-null, [mainTrackIndex] must also be non-null and
+     * `replayThrough >= mainTrackIndex`. Under the write lock, the commit is also rejected with
+     * [MainTrackFrontierMismatchException] if any record in `(replayThrough, actual.headIndex]`
+     * belongs to `AgentCommitType.CleanEventTypes intersect AgentCommitType.NonMainTrackTypes`
+     * (such as [AgentCommitType.EventSubagentCreated]), protecting the read model window without
+     * rejecting unrelated AskUser or message commits.
      *
      * @throws RevertClockMismatchException if the timeline generation changed.
-     * @throws MainTrackFrontierMismatchException if the turn or supplied main-track index changed.
+     * @throws MainTrackFrontierMismatchException if the turn, supplied main-track index, or replay window drifted.
      */
     public suspend fun commitIfAt(
         revertClock: RevertClock,
@@ -180,6 +187,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant = Clock.System.now(),
+        replayThrough: Int? = null,
     ): Int
 
     /**

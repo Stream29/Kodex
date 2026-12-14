@@ -3,6 +3,7 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -41,7 +42,7 @@ public object AcpSwitchCodec : SwitchCodec {
     }
 
     override suspend fun validateReplay(
-        window: List<AgentCommit>,
+        replay: SwitchReplayInput,
         target: SwitchLlmRequest,
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
