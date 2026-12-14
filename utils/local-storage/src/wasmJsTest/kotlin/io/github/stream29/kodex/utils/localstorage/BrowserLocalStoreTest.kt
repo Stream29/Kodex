@@ -9,6 +9,7 @@ import kotlin.js.Promise
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
 val browserLocalStoreTest by testSuite {
@@ -70,7 +71,59 @@ val browserLocalStoreTest by testSuite {
             clearTestPool(partition).await()
         }
     }
+
+    test("SQLite client URL resolves from static data-sqlite-client metadata with same-origin fallback") {
+        val origin = testLocationOrigin()
+        val previous = detachTestAppNode()
+        try {
+            assertEquals("$origin/kodex-sqlite-client.js", resolveBrowserSqliteClientUrl())
+
+            setTestSqliteClientAttr("./sqlite/0123456789abcdef/kodex-sqlite-client.js")
+            val grouped = resolveBrowserSqliteClientUrl()
+            assertTrue(grouped.startsWith("$origin/"), "Expected same-origin URL, got: $grouped")
+            assertTrue(grouped.endsWith("/sqlite/0123456789abcdef/kodex-sqlite-client.js"), "Unexpected grouped URL: $grouped")
+
+            setTestSqliteClientAttr("https://untrusted.invalid/kodex-sqlite-client.js")
+            assertEquals("$origin/kodex-sqlite-client.js", resolveBrowserSqliteClientUrl())
+
+            setTestSqliteClientAttr("/kodex-sqlite-client.js")
+            openClientLocalStore(ClientLocalStoreLocation.Memory).use { store ->
+                store.put(LocalStorageScope.Device, "ui", "meta", "ok")
+                assertEquals("ok", store.get(LocalStorageScope.Device, "ui", "meta"))
+            }
+        } finally {
+            restoreTestAppNode(previous)
+        }
+    }
 }
+
+@JsFun("() => location.origin")
+private external fun testLocationOrigin(): String
+
+@JsFun("""() => {
+    const existing = document.getElementById('kodex-app');
+    if (existing) existing.remove();
+    return existing;
+}""")
+private external fun detachTestAppNode(): JsAny?
+
+@JsFun("""(value) => {
+    let el = document.getElementById('kodex-app');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'kodex-app';
+        document.body.appendChild(el);
+    }
+    el.setAttribute('data-sqlite-client', value);
+}""")
+private external fun setTestSqliteClientAttr(value: String)
+
+@JsFun("""(previous) => {
+    const current = document.getElementById('kodex-app');
+    if (current) current.remove();
+    if (previous) document.body.appendChild(previous);
+}""")
+private external fun restoreTestAppNode(previous: JsAny?)
 
 @JsFun("""async (partition) => navigator.locks.request('kodex-local-sqlite-leader-v1' + partition, async () => {
     const root = await navigator.storage.getDirectory();

@@ -9,11 +9,32 @@
     <title>Kodex Web</title>
     <meta http-equiv="Cache-Control" content="no-cache">
     <link rel="stylesheet" href="./browser-auth.css">
+    <script id="kodex-shell-manifest" type="application/json">{}</script>
 </head>
 <body>
     <noscript>Kodex Web requires JavaScript.</noscript>
+    <section id="kodex-boot-fallback" class="boot-fallback" aria-live="polite">
+        <div class="auth-card">
+            <h1 id="boot-fallback-title">Kodex Web</h1>
+            <p id="boot-fallback-message" role="status">Starting Kodex Web…</p>
+            <div class="boot-fallback-actions">
+                <a id="boot-fallback-reload" class="fallback-link" href="./?kodex-recover=1">Reload Kodex Web</a>
+            </div>
+        </div>
+    </section>
     <main id="kodex-gate" hidden></main>
     <div id="kodex-app" hidden data-module="./kodex-web.js"></div>
+    <div id="kodex-bfcache-veil" class="bfcache-veil" hidden aria-live="polite">
+        <div class="auth-card">
+            <h1>Kodex Web</h1>
+            <p id="bfcache-veil-message" role="status">Checking Kodex session…</p>
+            <button id="bfcache-veil-retry" type="button" hidden>Check session again</button>
+        </div>
+    </div>
+    <div id="kodex-update-banner" class="update-banner" hidden role="status" aria-live="polite">
+        <span id="update-banner-message">A newer version of Kodex Web is available. Save or finish editing, then reload when ready.</span>
+        <button id="update-banner-reload" type="button">Reload</button>
+    </div>
 
     <template id="kodex-gate-template">
         <section class="auth-card" aria-labelledby="auth-title">
@@ -55,6 +76,113 @@
             <button id="auth-retry" type="button" hidden>Check session again</button>
         </section>
     </template>
-    <script type="module" src="./browser-auth.js"></script>
+    <script id="kodex-boot-guard">
+        (() => {
+            const fallback = document.getElementById("kodex-boot-fallback");
+            const messageEl = document.getElementById("boot-fallback-message");
+            const reloadLink = document.getElementById("boot-fallback-reload");
+            const currentUrl = new URL(location.href);
+            const isRecovering = currentUrl.searchParams.get("kodex-recover") === "1";
+            const hasDevice = currentUrl.searchParams.has("device");
+            const recoveryUrl = new URL(location.href);
+            recoveryUrl.searchParams.set("kodex-recover", "1");
+            if (reloadLink) reloadLink.href = recoveryUrl.href;
+
+            let gateReady = false;
+            let gateVisible = false;
+            let appMounted = false;
+            let moduleFailed = false;
+            let recoveryAttempted = false;
+
+            function notifySwRevalidate(reason, badAssetUrl) {
+                try {
+                    const controller = navigator.serviceWorker?.controller;
+                    if (!controller) return;
+                    if (badAssetUrl) {
+                        controller.postMessage({
+                            type: "invalidate-asset",
+                            url: badAssetUrl,
+                        });
+                    }
+                    controller.postMessage({
+                        type: "revalidate-release",
+                        reason,
+                    });
+                } catch {
+                    // Best-effort notification only; never block recovery UI.
+                }
+            }
+
+            function showFallbackError(text) {
+                if (!fallback || appMounted) return;
+                fallback.hidden = false;
+                if (messageEl) {
+                    messageEl.setAttribute("role", "alert");
+                    messageEl.textContent = text || "Could not start Kodex Web.";
+                }
+            }
+
+            function recoverOnce(reason, diagnostic, badAssetUrl) {
+                if (isRecovering || hasDevice || appMounted || recoveryAttempted || typeof location.replace !== "function") {
+                    return false;
+                }
+                recoveryAttempted = true;
+                notifySwRevalidate(reason || "boot-recovery", badAssetUrl);
+                location.replace(recoveryUrl.href);
+                return true;
+            }
+
+            function handleEarlyFailure(reason, diagnostic, badAssetUrl) {
+                if (appMounted || gateVisible) return;
+                if (!recoverOnce(reason, diagnostic, badAssetUrl)) {
+                    showFallbackError(diagnostic || "Could not load Kodex Web. Reload to try again.");
+                }
+            }
+
+            document.addEventListener("error", (event) => {
+                const target = event?.target;
+                if (target && target.id === "kodex-gate-script") {
+                    handleEarlyFailure("gate-script-error", "Could not load Kodex Web sign-in script.", target.src || null);
+                }
+            }, true);
+
+            window.addEventListener("error", (event) => {
+                if (gateReady) return;
+                const src = typeof event?.filename === "string" ? event.filename : "";
+                if (!src || src.includes("browser-auth.js")) {
+                    handleEarlyFailure("gate-runtime-error", "Could not initialize Kodex Web.");
+                }
+            });
+
+            globalThis.__kodexBootGuard = Object.freeze({
+                isRecovering: () => isRecovering,
+                hasDevice: () => hasDevice,
+                state: () => ({ gateReady, gateVisible, appMounted, moduleFailed, isRecovering }),
+                markGateReady: () => {
+                    gateReady = true;
+                },
+                markGateVisible: () => {
+                    gateReady = true;
+                    gateVisible = true;
+                    if (fallback) fallback.hidden = true;
+                },
+                markModuleFailure: (diagnostic) => {
+                    moduleFailed = true;
+                    if (!gateVisible && !appMounted) {
+                        showFallbackError(diagnostic || "Could not start Kodex Web.");
+                    }
+                },
+                markAppMounted: () => {
+                    gateReady = true;
+                    gateVisible = false;
+                    appMounted = true;
+                    if (fallback) fallback.hidden = true;
+                },
+                recoverOnce,
+                showFallbackError,
+            });
+        })();
+    </script>
+    <script id="kodex-gate-script" type="module" src="./browser-auth.js"></script>
 </body>
 </html>

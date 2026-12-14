@@ -44,6 +44,7 @@ import kotlin.math.roundToInt
 import kotlin.js.js
 
 internal val LocalBrowserEditorSendHint = compositionLocalOf { false }
+internal const val BrowserDomFontsUpdatedEvent: String = "kodex-dom-fonts-updated"
 
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -106,15 +107,17 @@ internal fun BrowserUiEditor(
         }
     }
     DisposableEffect(adaptive) {
-        val resize: (org.w3c.dom.events.Event) -> Unit = { scheduleMeasure() }
+        val remeasure: (org.w3c.dom.events.Event) -> Unit = { scheduleMeasure() }
         val fonts = browserEditorFontEvents()
-        window.addEventListener("resize", resize)
-        fonts.addEventListener("loadingdone", resize)
-        fonts.addEventListener("loadingerror", resize)
+        window.addEventListener("resize", remeasure)
+        window.addEventListener(BrowserDomFontsUpdatedEvent, remeasure)
+        fonts?.addEventListener("loadingdone", remeasure)
+        fonts?.addEventListener("loadingerror", remeasure)
         onDispose {
-            window.removeEventListener("resize", resize)
-            fonts.removeEventListener("loadingdone", resize)
-            fonts.removeEventListener("loadingerror", resize)
+            window.removeEventListener("resize", remeasure)
+            window.removeEventListener(BrowserDomFontsUpdatedEvent, remeasure)
+            fonts?.removeEventListener("loadingdone", remeasure)
+            fonts?.removeEventListener("loadingerror", remeasure)
             measurement.id?.let(window::cancelAnimationFrame)
             measurement.id = null
         }
@@ -579,7 +582,9 @@ internal fun measureAdaptiveEditorHeight(input: HTMLTextAreaElement, maximumLine
     return height.coerceIn(24.0, 24.0 * maximumLines)
 }
 
-private fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget = js("document.fonts")
+internal fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget? = js(
+    """(typeof document !== "undefined" && document.fonts && typeof document.fonts.addEventListener === "function") ? document.fonts : null""",
+)
 
 private fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
     if (document.getElementById("kodex-browser-editor-style")) return;

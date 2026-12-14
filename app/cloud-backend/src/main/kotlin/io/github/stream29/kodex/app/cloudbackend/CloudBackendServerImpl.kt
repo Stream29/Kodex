@@ -56,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
@@ -161,6 +162,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         releaseBaseUrl = config.cliReleaseBaseUrl,
         version = protocolVersion,
     )
+    val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
     val loadedTls = config.tls?.let(::loadPemKeyStore)
     val adminStore = CloudAdminStore(database)
     val bootstrapCode = withContext(database.ioDispatcher) {
@@ -311,8 +313,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
             contentConverter = KotlinxWebsocketSerializationConverter(EnvironmentControlJson)
         }
 
-        installCloudStaticAssetCaching()
-
         routing {
             installCloudHttpRoutes(
                 protocolVersion = protocolVersion,
@@ -332,6 +332,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 },
                 checkRedisReady = checkRedisReady,
                 checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
+                webAssets = webAssets,
             )
 
             installCloudEnvironmentConnectRoutes(
@@ -376,7 +377,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             environmentTerminalStore?.let { installCloudAgentTerminalReportRoutes(it) }
             installCloudAgentFileTransferRoutes(activeHub.fileTransfers)
 
-            installCloudStaticWebRoutes(config)
+            installCloudStaticWebRoutes(config, webAssets = webAssets)
         }
     }
 

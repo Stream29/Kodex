@@ -35,20 +35,24 @@ import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import kotlinx.browser.document
+import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.await
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.browser.window
-import org.w3c.dom.events.Event
+import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.HTMLElement
+import org.w3c.dom.events.Event
+import kotlin.js.JsAny
+import kotlin.js.JsString
 import kotlin.js.Promise
 
 private enum class CloudAuthPhase {
@@ -58,6 +62,17 @@ private enum class CloudAuthPhase {
     Unavailable,
 }
 
+private sealed interface WorkspaceExitReason {
+    data object SignedOut : WorkspaceExitReason
+    data class Expired(val diagnostic: String) : WorkspaceExitReason
+}
+
+private class ActiveWorkspaceSession(
+    val workspace: CloudWorkspace,
+    val barrier: BrowserLocalPersistenceBarrier,
+    val exitSignal: CompletableDeferred<WorkspaceExitReason>,
+)
+
 /** Workspace descendants opt in to client-local preferences without coupling them to auth or RPC. */
 internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> {
     error("Client local storage requires an authenticated Web workspace.")
@@ -66,11 +81,30 @@ internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> 
 internal fun openWebClientLocalStore(): ClientLocalStore = openClientLocalStore(ClientLocalStoreLocation.Default)
 
 public actual fun main(args: Array<String>) {
-    val app = document.getElementById("kodex-app") as HTMLElement
-    ComposeViewport(app) {
-        val host = remember { BrowserCloudHost(GeneratedKodexApplicationVersion) }
-        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, GeneratedKodexApplicationVersion) } }
-    }
+    markBrowserAppAwaitingReady()
+    observeSkikoReadiness(
+        promise = awaitSkiko,
+        onReady = {
+            var mounted = false
+            val mount: () -> Unit = {
+                if (!mounted && isBrowserAuthAdmitted()) {
+                    mounted = true
+                    val app = document.getElementById("kodex-app") as HTMLElement
+                    markBootAppMounted()
+                    ComposeViewport(app) {
+                        val host = remember { BrowserCloudHost(GeneratedKodexApplicationVersion) }
+                        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, GeneratedKodexApplicationVersion) } }
+                    }
+                }
+            }
+            if (!registerBrowserAppMount(mount)) {
+                mount()
+            }
+        },
+        onError = { error ->
+            reportBrowserSkikoFailure(error)
+        },
+    )
 }
 
 internal interface CloudBrowserHost {
@@ -79,6 +113,12 @@ internal interface CloudBrowserHost {
     suspend fun signOut()
     suspend fun waitForSignIn(reason: String? = null)
     val onlineWakeups: Flow<Unit> get() = browserOnlineWakeups()
+    fun currentSessionGeneration(): Int = 0
+    fun isSessionGenerationCurrent(generation: Int): Boolean = true
+    fun onSignOutStarted() {}
+    fun onSessionRevoked() {}
+    fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)? = null) {}
+    fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
 }
 
 private fun browserOnlineWakeups(): Flow<Unit> = callbackFlow {
@@ -96,16 +136,63 @@ internal class CloudWorkspace(
 )
 
 internal class TemporaryBrowserSessionFailure(message: String) : CloudSessionException(message)
+internal class ReleaseMismatchSessionFailure(message: String) : CloudSessionException(message)
+internal class ProtocolConflictSessionFailure(message: String) : CloudSessionException(message)
 
 private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
+    private var lastSessionGeneration: Int = 0
+
     override suspend fun fetchSession(): CloudSessionStatus {
-        val result = fetchBrowserSession().await()
+        val result = takeBrowserHandoffSession() ?: fetchBrowserSession().await()
+        lastSessionGeneration = result.generation
+        if (result.releaseMismatch) {
+            revokeBrowserSessionUi()
+            throw ReleaseMismatchSessionFailure(
+                result.failure ?: "A newer Kodex Web release is active on the server. Reload to continue.",
+            )
+        }
+        if (result.protocolMismatch || result.httpStatus == 426) {
+            revokeBrowserSessionUi()
+            throw ProtocolConflictSessionFailure(
+                result.failure ?: "Cloud backend protocol requires reloading Kodex Web.",
+            )
+        }
         result.failure?.let {
             if (result.transientUnavailable) throw TemporaryBrowserSessionFailure(it)
             throw CloudSessionException(it)
         }
         return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel)
     }
+
+    override fun currentSessionGeneration(): Int = lastSessionGeneration
+
+    override fun isSessionGenerationCurrent(generation: Int): Boolean =
+        generation == 0 || isBrowserSessionGenerationCurrent(generation)
+
+    override fun onSignOutStarted() {
+        notifyBrowserSignOutStarted()
+    }
+
+    override fun onSessionRevoked() {
+        revokeBrowserSessionUi()
+    }
+
+    override fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)?) {
+        if (active && onBfCacheExpire != null) {
+            activateBrowserWorkspaceLifecycle(onBfCacheExpire)
+        } else {
+            deactivateBrowserWorkspaceLifecycle()
+        }
+    }
+
+    override fun setKotlinResumeHook(onResume: (() -> Unit)?) {
+        if (onResume != null) {
+            setBrowserKotlinResumeHook(onResume)
+        } else {
+            clearBrowserKotlinResumeHook()
+        }
+    }
+
     override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
             withFrontendApplication(
@@ -124,10 +211,14 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
             }
         }
     }
+
     override suspend fun signOut() {
         signOutBrowserSession().await()?.let { throw IllegalStateException(it.toString()) }
     }
-    override suspend fun waitForSignIn(reason: String?) { waitForBrowserSignIn(reason).await() }
+
+    override suspend fun waitForSignIn(reason: String?) {
+        waitForBrowserSignIn(reason).await()
+    }
 }
 
 private fun Throwable.browserDiagnostic(): String = buildString {
@@ -148,6 +239,7 @@ internal fun CloudBrowserApplication(
     host: CloudBrowserHost,
     protocolVersion: String,
     openLocalStore: () -> ClientLocalStore = ::openWebClientLocalStore,
+    registerPageFlush: ((() -> Unit) -> AutoCloseable)? = ::registerBrowserPageFlush,
 ) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
@@ -155,10 +247,22 @@ internal fun CloudBrowserApplication(
     var tokenLabel by remember { mutableStateOf<String?>(null) }
     var signingOut by remember { mutableStateOf(false) }
     var signOutFailure by remember { mutableStateOf<String?>(null) }
-    var application by remember { mutableStateOf<CloudWorkspace?>(null) }
+    var activeWorkspace by remember { mutableStateOf<ActiveWorkspaceSession?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var transientUnavailable by remember { mutableStateOf(false) }
     var retryDelay by remember { mutableStateOf(1_000L) }
+
+    DisposableEffect(host) {
+        host.setKotlinResumeHook {
+            if (phase == CloudAuthPhase.Unavailable) {
+                retryDelay = 1_000L
+                retry++
+            }
+        }
+        onDispose {
+            host.setKotlinResumeHook(null)
+        }
+    }
 
     LaunchedEffect(retry, phase, transientUnavailable) {
         if (phase == CloudAuthPhase.Unavailable && transientUnavailable) {
@@ -175,36 +279,87 @@ internal fun CloudBrowserApplication(
         var workspaceFailure: String? = null
         try {
             var status = host.fetchSession()
+            var sessionGeneration = host.currentSessionGeneration()
             while (true) {
+                if (!host.isSessionGenerationCurrent(sessionGeneration)) {
+                    status = host.fetchSession()
+                    sessionGeneration = host.currentSessionGeneration()
+                    continue
+                }
                 if (!status.authenticated) {
+                    tokenLabel = null
+                    host.onSessionRevoked()
                     phase = CloudAuthPhase.BrowserSignIn
                     host.waitForSignIn(workspaceFailure)
                     workspaceFailure = null
                     phase = CloudAuthPhase.CheckingSession
                     status = host.fetchSession()
+                    sessionGeneration = host.currentSessionGeneration()
                     continue
                 }
                 if (status.businessProtocol != protocolVersion) {
+                    tokenLabel = null
+                    host.onSessionRevoked()
                     message = protectBrowserDiagnostic(
                         "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($protocolVersion).",
                     )
                     phase = CloudAuthPhase.Unavailable
                     break
                 }
+                if (!host.isSessionGenerationCurrent(sessionGeneration)) {
+                    status = host.fetchSession()
+                    sessionGeneration = host.currentSessionGeneration()
+                    continue
+                }
 
                 signingOut = false
                 signOutFailure = null
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
-                var expired: String? = null
+                var exitReason: WorkspaceExitReason? = null
                 workspaceFailure = try {
                     host.withWorkspace { app ->
+                        val exitSignal = CompletableDeferred<WorkspaceExitReason>()
+                        val localStore = openLocalStore()
+                        val persistenceController = app.viewModel?.let { viewModel ->
+                            BrowserLocalPersistenceController(
+                                scope = scope,
+                                viewModel = viewModel,
+                                store = localStore,
+                                registerPageFlush = registerPageFlush,
+                            )
+                        }
+                        val barrier = BrowserLocalPersistenceBarrier(localStore, persistenceController)
+                        val session = ActiveWorkspaceSession(
+                            workspace = app,
+                            barrier = barrier,
+                            exitSignal = exitSignal,
+                        )
                         retryDelay = 1_000L
-                        application = app
+                        activeWorkspace = session
+                        host.onWorkspaceActive(true) { diagnostic ->
+                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                        }
                         try {
-                            expired = app.authenticationExpired.first { it != null }
+                            exitReason = coroutineScope {
+                                val expiryWatcher = launch {
+                                    val diagnostic = app.authenticationExpired.first { it != null }
+                                    if (diagnostic != null) {
+                                        exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                                    }
+                                }
+                                try {
+                                    exitSignal.await()
+                                } finally {
+                                    expiryWatcher.cancel()
+                                }
+                            }
                         } finally {
-                            application = null
+                            barrier.beginAsyncClose()
+                            activeWorkspace = null
+                            host.onWorkspaceActive(false, null)
+                            tokenLabel = null
+                            barrier.closeAndAwait()
                         }
                     }
                     null
@@ -215,29 +370,52 @@ internal fun CloudBrowserApplication(
                     transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
                     failure.browserDiagnostic()
                 } finally {
-                    application = null
+                    activeWorkspace = null
+                    host.onWorkspaceActive(false, null)
                     tokenLabel = null
                 }
 
-                expired?.let { diagnostic ->
-                    message = listOfNotNull(
-                        "Authentication expired. Sign in again.", protectBrowserDiagnostic(diagnostic), workspaceFailure,
-                    ).joinToString("\n")
-                    phase = CloudAuthPhase.BrowserSignIn
-                }
-                if (expired != null) {
-                    host.waitForSignIn(message)
-                    message = null
-                    phase = CloudAuthPhase.CheckingSession
-                    status = host.fetchSession()
-                    continue
+                when (val reason = exitReason) {
+                    is WorkspaceExitReason.SignedOut -> {
+                        host.onSessionRevoked()
+                        signingOut = false
+                        signOutFailure = null
+                        phase = CloudAuthPhase.BrowserSignIn
+                        host.waitForSignIn(null)
+                        phase = CloudAuthPhase.CheckingSession
+                        status = host.fetchSession()
+                        sessionGeneration = host.currentSessionGeneration()
+                        continue
+                    }
+                    is WorkspaceExitReason.Expired -> {
+                        host.onSessionRevoked()
+                        signingOut = false
+                        signOutFailure = null
+                        message = listOfNotNull(
+                            "Authentication expired. Sign in again.",
+                            protectBrowserDiagnostic(reason.diagnostic),
+                            workspaceFailure,
+                        ).joinToString("\n")
+                        phase = CloudAuthPhase.BrowserSignIn
+                        host.waitForSignIn(message)
+                        message = null
+                        phase = CloudAuthPhase.CheckingSession
+                        status = host.fetchSession()
+                        sessionGeneration = host.currentSessionGeneration()
+                        continue
+                    }
+                    null -> Unit
                 }
 
                 // Distinguish expiry/revocation from a protocol mismatch or failed transport.
-                // The failed client/application scopes have closed before handing back to the DOM.
+                // The failed client/application scopes and persistence barrier have closed before handing back to the DOM.
                 if (!transientUnavailable) {
                     status = host.fetchSession()
+                    sessionGeneration = host.currentSessionGeneration()
                     if (!status.authenticated) continue
+                }
+                if (workspaceFailure != null && !transientUnavailable) {
+                    host.onSessionRevoked()
                 }
                 message = workspaceFailure ?: "The cloud connection closed before establishing a workspace."
                 phase = CloudAuthPhase.Unavailable
@@ -247,6 +425,10 @@ internal fun CloudBrowserApplication(
             throw cancelled
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
+            tokenLabel = null
+            if (failure is ReleaseMismatchSessionFailure || failure is ProtocolConflictSessionFailure) {
+                host.onSessionRevoked()
+            }
             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
             phase = CloudAuthPhase.Unavailable
@@ -254,33 +436,40 @@ internal fun CloudBrowserApplication(
     }
 
     fun signOut() {
-        if (signingOut || phase != CloudAuthPhase.Authenticated || application == null) return
+        val target = activeWorkspace
+        if (signingOut || phase != CloudAuthPhase.Authenticated || target == null) return
         signingOut = true
         signOutFailure = null
+        tokenLabel = null
+        host.onSignOutStarted()
         scope.launch {
             try {
                 host.signOut()
-                // Keep the action disabled until the workspace unmounts and hands back to sign-in.
-                retry++
+                // Discard late logout receipts if the workspace has already switched generation.
+                if (activeWorkspace === target) {
+                    target.exitSignal.complete(WorkspaceExitReason.SignedOut)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
-                signOutFailure = failure.browserDiagnostic()
-                signingOut = false
+                if (activeWorkspace === target) {
+                    signOutFailure = failure.browserDiagnostic()
+                    signingOut = false
+                }
             }
         }
     }
 
     if (phase == CloudAuthPhase.BrowserSignIn) return
 
-    val app = application.takeIf { phase == CloudAuthPhase.Authenticated }
+    val active = activeWorkspace.takeIf { phase == CloudAuthPhase.Authenticated }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val viewportHeight = maxHeight
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize()) {
-            if (app == null) {
+            if (active == null) {
                 Text(
                     "Kodex",
                     Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(horizontal = 12.dp, vertical = 3.dp),
@@ -288,13 +477,14 @@ internal fun CloudBrowserApplication(
                 )
                 HorizontalDivider(color = colors.outlineVariant)
             }
-            val authenticatedApp = app
+            val authenticatedSession = active
             when {
-                authenticatedApp != null -> {
-                    val localStore = remember(authenticatedApp) { openLocalStore() }
-                    DisposableEffect(localStore) { onDispose { localStore.close() } }
-                    authenticatedApp.viewModel?.let { viewModel ->
-                        BindBrowserLocalPersistence(viewModel, localStore)
+                authenticatedSession != null -> {
+                    val authenticatedApp = authenticatedSession.workspace
+                    val localStore = authenticatedSession.barrier.store
+                    DisposableEffect(authenticatedSession) {
+                        authenticatedSession.barrier.start()
+                        onDispose { authenticatedSession.barrier.closeSync() }
                     }
                     CompositionLocalProvider(LocalClientLocalStore provides localStore) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -353,12 +543,82 @@ private external interface BrowserSessionResult : JsAny {
     val authenticated: Boolean
     val protocol: String
     val tokenLabel: String?
+    val generation: Int
+    val httpStatus: Int
+    val releaseMismatch: Boolean
+    val protocolMismatch: Boolean
     val failure: String?
     val transientUnavailable: Boolean
 }
 
+@JsFun("""(promise, onReady, onError) => {
+    Promise.resolve(promise).then(
+        () => { onReady(); },
+        (error) => { onError(error); }
+    );
+}""")
+private external fun observeSkikoReadiness(
+    promise: Promise<JsAny?>,
+    onReady: () -> Unit,
+    onError: (JsAny?) -> Unit,
+)
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.markAppAwaitingReady?.(); }")
+private external fun markBrowserAppAwaitingReady()
+
+@JsFun("() => globalThis.kodexBrowserAuth?.isAuthAdmitted?.() ?? true")
+private external fun isBrowserAuthAdmitted(): Boolean
+
+@JsFun("""(mount) => {
+    const register = globalThis.kodexBrowserAuth?.registerAppMount;
+    if (typeof register !== "function") return false;
+    return Boolean(register(mount));
+}""")
+private external fun registerBrowserAppMount(mount: () -> Unit): Boolean
+
+@JsFun("""(error) => {
+    const auth = globalThis.kodexBrowserAuth;
+    if (typeof auth?.reportModuleFailure === "function") {
+        auth.reportModuleFailure(error);
+    } else {
+        globalThis.__kodexBootGuard?.markModuleFailure?.(String(error ?? "Skiko runtime failed."));
+    }
+}""")
+private external fun reportBrowserSkikoFailure(error: JsAny?)
+
+@JsFun("() => { globalThis.__kodexBootGuard?.markAppMounted?.(); }")
+private external fun markBootAppMounted()
+
+@JsFun("() => globalThis.kodexBrowserAuth?.takeHandoffSession?.() ?? null")
+private external fun takeBrowserHandoffSession(): BrowserSessionResult?
+
 @JsFun("() => globalThis.kodexBrowserAuth.workspaceSession()")
 private external fun fetchBrowserSession(): Promise<BrowserSessionResult>
+
+@JsFun("(generation) => globalThis.kodexBrowserAuth?.isCurrentGeneration?.(generation) ?? true")
+private external fun isBrowserSessionGenerationCurrent(generation: Int): Boolean
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.onSignOutStarted?.(); }")
+private external fun notifyBrowserSignOutStarted()
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
+private external fun revokeBrowserSessionUi()
+
+@JsFun("""(onBfCacheExpire) => {
+    globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
+        onBfCacheExpire: (diagnostic) => onBfCacheExpire(String(diagnostic ?? "Session expired.")),
+    });
+}""")
+private external fun activateBrowserWorkspaceLifecycle(onBfCacheExpire: (String) -> Unit)
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")
+private external fun deactivateBrowserWorkspaceLifecycle()
+
+@JsFun("(onResume) => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(onResume); }")
+private external fun setBrowserKotlinResumeHook(onResume: () -> Unit)
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(null); }")
+private external fun clearBrowserKotlinResumeHook()
 
 @JsFun("(text) => globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text")
 private external fun protectBrowserDiagnostic(text: String): String

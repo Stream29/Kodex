@@ -7,7 +7,6 @@ import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.ktor.http.CacheControl
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
 import io.ktor.http.CookieEncoding
@@ -15,29 +14,18 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.auth.HttpAuthHeader
 import io.ktor.http.auth.parseAuthorizationHeader
-import io.ktor.http.content.CachingOptions
-import io.ktor.http.content.EntityTagVersion
-import io.ktor.http.content.LastModifiedVersion
 import io.ktor.http.content.OutgoingContent
-import io.ktor.http.content.versions
-import io.ktor.server.http.content.LocalFileContent
-import io.ktor.utils.io.toByteArray
-import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.application.createApplicationPlugin
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
-import io.ktor.server.application.isHandled
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.authentication
 import io.ktor.server.auth.bearer
 import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.plugins.PayloadTooLargeException
-import io.ktor.server.plugins.cachingheaders.CachingHeaders
 import io.ktor.server.plugins.callid.CallId
 import io.ktor.server.plugins.callid.callIdMdc
 import io.ktor.server.plugins.calllogging.CallLogging
@@ -49,7 +37,6 @@ import io.ktor.server.plugins.compression.deflate
 import io.ktor.server.plugins.compression.excludeContentType
 import io.ktor.server.plugins.compression.gzip
 import io.ktor.server.plugins.compression.matchContentType
-import io.ktor.server.plugins.conditionalheaders.ConditionalHeaders
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.plugins.statuspages.StatusPages
@@ -309,93 +296,6 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
 
     }
 }
-
-private val StripStaticLastModifiedPlugin = createApplicationPlugin("StripStaticLastModified") {
-    onCallRespond { call, subject ->
-        if (isStaticWebPath(call.request.path()) && subject is OutgoingContent) {
-            if (subject.versions.any { it is LastModifiedVersion }) {
-                subject.versions = subject.versions.filterNot { it is LastModifiedVersion }
-            }
-        }
-    }
-}
-
-internal fun Application.installCloudStaticAssetCaching() {
-    val digestCache = ConcurrentHashMap<String, String>()
-    install(StripStaticLastModifiedPlugin)
-    install(ConditionalHeaders) {
-        version { call, content ->
-            val path = call.request.path()
-            if (isStaticWebPath(path) && content.versions.none { it is EntityTagVersion }) {
-                val length = content.contentLength ?: -1L
-                val lastMod = content.versions
-                    .filterIsInstance<LastModifiedVersion>()
-                    .firstOrNull()?.lastModified?.timestamp ?: 0L
-                val encoding = content.headers[HttpHeaders.ContentEncoding] ?: "identity"
-                val cacheKey = "$path:$length:$lastMod:$encoding"
-                val etagHash = digestCache[cacheKey] ?: computeContentSha256Hex(content)?.take(24)?.also {
-                    if (digestCache.size < 256) digestCache[cacheKey] = it
-                } ?: sha256Hex(cacheKey).take(24)
-                listOf(EntityTagVersion(etagHash))
-            } else {
-                emptyList()
-            }
-        }
-    }
-    install(CachingHeaders) {
-        options { call, content ->
-            val path = call.request.path()
-            if (!isStaticWebPath(path)) return@options null
-            val ct = content.contentType?.withoutParameters()
-            when {
-                ct == ContentType.Text.Html ||
-                    ct == ContentType.Application.JavaScript ||
-                    ct == ContentType.Text.JavaScript ||
-                    ct == ContentType.Text.CSS ||
-                    path == "/" ||
-                    path.endsWith(".html", ignoreCase = true) ||
-                    path.endsWith(".js", ignoreCase = true) ||
-                    path.endsWith(".css", ignoreCase = true) ->
-                    CachingOptions(CacheControl.NoCache(null))
-
-                ct == ApplicationWasm || path.endsWith(".wasm", ignoreCase = true) ->
-                    CachingOptions(
-                        CacheControl.MaxAge(
-                            maxAgeSeconds = 31_536_000,
-                            visibility = CacheControl.Visibility.Public,
-                        ),
-                    )
-
-                else -> CachingOptions(CacheControl.MaxAge(maxAgeSeconds = 3600, visibility = CacheControl.Visibility.Public))
-            }
-        }
-    }
-}
-
-private suspend fun computeContentSha256Hex(content: OutgoingContent): String? = runCatching {
-    val digest = MessageDigest.getInstance("SHA-256")
-    when (content) {
-        is LocalFileContent -> {
-            content.file.inputStream().use { input ->
-                val buf = ByteArray(8192)
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    digest.update(buf, 0, read)
-                }
-            }
-            digest.digest().joinToString("") { "%02x".format(it) }
-        }
-        is OutgoingContent.ByteArrayContent -> {
-            digest.digest(content.bytes()).joinToString("") { "%02x".format(it) }
-        }
-        is OutgoingContent.ReadChannelContent -> {
-            val bytes = content.readFrom().toByteArray()
-            digest.digest(bytes).joinToString("") { "%02x".format(it) }
-        }
-        else -> null
-    }
-}.getOrNull()
 
 internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
     database: PostgresDatabase,

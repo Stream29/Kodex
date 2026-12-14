@@ -133,10 +133,10 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
                 application {
                     installCloudJsonAndStatusPages()
                     installCloudSecurityAndAuthPlugins(config, proxies, database, tokens, registry)
-                    installCloudStaticAssetCaching()
                     routing {
                         route("/api/v1") { installCloudDeviceAuthApi(config, proxies, database, tokens, registry, auth) }
                         installCloudDeviceApproval(config, proxies, database, tokens, registry, auth)
+                        installCloudStaticWebRoutes(config)
                     }
                 }
                 val browser = createClient { followRedirects = false }

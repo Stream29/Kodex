@@ -53,6 +53,7 @@ import kotlinx.browser.window
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
@@ -60,6 +61,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -821,6 +824,78 @@ internal val browserLocalPersistenceTest by testSuite {
             }
         }
     }
+
+    test("closeAndJoin and BrowserLocalPersistenceBarrier unregister page listeners, await in-flight I/O, and close store idempotently") {
+        withPersistenceTestScope { scope ->
+            inMemoryClientLocalStore().use { backing ->
+                val events = mutableListOf<String>()
+                val putEntered = CompletableDeferred<Unit>()
+                val putGate = CompletableDeferred<Unit>()
+                var triggerFlush: (() -> Unit)? = null
+
+                val store = InterceptingClientLocalStore(backing).apply {
+                    onPut = { _, namespace, _, _ ->
+                        if (namespace == DraftsStorageNamespace) {
+                            putEntered.complete(Unit)
+                            withContext(NonCancellable) {
+                                try {
+                                    putGate.await()
+                                } finally {
+                                    events += "in-flight-finished"
+                                }
+                            }
+                        }
+                    }
+                    onClose = { events += "store-closed" }
+                }
+
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(
+                    scope = scope,
+                    viewModel = app,
+                    store = store,
+                    nowMs = { 4_000L },
+                    registerPageFlush = { callback ->
+                        triggerFlush = callback
+                        AutoCloseable { events += "listeners-removed" }
+                    },
+                )
+                val barrier = BrowserLocalPersistenceBarrier(store, controller)
+                barrier.start()
+                delay(20)
+
+                app.newSession.composer.update("in-flight before shutdown barrier")
+                delay(20)
+                assertNotNull(triggerFlush).invoke()
+                putEntered.await()
+
+                val shutdownJob = scope.launch {
+                    barrier.closeAndAwait()
+                    events += "barrier-done"
+                }
+                delay(20)
+
+                assertEquals(listOf("listeners-removed"), events)
+                assertFalse(shutdownJob.isCompleted)
+                assertEquals(0, store.closeCount)
+
+                putGate.complete(Unit)
+                shutdownJob.join()
+
+                assertEquals(
+                    listOf("listeners-removed", "in-flight-finished", "store-closed", "barrier-done"),
+                    events,
+                )
+                assertEquals(1, store.closeCount)
+
+                // Subsequent close calls must be safe idempotent no-ops.
+                barrier.closeAndAwait()
+                barrier.closeSync()
+                assertEquals(1, store.closeCount)
+                app.close()
+            }
+        }
+    }
 }
 
 private suspend fun withPersistenceTestScope(block: suspend (CoroutineScope) -> Unit) {
@@ -834,15 +909,17 @@ private suspend fun withPersistenceTestScope(block: suspend (CoroutineScope) -> 
     }
 }
 
-private class InterceptingClientLocalStore(
+internal class InterceptingClientLocalStore(
     private val delegate: ClientLocalStore,
 ) : ClientLocalStore {
     var onGet: (suspend (LocalStorageScope, String, String) -> Unit)? = null
     var onGetNamespace: (suspend (LocalStorageScope, String) -> Unit)? = null
     var onPut: (suspend (LocalStorageScope, String, String, String) -> Unit)? = null
     var onDelete: (suspend (LocalStorageScope, String, String) -> Unit)? = null
+    var onClose: (() -> Unit)? = null
     var draftPutCount: Int = 0
     var tabsPutCount: Int = 0
+    var closeCount: Int = 0
 
     override suspend fun get(scope: LocalStorageScope, namespace: String, key: String): String? {
         onGet?.invoke(scope, namespace, key)
@@ -867,11 +944,13 @@ private class InterceptingClientLocalStore(
     }
 
     override fun close() {
+        closeCount++
+        onClose?.invoke()
         delegate.close()
     }
 }
 
-private class FakeApplicationViewModel(
+internal class FakeApplicationViewModel(
     private val scope: CoroutineScope,
     private val failingAgents: Set<AgentId> = emptySet(),
     private val submitPort: ComposerSubmitPort = ComposerSubmitPort { _, request ->
@@ -1033,7 +1112,7 @@ private class StubNewSessionViewModel(
     override fun close() = composer.close()
 }
 
-private class StubAgentTabViewModel(
+internal class StubAgentTabViewModel(
     override val agentId: AgentId,
     initialAgent: AgentViewModel?,
 ) : AgentTabViewModel {

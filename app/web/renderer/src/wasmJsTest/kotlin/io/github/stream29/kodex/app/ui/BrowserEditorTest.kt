@@ -420,6 +420,144 @@ val browserEditorTest by testSuite {
             }
         }
     }
+
+    test("kodex-dom-fonts-updated remeasures adaptive editor without recreating textarea or losing focus, selection, or draft") {
+        withContext(Dispatchers.Default) {
+            val ready = CompletableDeferred<Unit>()
+            onWasmReady { ready.complete(Unit) }
+            withTimeout(10_000) { ready.await() }
+            val host = document.createElement("div") as HTMLElement
+            host.style.cssText = "position:fixed;left:0;top:0;width:190px;height:260px;z-index:10000"
+            document.body!!.appendChild(host)
+            var mounted by mutableStateOf(true)
+            var changeCalls = 0
+            val draft = "i".repeat(28)
+            val label = "Async font remeasure regression"
+            try {
+                ComposeViewport(host) {
+                    MaterialTheme {
+                        if (mounted) {
+                            CompositionLocalProvider(LocalAdaptiveEditor provides true) {
+                                BrowserUiEditor(
+                                    text = draft,
+                                    cursorOffset = 2,
+                                    onChange = { _, _ -> changeCalls++; null },
+                                    onSubmit = { _, _ -> },
+                                    label = label,
+                                    enabled = true,
+                                    readOnly = false,
+                                    autoFocus = true,
+                                    multiline = true,
+                                    maximumLines = 4,
+                                    submitKey = SubmitKey.Enter,
+                                    revision = 7L,
+                                )
+                            }
+                        }
+                    }
+                }
+                suspend fun waitFor(condition: () -> Boolean) = withTimeout(10_000) {
+                    while (!condition()) delay(20)
+                }
+                waitFor { editorInHost(host, label)?.let(::editorHasFocus) == true }
+                val input = assertNotNull(editorInHost(host, label))
+                // Wait for initial adaptive measurement to settle on 1 line with narrow sans-serif 'i'.
+                waitFor { editorCssHeight(input) in 20.0..30.0 }
+                val initialHeight = editorCssHeight(input)
+                input.setSelectionRange(2, 8)
+                repeat(2) {
+                    suspendCoroutine<Unit> { nextFrame -> window.requestAnimationFrame { nextFrame.resume(Unit) } }
+                }
+                val changeCallsBeforeFontEvent = changeCalls
+                assertEquals("16px", input.style.fontSize)
+                assertEquals("24px", input.style.lineHeight)
+                assertEquals("400", input.style.fontWeight)
+
+                // Simulate wider glyph metrics arriving via async DOM font swap without altering width or value.
+                input.style.fontFamily = "monospace"
+                assertTrue(measureEditorHeight(input) > initialHeight + 10.0)
+                dispatchDomFontsUpdatedEvent()
+                waitFor { editorCssHeight(input) > initialHeight + 10.0 }
+
+                assertTrue(editorInHost(host, label) === input, "Font update must never recreate the textarea.")
+                assertTrue(editorHasFocus(input), "Font update remeasure must preserve native focus.")
+                assertEquals(draft, input.value)
+                assertEquals(2, input.selectionStart)
+                assertEquals(8, input.selectionEnd)
+                assertEquals(changeCallsBeforeFontEvent, changeCalls)
+                assertEquals("16px", input.style.fontSize)
+                assertEquals("24px", input.style.lineHeight)
+                assertEquals("400", input.style.fontWeight)
+
+                // Unmount and confirm dispatching the event after dispose does not throw.
+                mounted = false
+                waitFor { editorInHost(host, label) == null }
+                dispatchDomFontsUpdatedEvent()
+            } finally {
+                mounted = false
+                delay(100)
+                host.remove()
+            }
+        }
+    }
+
+    test("adaptive editor mounts, preserves Chinese draft/selection, and remeasures when document.fonts is missing") {
+        withContext(Dispatchers.Default) {
+            val ready = CompletableDeferred<Unit>()
+            onWasmReady { ready.complete(Unit) }
+            withTimeout(10_000) { ready.await() }
+            val host = document.createElement("div") as HTMLElement
+            host.style.cssText = "position:fixed;left:0;top:0;width:240px;height:240px;z-index:10000"
+            document.body!!.appendChild(host)
+            var mounted by mutableStateOf(true)
+            val label = "Null document.fonts regression"
+            val draft = "你好世界\n异步字体缺失兼容测试"
+            val savedFonts = stubMissingDocumentFonts()
+            try {
+                assertNull(browserEditorFontEvents(), "browserEditorFontEvents() must return null when document.fonts is absent.")
+                ComposeViewport(host) {
+                    MaterialTheme {
+                        if (mounted) {
+                            CompositionLocalProvider(LocalAdaptiveEditor provides true) {
+                                BrowserUiEditor(
+                                    text = draft,
+                                    cursorOffset = 4,
+                                    onChange = { _, _ -> null },
+                                    onSubmit = { _, _ -> },
+                                    label = label,
+                                    enabled = true,
+                                    readOnly = false,
+                                    autoFocus = true,
+                                    multiline = true,
+                                    maximumLines = 4,
+                                    submitKey = SubmitKey.CtrlEnter,
+                                    revision = 3L,
+                                )
+                            }
+                        }
+                    }
+                }
+                withTimeout(10_000) {
+                    while (editorInHost(host, label)?.let(::editorHasFocus) != true) delay(20)
+                }
+                val input = assertNotNull(editorInHost(host, label))
+                input.setSelectionRange(1, 4)
+                dispatchDomFontsUpdatedEvent()
+                repeat(2) {
+                    suspendCoroutine<Unit> { nextFrame -> window.requestAnimationFrame { nextFrame.resume(Unit) } }
+                }
+                assertTrue(editorInHost(host, label) === input)
+                assertEquals(draft, input.value)
+                assertEquals(1, input.selectionStart)
+                assertEquals(4, input.selectionEnd)
+            } finally {
+                mounted = false
+                delay(100)
+                restoreDocumentFonts(savedFonts)
+                host.remove()
+            }
+        }
+    }
 }
 
 private inline fun softWrapInput(block: (HTMLTextAreaElement) -> Unit) {
@@ -466,6 +604,31 @@ private fun mountEditorFocused(host: HTMLElement): Boolean =
 
 private fun editorHasFocus(input: HTMLTextAreaElement): Boolean =
     js("input.getRootNode().activeElement === input")
+
+private fun editorCssHeight(input: HTMLTextAreaElement): Double =
+    js("input.getBoundingClientRect().height")
+
+private fun dispatchDomFontsUpdatedEvent(): Unit = js("""{
+    const evt = typeof CustomEvent === "function"
+        ? new CustomEvent("kodex-dom-fonts-updated", { detail: { family: "Kodex Browser SC" } })
+        : new Event("kodex-dom-fonts-updated");
+    window.dispatchEvent(evt);
+}""")
+
+private fun stubMissingDocumentFonts(): kotlin.js.JsAny = js("""(() => {
+    const hadOwn = Object.prototype.hasOwnProperty.call(document, "fonts");
+    const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(document, "fonts") : null;
+    Object.defineProperty(document, "fonts", { value: undefined, configurable: true, writable: true });
+    return { hadOwn, descriptor };
+})()""")
+
+private fun restoreDocumentFonts(saved: kotlin.js.JsAny): Unit = js("""{
+    if (saved.hadOwn && saved.descriptor) {
+        Object.defineProperty(document, "fonts", saved.descriptor);
+    } else {
+        delete document.fonts;
+    }
+}""")
 
 private fun editorInHost(host: HTMLElement, label: String): HTMLTextAreaElement? = js("""(() => {
     function find(root) {

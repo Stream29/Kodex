@@ -9,62 +9,214 @@ const asset = "https://kodex.example/gateway/browser-auth.js";
 const bindings = new URL(asset);
 const source = (await readFile(entry, "utf8")).replace("import.meta.url", JSON.stringify(asset));
 
-function fixture(fetch, getCredential) {
+const sampleRelease = "a".repeat(64);
+const nextRelease = "b".repeat(64);
+const sampleProtocol = "0.14.2";
+
+function sampleManifestJson(release = sampleRelease, protocol = sampleProtocol) {
+    return JSON.stringify({
+        release,
+        model: {
+            schema: 1,
+            rendererVersion: "1",
+            protocol,
+            templateHash: "c".repeat(64),
+            workerHash: "d".repeat(64),
+            assets: [
+                {
+                    role: "app-wasm",
+                    path: `${"1".repeat(64)}.wasm`,
+                    url: `${"1".repeat(64)}.wasm`,
+                    sha256: "1".repeat(64),
+                    bytes: 1000,
+                    mime: "application/wasm",
+                    policy: "immutable-sw-startup",
+                },
+                {
+                    role: "skiko-wasm",
+                    path: `${"2".repeat(64)}.wasm`,
+                    url: `${"2".repeat(64)}.wasm`,
+                    sha256: "2".repeat(64),
+                    bytes: 1000,
+                    mime: "application/wasm",
+                    policy: "immutable-sw-startup",
+                },
+                {
+                    role: "startup-font-sc",
+                    path: "composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/noto_sans_sc.ttf",
+                    url: `composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/noto_sans_sc.ttf?h=${"3".repeat(64)}`,
+                    sha256: "3".repeat(64),
+                    bytes: 17772300,
+                    mime: "font/ttf",
+                    policy: "immutable-sw-startup",
+                },
+                {
+                    role: "katex-font",
+                    path: "composeResources/com.hrm.latex.fonts.katex.resources/font/katex_ams_regular.ttf",
+                    url: `composeResources/com.hrm.latex.fonts.katex.resources/font/katex_ams_regular.ttf?h=${"4".repeat(64)}`,
+                    sha256: "4".repeat(64),
+                    bytes: 63632,
+                    mime: "font/ttf",
+                    policy: "immutable-sw-lazy",
+                },
+            ],
+        },
+    });
+}
+
+function fixture(fetch, getCredential, {
+    href = bindings.href,
+    manifestText = "{}",
+    swMessages = [],
+    recoverOnceResult = false,
+} = {}) {
     const cards = [];
     const timers = new Map();
     const listeners = new Map();
+    const guardEvents = [];
+    const reloads = [];
+    const replacedUrls = [];
     let nextTimer = 0;
-    const element = () => {
+
+    const element = (initialHidden = true) => {
         const messages = [];
         const attributes = {};
+        const clickHandlers = [];
         return {
-        hidden: true,
-        append() {},
-        replaceChildren() {},
-        get textContent() { return messages.at(-1); },
-        set textContent(text) { messages.push(text); },
-        attributes,
-        setAttribute(name, value) { attributes[name] = value; },
-        addEventListener() {},
+            hidden: initialHidden,
+            dataset: { module: "./kodex-web.js" },
+            append() {},
+            replaceChildren() {},
+            get textContent() { return messages.at(-1) ?? ""; },
+            set textContent(text) { messages.push(text); },
+            attributes,
+            setAttribute(name, value) { attributes[name] = value; },
+            addEventListener(type, fn) { if (type === "click") clickHandlers.push(fn); },
+            click() {
+                this.onclick?.();
+                for (const fn of clickHandlers) fn();
+            },
         };
     };
-    const shell = element();
-    const app = element();
-    const template = { content: { firstElementChild: { cloneNode: () => {
-        const nodes = new Map();
-        const card = {
-            querySelector(selector) {
-                const id = selector.slice(1);
-                if (!nodes.has(id)) nodes.set(id, element());
-                return nodes.get(id);
+
+    const shell = element(true);
+    const app = element(true);
+    const veil = element(true);
+    const veilMessage = element(false);
+    const veilRetry = element(true);
+    const updateBanner = element(true);
+    const updateBannerMessage = element(false);
+    const updateBannerReload = element(false);
+    const manifestNode = { textContent: manifestText };
+    const byId = new Map([
+        ["kodex-gate", shell],
+        ["kodex-app", app],
+        ["kodex-bfcache-veil", veil],
+        ["bfcache-veil-message", veilMessage],
+        ["bfcache-veil-retry", veilRetry],
+        ["kodex-update-banner", updateBanner],
+        ["update-banner-message", updateBannerMessage],
+        ["update-banner-reload", updateBannerReload],
+        ["kodex-shell-manifest", manifestNode],
+    ]);
+
+    const template = {
+        content: {
+            firstElementChild: {
+                cloneNode: () => {
+                    const nodes = new Map();
+                    const card = {
+                        querySelector(selector) {
+                            const id = selector.slice(1);
+                            if (!nodes.has(id)) nodes.set(id, element());
+                            return nodes.get(id);
+                        },
+                        querySelectorAll: () => [],
+                    };
+                    cards.push(card);
+                    return card;
+                },
             },
-            querySelectorAll: () => [],
-        };
-        cards.push(card);
-        return card;
-    } } } };
+        },
+    };
+
+    const bootGuard = {
+        markGateReady: () => guardEvents.push(["gateReady"]),
+        markGateVisible: () => guardEvents.push(["gateVisible"]),
+        markAppMounted: () => guardEvents.push(["appMounted"]),
+        markModuleFailure: (diagnostic) => guardEvents.push(["moduleFailure", diagnostic]),
+        recoverOnce: (reason, diagnostic) => {
+            guardEvents.push(["recoverOnce", reason, diagnostic]);
+            return recoverOnceResult;
+        },
+    };
+
     const context = createContext({
         URL, TextDecoder, AbortSignal, AbortController, fetch, DOMException, atob, btoa,
+        __kodexBootGuard: bootGuard,
         setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id; },
         clearTimeout: (id) => timers.delete(id),
         addEventListener: (event, handler) => listeners.set(event, handler),
         removeEventListener: (event, handler) => { if (listeners.get(event) === handler) listeners.delete(event); },
-        document: { querySelector: (selector) => selector === "#kodex-gate-template" ? template
-            : selector === "#kodex-app" ? app : shell },
-        location: { href: bindings.href },
-        navigator: { credentials: { get: getCredential } },
+        document: {
+            getElementById: (id) => byId.get(id) ?? null,
+            querySelector: (selector) => selector === "#kodex-gate-template" ? template
+                : selector === "#kodex-app" ? app
+                : selector === "#kodex-gate" ? shell : null,
+        },
+        location: {
+            href,
+            reload: () => reloads.push(href),
+            replace: (target) => replacedUrls.push(String(target)),
+        },
+        navigator: {
+            credentials: { get: getCredential },
+            serviceWorker: {
+                controller: {
+                    postMessage: (msg) => swMessages.push(msg),
+                },
+            },
+        },
         PublicKeyCredential: { parseRequestOptionsFromJSON: (options) => options },
     });
+
     // Exercise the production functions with a controlled browser environment and no automatic startup.
     const browser = runInContext(source.replace("void probe(true);", `
-        ({ request: authRequest, getPasskey, probe, renderGate, submitWith, workspaceSession, currentView: () => view,
-           activate: () => { browserAuthenticated = true; },
-           signOut: globalThis.kodexBrowserAuth.signOut });
+        ({
+            request: authRequest, getPasskey, probe, confirmedLogin, renderGate, submitWith, workspaceSession,
+            currentView: () => view,
+            activate: () => { browserAuthenticated = true; passkeyRegistrationAllowed = true; globalThis.kodexRegisterPasskey = registerPasskey; },
+            setHandedOff: (value) => { handedOffToKotlin = Boolean(value); },
+            auth: globalThis.kodexBrowserAuth,
+            hasPasskeyHook: () => typeof globalThis.kodexRegisterPasskey === "function",
+            signOut: globalThis.kodexBrowserAuth.signOut,
+        });
     `), context);
-    return { ...browser, timers, listeners, gate: () => cards.at(-1)?.querySelector("#auth-message") };
+
+    return {
+        ...browser,
+        timers,
+        listeners,
+        guardEvents,
+        reloads,
+        replacedUrls,
+        swMessages,
+        app,
+        shell,
+        veil,
+        veilMessage,
+        veilRetry,
+        updateBanner,
+        updateBannerMessage,
+        gate: () => cards.at(-1)?.querySelector("#auth-message"),
+        gateRetry: () => cards.at(-1)?.querySelector("#auth-retry"),
+    };
 }
 
-const json = (status, body) => Response.json(body, { status, headers: { "X-Request-Id": "req-0123" } });
+const json = (status, body, extraHeaders = {}) => Response.json(body, {
+    status,
+    headers: { "X-Request-Id": "req-0123", ...extraHeaders },
+});
 
 test("sign-in rejection preserves status, request ID, details and cause, not credentials", async () => {
     const password = 'fixture password with "quotes"';
@@ -81,6 +233,7 @@ test("sign-in rejection preserves status, request ID, details and cause, not cre
         });
     });
     await assert.rejects(request("login/password", { password }, () => "Sign-in failed."), (failure) => {
+        assert.equal(failure.httpStatus, 403);
         assert.match(failure.message, /HTTP 403; requestId: req-0123/);
         assert.match(failure.message, /Authentication rejected for this origin/);
         assert.match(failure.message, /No forwarded origin/);
@@ -118,18 +271,21 @@ test("neutral gate status stays a status while a session probe error is announce
     assert.match(login.gate().textContent, /Password login was rejected\./);
 });
 
-test("workspace session distinguishes browser sign-in handoff, transient outages, and invalid responses", async () => {
+test("workspace session distinguishes browser sign-in handoff, transient outages, 426, and invalid responses", async () => {
     const unauthenticated = fixture(async () => json(401, {
         error: "Session expired; Authorization: Bearer fixture-private-token",
     }));
     const unauthenticatedStatus = await unauthenticated.workspaceSession();
     assert.equal(unauthenticatedStatus.authenticated, false);
+    assert.equal(unauthenticatedStatus.httpStatus, 401);
     assert.equal(unauthenticatedStatus.transientUnavailable, false);
+    assert.equal(unauthenticatedStatus.protocolMismatch, false);
     assert.equal(unauthenticatedStatus.failure, null);
 
     const signedOut = fixture(async () => json(200, { authenticated: false }));
     const signedOutStatus = await signedOut.workspaceSession();
     assert.equal(signedOutStatus.authenticated, false);
+    assert.equal(signedOutStatus.httpStatus, 200);
     assert.equal(signedOutStatus.transientUnavailable, false);
     assert.equal(signedOutStatus.failure, null);
 
@@ -138,9 +294,19 @@ test("workspace session distinguishes browser sign-in handoff, transient outages
     }));
     const transientStatus = await transient.workspaceSession();
     assert.equal(transientStatus.authenticated, false);
+    assert.equal(transientStatus.httpStatus, 503);
     assert.equal(transientStatus.transientUnavailable, true);
     assert.match(transientStatus.failure, /HTTP 503; requestId: req-0123[\s\S]*temporarily unavailable/);
     assert.ok(!transientStatus.failure.includes("fixture-private-token"));
+
+    const upgradeRequired = fixture(async () => json(426, { error: "Upgrade required" }));
+    upgradeRequired.activate();
+    const upgradeStatus = await upgradeRequired.workspaceSession();
+    assert.equal(upgradeStatus.authenticated, false);
+    assert.equal(upgradeStatus.httpStatus, 426);
+    assert.equal(upgradeStatus.protocolMismatch, true);
+    assert.equal(upgradeStatus.transientUnavailable, false);
+    assert.equal(upgradeRequired.hasPasskeyHook(), false);
 
     const invalidProtocol = fixture(async () => json(200, { authenticated: true }));
     const protocolStatus = await invalidProtocol.workspaceSession();
@@ -156,7 +322,12 @@ test("workspace session distinguishes browser sign-in handoff, transient outages
         authenticated: true,
         protocol: "kodex-business-v1",
         tokenLabel: "Browser session",
+        generation: active.auth.currentGeneration(),
+        release: null,
+        httpStatus: 200,
         transientUnavailable: false,
+        releaseMismatch: false,
+        protocolMismatch: false,
         failure: null,
     });
 });
@@ -181,7 +352,7 @@ test("session gate retries a proxy outage on timer and online, then stops on aut
         await new Promise((resolve) => setImmediate(resolve));
         assert.equal(calls, 3);
         assert.equal(browser.timers.size, 0);
-        assert.equal(browser.listeners.size, 0);
+        assert.equal(browser.listeners.has("online"), false);
     }
 });
 
@@ -207,14 +378,252 @@ test("WebAuthn preserves browser error name and reason without its challenge", a
     });
 });
 
-test("sign-out retains the network error chain without leaking an authorization code", async () => {
+test("sign-out retains the network error chain without leaking an authorization code and supports retry after revocation", async () => {
     const browser = fixture(async () => {
         throw new TypeError("Fetch failed", { cause: new Error("connection reset https://example.test/callback?code=private-code") });
     });
     browser.activate();
+    browser.auth.onSignOutStarted();
+    assert.equal(browser.hasPasskeyHook(), false);
+    // Starting sign-out revokes passkey registration immediately but still permits logout POST and retries.
     await assert.rejects(browser.signOut(), (failure) => {
         assert.match(failure.message, /Sign-out request failed[\s\S]*TypeError: Fetch failed[\s\S]*Caused by: Error: connection reset/);
         assert.ok(!failure.message.includes("private-code"));
         return true;
     });
+});
+
+test("production manifest resolves same-origin absolute URLs and single-use handoff clears synchronously", async () => {
+    const requests = [];
+    const browser = fixture(async (url) => {
+        requests.push(url.pathname);
+        return json(200, {
+            authenticated: true,
+            business_protocol: sampleProtocol,
+            token_label: "Desktop Chrome",
+        }, { "X-Kodex-Web-Release": sampleRelease });
+    }, undefined, { manifestText: sampleManifestJson() });
+
+    assert.equal(
+        browser.auth.resolveAssetUrl("./composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/noto_sans_sc.ttf"),
+        `https://kodex.example/gateway/composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/noto_sans_sc.ttf?h=${"3".repeat(64)}`,
+    );
+    assert.equal(
+        browser.auth.resolveAssetUrl("/composeResources/com.hrm.latex.fonts.katex.resources/font/katex_ams_regular.ttf"),
+        `https://kodex.example/gateway/composeResources/com.hrm.latex.fonts.katex.resources/font/katex_ams_regular.ttf?h=${"4".repeat(64)}`,
+    );
+    assert.equal(browser.auth.resolveAssetUrl("composeResources/unknown.ttf"), null);
+
+    let mounts = 0;
+    let firstTake;
+    let secondTake;
+    browser.auth.registerAppMount(() => {
+        mounts++;
+        firstTake = browser.auth.takeHandoffSession();
+        secondTake = browser.auth.takeHandoffSession();
+    });
+    // Must not mount before authorization passes.
+    assert.equal(mounts, 0);
+    assert.equal(browser.hasPasskeyHook(), false);
+
+    await browser.probe(true);
+    assert.deepEqual(requests, ["/gateway/api/v1/auth/session"]);
+    assert.equal(mounts, 1);
+    assert.equal(browser.hasPasskeyHook(), true);
+    assert.equal(firstTake.authenticated, true);
+    assert.equal(firstTake.protocol, sampleProtocol);
+    assert.equal(firstTake.tokenLabel, "Desktop Chrome");
+    assert.equal(firstTake.release, sampleRelease);
+    assert.equal(firstTake.httpStatus, 200);
+    assert.equal(secondTake, null);
+});
+
+test("production 200 missing or invalid X-Kodex-Web-Release verifies via fresh asset-manifest.json once, while 401/403/426 never do", async () => {
+    // Missing header + matching manifest -> succeeds without error.
+    {
+        const urls = [];
+        const browser = fixture(async (url) => {
+            urls.push(url.pathname);
+            if (url.pathname.endsWith("/asset-manifest.json")) {
+                return json(200, { release: sampleRelease });
+            }
+            return json(200, { authenticated: true, business_protocol: sampleProtocol });
+        }, undefined, { manifestText: sampleManifestJson() });
+
+        let mounts = 0;
+        browser.auth.registerAppMount(() => { mounts++; });
+        await browser.probe(true);
+        assert.deepEqual(urls, ["/gateway/api/v1/auth/session", "/gateway/asset-manifest.json"]);
+        assert.equal(mounts, 1);
+    }
+
+    // Bad header + changed manifest (even when authenticated: false) -> notifies SW revalidate-release and recovers once.
+    {
+        const urls = [];
+        const browser = fixture(async (url) => {
+            urls.push(url.pathname);
+            if (url.pathname.endsWith("/asset-manifest.json")) {
+                return json(200, { release: nextRelease });
+            }
+            return json(200, { authenticated: false }, { "X-Kodex-Web-Release": "not-a-sha256" });
+        }, undefined, { manifestText: sampleManifestJson(), recoverOnceResult: true });
+
+        await browser.probe(true);
+        assert.deepEqual(urls, ["/gateway/api/v1/auth/session", "/gateway/asset-manifest.json"]);
+        assert.equal(browser.swMessages.length, 1);
+        assert.equal(browser.swMessages[0].type, "revalidate-release");
+        assert.equal(browser.swMessages[0].observedRelease, nextRelease);
+        assert.ok(browser.guardEvents.some(([kind, reason]) => kind === "recoverOnce" && reason === "release-mismatch"));
+        assert.equal(browser.auth.takeHandoffSession(), null);
+    }
+
+    // Authoritative 401/403/426 must NEVER fetch asset-manifest.json.
+    for (const status of [401, 403, 426]) {
+        const urls = [];
+        const browser = fixture(async (url) => {
+            urls.push(url.pathname);
+            return json(status, { error: "authoritative" });
+        }, undefined, { manifestText: sampleManifestJson() });
+
+        await browser.probe(true);
+        assert.deepEqual(urls, ["/gateway/api/v1/auth/session"]);
+    }
+});
+
+test("document-level mount latch survives auth failure and awaitSkiko rejection stays silent until authorized", async () => {
+    // 1. Registered mount before auth1=false mounts cleanly after later sign-in (generation e+1).
+    {
+        let signedIn = false;
+        const browser = fixture(async () => json(200, {
+            authenticated: signedIn,
+            business_protocol: sampleProtocol,
+        }));
+        let mounts = 0;
+        browser.auth.registerAppMount(() => { mounts++; });
+        await browser.probe(true);
+        assert.equal(mounts, 0);
+        assert.equal(browser.hasPasskeyHook(), false);
+
+        signedIn = true;
+        await browser.confirmedLogin({ authenticated: true });
+        assert.equal(mounts, 1);
+        assert.equal(browser.hasPasskeyHook(), true);
+    }
+
+    // 2. Module/awaitSkiko failure before auth stays silent on gate; after auth surfaces error + Reload.
+    {
+        let signedIn = false;
+        const browser = fixture(async () => json(200, {
+            authenticated: signedIn,
+            business_protocol: sampleProtocol,
+        }));
+        await browser.probe(true);
+        browser.auth.reportModuleFailure(new TypeError("Skiko compile rejected"));
+        assert.equal(browser.gate().attributes.role, "status");
+
+        signedIn = true;
+        await browser.confirmedLogin({ authenticated: true });
+        assert.equal(browser.gate().attributes.role, "alert");
+        assert.match(browser.gate().textContent, /Could not start Kodex Web\.[\s\S]*TypeError: Skiko compile rejected/);
+        assert.equal(browser.gateRetry().textContent, "Reload page");
+        assert.equal(browser.hasPasskeyHook(), false);
+    }
+});
+
+test("BFCache dispatches by owner: Continue gate preserves intent, Kotlin pre-workspace avoids double probe, active workspace survives transient error", async () => {
+    // 1. Continue gate (probe(false)) preserves Continue intent on pageshow(persisted=true) instead of auto-mounting.
+    {
+        let calls = 0;
+        const browser = fixture(async () => {
+            calls++;
+            return json(200, { authenticated: true, business_protocol: sampleProtocol });
+        });
+        let mounts = 0;
+        browser.auth.registerAppMount(() => { mounts++; });
+        await browser.probe(false);
+        assert.equal(mounts, 0);
+        assert.equal(browser.gateRetry().textContent, "Continue to Kodex");
+
+        browser.listeners.get("pagehide")();
+        browser.listeners.get("pageshow")({ persisted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(calls, 2);
+        assert.equal(mounts, 0);
+        assert.equal(browser.gateRetry().textContent, "Continue to Kodex");
+    }
+
+    // 2. Handed off to Kotlin without active workspace (e.g., loading fonts / Unavailable):
+    // JS must NOT fire probe(true); delegates to kotlinResumeHook instead.
+    {
+        let calls = 0;
+        const browser = fixture(async () => {
+            calls++;
+            return json(200, { authenticated: true, business_protocol: sampleProtocol });
+        });
+        browser.setHandedOff(true);
+        let kotlinResumes = 0;
+        browser.auth.setKotlinResumeHook(() => { kotlinResumes++; });
+
+        browser.listeners.get("pagehide")();
+        browser.listeners.get("pageshow")({ persisted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(calls, 0);
+        assert.equal(kotlinResumes, 1);
+    }
+
+    // 3. Active workspace: transient 503 keeps workspace alive (no 401 expiry) and recovers on online;
+    // release mismatch keeps workspace alive and shows update banner; 401 triggers expire callback.
+    {
+        let mode = "transient";
+        const browser = fixture(async () => {
+            if (mode === "transient") return json(503, { error: "Temporary gateway outage" });
+            if (mode === "ok") return json(200, { authenticated: true, business_protocol: sampleProtocol }, { "X-Kodex-Web-Release": sampleRelease });
+            if (mode === "release") return json(200, { authenticated: true, business_protocol: sampleProtocol }, { "X-Kodex-Web-Release": nextRelease });
+            return json(401, { error: "Session revoked" });
+        }, undefined, { manifestText: sampleManifestJson() });
+
+        let expires = 0;
+        let resumes = [];
+        browser.activate();
+        browser.auth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => { expires++; },
+            onBfCacheResume: (state) => { resumes.push(state); },
+        });
+
+        browser.listeners.get("pagehide")();
+        assert.equal(browser.veil.hidden, false);
+
+        browser.listeners.get("pageshow")({ persisted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(expires, 0);
+        assert.equal(browser.veil.hidden, false);
+        assert.equal(browser.veilMessage.attributes.role, "alert");
+        assert.equal(browser.veilRetry.hidden, false);
+        assert.equal(browser.listeners.has("online"), true);
+
+        mode = "ok";
+        browser.listeners.get("online")();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(expires, 0);
+        assert.equal(browser.veil.hidden, true);
+        assert.deepEqual(resumes, ["ok"]);
+
+        // Release mismatch only -> keep workspace alive, show update banner, notify SW.
+        mode = "release";
+        browser.listeners.get("pagehide")();
+        browser.listeners.get("pageshow")({ persisted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(expires, 0);
+        assert.equal(browser.veil.hidden, true);
+        assert.equal(browser.updateBanner.hidden, false);
+        assert.ok(browser.swMessages.some((m) => m.type === "revalidate-release"));
+
+        // 401 -> expire callback triggers shutdown barrier -> login gate.
+        mode = "expired";
+        browser.listeners.get("pagehide")();
+        browser.listeners.get("pageshow")({ persisted: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(expires, 1);
+        assert.equal(browser.hasPasskeyHook(), false);
+    }
 });

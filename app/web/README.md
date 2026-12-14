@@ -13,10 +13,12 @@ Use the repository's verified JDK/Gradle Daemon and toolchain conventions:
 ./gradlew :app-web:webArchive :app-web:checkSpecApiModule
 ```
 
-- Website: `app/web/build/dist/wasmJs/productionExecutable/`.
+- Website: `app/web/build/dist/wasmJs/productionExecutable/` (assembled by `assembleWebShell` from the raw Kotlin/Webpack output in `app/web/build/dist/wasmJs/productionExecutableRaw/` and verified by `verifyWebMathAssets`).
 - Archive: `app/web/build/distributions/kodex-web-<application-version>.zip`.
-- The archive contains `version.txt` and a `SHA256SUMS` manifest covering every website file. After extraction, `sha256sum -c SHA256SUMS` verifies completeness, not publisher identity.
-- Serve the entire extracted tree, including packaged fonts/resources. Do not copy only the `.wasm` file.
+- The distribution includes `asset-manifest.json`, `sw.js`, `version.txt`, content-hashed root Wasm binaries (`<64hex>.wasm`), query-fingerprinted `?h=<64hex>` gate/app/font URLs, and a grouped `sqlite/<group-hash>/` SQLite bundle (with no duplicate SQLite files at the distribution root).
+- The archive additionally contains an outer `SHA256SUMS` manifest covering every website file. After extraction, `sha256sum -c SHA256SUMS` verifies completeness, not publisher identity.
+- Serve the entire extracted tree, including packaged fonts/resources and `asset-manifest.json`. Do not copy only the `.wasm` file.
+- When serving under a reverse-proxy path prefix, the prefix must end with a trailing `/` (for example `/gateway/kodex/`) so relative `./` module and Wasm URLs resolve cleanly.
 - Keep the asset tree intact; do not mix releases. Serve the packaged assets from the matching `kodex-cloud-backend` release.
 
 ## Trust and execution environments

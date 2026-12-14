@@ -5,7 +5,7 @@ html, body, #kodex-app {
     overflow: hidden;
 }
 
-#kodex-gate {
+#kodex-gate, .boot-fallback, .bfcache-veil {
     color-scheme: light dark;
     box-sizing: border-box;
     height: 100%;
@@ -18,7 +18,49 @@ html, body, #kodex-app {
     font: 1rem/1.5 system-ui, -apple-system, "Noto Sans SC", sans-serif;
 }
 
-#kodex-gate[hidden], #kodex-gate [hidden] { display: none; }
+.bfcache-veil {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+}
+
+.update-banner {
+    color-scheme: light dark;
+    position: fixed;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 950;
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    max-width: 28rem;
+    padding: .75rem 1rem;
+    border-radius: 8px;
+    border: 1px solid light-dark(#C4C6D0, #44474F);
+    background: light-dark(#F3F3FA, #191C23);
+    color: light-dark(#191C20, #E1E2E9);
+    font: .875rem/1.4 system-ui, -apple-system, "Noto Sans SC", sans-serif;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+
+.update-banner button {
+    flex: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: .4rem .75rem;
+    font: inherit;
+    font-weight: 600;
+    background: light-dark(#2E5DA8, #AEC6FF);
+    color: light-dark(#FFFFFF, #002E69);
+    cursor: pointer;
+}
+
+#kodex-gate[hidden], #kodex-gate [hidden],
+#kodex-boot-fallback[hidden], #kodex-boot-fallback [hidden],
+#kodex-bfcache-veil[hidden], #kodex-bfcache-veil [hidden],
+#kodex-update-banner[hidden] {
+    display: none;
+}
 
 .auth-card {
     box-sizing: border-box;
@@ -45,20 +87,37 @@ html, body, #kodex-app {
     font-weight: 500;
 }
 .auth-card p:empty { display: none; }
-#auth-message {
+#auth-message, #boot-fallback-message, #bfcache-veil-message {
     margin: 0 0 .85rem;
     color: light-dark(#44474E, #C4C6D0);
     font-size: .875rem;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
-#auth-message[role="alert"] {
+#auth-message[role="alert"],
+#boot-fallback-message[role="alert"],
+#bfcache-veil-message[role="alert"] {
     padding: .5rem .75rem;
     border-radius: 6px;
     background: light-dark(#FFDAD6, #410002);
     color: light-dark(#410002, #FFDAD6);
 }
-.auth-card details, #auth-retry { margin-top: 1rem; }
+.boot-fallback-actions {
+    margin-top: .5rem;
+}
+.fallback-link {
+    display: inline-block;
+    box-sizing: border-box;
+    border: 1px solid light-dark(#C4C6D0, #44474F);
+    border-radius: 6px;
+    padding: .5rem .75rem;
+    font: .9375rem/1.4 inherit;
+    font-weight: 500;
+    text-decoration: none;
+    background: light-dark(#E7E8EE, #282A31);
+    color: inherit;
+}
+.auth-card details, #auth-retry, #bfcache-veil-retry { margin-top: 1rem; }
 .auth-card details form { margin-top: .75rem; }
 .auth-card summary {
     cursor: pointer;
@@ -91,7 +150,7 @@ html, body, #kodex-app {
 }
 
 .auth-card button:not(:disabled) { cursor: pointer; }
-.auth-card :focus-visible {
+.auth-card :focus-visible, .update-banner :focus-visible {
     outline: 2px solid light-dark(#2E5DA8, #AEC6FF);
     outline-offset: 2px;
 }

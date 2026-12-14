@@ -51,10 +51,13 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
+import java.security.MessageDigest
+import java.util.HexFormat
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -178,36 +181,105 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
 
                 val health = client.get("$baseHttps/healthz")
                 assertEquals(HttpStatusCode.OK, health.status)
+                assertEquals("no-store", health.headers[HttpHeaders.CacheControl])
                 val healthJson = E2eJson.parseToJsonElement(health.bodyAsText()).jsonObject
                 assertEquals("ok", healthJson["status"]?.jsonPrimitive?.content)
                 assertEquals(TestBusinessProtocolVersion, healthJson["business_protocol"]?.jsonPrimitive?.content)
 
                 val ready = client.get("$baseHttps/readyz")
                 assertEquals(HttpStatusCode.OK, ready.status)
+                assertEquals("no-store", ready.headers[HttpHeaders.CacheControl])
                 val readyJson = E2eJson.parseToJsonElement(ready.bodyAsText()).jsonObject
                 assertEquals("ready", readyJson["status"]?.jsonPrimitive?.content)
                 assertTrue(readyJson["postgres"]?.jsonPrimitive?.boolean == true)
                 assertTrue(readyJson["redis"]?.jsonPrimitive?.boolean == true)
                 assertTrue(readyJson["turn_wakeup_worker"]?.jsonPrimitive?.boolean == true)
 
+                val manifestResp = client.get("$baseHttps/asset-manifest.json")
+                assertEquals(HttpStatusCode.OK, manifestResp.status)
+                assertEquals("no-cache", manifestResp.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", manifestResp.headers[HttpHeaders.Vary])
+                assertNull(manifestResp.headers[HttpHeaders.LastModified])
+                val manifest = E2eJson.decodeFromString<CloudWebAssetManifest>(manifestResp.bodyAsText())
+                assertTrue(manifest.release.matches(Regex("^[0-9a-f]{64}$")))
+
+                // GET /api/v1/auth/session must expose X-Kodex-Web-Release on both unauthenticated and authenticated 200 responses.
+                val unauthSession = client.get("$baseHttps/api/v1/auth/session")
+                assertEquals(HttpStatusCode.OK, unauthSession.status)
+                assertEquals("no-store", unauthSession.headers[HttpHeaders.CacheControl])
+                assertEquals(manifest.release, unauthSession.headers[KodexWebReleaseHeader])
+                assertFalse(
+                    E2eJson.parseToJsonElement(unauthSession.bodyAsText())
+                        .jsonObject["authenticated"]!!.jsonPrimitive.boolean,
+                )
+
+                val staticSessionToken = harness.tokenStore.createToken(label = "static-e2e")
+                val staticLogin = client.post("$baseHttps/api/v1/auth/login") {
+                    contentType(ContentType.Application.Json)
+                    setBody(buildJsonObject { put("token", staticSessionToken.plaintextToken) }.toString())
+                }
+                assertEquals(HttpStatusCode.OK, staticLogin.status)
+                val staticCookie = assertNotNull(staticLogin.headers.getAll(HttpHeaders.SetCookie)?.singleOrNull())
+                    .substringBefore(';')
+
+                val authSession = client.get("$baseHttps/api/v1/auth/session") {
+                    header(HttpHeaders.Cookie, staticCookie)
+                }
+                assertEquals(HttpStatusCode.OK, authSession.status)
+                assertEquals("no-store", authSession.headers[HttpHeaders.CacheControl])
+                assertEquals(manifest.release, authSession.headers[KodexWebReleaseHeader])
+                val authSessionJson = E2eJson.parseToJsonElement(authSession.bodyAsText()).jsonObject
+                assertTrue(authSessionJson["authenticated"]!!.jsonPrimitive.boolean)
+                assertEquals("static-e2e", authSessionJson["token_label"]!!.jsonPrimitive.content)
+
                 val indexResp = client.get("$baseHttps/")
                 assertEquals(HttpStatusCode.OK, indexResp.status)
+                assertEquals("no-cache", indexResp.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", indexResp.headers[HttpHeaders.Vary])
+                assertEquals("strict-origin", indexResp.headers["Referrer-Policy"])
+                assertEquals("nosniff", indexResp.headers["X-Content-Type-Options"])
                 assertNull(indexResp.headers[HttpHeaders.LastModified])
+                assertNull(indexResp.headers[HttpHeaders.ContentEncoding])
                 val etag = indexResp.headers[HttpHeaders.ETag]
                 assertNotNull(etag, "Expected ETag header on GET /")
-                assertTrue(indexResp.bodyAsText().contains("kodex-web.js"))
+                val indexBytes = indexResp.bodyAsBytes()
+                assertEquals("\"${e2eSha256Hex(indexBytes)}\"", etag)
+                assertTrue(indexBytes.toString(Charsets.UTF_8).contains("kodex-web.js"))
 
                 val notModified = client.get("$baseHttps/") {
                     header(HttpHeaders.IfNoneMatch, etag)
                 }
                 assertEquals(HttpStatusCode.NotModified, notModified.status)
+                assertEquals(etag, notModified.headers[HttpHeaders.ETag])
+                assertEquals("no-cache", notModified.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", notModified.headers[HttpHeaders.Vary])
+                assertEquals("strict-origin", notModified.headers["Referrer-Policy"])
+                assertTrue(notModified.bodyAsBytes().isEmpty())
+
+                // If-Modified-Since alone never produces 304.
+                val imsOnly = client.get("$baseHttps/") {
+                    header(HttpHeaders.IfModifiedSince, "Wed, 01 Jan 2099 00:00:00 GMT")
+                }
+                assertEquals(HttpStatusCode.OK, imsOnly.status)
+
+                // Entry navigations with query parameters return no-store and bypass 304.
+                for (queryEntryUrl in listOf("$baseHttps/?device=ABCD-EFGH", "$baseHttps/?kodex-recover=1")) {
+                    val queryEntry = client.get(queryEntryUrl) { header(HttpHeaders.IfNoneMatch, etag) }
+                    assertEquals(HttpStatusCode.OK, queryEntry.status)
+                    assertEquals("no-store", queryEntry.headers[HttpHeaders.CacheControl])
+                    assertEquals("strict-origin", queryEntry.headers["Referrer-Policy"])
+                }
 
                 val jsHead = client.head("$baseHttps/kodex-web.js") {
                     header(HttpHeaders.AcceptEncoding, "br")
                 }
                 assertEquals(HttpStatusCode.OK, jsHead.status)
+                assertEquals("no-cache", jsHead.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", jsHead.headers[HttpHeaders.Vary])
+                assertEquals("br", jsHead.headers[HttpHeaders.ContentEncoding])
                 assertNull(jsHead.headers[HttpHeaders.LastModified])
                 val jsEtag = assertNotNull(jsHead.headers[HttpHeaders.ETag])
+                assertTrue(jsHead.bodyAsBytes().isEmpty())
 
                 // Stale ETag + synthetic JAR epoch If-Modified-Since must serve 200, never 304.
                 val staleReload = client.get("$baseHttps/kodex-web.js?v=0.10.1") {
@@ -216,6 +288,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                     header(HttpHeaders.IfModifiedSince, "Thu, 31 Jan 1980 16:00:00 GMT")
                 }
                 assertEquals(HttpStatusCode.OK, staleReload.status)
+                assertEquals("no-cache", staleReload.headers[HttpHeaders.CacheControl])
                 assertEquals(jsEtag, staleReload.headers[HttpHeaders.ETag])
 
                 val jsNotModified = client.get("$baseHttps/kodex-web.js?v=0.10.1") {
@@ -224,10 +297,86 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                     header(HttpHeaders.IfModifiedSince, "Thu, 31 Jan 1980 16:00:00 GMT")
                 }
                 assertEquals(HttpStatusCode.NotModified, jsNotModified.status)
+                assertEquals("no-cache", jsNotModified.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", jsNotModified.headers[HttpHeaders.Vary])
+                assertEquals(jsEtag, jsNotModified.headers[HttpHeaders.ETag])
 
-                // Missing hashed Wasm assets must return 404, never SPA text/html fallback.
+                // Exact ?h= serves immutable with representation-specific strong ETag; bad ?h= returns 404 no-store.
+                val appScriptAsset = manifest.model.assets.single { it.role == "app-script" }
+                val jsImmBr = client.get("$baseHttps/${appScriptAsset.url}") {
+                    header(HttpHeaders.AcceptEncoding, "br")
+                }
+                assertEquals(HttpStatusCode.OK, jsImmBr.status)
+                assertEquals("public, max-age=31536000, immutable", jsImmBr.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", jsImmBr.headers[HttpHeaders.Vary])
+                assertEquals("br", jsImmBr.headers[HttpHeaders.ContentEncoding])
+                assertEquals(jsEtag, jsImmBr.headers[HttpHeaders.ETag])
+                assertNotEquals("\"${appScriptAsset.sha256}\"", jsEtag)
+
+                // Cross-encoding If-None-Match does not false-hit 304.
+                val jsCrossEncoding = client.get("$baseHttps/${appScriptAsset.url}") {
+                    header(HttpHeaders.AcceptEncoding, "gzip")
+                    header(HttpHeaders.IfNoneMatch, jsEtag)
+                }
+                assertEquals(HttpStatusCode.OK, jsCrossEncoding.status)
+                assertEquals("gzip", jsCrossEncoding.headers[HttpHeaders.ContentEncoding])
+                assertNotEquals(jsEtag, jsCrossEncoding.headers[HttpHeaders.ETag])
+
+                for (badHashUrl in listOf(
+                    "$baseHttps/kodex-web.js?h=${"0".repeat(64)}",
+                    "$baseHttps/kodex-web.js?h=",
+                    "$baseHttps/kodex-web.js?h=${appScriptAsset.sha256}&v=1",
+                    "$baseHttps/kodex-web.js?h=${appScriptAsset.sha256}&h=${appScriptAsset.sha256}",
+                )) {
+                    val badHashResp = client.get(badHashUrl)
+                    assertEquals(HttpStatusCode.NotFound, badHashResp.status)
+                    assertEquals("no-store", badHashResp.headers[HttpHeaders.CacheControl])
+                }
+
+                // RFC 9110 Accept-Encoding negotiation over TLS Jetty.
+                val blankAe = client.get("$baseHttps/kodex-web.js") { header(HttpHeaders.AcceptEncoding, "") }
+                assertEquals(HttpStatusCode.OK, blankAe.status)
+                assertNull(blankAe.headers[HttpHeaders.ContentEncoding])
+                assertEquals("\"${appScriptAsset.sha256}\"", blankAe.headers[HttpHeaders.ETag])
+
+                val explicitOverStarZero = client.get("$baseHttps/kodex-web.js") {
+                    header(HttpHeaders.AcceptEncoding, "gzip;q=1, *;q=0")
+                }
+                assertEquals(HttpStatusCode.OK, explicitOverStarZero.status)
+                assertEquals("gzip", explicitOverStarZero.headers[HttpHeaders.ContentEncoding])
+
+                val identityOverStarZero = client.get("$baseHttps/kodex-web.js") {
+                    header(HttpHeaders.AcceptEncoding, "identity;q=1, *;q=0")
+                }
+                assertEquals(HttpStatusCode.OK, identityOverStarZero.status)
+                assertNull(identityOverStarZero.headers[HttpHeaders.ContentEncoding])
+
+                val qWeightedGzip = client.get("$baseHttps/kodex-web.js") {
+                    header(HttpHeaders.AcceptEncoding, "gzip;q=1.0, br;q=0.5")
+                }
+                assertEquals(HttpStatusCode.OK, qWeightedGzip.status)
+                assertEquals("gzip", qWeightedGzip.headers[HttpHeaders.ContentEncoding])
+
+                val rejectedAll = client.get("$baseHttps/kodex-web.js") {
+                    header(HttpHeaders.AcceptEncoding, "*;q=0")
+                }
+                assertEquals(HttpStatusCode.NotAcceptable, rejectedAll.status)
+                assertEquals("no-store", rejectedAll.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", rejectedAll.headers[HttpHeaders.Vary])
+
+                // Missing hashed Wasm assets and unmatched /api/* must return 404 no-store, never SPA text/html fallback.
                 val missingWasm = client.get("$baseHttps/0f9f792f1e04f50557d7.wasm")
                 assertEquals(HttpStatusCode.NotFound, missingWasm.status)
+                assertEquals("no-store", missingWasm.headers[HttpHeaders.CacheControl])
+
+                val missingApi = client.get("$baseHttps/api/not-a-real-route")
+                assertEquals(HttpStatusCode.NotFound, missingApi.status)
+                assertEquals("no-store", missingApi.headers[HttpHeaders.CacheControl])
+
+                val swResp = client.get("$baseHttps/sw.js")
+                assertEquals(HttpStatusCode.OK, swResp.status)
+                assertEquals("text/javascript", swResp.headers[HttpHeaders.ContentType]?.substringBefore(';'))
+                assertEquals("no-cache", swResp.headers[HttpHeaders.CacheControl])
 
                 val jsBr = client.get("$baseHttps/kodex-web.js") {
                     header(HttpHeaders.AcceptEncoding, "br")
@@ -251,7 +400,13 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 assertEquals(HttpStatusCode.OK, wasmBr.status)
                 assertEquals("application/wasm", wasmBr.headers[HttpHeaders.ContentType]?.substringBefore(';'))
                 assertEquals("br", wasmBr.headers[HttpHeaders.ContentEncoding])
+                assertEquals("public, max-age=31536000, immutable", wasmBr.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", wasmBr.headers[HttpHeaders.Vary])
                 assertTrue(wasmBr.bodyAsBytes().isNotEmpty())
+
+                val wasmWithQuery = client.get("$baseHttps/$wasmAssetName?v=1")
+                assertEquals(HttpStatusCode.NotFound, wasmWithQuery.status)
+                assertEquals("no-store", wasmWithQuery.headers[HttpHeaders.CacheControl])
 
                 val wasmGz = client.get("$baseHttps/$wasmAssetName") {
                     header(HttpHeaders.AcceptEncoding, "gzip")
@@ -259,7 +414,19 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 assertEquals(HttpStatusCode.OK, wasmGz.status)
                 assertEquals("application/wasm", wasmGz.headers[HttpHeaders.ContentType]?.substringBefore(';'))
                 assertEquals("gzip", wasmGz.headers[HttpHeaders.ContentEncoding])
+                assertEquals("public, max-age=31536000, immutable", wasmGz.headers[HttpHeaders.CacheControl])
                 assertTrue(wasmGz.bodyAsBytes().isNotEmpty())
+
+                val sqliteWasmAsset = manifest.model.assets.single { it.role == "sqlite-wasm" }
+                val sqliteResp = client.get("$baseHttps/${sqliteWasmAsset.path}") {
+                    header(HttpHeaders.AcceptEncoding, "br")
+                }
+                assertEquals(HttpStatusCode.OK, sqliteResp.status)
+                assertEquals("application/wasm", sqliteResp.headers[HttpHeaders.ContentType]?.substringBefore(';'))
+                assertEquals("public, max-age=31536000, immutable", sqliteResp.headers[HttpHeaders.CacheControl])
+                val sqliteWithQuery = client.get("$baseHttps/${sqliteWasmAsset.path}?h=${sqliteWasmAsset.sha256}")
+                assertEquals(HttpStatusCode.NotFound, sqliteWithQuery.status)
+                assertEquals("no-store", sqliteWithQuery.headers[HttpHeaders.CacheControl])
             }
         }
     }
@@ -719,6 +886,9 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
         }
     }
 }
+
+private fun e2eSha256Hex(bytes: ByteArray): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
 
 private fun findEmbeddedWasmFilename(): String? {
     val url = Thread.currentThread().contextClassLoader.getResource("static/web") ?: return null

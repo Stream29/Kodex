@@ -6,17 +6,23 @@ import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.Directory
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
-import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.bundling.Compression
@@ -151,12 +157,31 @@ val generateCloudVersion = tasks.register<GenerateCloudVersionTask>("generateClo
     outputDirectory.set(layout.buildDirectory.dir("generated/cloud-version"))
 }
 
-abstract class PrecompressWebResourcesTask : DefaultTask() {
-    @get:InputFiles
+@CacheableTask
+abstract class PrecompressWebSliceTask : DefaultTask() {
+    @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val sourceDistribution: ConfigurableFileCollection
+    abstract val sourceDirectory: DirectoryProperty
 
     @get:Input
+    abstract val sliceName: Property<String>
+
+    @get:Input
+    abstract val compressibleExtensions: ListProperty<String>
+
+    @get:Input
+    abstract val brotliQuality: Property<Int>
+
+    @get:Input
+    abstract val gzipCompressorVersion: Property<String>
+
+    @get:Input
+    abstract val brotliCompressorVersion: Property<String>
+
+    @get:Input
+    abstract val algorithmVersion: Property<String>
+
+    @get:Internal
     abstract val nodeCommand: Property<String>
 
     @get:OutputDirectory
@@ -170,16 +195,15 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
 
     @TaskAction
     fun precompress() {
-        val rootDir = outputDirectory.get().asFile
-        val staticWebDir = File(rootDir, "static/web")
+        val outDir = outputDirectory.get().asFile
         files.sync {
-            from(sourceDistribution)
-            into(staticWebDir)
+            from(sourceDirectory)
+            into(outDir)
         }
-        val compressibleExtensions = setOf("wasm", "js", "html", "css", "json", "svg", "txt", "map", "ttf")
-        val targetFiles = staticWebDir.walkTopDown()
-            .filter { it.isFile && it.extension.lowercase() in compressibleExtensions }
-            .sortedBy { it.relativeTo(staticWebDir).invariantSeparatorsPath }
+        val extensions = compressibleExtensions.get().map { it.lowercase() }.toSet()
+        val targetFiles = outDir.walkTopDown()
+            .filter { it.isFile && it.extension.lowercase() in extensions }
+            .sortedBy { it.relativeTo(outDir).invariantSeparatorsPath }
             .toList()
 
         for (file in targetFiles) {
@@ -196,17 +220,27 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
                 const fs = require('fs');
                 const path = require('path');
                 const zlib = require('zlib');
-                const exts = new Set(['.wasm', '.js', '.html', '.css', '.json', '.svg', '.txt', '.map', '.ttf']);
                 const root = process.argv[1];
+                const quality = Number(process.argv[2]);
+                const exts = new Set(process.argv[3].split(',').filter(Boolean));
+                if (!Number.isInteger(quality) || quality < 0 || quality > 11) {
+                  throw new Error('Invalid Brotli quality: ' + process.argv[2]);
+                }
                 function walk(dir) {
-                  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+                  for (const entry of entries) {
                     const full = path.join(dir, entry.name);
                     if (entry.isDirectory()) {
                       walk(full);
-                    } else if (entry.isFile() && exts.has(path.extname(entry.name).toLowerCase())) {
+                    } else if (
+                      entry.isFile() &&
+                      !entry.name.endsWith('.gz') &&
+                      !entry.name.endsWith('.br') &&
+                      exts.has(path.extname(entry.name).toLowerCase())
+                    ) {
                       const data = fs.readFileSync(full);
                       const compressed = zlib.brotliCompressSync(data, {
-                        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 }
+                        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality }
                       });
                       fs.writeFileSync(full + '.br', compressed);
                     }
@@ -215,16 +249,93 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
                 walk(root);
             """.trimIndent()
             execOps.exec {
-                commandLine(nodeCommand.get(), "-e", brotliScript, staticWebDir.absolutePath)
+                commandLine(
+                    nodeCommand.get(),
+                    "-e",
+                    brotliScript,
+                    outDir.absolutePath,
+                    brotliQuality.get().toString(),
+                    extensions.sorted().joinToString(",") { ".$it" },
+                )
             }
         }
     }
 }
 
-val precompressWebResources = tasks.register<PrecompressWebResourcesTask>("precompressWebResources") {
-    sourceDistribution.from(webDistribution)
-    nodeCommand.set(providers.gradleProperty("kodex.nodeCommand").orElse("node"))
-    outputDirectory.set(layout.buildDirectory.dir("generated/web-static"))
+val nodeCommandProvider = providers.gradleProperty("kodex.nodeCommand").orElse("node")
+val webCompressibleExtensions = listOf("css", "html", "js", "json", "map", "svg", "ttf", "txt", "wasm")
+val webGzipCompressorVersion = "jdk-gzip:default:${Runtime.version()}:${System.getProperty("java.vm.version")}"
+
+val webFontsStageDir = layout.buildDirectory.dir("generated/web-static-stage/fonts")
+val stageWebFonts = tasks.register<Sync>("stageWebFonts") {
+    from(webDistribution) {
+        include("**/*.ttf")
+    }
+    includeEmptyDirs = false
+    into(webFontsStageDir)
+}
+
+val webVolatileStageDir = layout.buildDirectory.dir("generated/web-static-stage/volatile")
+val stageWebVolatileAssets = tasks.register<Sync>("stageWebVolatileAssets") {
+    from(webDistribution) {
+        exclude("**/*.ttf")
+    }
+    includeEmptyDirs = false
+    into(webVolatileStageDir)
+}
+
+fun PrecompressWebSliceTask.configurePrecompressCommon(
+    slice: String,
+    stageDirProvider: Provider<Directory>,
+    outDirProvider: Provider<Directory>,
+) {
+    val cmd = nodeCommandProvider.get()
+    sourceDirectory.set(stageDirProvider)
+    sliceName.set(slice)
+    compressibleExtensions.set(webCompressibleExtensions)
+    brotliQuality.set(6)
+    gzipCompressorVersion.set(webGzipCompressorVersion)
+    brotliCompressorVersion.set(
+        providers.exec {
+            commandLine(
+                cmd,
+                "-e",
+                "process.stdout.write(JSON.stringify({node:process.version,brotli:process.versions.brotli||null,zlib:process.versions.zlib||null}))",
+            )
+        }.standardOutput.asText.map(String::trim),
+    )
+    algorithmVersion.set("precompress-v2")
+    nodeCommand.set(cmd)
+    outputDirectory.set(outDirProvider)
+}
+
+val precompressWebFonts = tasks.register<PrecompressWebSliceTask>("precompressWebFonts") {
+    dependsOn(stageWebFonts)
+    configurePrecompressCommon(
+        slice = "fonts",
+        stageDirProvider = layout.dir(stageWebFonts.map { it.destinationDir }),
+        outDirProvider = layout.buildDirectory.dir("generated/web-static-precompressed/fonts"),
+    )
+}
+
+val precompressWebVolatileAssets = tasks.register<PrecompressWebSliceTask>("precompressWebVolatileAssets") {
+    dependsOn(stageWebVolatileAssets)
+    configurePrecompressCommon(
+        slice = "volatile",
+        stageDirProvider = layout.dir(stageWebVolatileAssets.map { it.destinationDir }),
+        outDirProvider = layout.buildDirectory.dir("generated/web-static-precompressed/volatile"),
+    )
+}
+
+val precompressedWebRootDir = layout.buildDirectory.dir("generated/web-static")
+val precompressWebResources = tasks.register<Sync>("precompressWebResources") {
+    description = "Merges precompressed immutable fonts and volatile web assets into static/web."
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    into(precompressedWebRootDir)
+    into("static/web") {
+        from(precompressWebFonts.flatMap { it.outputDirectory })
+        from(precompressWebVolatileAssets.flatMap { it.outputDirectory })
+    }
 }
 
 sourceSets {
@@ -233,8 +344,8 @@ sourceSets {
     }
 }
 
-val staticAssets = precompressWebResources.flatMap { it.outputDirectory }
-val staticFontCase = "*packaged TrueType font is precompressed*"
+val staticAssets = layout.dir(precompressWebResources.map { it.destinationDir })
+val staticWebSuite = "*cloudStaticFontTest*"
 val staticStorageCase = "*serves pre-compressed Wasm*"
 val cloudStorageSuites = listOf(
     "*activeTextDomainTest*",
@@ -270,13 +381,13 @@ val cloudStorageSuites = listOf(
 )
 
 tasks.named<Test>("test") {
-    selectTestBalloonCases(exclude = cloudStorageSuites + staticFontCase)
+    selectTestBalloonCases(exclude = cloudStorageSuites + staticWebSuite)
 }
 
 registerJvmTestSlice("storageIntegrationTest", "Runs cloud tests that require PostgreSQL or Redis.")
     .configure { selectTestBalloonCases(include = cloudStorageSuites, exclude = listOf(staticStorageCase)) }
-registerJvmTestSlice("staticWebTest", "Verifies the packaged precompressed font and its HTTP response.", files(staticAssets))
-    .configure { selectTestBalloonCases(include = listOf(staticFontCase)) }
+registerJvmTestSlice("staticWebTest", "Verifies packaged and external static Web asset serving, negotiation, and precompression.", files(staticAssets))
+    .configure { selectTestBalloonCases(include = listOf(staticWebSuite)) }
 registerJvmTestSlice("staticWebStorageTest", "Verifies packaged Wasm over HTTPS using real cloud storage.", files(staticAssets))
     .configure { selectTestBalloonCases(include = listOf(staticStorageCase)) }
 
@@ -359,11 +470,9 @@ dependencies {
     implementation(libs.ktor.serialization.kotlinx.json)
     implementation(libs.ktor.server.auth)
     implementation(libs.ktor.server.body.limit)
-    implementation(libs.ktor.server.caching.headers)
     implementation(libs.ktor.server.call.id)
     implementation(libs.ktor.server.call.logging)
     implementation(libs.ktor.server.compression)
-    implementation(libs.ktor.server.conditional.headers)
     implementation(libs.ktor.server.content.negotiation)
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.default.headers)

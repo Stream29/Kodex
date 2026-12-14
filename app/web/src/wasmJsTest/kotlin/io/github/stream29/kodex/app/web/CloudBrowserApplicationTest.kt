@@ -32,6 +32,7 @@ import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -40,9 +41,15 @@ import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.inMemoryClientLocalStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -355,6 +362,154 @@ internal val cloudBrowserApplicationTest by testSuite {
             scene.click("Retry")
             scene.await { scene.has("Test workspace") }
             assertEquals(listOf("open"), host.lifecycle)
+            assertTrue(host.sessionRevokedCalls >= 1)
+        }
+    }
+
+    test("sign-out revokes display label immediately and completes persistence shutdown barrier before login gate") {
+        val parentContext = currentCoroutineContext()
+        val vmJob = SupervisorJob(parentContext[Job])
+        val vmScope = CoroutineScope(parentContext + vmJob)
+        val backing = inMemoryClientLocalStore()
+        try {
+            val readEntered = CompletableDeferred<Unit>()
+            val readGate = CompletableDeferred<Unit>()
+            val events = mutableListOf<String>()
+            val store = InterceptingClientLocalStore(backing).apply {
+                onGet = { _, namespace, key ->
+                    if (namespace == DraftsStorageNamespace && key == NewSessionDraftKey) {
+                        readEntered.complete(Unit)
+                        withContext(NonCancellable) {
+                            try {
+                                readGate.await()
+                            } finally {
+                                events += "persistence-io-finished"
+                            }
+                        }
+                    }
+                }
+                onClose = { events += "store-closed" }
+            }
+            val vm = FakeApplicationViewModel(vmScope)
+            val host = HostFixture().apply {
+                workspaceViewModel = vm
+                onLifecycleEvent = { events += it }
+                probe.complete(Unit)
+                connect.complete(Unit)
+            }
+            try {
+                hostScene(
+                    host = host,
+                    openLocalStore = { store },
+                    registerPageFlush = { AutoCloseable { events += "listeners-removed" } },
+                ) { scene ->
+                    scene.await { host.visibleSession?.signOut != null }
+                    readEntered.await()
+                    assertEquals("Fixture browser label", host.visibleSession?.label)
+
+                    assertNotNull(host.visibleSession?.signOut).request()
+                    scene.await { host.logoutRequests.size == 1 && host.visibleSession?.label == null }
+                    assertEquals(1, host.signOutStartedCalls)
+                    assertNull(host.visibleSession?.label)
+
+                    host.logoutRequests.single().complete(Unit)
+                    scene.await { "listeners-removed" in events }
+                    assertFalse("store-closed" in events)
+                    assertFalse("login gate" in events)
+
+                    readGate.complete(Unit)
+                    scene.await { events.lastOrNull() == "login gate" }
+                    assertEquals(
+                        listOf("open", "listeners-removed", "persistence-io-finished", "store-closed", "close", "login gate"),
+                        events,
+                    )
+                    assertEquals(1, store.closeCount)
+                    assertTrue(host.sessionRevokedCalls >= 1)
+                }
+            } finally {
+                vm.close()
+            }
+        } finally {
+            backing.close()
+            vmJob.cancelAndJoin()
+        }
+    }
+
+    test("late logout receipt from a superseded workspace generation never closes or mutates the new workspace") {
+        val host = HostFixture()
+        host.probe.complete(Unit)
+        host.connect.complete(Unit)
+        hostScene(host) { scene ->
+            scene.await { host.visibleSession?.signOut != null && scene.has("Test workspace") }
+            assertNotNull(host.visibleSession?.signOut).request()
+            scene.await { host.logoutRequests.size == 1 && host.visibleSession?.signOut?.pending == true }
+
+            // Expire workspace #1 while logout request #1 is still in flight, then sign into workspace #2.
+            host.authenticationExpired.value = "HTTP 401 expired before logout returned"
+            scene.await { host.lifecycle.lastOrNull() == "login gate" }
+            host.authenticationExpired.value = null
+            host.authenticated = true
+            host.signIn.complete(Unit)
+            scene.await { host.lifecycle == listOf("open", "close", "login gate", "open") && scene.has("Test workspace") }
+            assertEquals("Fixture browser label", host.visibleSession?.label)
+            assertFalse(assertNotNull(host.visibleSession?.signOut).pending)
+
+            // Resolve the stale logout request from workspace #1; workspace #2 must stay mounted and unaffected.
+            host.logoutRequests.single().complete(Unit)
+            repeat(5) {
+                scene.await { true }
+            }
+            assertEquals(listOf("open", "close", "login gate", "open"), host.lifecycle)
+            assertTrue(scene.has("Test workspace"))
+            assertFalse(assertNotNull(host.visibleSession?.signOut).pending)
+            assertNull(host.visibleSession?.signOut?.failure)
+            assertEquals("Fixture browser label", host.visibleSession?.label)
+        }
+    }
+
+    test("structured release mismatch and 426 protocol conflicts revoke session UI and block workspace mount") {
+        for ((failure, expectedDiagnostic) in listOf(
+            ReleaseMismatchSessionFailure("Newer release active on server") to
+                "ReleaseMismatchSessionFailure: Newer release active on server",
+            ProtocolConflictSessionFailure("HTTP 426 Upgrade Required") to
+                "ProtocolConflictSessionFailure: HTTP 426 Upgrade Required",
+        )) {
+            val host = HostFixture()
+            host.probe.complete(Unit)
+            host.connect.complete(Unit)
+            host.nextProbeFailure = failure
+            hostScene(host) { scene ->
+                scene.await { scene.has("Cloud Connection Unavailable") && scene.has(expectedDiagnostic) }
+                scene.assertNoWorkspace()
+                assertTrue(host.lifecycle.isEmpty())
+                assertTrue(host.sessionRevokedCalls >= 1)
+                assertNotNull(host.kotlinResumeHook)
+            }
+        }
+    }
+
+    test("BFCache workspace expiration runs persistence shutdown barrier before entering login gate") {
+        val backing = inMemoryClientLocalStore()
+        try {
+            val events = mutableListOf<String>()
+            val store = InterceptingClientLocalStore(backing).apply {
+                onClose = { events += "store-closed" }
+            }
+            val host = HostFixture().apply {
+                onLifecycleEvent = { events += it }
+                probe.complete(Unit)
+                connect.complete(Unit)
+            }
+            hostScene(host, openLocalStore = { store }) { scene ->
+                scene.await { scene.has("Test workspace") && host.activeBfCacheExpire != null }
+                assertNotNull(host.activeBfCacheExpire).invoke("BFCache 401 session revoked")
+                scene.await { events.lastOrNull() == "login gate" }
+                assertEquals(listOf("open", "store-closed", "close", "login gate"), events)
+                assertContains(assertNotNull(host.signInReason), "BFCache 401 session revoked")
+                assertEquals(1, store.closeCount)
+            }
+        } finally {
+            backing.close()
         }
     }
 }
@@ -363,6 +518,12 @@ private class HostFixture : CloudBrowserHost {
     override val onlineWakeups = MutableSharedFlow<Unit>()
     var nextProbeFailure: Throwable? = null
     var probeCalls = 0
+    var signOutStartedCalls = 0
+    var sessionRevokedCalls = 0
+    var activeBfCacheExpire: ((String) -> Unit)? = null
+    var kotlinResumeHook: (() -> Unit)? = null
+    var workspaceViewModel: ApplicationViewModel? = null
+    var onLifecycleEvent: ((String) -> Unit)? = null
     val probe = CompletableDeferred<Unit>()
     var connect = CompletableDeferred<Unit>()
     val signIn = CompletableDeferred<Unit>()
@@ -379,6 +540,11 @@ private class HostFixture : CloudBrowserHost {
         SideEffect { visibleSession = display }
     }
 
+    private fun record(event: String) {
+        lifecycle += event
+        onLifecycleEvent?.invoke(event)
+    }
+
     override suspend fun fetchSession(): CloudSessionStatus {
         probe.await()
         probeCalls++
@@ -387,13 +553,13 @@ private class HostFixture : CloudBrowserHost {
     }
     override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         connect.await()
-        lifecycle += "open"
+        record("open")
         try {
             show(CloudWorkspace(authenticationExpired, toasts, { id ->
                 toasts.value = toasts.value.filterNot { it.id == id }
-            }) { _, session -> workspaceContent(session) })
+            }, viewModel = workspaceViewModel) { _, session -> workspaceContent(session) })
         }
-        finally { lifecycle += "close" }
+        finally { record("close") }
     }
     override suspend fun signOut() {
         val pending = CompletableDeferred<Unit>()
@@ -403,8 +569,20 @@ private class HostFixture : CloudBrowserHost {
     }
     override suspend fun waitForSignIn(reason: String?) {
         signInReason = reason
-        lifecycle += "login gate"
+        record("login gate")
         signIn.await()
+    }
+    override fun onSignOutStarted() {
+        signOutStartedCalls++
+    }
+    override fun onSessionRevoked() {
+        sessionRevokedCalls++
+    }
+    override fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)?) {
+        activeBfCacheExpire = if (active) onBfCacheExpire else null
+    }
+    override fun setKotlinResumeHook(onResume: (() -> Unit)?) {
+        kotlinResumeHook = onResume
     }
 }
 
@@ -429,6 +607,8 @@ private suspend fun hostScene(
     width: Int = 800,
     height: Int = 600,
     offscreenEditor: Boolean = false,
+    openLocalStore: () -> ClientLocalStore = ::openWebClientLocalStore,
+    registerPageFlush: ((() -> Unit) -> AutoCloseable)? = ::registerBrowserPageFlush,
     test: suspend (HostScene) -> Unit,
 ) = withContext(Dispatchers.Default) {
     sceneLock.withLock {
@@ -440,9 +620,25 @@ private suspend fun hostScene(
             scene.setContent {
                 WithBrowserComponentRenderers {
                     if (offscreenEditor) {
-                        WithUiRenderer(OffscreenHostUiRenderer) { MaterialTheme { CloudBrowserApplication(host, TestBusinessProtocolVersion) } }
+                        WithUiRenderer(OffscreenHostUiRenderer) {
+                            MaterialTheme {
+                                CloudBrowserApplication(
+                                    host = host,
+                                    protocolVersion = TestBusinessProtocolVersion,
+                                    openLocalStore = openLocalStore,
+                                    registerPageFlush = registerPageFlush,
+                                )
+                            }
+                        }
                     } else {
-                        MaterialTheme { CloudBrowserApplication(host, TestBusinessProtocolVersion) }
+                        MaterialTheme {
+                            CloudBrowserApplication(
+                                host = host,
+                                protocolVersion = TestBusinessProtocolVersion,
+                                openLocalStore = openLocalStore,
+                                registerPageFlush = registerPageFlush,
+                            )
+                        }
                     }
                 }
             }

@@ -34,6 +34,7 @@ internal class WasmSqliteClientLocalStore(
         val operation = operations.entries.single { it.value == sql }.key
         try {
             val client = bridge ?: createBrowserSqlite(
+                resolveBrowserSqliteClientUrl(),
                 Json.encodeToString(BrowserSchema(ReadSchemaVersion, CreateSchema, WriteSchemaVersion, operations)),
                 memory, partition, coordinate,
             ).await().also {
@@ -66,10 +67,29 @@ private data class BrowserSchema(
     val operations: Map<String, String>,
 )
 
-@JsFun("""(schema, memory, partition, coordinate) =>
-    import(/* webpackIgnore: true */ new URL('/kodex-sqlite-client.js', location.href).href)
+@JsFun("""() => {
+    const raw = typeof document !== 'undefined'
+        ? document.getElementById('kodex-app')?.getAttribute('data-sqlite-client')?.trim()
+        : null;
+    if (raw) {
+        const base = (typeof document !== 'undefined' && document.baseURI) || location.href;
+        const resolved = new URL(raw, base);
+        if (resolved.origin === location.origin) return resolved.href;
+    }
+    return new URL('/kodex-sqlite-client.js', location.href).href;
+}""")
+internal external fun resolveBrowserSqliteClientUrl(): String
+
+@JsFun("""(clientUrl, schema, memory, partition, coordinate) =>
+    import(/* webpackIgnore: true */ clientUrl)
         .then(module => module.createSqliteClient(JSON.parse(schema), memory, partition, coordinate))""")
-private external fun createBrowserSqlite(schema: String, memory: Boolean, partition: String, coordinate: Boolean): Promise<JsAny>
+private external fun createBrowserSqlite(
+    clientUrl: String,
+    schema: String,
+    memory: Boolean,
+    partition: String,
+    coordinate: Boolean,
+): Promise<JsAny>
 
 @JsFun("(client, operation, parameters) => client.query(operation, JSON.parse(parameters)).then(JSON.stringify)")
 private external fun queryBrowserSqlite(client: JsAny, operation: String, parameters: String): Promise<JsString>

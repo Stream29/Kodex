@@ -11,6 +11,9 @@ const prefix = "/gateway/kodex/";
 const assets = new URL("./src/wasmJsMain/resources/", import.meta.url);
 const challenge = Buffer.alloc(32, 255).toString("base64url");
 const password = "fixture password only";
+const protocol = "0.14.2";
+const releaseA = "a".repeat(64);
+const releaseB = "b".repeat(64);
 let browser;
 
 before(async () => {
@@ -18,19 +21,66 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
+function buildProductionManifest(release = releaseA, proto = protocol) {
+    return JSON.stringify({
+        release,
+        model: {
+            schema: 1,
+            rendererVersion: "1",
+            protocol: proto,
+            templateHash: "c".repeat(64),
+            workerHash: "d".repeat(64),
+            assets: [
+                {
+                    role: "app-script",
+                    path: "kodex-web.js",
+                    url: `kodex-web.js?h=${"1".repeat(64)}`,
+                    sha256: "1".repeat(64),
+                    bytes: 128,
+                    mime: "text/javascript",
+                    policy: "immutable-sw-startup",
+                },
+            ],
+        },
+    });
+}
+
+const defaultAppScript = `
+globalThis.kodexBrowserAuth.registerAppMount(() => {
+    globalThis.testAppMounts = (globalThis.testAppMounts ?? 0) + 1;
+    globalThis.testFirstTake = globalThis.kodexBrowserAuth.takeHandoffSession();
+    globalThis.testSecondTake = globalThis.kodexBrowserAuth.takeHandoffSession();
+});
+`;
+
+async function fixture(t, {
+    setup = false,
+    passkeys = false,
+    appScript = defaultAppScript,
+    embeddedManifest = null,
+    sessionReleaseHeader = null,
+    manifestResponse = null,
+    gateScriptStatus = 200,
+    sessionOverride = null,
+} = {}) {
     const calls = [];
+    const manifestRequests = [];
     let origin;
     let revoked = false;
     let allowCookie = true;
     let appRequests = 0;
     let error;
+    let currentReleaseHeader = sessionReleaseHeader;
+    let currentManifestResponse = manifestResponse;
+    let currentGateScriptStatus = gateScriptStatus;
+    let currentSessionOverride = sessionOverride;
+
     const server = createServer(async (request, response) => {
         const url = new URL(request.url, "http://localhost");
         const path = url.pathname.slice(prefix.length);
         const signedIn = !revoked && request.headers.cookie?.includes("stub_session=1") === true;
-        const json = (status, body) => {
-            response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+        const json = (status, body, extraHeaders = {}) => {
+            response.writeHead(status, { "Content-Type": "application/json", ...extraHeaders }).end(JSON.stringify(body));
         };
         const authenticated = () => {
             if (allowCookie) {
@@ -44,14 +94,27 @@ async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
             if (path === "kodex-web.js") {
                 appRequests++;
                 // Replace only the app bundle. The packaged HTML, CSS and auth module are real.
-                return response.writeHead(200, { "Content-Type": "text/javascript" }).end(
-                    appScript ?? "globalThis.testAppMounts = (globalThis.testAppMounts ?? 0) + 1;",
-                );
+                return response.writeHead(200, { "Content-Type": "text/javascript" }).end(appScript);
+            }
+            if (path === "asset-manifest.json") {
+                manifestRequests.push(url.search);
+                if (!currentManifestResponse) return response.writeHead(404).end();
+                return json(currentManifestResponse.status ?? 200, currentManifestResponse.body);
+            }
+            if (path === "browser-auth.js" && currentGateScriptStatus !== 200) {
+                return response.writeHead(currentGateScriptStatus, { "Content-Type": "text/plain" }).end("missing gate script");
             }
             if (path === "" || path === "browser-auth.js" || path === "browser-auth.css") {
                 const [file, type] = path === "" ? ["index.html", "text/html"]
                     : [path, path.endsWith(".css") ? "text/css" : "text/javascript"];
-                return response.writeHead(200, { "Content-Type": type }).end(await readFile(new URL(file, assets)));
+                let content = await readFile(new URL(file, assets), "utf8");
+                if (file === "index.html" && embeddedManifest) {
+                    content = content.replace(
+                        '<script id="kodex-shell-manifest" type="application/json">{}</script>',
+                        `<script id="kodex-shell-manifest" type="application/json">${embeddedManifest}</script>`,
+                    );
+                }
+                return response.writeHead(200, { "Content-Type": type }).end(content);
             }
             if (path === "auth/device") {
                 assert.equal(signedIn, true);
@@ -60,7 +123,18 @@ async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
             }
             if (path === "api/v1/auth/session") {
                 calls.push(["session"]);
-                return json(200, { authenticated: signedIn, setup_required: setup, passkey_available: passkeys });
+                if (currentSessionOverride) {
+                    const custom = currentSessionOverride({ signedIn, calls });
+                    if (custom) return json(custom.status, custom.body, custom.headers);
+                }
+                const headers = currentReleaseHeader != null ? { "X-Kodex-Web-Release": currentReleaseHeader } : {};
+                return json(200, {
+                    authenticated: signedIn,
+                    setup_required: setup,
+                    passkey_available: passkeys,
+                    business_protocol: signedIn ? protocol : undefined,
+                    token_label: signedIn ? "Browser session" : null,
+                }, headers);
             }
             if (!path.startsWith("api/v1/auth/") || request.method !== "POST") return response.writeHead(404).end();
 
@@ -79,7 +153,7 @@ async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
                     return json(201, { authenticated: false });
                 case "login/password":
                     return body.username === "operator" && body.password === password ? authenticated()
-                        : json(401, { error: "redacted-response-marker" });
+                        : json(401, { error: "Invalid credentials", token: "redacted-response-marker" });
                 case "login":
                     assert.deepEqual(body, { token: "token fixture" });
                     return authenticated();
@@ -141,9 +215,14 @@ async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
         if (error) throw error;
     });
     return {
-        page, context, url: `${origin}${prefix}`, calls, get appRequests() { return appRequests; },
+        page, context, url: `${origin}${prefix}`, calls, manifestRequests,
+        get appRequests() { return appRequests; },
         revoke: () => { revoked = true; },
         withholdCookie: () => { allowCookie = false; },
+        setReleaseHeader: (value) => { currentReleaseHeader = value; },
+        setManifestResponse: (value) => { currentManifestResponse = value; },
+        setGateScriptStatus: (value) => { currentGateScriptStatus = value; },
+        setSessionOverride: (fn) => { currentSessionOverride = fn; },
     };
 }
 
@@ -153,7 +232,7 @@ async function fillPassword(page, text = password) {
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
-test("password gate and repeat sign-in keep URLs clean and never reload Compose", async (t) => {
+test("password gate and repeat sign-in keep URLs clean, consume handoff once, and never reload Compose", async (t) => {
     const site = await fixture(t);
     const { page } = site;
     const entry = `${site.url}?redirect=https://not-kodex.invalid/&device=bad`;
@@ -161,14 +240,26 @@ test("password gate and repeat sign-in keep URLs clean and never reload Compose"
     await page.locator("#password-login").waitFor();
     assert.deepEqual(site.calls, [["session"]]);
     assert.equal(site.appRequests, 0);
+    assert.equal(await page.locator("#kodex-boot-fallback").isVisible(), false);
     assert.equal(await page.locator("input[name=username]:visible").getAttribute("autocomplete"), "username webauthn");
     assert.equal(await page.locator("input[name=password]:visible").getAttribute("autocomplete"), "current-password");
     assert.equal(await page.locator("#token-fallback").evaluate((el) => el.open), false);
+
     await fillPassword(page, "wrong");
-    await page.getByText("The username or password is incorrect.", { exact: true }).waitFor();
-    assert.equal(await page.getByText("redacted-response-marker").count(), 0);
+    const alert = page.locator("#auth-message[role=alert]");
+    await alert.waitFor();
+    const alertText = await alert.textContent();
+    assert.match(alertText, /The username or password is incorrect\./);
+    assert.match(alertText, /HTTP 401/);
+    assert.match(alertText, /Invalid credentials/);
+    assert.equal(alertText.includes("redacted-response-marker"), false);
+    assert.equal(alertText.includes("wrong"), false);
+
     await fillPassword(page);
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
+    assert.equal(await page.evaluate(() => globalThis.testFirstTake?.authenticated), true);
+    assert.equal(await page.evaluate(() => globalThis.testFirstTake?.protocol), protocol);
+    assert.equal(await page.evaluate(() => globalThis.testSecondTake), null);
     assert.equal(await page.locator("#kodex-gate form").count(), 0);
     assert.equal(page.url(), entry);
     assert.equal(await page.evaluate(() => kodexBrowserAuth.baseUrl), site.url.slice(0, -1));
@@ -206,6 +297,18 @@ test("bootstrap setup signs in and hands off only to the prefixed device route",
     assert.equal(page.url(), `${site.url}auth/device?user_code=2345-6789`);
     assert.deepEqual(site.calls.map(([route]) => route), ["session", "setup", "login/password", "session"]);
     assert.equal(site.appRequests, 0);
+});
+
+test("duplicate device parameters never hand off to auth/device and keep zero app requests before sign-in", async (t) => {
+    const site = await fixture(t);
+    const { page } = site;
+    const duplicateEntry = `${site.url}?device=2345-6789&device=9876-5432`;
+    await page.goto(duplicateEntry);
+    await page.locator("#password-login").waitFor();
+    assert.equal(site.appRequests, 0);
+    await fillPassword(page);
+    await page.waitForFunction(() => globalThis.testAppMounts === 1);
+    assert.equal(page.url(), duplicateEntry);
 });
 
 test("unconfirmed session cookie never starts the app or follows a device handoff", async (t) => {
@@ -263,14 +366,146 @@ test("conditional mediation is canceled by explicit passkey login; real WebAuthn
     assert.equal(site.appRequests, 1);
 });
 
-test("async app-web startup rejection surfaces recovery gate instead of blank screen", async (t) => {
+test("async app-web and awaitSkiko startup rejections surface recovery gate with diagnostics instead of blank screen", async (t) => {
+    {
+        const site = await fixture(t, {
+            appScript: "globalThis['app-web'] = Promise.reject(new TypeError('Failed Wasm compile'));",
+        });
+        const { page } = site;
+        await page.goto(site.url);
+        await fillPassword(page);
+        const alert = page.locator("#auth-message[role=alert]");
+        await alert.waitFor();
+        const text = await alert.textContent();
+        assert.match(text, /Could not start Kodex Web\./);
+        assert.match(text, /TypeError: Failed Wasm compile/);
+        await page.getByRole("button", { name: "Reload page" }).waitFor();
+        assert.equal(await page.locator("#kodex-app").isVisible(), false);
+    }
+
+    {
+        const site = await fixture(t, {
+            appScript: [
+                "globalThis.kodexBrowserAuth.markAppAwaitingReady();",
+                "Promise.reject(new WebAssembly.CompileError('Skiko Wasm failed')).catch((err) => globalThis.kodexBrowserAuth.reportModuleFailure(err));",
+            ].join("\n"),
+        });
+        const { page } = site;
+        await page.goto(site.url);
+        await fillPassword(page);
+        const alert = page.locator("#auth-message[role=alert]");
+        await alert.waitFor();
+        const text = await alert.textContent();
+        assert.match(text, /Could not start Kodex Web\./);
+        assert.match(text, /CompileError: Skiko Wasm failed/);
+        await page.getByRole("button", { name: "Reload page" }).waitFor();
+        assert.equal(await page.locator("#kodex-app").isVisible(), false);
+    }
+});
+
+test("inline boot guard recovers once on missing gate script and stops with visible fallback on repeated failure", async (t) => {
+    const site = await fixture(t, { gateScriptStatus: 404 });
+    const { page } = site;
+    await page.goto(site.url);
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("kodex-recover") === "1");
+    const fallbackMessage = page.locator("#boot-fallback-message[role=alert]");
+    await fallbackMessage.waitFor();
+    assert.match(await fallbackMessage.textContent(), /Could not load Kodex Web/);
+    assert.equal(await page.locator("#boot-fallback-reload").isVisible(), true);
+    // Confirm the page does not enter a reload loop once kodex-recover=1 is present.
+    assert.equal(page.url(), `${site.url}?kodex-recover=1`);
+});
+
+test("production release verification uses X-Kodex-Web-Release with zero extra RTT and falls back to fresh asset-manifest.json when header is missing", async (t) => {
+    // 1. Matching header -> zero asset-manifest.json fetch.
+    {
+        const site = await fixture(t, {
+            embeddedManifest: buildProductionManifest(releaseA),
+            sessionReleaseHeader: releaseA,
+        });
+        const { page } = site;
+        await page.goto(site.url);
+        await fillPassword(page);
+        await page.waitForFunction(() => globalThis.testAppMounts === 1);
+        assert.equal(site.manifestRequests.length, 0);
+    }
+
+    // 2. Missing header + matching fresh manifest -> hands off cleanly.
+    {
+        const site = await fixture(t, {
+            embeddedManifest: buildProductionManifest(releaseA),
+            sessionReleaseHeader: null,
+            manifestResponse: { status: 200, body: { release: releaseA } },
+        });
+        const { page } = site;
+        await page.goto(site.url);
+        await fillPassword(page);
+        await page.waitForFunction(() => globalThis.testAppMounts === 1);
+        assert.equal(site.manifestRequests.length >= 1, true);
+    }
+
+    // 3. Mismatched release -> redirects once to ?kodex-recover=1, then stops with Reload gate if still mismatched.
+    {
+        const site = await fixture(t, {
+            embeddedManifest: buildProductionManifest(releaseA),
+            sessionReleaseHeader: releaseB,
+        });
+        const { page } = site;
+        await page.goto(site.url);
+        await page.waitForFunction(() => new URL(location.href).searchParams.get("kodex-recover") === "1");
+        const alert = page.locator("#auth-message[role=alert]");
+        await alert.waitFor();
+        assert.match(await alert.textContent(), /newer Kodex Web release/i);
+        await page.getByRole("button", { name: "Reload page" }).waitFor();
+        assert.equal(site.appRequests, 0);
+    }
+});
+
+test("recovery URL stays anonymous without preloading and strips kodex-recover only after sign-in succeeds", async (t) => {
     const site = await fixture(t, {
-        appScript: "globalThis['app-web'] = Promise.reject(new TypeError('Failed Wasm compile'));",
+        embeddedManifest: buildProductionManifest(releaseA),
+        sessionReleaseHeader: releaseA,
     });
+    const { page } = site;
+    await page.goto(`${site.url}?kodex-recover=1`);
+    await page.locator("#password-login").waitFor();
+    assert.equal(site.appRequests, 0);
+    assert.equal(new URL(page.url()).searchParams.get("kodex-recover"), "1");
+
+    await fillPassword(page);
+    await page.waitForFunction(() => globalThis.testAppMounts === 1);
+    assert.equal(new URL(page.url()).searchParams.has("kodex-recover"), false);
+});
+
+test("active workspace BFCache restore survives transient 503 via online recovery without expiring the workspace", async (t) => {
+    const site = await fixture(t);
     const { page } = site;
     await page.goto(site.url);
     await fillPassword(page);
-    await page.getByText("Could not start Kodex Web.", { exact: true }).waitFor();
-    await page.getByRole("button", { name: "Reload page" }).waitFor();
-    assert.equal(await page.locator("#kodex-app").isVisible(), false);
+    await page.waitForFunction(() => globalThis.testAppMounts === 1);
+
+    await page.evaluate(() => {
+        globalThis.bfExpired = 0;
+        globalThis.bfResumed = [];
+        globalThis.kodexBrowserAuth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => { globalThis.bfExpired++; },
+            onBfCacheResume: (state) => { globalThis.bfResumed.push(state); },
+        });
+    });
+
+    site.setSessionOverride(() => ({ status: 503, body: { error: "Temporary outage during BFCache restore" } }));
+    await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    const veilAlert = page.locator("#bfcache-veil-message[role=alert]");
+    await veilAlert.waitFor();
+    assert.match(await veilAlert.textContent(), /HTTP 503[\s\S]*Temporary outage during BFCache restore/);
+    assert.equal(await page.evaluate(() => globalThis.bfExpired), 0);
+
+    site.setSessionOverride(null);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.waitForFunction(() => document.getElementById("kodex-bfcache-veil").hidden === true);
+    assert.equal(await page.evaluate(() => globalThis.bfExpired), 0);
+    assert.deepEqual(await page.evaluate(() => globalThis.bfResumed), ["ok"]);
 });

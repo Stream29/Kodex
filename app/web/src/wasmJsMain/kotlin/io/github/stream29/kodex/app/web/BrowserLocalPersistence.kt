@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -192,6 +194,47 @@ private fun decodeTabsSnapshot(raw: String): DecodedTabsSnapshot {
     return DecodedTabsSnapshot.Valid(boundPersistedTabs(tabs, selected))
 }
 
+internal class BrowserLocalPersistenceBarrier(
+    val store: ClientLocalStore,
+    val controller: BrowserLocalPersistenceController?,
+) {
+    private var storeClosed = false
+    private var asyncCloseActive = false
+
+    fun start() {
+        controller?.start()
+    }
+
+    fun beginAsyncClose() {
+        asyncCloseActive = true
+        controller?.close()
+    }
+
+    suspend fun closeAndAwait() {
+        asyncCloseActive = true
+        withContext(NonCancellable) {
+            try {
+                controller?.closeAndJoin()
+            } finally {
+                closeStoreOnce()
+            }
+        }
+    }
+
+    fun closeSync() {
+        controller?.close()
+        if (!asyncCloseActive) {
+            closeStoreOnce()
+        }
+    }
+
+    private fun closeStoreOnce() {
+        if (storeClosed) return
+        storeClosed = true
+        store.close()
+    }
+}
+
 @Composable
 internal fun BindBrowserLocalPersistence(
     viewModel: ApplicationViewModel,
@@ -283,6 +326,11 @@ internal class BrowserLocalPersistenceController(
         pendingDrafts.clear()
         pendingTabsFlush = null
         controllerJob.cancel()
+    }
+
+    internal suspend fun closeAndJoin() {
+        close()
+        controllerJob.join()
     }
 
     private fun releasePageFlush() {

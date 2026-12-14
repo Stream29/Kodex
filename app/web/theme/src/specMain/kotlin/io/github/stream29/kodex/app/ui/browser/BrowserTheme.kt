@@ -11,5 +11,5 @@ public expect fun BrowserTheme(content: @Composable () -> Unit): Unit
 @Composable
 public expect fun browserMonospaceFontFamily(): FontFamily
 
-/** Packaged typefaces registered for browser-native input elements before themed content mounts. */
+/** Packaged typefaces registered asynchronously for browser-native input elements after Compose fonts are ready. */
 public const val BrowserInputFontFamily: String = "'Kodex Browser SC', 'Kodex Browser Math', sans-serif"

@@ -1,5 +1,28 @@
+import java.io.File
 import org.gradle.api.initialization.Settings
 import org.gradle.authentication.http.BasicAuthentication
+
+val composeUiTextForkVersionRegex = Regex("^1\\.11\\.1-kodex\\.[0-9a-f]{12}$")
+val composeUiTextStagingRepo = providers.gradleProperty("kodex.composeUiTextStagingRepo")
+    .orNull?.trim()?.takeIf(String::isNotEmpty)
+val composeUiTextVersion = providers.gradleProperty("kodex.composeUiTextVersion")
+    .orNull?.trim()?.takeIf(String::isNotEmpty)
+if (composeUiTextStagingRepo != null) {
+    require(composeUiTextVersion != null && composeUiTextForkVersionRegex.matches(composeUiTextVersion)) {
+        "Using -Pkodex.composeUiTextStagingRepo requires -Pkodex.composeUiTextVersion=1.11.1-kodex.<12hex>."
+    }
+} else if (composeUiTextVersion != null) {
+    require(composeUiTextForkVersionRegex.matches(composeUiTextVersion)) {
+        "Invalid -Pkodex.composeUiTextVersion='$composeUiTextVersion': expected 1.11.1-kodex.<12hex>."
+    }
+}
+val composeUiTextStagingRepoDir = composeUiTextStagingRepo?.let { raw ->
+    val resolved = File(raw).let { if (it.isAbsolute) it else settingsDir.resolve(it) }.normalize()
+    require(resolved.isDirectory) {
+        "Missing -Pkodex.composeUiTextStagingRepo directory: $resolved"
+    }
+    resolved
+}
 
 pluginManagement {
     includeBuild("build-logic")
@@ -18,6 +41,23 @@ plugins {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_PROJECT)
     repositories {
+        if (composeUiTextStagingRepoDir != null && composeUiTextVersion != null) {
+            exclusiveContent {
+                forRepository {
+                    maven {
+                        name = "kodexComposeUiTextStaging"
+                        url = composeUiTextStagingRepoDir.toURI()
+                    }
+                }
+                filter {
+                    includeVersion(
+                        "org.jetbrains.compose.ui",
+                        "ui-text-wasm-js",
+                        composeUiTextVersion,
+                    )
+                }
+            }
+        }
         exclusiveContent {
             forRepository {
                 maven {
@@ -42,6 +82,13 @@ dependencyResolutionManagement {
                     "ui-wasm-js",
                     "1\\.11\\.1-kodex\\.[0-9a-f]{12}",
                 )
+                if (composeUiTextStagingRepoDir == null) {
+                    includeVersionByRegex(
+                        "org\\.jetbrains\\.compose\\.ui",
+                        "ui-text-wasm-js",
+                        "1\\.11\\.1-kodex\\.[0-9a-f]{12}",
+                    )
+                }
             }
         }
         google()

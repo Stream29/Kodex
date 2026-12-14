@@ -3,24 +3,195 @@ const base = new URL("./", import.meta.url);
 const shell = document.querySelector("#kodex-gate");
 const template = document.querySelector("#kodex-gate-template");
 const app = document.querySelector("#kodex-app");
-const requestedCodes = new URL(location.href).searchParams.getAll("device");
+const veil = document.getElementById?.("kodex-bfcache-veil") ?? null;
+const veilMessage = document.getElementById?.("bfcache-veil-message") ?? null;
+const veilRetry = document.getElementById?.("bfcache-veil-retry") ?? null;
+const updateBanner = document.getElementById?.("kodex-update-banner") ?? null;
+const updateBannerMessage = document.getElementById?.("update-banner-message") ?? null;
+const updateBannerReload = document.getElementById?.("update-banner-reload") ?? null;
+const bootGuard = globalThis.__kodexBootGuard ?? null;
+
+bootGuard?.markGateReady?.();
+
+const pageUrl = new URL(location.href);
+const hasAnyQuery = pageUrl.search.length > 0;
+const hasDeviceParam = pageUrl.searchParams.has("device");
+const isRecoveringEntry = pageUrl.searchParams.get("kodex-recover") === "1";
+const requestedCodes = pageUrl.searchParams.getAll("device");
 const deviceCode = requestedCodes.length === 1 &&
     /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(requestedCodes[0])
     ? requestedCodes[0] : null;
 
-let browserAuthenticated = false;
+const SHELL_SCHEMA_VERSION = 1;
+const hex64Pattern = /^[0-9a-f]{64}$/;
+const maxAuthResponseBytes = 65_536;
+const maxManifestResponseBytes = 262_144;
+const documentId = globalThis.crypto?.randomUUID?.() ?? `doc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const swScriptUrl = new URL("sw.js", base).href;
+const encodedScopeKey = encodeURIComponent(base.pathname);
+const shellCacheNames = Object.freeze({
+    objects: `kodex-shell-v${SHELL_SCHEMA_VERSION}-obj:${encodedScopeKey}`,
+    meta: `kodex-shell-v${SHELL_SCHEMA_VERSION}-meta:${encodedScopeKey}`,
+});
+const initiallyControlled = Boolean(
+    navigator?.serviceWorker?.controller &&
+    navigator.serviceWorker.controller.scriptURL === swScriptUrl,
+);
+
+function loadEmbeddedShellManifest() {
+    const node = document.getElementById?.("kodex-shell-manifest") ?? null;
+    const raw = node?.textContent?.trim() ?? "";
+    if (!raw || raw === "{}") {
+        return { isProduction: false, corrupted: false, release: null, protocol: null, assetsByPath: new Map(), assetsByRole: new Map(), model: null };
+    }
+    try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return { isProduction: false, corrupted: true, release: null, protocol: null, assetsByPath: new Map(), assetsByRole: new Map(), model: null };
+        }
+        const release = typeof parsed.release === "string" && hex64Pattern.test(parsed.release) ? parsed.release : null;
+        const model = parsed.model && typeof parsed.model === "object" && !Array.isArray(parsed.model) ? parsed.model : null;
+        const protocol = typeof model?.protocol === "string" && model.protocol.trim() ? model.protocol : null;
+        const assets = Array.isArray(model?.assets) ? model.assets : null;
+        if (!release || !model || model.schema !== 1 || !protocol || !assets) {
+            return { isProduction: false, corrupted: true, release: null, protocol: null, assetsByPath: new Map(), assetsByRole: new Map(), model: null };
+        }
+        const assetsByPath = new Map();
+        const assetsByRole = new Map();
+        for (const asset of assets) {
+            if (!asset || typeof asset.path !== "string" || typeof asset.url !== "string" || typeof asset.role !== "string") continue;
+            const frozen = Object.freeze({ ...asset });
+            assetsByPath.set(frozen.path, frozen);
+            const list = assetsByRole.get(frozen.role) ?? [];
+            list.push(frozen);
+            assetsByRole.set(frozen.role, list);
+        }
+        return { isProduction: true, corrupted: false, release, protocol, assetsByPath, assetsByRole, model };
+    } catch {
+        return { isProduction: false, corrupted: true, release: null, protocol: null, assetsByPath: new Map(), assetsByRole: new Map(), model: null };
+    }
+}
+
+const shellManifest = loadEmbeddedShellManifest();
+const isProductionManifest = shellManifest.isProduction;
+const docRelease = shellManifest.release;
+const docProtocol = shellManifest.protocol;
+
+function resolveAssetUrl(path) {
+    if (!isProductionManifest || typeof path !== "string") return null;
+    const normalized = path.replace(/^\.\//, "").replace(/^\/+/, "");
+    const asset = shellManifest.assetsByPath.get(normalized);
+    if (!asset) return null;
+    const resolved = new URL(asset.url, base);
+    if (resolved.origin !== base.origin) return null;
+    return resolved.href;
+}
+
+function resolveAssetMeta(path) {
+    if (!isProductionManifest || typeof path !== "string") return null;
+    const normalized = path.replace(/^\.\//, "").replace(/^\/+/, "");
+    const asset = shellManifest.assetsByPath.get(normalized);
+    if (!asset) return null;
+    const resolved = new URL(asset.url, base);
+    if (resolved.origin !== base.origin) return null;
+    return Object.freeze({
+        path: asset.path,
+        url: resolved.href,
+        sha256: asset.sha256,
+        bytes: asset.bytes,
+        role: asset.role,
+        mime: asset.mime,
+    });
+}
+
+function resolveCanonicalAssetUrl(pathOrUrl) {
+    if (!isProductionManifest || typeof pathOrUrl !== "string") return null;
+    const direct = resolveAssetUrl(pathOrUrl);
+    if (direct) return direct;
+    try {
+        const parsed = new URL(pathOrUrl, base);
+        if (parsed.origin !== base.origin || !parsed.href.startsWith(base.href)) return null;
+        for (const asset of shellManifest.assetsByPath.values()) {
+            if (new URL(asset.url, base).href === parsed.href) return parsed.href;
+        }
+    } catch {
+        // Invalid URL input.
+    }
+    return null;
+}
+
+function isControlledByOwnScope() {
+    const controller = navigator?.serviceWorker?.controller;
+    return Boolean(controller && typeof controller.scriptURL === "string" && controller.scriptURL === swScriptUrl);
+}
+
+function canUseShellSw() {
+    return Boolean(
+        isProductionManifest &&
+        globalThis.isSecureContext === true &&
+        typeof navigator?.serviceWorker?.register === "function" &&
+        typeof globalThis.caches?.has === "function" &&
+        typeof globalThis.crypto?.subtle?.digest === "function",
+    );
+}
+
+// Document-level static preparation state (d, r): survives auth generation changes and BFCache.
 let appLoad;
+let appAwaitingReady = false;
+let registeredMount = null;
+let appMounted = false;
+let moduleFailure = null;
+let wasmPreloaded = false;
+let swRegistrationPromise = null;
+let swWarmScheduled = false;
+let swClientRegistered = false;
+let recoveredFromRecoveryUrl = false;
+const submittedFontBuffers = new Map(); // canonicalUrl -> ArrayBuffer
+const repairedAssetUrls = new Set(); // bounded 1 active repair per key per document
+
+// Session authorization & ownership state (d, e, r, v): invalidated on generation change, logout, or pagehide.
+let authGeneration = 0;
+let lastIssuedGeneration = 0;
+let pendingHandoff = null;
+let browserAuthenticated = false;
+let passkeyRegistrationAllowed = false;
+let authAdmitted = false;
+let handedOffToKotlin = false;
+let continueGatePending = false;
+let workspaceActive = false;
+let workspaceHooks = null;
+let kotlinResumeHook = null;
 let signInWaiter;
 let view;
 let registering = false;
+let activeBfCacheRecheck = null;
+let cancelBfCacheRetry = null;
+let speculativeFontPreload = null;
+let speculativePreloadCancel = null;
 
-class DisplayError extends Error {}
+class DisplayError extends Error {
+    constructor(message, {
+        httpStatus = null,
+        requestId = null,
+        release = null,
+        protocol = null,
+        releaseMismatch = false,
+        protocolMismatch = false,
+    } = {}) {
+        super(message);
+        this.httpStatus = httpStatus;
+        this.requestId = requestId;
+        this.release = release;
+        this.protocol = protocol;
+        this.releaseMismatch = releaseMismatch;
+        this.protocolMismatch = protocolMismatch;
+    }
+}
 class TemporarySessionError extends DisplayError {}
 
 const temporarySessionStatus = (status) => status === 502 || status === 503 || status === 504;
 const temporaryFetchError = (error) => ["TypeError", "TimeoutError", "AbortError"].includes(error?.name);
 
-const maxAuthResponseBytes = 65_536;
 const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_session|(?:[a-z]+[-_])*(?:password|token|secret)|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
 const diagnosticFields = /^(?:error(?:_description)?|message|detail[s]?|cause|reason|code|type|status|route|path|request_?id|diagnostic_?id|line|column|position)$/i;
 
@@ -70,7 +241,18 @@ function errorDiagnostic(error, secrets) {
 }
 
 function withDiagnostic(title, error, secrets) {
-    return new DisplayError(`${title}\n${error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets)}`);
+    const meta = error instanceof DisplayError ? {
+        httpStatus: error.httpStatus,
+        requestId: error.requestId,
+        release: error.release,
+        protocol: error.protocol,
+        releaseMismatch: error.releaseMismatch,
+        protocolMismatch: error.protocolMismatch,
+    } : undefined;
+    return new DisplayError(
+        `${title}\n${error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets)}`,
+        meta,
+    );
 }
 
 function responseDiagnostic(value, secrets, depth = 0) {
@@ -85,7 +267,7 @@ function responseDiagnostic(value, secrets, depth = 0) {
     }).join("\n");
 }
 
-async function readAuthJson(response, sampleProxy = false) {
+async function readBoundedJson(response, maxBytes, { sampleProxy = false, label = "Auth" } = {}) {
     const reader = response.body?.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let text = "";
@@ -96,7 +278,7 @@ async function readAuthJson(response, sampleProxy = false) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 size += value.byteLength;
-                if (size > maxAuthResponseBytes) throw new DisplayError(`Auth response exceeds ${maxAuthResponseBytes} bytes.`);
+                if (size > maxBytes) throw new DisplayError(`${label} response exceeds ${maxBytes} bytes.`);
                 text += decoder.decode(value, { stream: true });
             }
             text += decoder.decode();
@@ -124,6 +306,364 @@ async function readAuthJson(response, sampleProxy = false) {
         const grammar = /^(?:JSON\.parse:|Unexpected|Expected|Unterminated|No number|Bad|Missing|End of data)\b/i.test(reason)
             ? reason : "Invalid JSON";
         throw new DisplayError(`${error.name}: ${grammar}${location && !grammar.includes(location) ? ` (${location})` : ""}${sample}`);
+    }
+}
+
+async function readAuthJson(response, sampleProxy = false) {
+    return readBoundedJson(response, maxAuthResponseBytes, { sampleProxy, label: "Auth" });
+}
+
+function notifySwRevalidateRelease(reason, observedRelease = null) {
+    try {
+        navigator.serviceWorker?.controller?.postMessage({
+            type: "revalidate-release",
+            reason,
+            currentRelease: docRelease,
+            observedRelease,
+        });
+    } catch {
+        // Service worker messaging is optional when SW is unavailable or unsupported.
+    }
+}
+
+function postSwMessageWithReply(target, message, timeoutMs = 2_000) {
+    if (!target || typeof target.postMessage !== "function") return Promise.resolve(null);
+    if (typeof globalThis.MessageChannel !== "function") {
+        try {
+            target.postMessage(message);
+        } catch {
+            // Ignore postMessage failure.
+        }
+        return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        try {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = (event) => finish(event?.data ?? null);
+            target.postMessage(message, [channel.port2]);
+        } catch {
+            finish(null);
+        }
+    });
+}
+
+function ensureSwRegistration() {
+    if (!canUseShellSw() || hasDeviceParam || deviceCode) return null;
+    swRegistrationPromise ??= navigator.serviceWorker
+        .register(swScriptUrl, { scope: base.href, updateViaCache: "none" })
+        .catch(() => {
+            swRegistrationPromise = null;
+            return null;
+        });
+    return swRegistrationPromise;
+}
+
+function registerClientReleaseWithSw() {
+    if (swClientRegistered || !isProductionManifest || !isControlledByOwnScope()) return;
+    swClientRegistered = true;
+    try {
+        navigator.serviceWorker.controller.postMessage({
+            type: "register-client-release",
+            release: docRelease,
+        });
+    } catch {
+        swClientRegistered = false;
+    }
+}
+
+navigator?.serviceWorker?.addEventListener?.("message", (event) => {
+    if (event?.data?.type === "query-active-release" && isProductionManifest) {
+        try {
+            event.ports?.[0]?.postMessage?.({ release: docRelease });
+        } catch {
+            // Ignore closed MessagePort.
+        }
+    }
+});
+
+function collectSubmittedFontBuffersObject() {
+    if (submittedFontBuffers.size === 0) return null;
+    const out = {};
+    for (const [url, buf] of submittedFontBuffers.entries()) {
+        out[url] = buf.slice(0);
+    }
+    return out;
+}
+
+function schedulePostAuthWarmUp(forceUpdate = false) {
+    if (!canUseShellSw() || hasDeviceParam || deviceCode) return;
+    if (swWarmScheduled && !forceUpdate) return;
+    swWarmScheduled = true;
+    const regPromise = ensureSwRegistration();
+    void (async () => {
+        try {
+            const registration = (await regPromise) ?? (await navigator.serviceWorker.ready);
+            if (forceUpdate && typeof registration?.update === "function") {
+                await registration.update().catch(() => {});
+            }
+            const readyReg = await navigator.serviceWorker.ready;
+            const active = readyReg?.active;
+            if (!active) return;
+            const donatedBuffers = collectSubmittedFontBuffersObject();
+            const reply = await postSwMessageWithReply(active, {
+                type: "warm-release",
+                release: docRelease,
+                protocol: docProtocol,
+                firstVisitUncontrolled: !initiallyControlled && !recoveredFromRecoveryUrl,
+                fontBuffers: donatedBuffers,
+            }, 15_000);
+            if (reply?.ok && donatedBuffers) {
+                for (const url of Object.keys(donatedBuffers)) {
+                    submittedFontBuffers.delete(url);
+                }
+            }
+        } catch {
+            // SW warm-up is strictly best-effort and never blocks the app.
+        }
+    })();
+}
+
+function submitStartupFontBuffer(pathOrUrl, buffer) {
+    if (!isProductionManifest || !(buffer instanceof ArrayBuffer)) return false;
+    if (initiallyControlled || recoveredFromRecoveryUrl || !canUseShellSw()) return false;
+    const canonicalUrl = resolveCanonicalAssetUrl(pathOrUrl);
+    if (!canonicalUrl) return false;
+    const asset = [...shellManifest.assetsByPath.values()].find(
+        (item) => new URL(item.url, base).href === canonicalUrl,
+    );
+    if (!asset || asset.mime !== "font/ttf" || !asset.role.startsWith("startup-font-")) return false;
+    if (buffer.byteLength !== asset.bytes) return false;
+    const copy = buffer.slice(0);
+    submittedFontBuffers.set(canonicalUrl, copy);
+    if (authAdmitted) {
+        void (async () => {
+            try {
+                const readyReg = await navigator.serviceWorker.ready;
+                const active = readyReg?.active;
+                if (!active) return;
+                const reply = await postSwMessageWithReply(active, {
+                    type: "warm-release",
+                    release: docRelease,
+                    protocol: docProtocol,
+                    firstVisitUncontrolled: true,
+                    fontBuffers: { [canonicalUrl]: copy.slice(0) },
+                }, 10_000);
+                if (reply?.ok) {
+                    submittedFontBuffers.delete(canonicalUrl);
+                }
+            } catch {
+                // Best-effort font buffer donation only.
+            }
+        })();
+    }
+    return true;
+}
+
+function cancelSpeculativeFonts() {
+    speculativePreloadCancel?.();
+    speculativePreloadCancel = null;
+    speculativeFontPreload = null;
+}
+
+function takeSpeculativeStartupFonts() {
+    const slot = speculativeFontPreload;
+    speculativeFontPreload = null;
+    speculativePreloadCancel = null;
+    if (!slot || slot.canceled || slot.generation !== authGeneration) return null;
+    slot.buffers = null;
+    return slot.promise;
+}
+
+function takeSpeculativeStartupFontsState() {
+    const slot = speculativeFontPreload;
+    speculativeFontPreload = null;
+    speculativePreloadCancel = null;
+    if (!slot || slot.canceled || slot.generation !== authGeneration) return null;
+    if (slot.ready && slot.buffers) {
+        const buffers = slot.buffers;
+        slot.buffers = null;
+        return { ready: true, buffers, promise: null };
+    }
+    return { ready: false, buffers: null, promise: slot.promise };
+}
+
+function onFontLoadFailed() {
+    invalidateHandoff();
+    cancelSpeculativeFonts();
+}
+
+function startHotSpeculation(gen) {
+    cancelSpeculativeFonts();
+    // Strict synchronous gate: controlled by our exact SW scope + zero query string + production manifest.
+    if (!isProductionManifest || hasAnyQuery || hasDeviceParam || isRecoveringEntry) return false;
+    if (!isControlledByOwnScope() || typeof globalThis.caches?.has !== "function") return false;
+
+    const entry = { generation: gen, canceled: false, ready: false, buffers: null, promise: null };
+    speculativePreloadCancel = () => {
+        entry.canceled = true;
+        entry.ready = false;
+        entry.buffers = null;
+        if (speculativeFontPreload === entry) speculativeFontPreload = null;
+    };
+
+    entry.promise = (async () => {
+        const [hasMeta, hasObj] = await Promise.all([
+            globalThis.caches.has(shellCacheNames.meta),
+            globalThis.caches.has(shellCacheNames.objects),
+        ]);
+        if (entry.canceled || gen !== authGeneration || !hasMeta || !hasObj) return null;
+
+        const [metaCache, objCache] = await Promise.all([
+            globalThis.caches.open(shellCacheNames.meta),
+            globalThis.caches.open(shellCacheNames.objects),
+        ]);
+        if (entry.canceled || gen !== authGeneration) return null;
+
+        const currentResp = await metaCache.match(new URL("__kodex_shell__/current", base).href);
+        if (!currentResp) return null;
+        const currentMeta = await currentResp.json().catch(() => null);
+        if (currentMeta?.schema !== SHELL_SCHEMA_VERSION || currentMeta?.release !== docRelease) return null;
+
+        const [snapMetaResp, snapHtmlResp] = await Promise.all([
+            metaCache.match(new URL(`__kodex_shell__/snapshot/${docRelease}/meta`, base).href),
+            metaCache.match(new URL(`__kodex_shell__/snapshot/${docRelease}/index.html`, base).href),
+        ]);
+        if (!snapMetaResp || !snapHtmlResp) return null;
+        const snapMeta = await snapMetaResp.json().catch(() => null);
+        if (snapMeta?.schema !== SHELL_SCHEMA_VERSION || snapMeta?.release !== docRelease) return null;
+
+        const startupAssets = shellManifest.model.assets.filter((asset) => asset.policy === "immutable-sw-startup");
+        if (startupAssets.length === 0) return null;
+        const cachedKeySet = new Set((await objCache.keys()).map((req) => req.url));
+        for (const asset of startupAssets) {
+            if (!cachedKeySet.has(new URL(asset.url, base).href)) return null;
+        }
+        if (entry.canceled || gen !== authGeneration) return null;
+
+        // Hot gate passed: start document-level module import and read-only cached 3-font read concurrently with auth1.
+        void ensureAppLoaded();
+
+        const startupFontRoles = ["startup-font-sc", "startup-font-mono-regular", "startup-font-mono-bold"];
+        const fontAssets = startupFontRoles
+            .map((role) => shellManifest.assetsByRole.get(role)?.[0])
+            .filter(Boolean);
+        const buffers = {};
+        await Promise.all(fontAssets.map(async (asset) => {
+            const url = new URL(asset.url, base).href;
+            // Read strictly from CacheStorage; never trigger network font fetches before authorization.
+            const resp = await objCache.match(url);
+            if (!resp) throw new Error(`Missing cached startup font: ${asset.path}`);
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength !== asset.bytes) {
+                throw new Error(`Cached startup font length mismatch for ${asset.path}`);
+            }
+            buffers[asset.path] = buf;
+        }));
+        if (entry.canceled || gen !== authGeneration) return null;
+        entry.ready = true;
+        entry.buffers = buffers;
+        return buffers;
+    })().catch(() => {
+        entry.ready = false;
+        entry.buffers = null;
+        if (speculativeFontPreload === entry) speculativeFontPreload = null;
+        return null;
+    });
+
+    speculativeFontPreload = entry;
+    return true;
+}
+
+async function repairAsset(pathOrUrl) {
+    invalidateHandoff();
+    const canonicalUrl = resolveCanonicalAssetUrl(pathOrUrl);
+    if (!canonicalUrl) return { ok: false, repaired: false, reason: "unknown-asset" };
+    if (repairedAssetUrls.has(canonicalUrl)) {
+        return { ok: false, repaired: false, reason: "repair-budget-exhausted" };
+    }
+    repairedAssetUrls.add(canonicalUrl);
+    if (isControlledByOwnScope()) {
+        const result = await postSwMessageWithReply(navigator.serviceWorker.controller, {
+            type: "repair-asset",
+            url: canonicalUrl,
+            release: docRelease,
+        }, 10_000);
+        return result ?? { ok: false, repaired: false, reason: "sw-no-reply" };
+    }
+    return { ok: true, repaired: false, reloadDirect: true, url: canonicalUrl };
+}
+
+// Verify X-Kodex-Web-Release on production 200 session responses.
+// Only when the header is missing or malformed on a production 200 response do we
+// perform a single fresh asset-manifest.json proof request.
+async function verifyProductionRelease(response) {
+    if (!isProductionManifest || response.status !== 200) {
+        return { state: "not-applicable", release: null, diagnostic: null };
+    }
+    const headerValue = response.headers?.get?.("X-Kodex-Web-Release")?.trim() ?? "";
+    if (hex64Pattern.test(headerValue)) {
+        if (headerValue === docRelease) {
+            return { state: "matched", release: headerValue, diagnostic: null };
+        }
+        return {
+            state: "mismatch",
+            release: headerValue,
+            diagnostic: "A newer Kodex Web release is active on the server. Reload to continue.",
+        };
+    }
+
+    const manifestUrl = new URL("asset-manifest.json", base);
+    try {
+        const manifestResponse = await fetch(manifestUrl, {
+            method: "GET",
+            mode: "same-origin",
+            credentials: "omit",
+            cache: "no-store",
+            redirect: "error",
+            referrerPolicy: "strict-origin",
+            headers: { "Accept": "application/json" },
+            signal: AbortSignal.timeout?.(10_000),
+        });
+        if (!manifestResponse.ok) {
+            void manifestResponse.body?.cancel?.().catch(() => {});
+            return {
+                state: "proof-failed",
+                release: null,
+                diagnostic: `${manifestUrl.pathname}: HTTP ${manifestResponse.status}; could not verify Kodex Web release after missing X-Kodex-Web-Release header.`,
+            };
+        }
+        const manifest = await readBoundedJson(manifestResponse, maxManifestResponseBytes, { label: "Manifest" });
+        const freshRelease = typeof manifest?.release === "string" && hex64Pattern.test(manifest.release)
+            ? manifest.release : null;
+        if (!freshRelease) {
+            return {
+                state: "proof-failed",
+                release: null,
+                diagnostic: `${manifestUrl.pathname}: invalid release identity while verifying Kodex Web release.`,
+            };
+        }
+        if (freshRelease === docRelease) {
+            return { state: "matched", release: freshRelease, diagnostic: null };
+        }
+        return {
+            state: "mismatch",
+            release: freshRelease,
+            diagnostic: "A newer Kodex Web release is active on the server. Reload to continue.",
+        };
+    } catch (error) {
+        return {
+            state: "proof-failed",
+            release: null,
+            diagnostic: withDiagnostic("Could not verify Kodex Web release from asset-manifest.json.", error).message,
+        };
     }
 }
 
@@ -159,6 +699,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
         return;
     }
     const requestId = response.headers.get("X-Request-Id");
+    const errorMeta = { httpStatus: response.status, requestId };
     const describe = (result) => {
         const title = response.status === 429 ? "Too many attempts. Try again later." : failureMessage(response.status);
         const context = diagnosticText(`${url.pathname}: HTTP ${response.status}${requestId ? `; requestId: ${requestId}` : ""}`, secrets);
@@ -170,12 +711,24 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     } catch (error) {
         const diagnostic = describe(error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets));
         if (sessionProbe && response.status === 401) {
-            return { authenticated: false, diagnostic };
+            return {
+                authenticated: false,
+                httpStatus: 401,
+                protocol: "",
+                tokenLabel: null,
+                release: null,
+                releaseState: "not-applicable",
+                releaseMismatch: false,
+                releaseDiagnostic: null,
+                protocolMismatch: false,
+                protocolDiagnostic: null,
+                diagnostic,
+            };
         }
         if (sessionProbe && (temporarySessionStatus(response.status) || (response.ok && temporaryFetchError(error)))) {
-            throw new TemporarySessionError(diagnostic);
+            throw new TemporarySessionError(diagnostic, errorMeta);
         }
-        throw new DisplayError(diagnostic);
+        throw new DisplayError(diagnostic, { ...errorMeta, protocolMismatch: response.status === 426 });
     }
     secretValues(result, secrets);
     const detail = result == null ? "" : typeof result === "object" && !Array.isArray(result)
@@ -183,54 +736,182 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     if (sessionProbe) {
         if (response.status === 401) {
             return {
-                ...result, authenticated: false,
+                ...result,
+                authenticated: false,
+                httpStatus: 401,
+                protocol: "",
+                tokenLabel: null,
+                release: null,
+                releaseState: "not-applicable",
+                releaseMismatch: false,
+                releaseDiagnostic: null,
+                protocolMismatch: false,
+                protocolDiagnostic: null,
                 diagnostic: describe(detail),
             };
         }
         if (response.ok && typeof result?.authenticated === "boolean") {
             if (workspace && result.authenticated &&
                 (typeof result.business_protocol !== "string" || !result.business_protocol.trim())) {
-                throw new DisplayError(describe("Invalid session response: 'business_protocol' must be a non-empty string."));
+                throw new DisplayError(
+                    describe("Invalid session response: 'business_protocol' must be a non-empty string."),
+                    errorMeta,
+                );
             }
             if (workspace && result.authenticated && result.token_label != null && typeof result.token_label !== "string") {
-                throw new DisplayError(describe("Invalid session response: 'token_label' must be a string or null."));
+                throw new DisplayError(
+                    describe("Invalid session response: 'token_label' must be a string or null."),
+                    errorMeta,
+                );
             }
+            const releaseCheck = await verifyProductionRelease(response);
+            const protocol = result.authenticated ? (result.business_protocol ?? "") : "";
+            const protocolMismatch = isProductionManifest && result.authenticated &&
+                Boolean(docProtocol) && protocol !== docProtocol;
+            const protocolDiagnostic = protocolMismatch
+                ? `Cloud backend business protocol (${protocol}) is incompatible with this Web client (${docProtocol}).`
+                : null;
             return {
                 ...result,
+                authenticated: result.authenticated,
+                httpStatus: response.status,
+                protocol,
+                tokenLabel: result.authenticated ? (result.token_label ?? null) : null,
+                release: releaseCheck.release,
+                releaseState: releaseCheck.state,
+                releaseMismatch: releaseCheck.state === "mismatch" || releaseCheck.state === "proof-failed",
+                releaseDiagnostic: releaseCheck.diagnostic,
+                protocolMismatch,
+                protocolDiagnostic,
                 diagnostic: result.authenticated ? result.diagnostic
                     : detail ? describe(detail) : undefined,
             };
         }
-        if (response.ok) throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."));
+        if (response.ok) {
+            throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."), errorMeta);
+        }
     } else if (response.ok) {
         if ((path === "login" || path === "login/password" || path === "passkey/login/verify") &&
             result?.authenticated !== true) {
-            throw new DisplayError(describe(["Sign-in response did not confirm authentication.", detail].filter(Boolean).join("\n")));
+            throw new DisplayError(
+                describe(["Sign-in response did not confirm authentication.", detail].filter(Boolean).join("\n")),
+                errorMeta,
+            );
         }
         return result;
     }
-    if (sessionProbe && temporarySessionStatus(response.status)) throw new TemporarySessionError(describe(detail));
-    throw new DisplayError(describe(detail));
+    if (sessionProbe && temporarySessionStatus(response.status)) {
+        throw new TemporarySessionError(describe(detail), errorMeta);
+    }
+    throw new DisplayError(describe(detail), { ...errorMeta, protocolMismatch: response.status === 426 });
 }
 
-function session(workspace = false) {
+function session(workspace = true) {
     return authRequest("session", undefined, () => "Could not check the Kodex session.", { sessionProbe: true, workspace });
 }
 
+function invalidateHandoff() {
+    pendingHandoff = null;
+}
+
+function revokePasskeyAndSlot() {
+    pendingHandoff = null;
+    passkeyRegistrationAllowed = false;
+    delete globalThis.kodexRegisterPasskey;
+}
+
+function revokeSessionUi() {
+    revokePasskeyAndSlot();
+    browserAuthenticated = false;
+    authAdmitted = false;
+}
+
+function takeHandoffSession() {
+    // Synchronously clear the private slot BEFORE returning in the same JS task.
+    const slot = pendingHandoff;
+    pendingHandoff = null;
+    if (!slot) return null;
+    if (slot.documentId !== documentId || slot.generation !== authGeneration) return null;
+    if (isProductionManifest && slot.release !== docRelease) return null;
+    return {
+        authenticated: true,
+        protocol: slot.protocol,
+        tokenLabel: slot.tokenLabel,
+        generation: slot.generation,
+        release: slot.release,
+        httpStatus: slot.httpStatus,
+        transientUnavailable: false,
+        releaseMismatch: false,
+        protocolMismatch: false,
+        failure: null,
+    };
+}
+
 async function workspaceSession() {
+    const gen = ++authGeneration;
+    pendingHandoff = null;
     try {
         const status = await session(true);
+        if (status.releaseMismatch) {
+            revokeSessionUi();
+            notifySwRevalidateRelease("workspace-release-mismatch", status.release);
+            return {
+                authenticated: false,
+                protocol: status.protocol,
+                tokenLabel: null,
+                generation: gen,
+                release: status.release,
+                httpStatus: status.httpStatus,
+                transientUnavailable: false,
+                releaseMismatch: true,
+                protocolMismatch: false,
+                failure: status.releaseDiagnostic || "A newer Kodex Web release is active on the server. Reload to continue.",
+            };
+        }
+        if (status.protocolMismatch) {
+            revokeSessionUi();
+            notifySwRevalidateRelease("workspace-protocol-mismatch", status.release);
+            return {
+                authenticated: false,
+                protocol: status.protocol,
+                tokenLabel: null,
+                generation: gen,
+                release: status.release,
+                httpStatus: status.httpStatus,
+                transientUnavailable: false,
+                releaseMismatch: false,
+                protocolMismatch: true,
+                failure: status.protocolDiagnostic || "Cloud backend protocol is incompatible with this Web client.",
+            };
+        }
         return {
             authenticated: status.authenticated,
-            protocol: status.authenticated ? status.business_protocol : "",
-            tokenLabel: status.authenticated ? (status.token_label ?? null) : null,
+            protocol: status.authenticated ? status.protocol : "",
+            tokenLabel: status.authenticated ? status.tokenLabel : null,
+            generation: gen,
+            release: status.release,
+            httpStatus: status.httpStatus,
             transientUnavailable: false,
+            releaseMismatch: false,
+            protocolMismatch: false,
             failure: null,
         };
     } catch (error) {
+        const protocolConflict = error?.protocolMismatch === true || error?.httpStatus === 426;
+        if (protocolConflict) {
+            revokeSessionUi();
+            notifySwRevalidateRelease("workspace-http-426", null);
+        }
         return {
-            authenticated: false, protocol: "", tokenLabel: null,
+            authenticated: false,
+            protocol: "",
+            tokenLabel: null,
+            generation: gen,
+            release: error?.release ?? null,
+            httpStatus: error?.httpStatus ?? 0,
             transientUnavailable: error instanceof TemporarySessionError,
+            releaseMismatch: error?.releaseMismatch === true,
+            protocolMismatch: protocolConflict,
             failure: error instanceof DisplayError ? error.message : errorDiagnostic(error),
         };
     }
@@ -293,7 +974,9 @@ function credentialJson(credential) {
 }
 
 async function registerPasskey(label) {
-    if (!browserAuthenticated) throw new DisplayError("Sign in to this browser before registering a passkey.");
+    if (!browserAuthenticated || !passkeyRegistrationAllowed) {
+        throw new DisplayError("Sign in to this browser before registering a passkey.");
+    }
     if (!supportedPasskeys()) throw new DisplayError("Passkeys are unavailable in this browser or on this origin.");
     if (typeof label !== "string" || !label.trim() || label.trim().length > 128) {
         throw new DisplayError("Use a passkey label of 1–128 characters.");
@@ -323,41 +1006,276 @@ async function registerPasskey(label) {
     }
 }
 
+function isConstrainedNetwork() {
+    const conn = navigator?.connection;
+    if (!conn) return false;
+    return conn.saveData === true || conn.effectiveType === "slow-2g" || conn.effectiveType === "2g";
+}
+
+function maybePreloadStartupWasms() {
+    if (wasmPreloaded || !isProductionManifest || hasAnyQuery || hasDeviceParam || isRecoveringEntry) return;
+    if (isConstrainedNetwork() || typeof document?.createElement !== "function" || !document.head?.appendChild) return;
+    wasmPreloaded = true;
+    for (const role of ["app-wasm", "skiko-wasm"]) {
+        const asset = shellManifest.assetsByRole.get(role)?.[0];
+        if (!asset) continue;
+        const link = document.createElement("link");
+        link.rel = "preload";
+        link.as = "fetch";
+        link.type = "application/wasm";
+        link.crossOrigin = "anonymous";
+        link.href = new URL(asset.url, base).href;
+        document.head.appendChild(link);
+    }
+}
+
+function showUpdateBanner(message) {
+    if (!updateBanner) return;
+    if (updateBannerMessage && message) updateBannerMessage.textContent = message;
+    updateBanner.hidden = false;
+}
+
+if (updateBannerReload) {
+    updateBannerReload.addEventListener("click", () => location.reload());
+}
+
+function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry = null } = {}) {
+    if (!veil) return;
+    if (veilMessage) {
+        veilMessage.setAttribute("role", isError ? "alert" : "status");
+        veilMessage.textContent = message;
+    }
+    if (veilRetry) {
+        veilRetry.hidden = !showRetry;
+        veilRetry.onclick = onRetry;
+    }
+    veil.hidden = false;
+}
+
+function hideBfCacheVeil() {
+    cancelBfCacheRetry?.();
+    cancelBfCacheRetry = null;
+    if (!veil) return;
+    veil.hidden = true;
+    if (veilRetry) {
+        veilRetry.hidden = true;
+        veilRetry.onclick = null;
+    }
+}
+
 function removeGate() {
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
     view = undefined;
+    continueGatePending = false;
     shell.replaceChildren();
     shell.hidden = true;
 }
 
-function openApp() {
+function handleVersionOrReleaseConflict(reason, diagnostic, observedRelease = null) {
+    revokeSessionUi();
+    cancelSpeculativeFonts();
+    const fallbackRender = () => {
+        renderGate(null, diagnostic || "A newer version of Kodex Web is available. Reload the page to continue.", {
+            isError: true,
+            retry: () => location.reload(),
+            retryLabel: "Reload page",
+        });
+    };
+    if (workspaceActive) {
+        notifySwRevalidateRelease(reason, observedRelease);
+        showUpdateBanner(diagnostic || "A newer version of Kodex Web is available. Save or finish editing, then reload when ready.");
+        return;
+    }
+    if (isControlledByOwnScope() && !hasDeviceParam && !deviceCode && !isRecoveringEntry) {
+        void postSwMessageWithReply(navigator.serviceWorker.controller, {
+            type: "revalidate-release",
+            reason,
+            currentRelease: docRelease,
+            observedRelease,
+        }, 500).finally(() => {
+            if (!bootGuard?.recoverOnce?.(reason, diagnostic)) {
+                fallbackRender();
+            }
+        });
+        return;
+    }
+    notifySwRevalidateRelease(reason, observedRelease);
+    if (!hasDeviceParam && !deviceCode && bootGuard?.recoverOnce?.(reason, diagnostic)) {
+        return;
+    }
+    fallbackRender();
+}
+
+function surfaceModuleFailure(error) {
+    revokeSessionUi();
+    cancelSpeculativeFonts();
+    app.hidden = true;
+    app.replaceChildren();
+    const diagnostic = withDiagnostic("Could not start Kodex Web.", error).message;
+    bootGuard?.markModuleFailure?.(diagnostic);
+    if (isProductionManifest && !hasDeviceParam && !deviceCode && !workspaceActive && !isRecoveringEntry) {
+        const badUrls = ["app-script", "app-wasm", "skiko-wasm"]
+            .map((role) => shellManifest.assetsByRole.get(role)?.[0])
+            .filter(Boolean)
+            .map((asset) => new URL(asset.url, base).href);
+        if (isControlledByOwnScope() && badUrls.length > 0) {
+            void Promise.all(
+                badUrls.map((url) => postSwMessageWithReply(navigator.serviceWorker.controller, {
+                    type: "invalidate-asset",
+                    url,
+                    release: docRelease,
+                }, 400)),
+            ).finally(() => {
+                if (!bootGuard?.recoverOnce?.("module-failure", diagnostic)) {
+                    renderGate(null, diagnostic, {
+                        isError: true,
+                        retry: () => location.reload(),
+                        retryLabel: "Reload page",
+                    });
+                }
+            });
+            return;
+        }
+        if (bootGuard?.recoverOnce?.("module-failure", diagnostic)) {
+            return;
+        }
+    }
+    renderGate(null, diagnostic, {
+        isError: true,
+        retry: () => location.reload(),
+        retryLabel: "Reload page",
+    });
+}
+
+function onAppMountedSuccessfully() {
+    bootGuard?.markAppMounted?.();
+    if (isRecoveringEntry && !recoveredFromRecoveryUrl) {
+        recoveredFromRecoveryUrl = true;
+        try {
+            const clean = new URL(location.href);
+            clean.searchParams.delete("kodex-recover");
+            globalThis.history?.replaceState?.(null, "", clean.href);
+        } catch {
+            // Ignore history restrictions.
+        }
+        if (!moduleFailure) {
+            schedulePostAuthWarmUp(true);
+        }
+        return;
+    }
+    if (!moduleFailure) {
+        schedulePostAuthWarmUp(false);
+    }
+}
+
+function ensureAppLoaded() {
+    appLoad ??= import(new URL(app.dataset.module, base).href).then(async (module) => {
+        const entry = module?.["app-web"] ?? module?.default ?? globalThis["app-web"];
+        if (entry && typeof entry.then === "function") await entry;
+        if (moduleFailure) return;
+        if (registeredMount) {
+            tryCompleteAdmission();
+        } else if (appAwaitingReady) {
+            // Real :app-web runtime is asynchronously awaiting Skiko readiness and will call
+            // either registerAppMount(...) or reportModuleFailure(...).
+        } else if (authAdmitted && !appMounted) {
+            // Compatibility path for lightweight test modules that run directly without registerAppMount.
+            appMounted = true;
+            handedOffToKotlin = true;
+            removeGate();
+            browserAuthenticated = true;
+            passkeyRegistrationAllowed = true;
+            globalThis.kodexRegisterPasskey = registerPasskey;
+            app.hidden = false;
+            onAppMountedSuccessfully();
+        }
+    }).catch((error) => {
+        reportModuleFailure(error);
+    });
+    return appLoad;
+}
+
+function tryCompleteAdmission() {
+    if (!authAdmitted) return;
+    if (moduleFailure) {
+        surfaceModuleFailure(moduleFailure);
+        return;
+    }
+    if (signInWaiter) {
+        const waiter = signInWaiter;
+        signInWaiter = undefined;
+        removeGate();
+        browserAuthenticated = true;
+        passkeyRegistrationAllowed = true;
+        globalThis.kodexRegisterPasskey = registerPasskey;
+        app.hidden = false;
+        onAppMountedSuccessfully();
+        waiter.resolve(null);
+        return;
+    }
+    if (appMounted) return;
+    if (registeredMount) {
+        appMounted = true;
+        handedOffToKotlin = true;
+        removeGate();
+        browserAuthenticated = true;
+        passkeyRegistrationAllowed = true;
+        globalThis.kodexRegisterPasskey = registerPasskey;
+        app.hidden = false;
+        const mount = registeredMount;
+        try {
+            mount();
+        } catch (error) {
+            appMounted = false;
+            reportModuleFailure(error);
+            return;
+        }
+        onAppMountedSuccessfully();
+        return;
+    }
+    void ensureAppLoaded();
+}
+
+function registerAppMount(mountFn) {
+    if (typeof mountFn !== "function") return false;
+    if (!registeredMount) registeredMount = mountFn;
+    tryCompleteAdmission();
+    return true;
+}
+
+function reportModuleFailure(error) {
+    if (!moduleFailure) moduleFailure = error ?? new Error("Kodex Web runtime failed to initialize.");
+    if (authAdmitted) {
+        surfaceModuleFailure(moduleFailure);
+    }
+}
+
+function issueHandoffAndAdmit(gen, status) {
+    if (gen !== authGeneration) return;
     removeGate();
     if (deviceCode) {
+        pendingHandoff = null;
+        cancelSpeculativeFonts();
         const approval = new URL("auth/device", base);
         approval.searchParams.set("user_code", deviceCode);
         location.replace(approval);
         return;
     }
-    browserAuthenticated = true;
-    globalThis.kodexRegisterPasskey = registerPasskey;
-    app.hidden = false;
-    if (signInWaiter) {
-        const waiter = signInWaiter;
-        signInWaiter = undefined;
-        waiter.resolve(null);
-        return;
-    }
-    appLoad ??= import(new URL(app.dataset.module, base).href).then(async (module) => {
-        const entry = module?.["app-web"] ?? module?.default ?? globalThis["app-web"];
-        if (entry && typeof entry.then === "function") await entry;
-    }).catch((error) => {
-        app.hidden = true;
-        app.replaceChildren();
-        renderGate(null, withDiagnostic("Could not start Kodex Web.", error).message, {
-            isError: true, retry: () => location.reload(), retryLabel: "Reload page",
+    if (lastIssuedGeneration !== gen) {
+        lastIssuedGeneration = gen;
+        pendingHandoff = Object.freeze({
+            documentId,
+            generation: gen,
+            release: status.release ?? docRelease,
+            protocol: status.protocol,
+            tokenLabel: status.tokenLabel ?? null,
+            httpStatus: status.httpStatus ?? 200,
+            authenticated: true,
         });
-    });
+    }
+    authAdmitted = true;
+    tryCompleteAdmission();
 }
 
 function setGateMessage(gate, text, isError = false) {
@@ -389,14 +1307,26 @@ function submitWith(gate, operation) {
 
 async function confirmedLogin(result) {
     if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
-    const status = await session();
+    const gen = ++authGeneration;
+    pendingHandoff = null;
+    cancelSpeculativeFonts();
+    const status = await session(true);
+    if (gen !== authGeneration) return;
+    if (status.releaseMismatch) {
+        handleVersionOrReleaseConflict("release-mismatch", status.releaseDiagnostic, status.release);
+        return;
+    }
     if (!status.authenticated) {
         throw new DisplayError([
             "Sign-in could not be confirmed. Make sure cookies are enabled and try again.",
             status.diagnostic,
         ].filter(Boolean).join("\n"));
     }
-    openApp();
+    if (status.protocolMismatch) {
+        handleVersionOrReleaseConflict("protocol-mismatch", status.protocolDiagnostic, status.release);
+        return;
+    }
+    issueHandoffAndAdmit(gen, status);
 }
 
 const passwordFailure = (status) => status === 401 ? "The username or password is incorrect." : "Password sign-in failed.";
@@ -438,10 +1368,15 @@ async function conditionalPasskey(loginView) {
     }
 }
 
-function renderGate(status, message = "", { isError = false, retry = () => probe(true), retryLabel = "Check session again" } = {}) {
+function renderGate(status, message = "", {
+    isError = false,
+    retry = () => probe(true),
+    retryLabel = "Check session again",
+    continuePending = false,
+} = {}) {
     removeGate();
-    browserAuthenticated = false;
-    delete globalThis.kodexRegisterPasskey;
+    revokeSessionUi();
+    continueGatePending = continuePending;
     app.hidden = true;
     const card = template.content.firstElementChild.cloneNode(true);
     const find = (id) => card.querySelector(`#${id}`);
@@ -511,28 +1446,89 @@ function renderGate(status, message = "", { isError = false, retry = () => probe
     }
     shell.append(card);
     shell.hidden = false;
+    bootGuard?.markGateVisible?.();
     if (!find("passkey-login").hidden) void conditionalPasskey(gate);
     return gate;
 }
 
 async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000) {
+    if (shellManifest.corrupted) {
+        handleVersionOrReleaseConflict("corrupted-manifest", "Kodex Web shell manifest is invalid. Reload to continue.");
+        return;
+    }
+    const gen = ++authGeneration;
+    pendingHandoff = null;
+    cancelSpeculativeFonts();
+    view?.cancelSessionRetry?.();
+    view?.conditional?.abort();
+    if (isProductionManifest && !hasDeviceParam && !deviceCode) {
+        registerClientReleaseWithSw();
+        if (!isRecoveringEntry) {
+            void ensureSwRegistration();
+        }
+    }
+    if (useExistingSession) {
+        const speculatingHot = startHotSpeculation(gen);
+        if (!speculatingHot) {
+            maybePreloadStartupWasms();
+        }
+    }
     try {
-        const status = await session();
-        if (status.authenticated && useExistingSession) openApp();
-        else if (status.authenticated) renderGate(status, notice || "A browser session is available.", {
-            isError, retryLabel: "Continue to Kodex",
-        });
-        else renderGate(status, [notice, status.diagnostic].filter(Boolean).join("\n"), { isError });
+        const status = await session(true);
+        if (gen !== authGeneration) return;
+        if (status.releaseMismatch) {
+            cancelSpeculativeFonts();
+            handleVersionOrReleaseConflict("release-mismatch", status.releaseDiagnostic, status.release);
+            return;
+        }
+        if (status.authenticated && status.protocolMismatch) {
+            cancelSpeculativeFonts();
+            handleVersionOrReleaseConflict("protocol-mismatch", status.protocolDiagnostic, status.release);
+            return;
+        }
+        if (status.authenticated && useExistingSession) {
+            issueHandoffAndAdmit(gen, status);
+        } else if (status.authenticated) {
+            cancelSpeculativeFonts();
+            renderGate(status, notice || "A browser session is available.", {
+                isError,
+                retry: () => probe(true),
+                retryLabel: "Continue to Kodex",
+                continuePending: true,
+            });
+        } else {
+            cancelSpeculativeFonts();
+            renderGate(status, [notice, status.diagnostic].filter(Boolean).join("\n"), { isError });
+        }
     } catch (error) {
+        if (gen !== authGeneration) return;
+        cancelSpeculativeFonts();
+        if (error?.httpStatus === 426) {
+            revokeSessionUi();
+            notifySwRevalidateRelease("http-426", null);
+            if (isProductionManifest && !workspaceActive && !hasDeviceParam && !deviceCode &&
+                bootGuard?.recoverOnce?.("http-426", error.message)) {
+                return;
+            }
+            renderGate(null, [notice, error.message].filter(Boolean).join("\n"), {
+                isError: true,
+                retry: () => location.reload(),
+                retryLabel: "Reload page",
+            });
+            return;
+        }
         const gate = renderGate(null, [notice, error instanceof DisplayError ? error.message
             : withDiagnostic("Could not reach the Kodex backend.", error).message].filter(Boolean).join("\n"), {
-            isError: true, retry: () => probe(true, notice, isError),
+            isError: true,
+            retry: () => probe(useExistingSession, notice, isError),
         });
         if (error instanceof TemporarySessionError) {
             const wake = () => {
-                gate.cancelSessionRetry();
-                if (view === gate) void submitWith(gate, () =>
-                    probe(useExistingSession, notice, isError, Math.min(retryDelay * 2, 15_000)));
+                gate.cancelSessionRetry?.();
+                if (view === gate && gen === authGeneration) {
+                    void submitWith(gate, () =>
+                        probe(useExistingSession, notice, isError, Math.min(retryDelay * 2, 15_000)));
+                }
             };
             const timer = setTimeout(wake, retryDelay);
             globalThis.addEventListener?.("online", wake);
@@ -544,14 +1540,173 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
     }
 }
 
+function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
+    if (!workspaceActive || activeBfCacheRecheck) return activeBfCacheRecheck;
+    cancelBfCacheRetry?.();
+    cancelBfCacheRetry = null;
+    const gen = ++authGeneration;
+    pendingHandoff = null;
+    showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
+    const run = (async () => {
+        try {
+            const status = await session(true);
+            if (gen !== authGeneration || !workspaceActive) return;
+            if (status.authenticated && !status.releaseMismatch && !status.protocolMismatch) {
+                hideBfCacheVeil();
+                workspaceHooks?.onBfCacheResume?.("ok");
+                return;
+            }
+            if (status.authenticated && status.releaseMismatch && !status.protocolMismatch) {
+                hideBfCacheVeil();
+                notifySwRevalidateRelease("bfcache-release-mismatch", status.release);
+                showUpdateBanner(status.releaseDiagnostic ||
+                    "A newer version of Kodex Web is available. Save or finish editing, then reload when ready.");
+                workspaceHooks?.onBfCacheResume?.("release-mismatch");
+                return;
+            }
+            if (status.authenticated && status.protocolMismatch) {
+                hideBfCacheVeil();
+                revokePasskeyAndSlot();
+                notifySwRevalidateRelease("bfcache-protocol-mismatch", status.release);
+                showUpdateBanner(status.protocolDiagnostic ||
+                    "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
+                workspaceHooks?.onBfCacheResume?.("protocol-mismatch");
+                return;
+            }
+            hideBfCacheVeil();
+            revokeSessionUi();
+            workspaceHooks?.onBfCacheExpire?.(status.diagnostic || "Session expired.");
+        } catch (error) {
+            if (gen !== authGeneration || !workspaceActive) return;
+            const text = error instanceof DisplayError ? error.message
+                : withDiagnostic("Could not reach the Kodex backend.", error).message;
+            if (error instanceof TemporarySessionError) {
+                // Keep the active workspace and unsaved drafts alive across transient outages.
+                const wake = () => {
+                    cancelBfCacheRetry?.();
+                    cancelBfCacheRetry = null;
+                    if (workspaceActive && gen === authGeneration) {
+                        void recheckActiveWorkspaceAfterBfCache(Math.min(retryDelay * 2, 15_000));
+                    }
+                };
+                const timer = setTimeout(wake, retryDelay);
+                globalThis.addEventListener?.("online", wake);
+                cancelBfCacheRetry = () => {
+                    clearTimeout(timer);
+                    globalThis.removeEventListener?.("online", wake);
+                };
+                showBfCacheVeil(text, {
+                    isError: true,
+                    showRetry: true,
+                    onRetry: () => {
+                        cancelBfCacheRetry?.();
+                        cancelBfCacheRetry = null;
+                        void recheckActiveWorkspaceAfterBfCache(1_000);
+                    },
+                });
+                return;
+            }
+            if (error?.httpStatus === 426) {
+                hideBfCacheVeil();
+                revokePasskeyAndSlot();
+                notifySwRevalidateRelease("bfcache-http-426", null);
+                showUpdateBanner(text);
+                return;
+            }
+            showBfCacheVeil(text, {
+                isError: true,
+                showRetry: true,
+                onRetry: () => void recheckActiveWorkspaceAfterBfCache(1_000),
+            });
+        } finally {
+            if (activeBfCacheRecheck === run) activeBfCacheRecheck = null;
+        }
+    })();
+    activeBfCacheRecheck = run;
+    return run;
+}
+
+function handlePageHide() {
+    pendingHandoff = null;
+    authGeneration++;
+    cancelSpeculativeFonts();
+    view?.cancelSessionRetry?.();
+    view?.conditional?.abort();
+    cancelBfCacheRetry?.();
+    cancelBfCacheRetry = null;
+    activeBfCacheRecheck = null;
+    if (workspaceActive) {
+        showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
+    }
+}
+
+function handlePageShow(event) {
+    if (!event?.persisted) return;
+    if (workspaceActive) {
+        void recheckActiveWorkspaceAfterBfCache(1_000);
+        return;
+    }
+    if (handedOffToKotlin) {
+        if (signInWaiter) {
+            void probe(false);
+        } else {
+            kotlinResumeHook?.();
+        }
+        return;
+    }
+    void probe(!continueGatePending);
+}
+
+globalThis.addEventListener?.("pagehide", handlePageHide);
+globalThis.addEventListener?.("pageshow", handlePageShow);
+
 // Kotlin awaits this on a confirmed browser sign-out or session rejection. Resume the already
 // loaded app only once, after an intentional sign-in/session check; never automatically reload.
 globalThis.kodexBrowserAuth = {
     baseUrl: base.href.slice(0, -1),
+    manifest: isProductionManifest ? Object.freeze({ release: docRelease, protocol: docProtocol, isProduction: true }) : null,
+    shellCacheNames: isProductionManifest ? shellCacheNames : null,
+    isControlledByShellSw: isControlledByOwnScope,
+    resolveAssetUrl,
+    resolveAssetMeta,
     diagnosticText,
+    takeHandoffSession,
+    invalidateHandoff,
+    onFontLoadFailed,
+    takeSpeculativeStartupFonts,
+    takeSpeculativeStartupFontsState,
+    submitStartupFontBuffer,
+    repairAsset,
     workspaceSession,
+    isAuthAdmitted: () => authAdmitted,
+    currentGeneration: () => authGeneration,
+    isCurrentGeneration: (generation) => generation === authGeneration,
+    markAppAwaitingReady: () => {
+        appAwaitingReady = true;
+    },
+    registerAppMount,
+    reportModuleFailure,
+    onSignOutStarted: () => {
+        revokePasskeyAndSlot();
+    },
+    onSessionRevoked: () => {
+        revokeSessionUi();
+    },
+    setWorkspaceLifecycle: (active, hooks = null) => {
+        workspaceActive = Boolean(active);
+        workspaceHooks = active ? hooks : null;
+        if (!workspaceActive) {
+            hideBfCacheVeil();
+        }
+    },
+    setKotlinResumeHook: (hook) => {
+        kotlinResumeHook = typeof hook === "function" ? hook : null;
+    },
+    showUpdateNotice: (message) => {
+        showUpdateBanner(message);
+    },
     signOut: async () => {
-        if (!browserAuthenticated) throw new DisplayError("Browser sign-out is unavailable.");
+        if (!browserAuthenticated && !workspaceActive) throw new DisplayError("Browser sign-out is unavailable.");
         await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
     },
     signOutDiagnostic: async () => {
@@ -567,6 +1722,9 @@ globalThis.kodexBrowserAuth = {
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
             signInWaiter = { resolve, promise };
+            workspaceActive = false;
+            workspaceHooks = null;
+            hideBfCacheVeil();
             renderGate(null, "Checking Kodex session…", { retry: null });
             void probe(false, reason || "", Boolean(reason));
         }

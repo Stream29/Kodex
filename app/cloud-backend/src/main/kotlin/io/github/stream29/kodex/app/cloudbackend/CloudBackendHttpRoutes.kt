@@ -8,9 +8,6 @@ import io.lettuce.core.api.StatefulRedisConnection
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
-import io.ktor.server.http.content.CompressedFileType
-import io.ktor.server.http.content.staticFiles
-import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.queryString
 import io.ktor.server.request.receive
@@ -32,7 +29,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -95,6 +91,7 @@ internal fun Routing.installCloudHttpRoutes(
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: suspend () -> Boolean,
+    webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
 ) {
     route("/healthz") {
         install(NoStoreHeadersPlugin)
@@ -164,6 +161,9 @@ internal fun Routing.installCloudHttpRoutes(
                     PasskeyRelyingParty.from(resolveEffectiveOrigin(call, config, trustedProxies)) != null,
                 username = admin.username,
             )
+            webAssets.release?.let { release ->
+                call.response.header(KodexWebReleaseHeader, release)
+            }
             call.respond(HttpStatusCode.OK, payload)
         }
 
@@ -259,7 +259,10 @@ internal fun Routing.installCloudHttpRoutes(
     }
 }
 
-internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfig) {
+internal fun Routing.installCloudStaticWebRoutes(
+    config: CloudBackendServerConfig,
+    webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
+) {
     // Never fall back unmatched /api or /api/* routes or methods to SPA index.html.
     route("/api/{...}") {
         install(NoStoreHeadersPlugin)
@@ -267,31 +270,8 @@ internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfi
             call.respond(HttpStatusCode.NotFound)
         }
     }
-    if (config.staticDir != null) {
-        val rootDir = File(config.staticDir)
-        require(rootDir.isDirectory) { "Static web directory does not exist: ${config.staticDir}" }
-        staticFiles("/", rootDir) {
-            enableAutoHeadResponse()
-            preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
-            lastModified { null }
-            contentType { file -> cloudStaticAssetContentType(file.name) }
-        }
-    } else {
-        staticResources("/", "static/web") {
-            enableAutoHeadResponse()
-            preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
-            lastModified { null }
-            contentType { url -> cloudStaticAssetContentType(url.path) }
-        }
-    }
+    installCloudWebAssetsRoutes(webAssets)
 }
-
-private fun cloudStaticAssetContentType(path: String): ContentType? =
-    when (path.removeSuffix(".br").removeSuffix(".gz").substringAfterLast('.').lowercase()) {
-        "wasm" -> ApplicationWasm
-        "ttf" -> ContentType.Font.Ttf
-        else -> null
-    }
 
 private val OAuthCallbackSuccessHtml: String = """
     <!doctype html>
