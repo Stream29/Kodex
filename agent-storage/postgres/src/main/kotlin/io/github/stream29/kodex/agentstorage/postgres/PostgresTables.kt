@@ -15,15 +15,33 @@ import java.time.ZoneOffset
 import kotlin.time.Instant
 
 /**
+ * Rounds an [Instant] half-up to PostgreSQL `TIMESTAMPTZ` microsecond precision so SQL column
+ * values and JSON commit payloads match across macOS (µs JVM clock) and Linux (ns JVM clock).
+ */
+internal fun Instant.normalizeToPostgresMicros(): Instant {
+    val nanos = nanosecondsOfSecond
+    val remainder = nanos % 1_000
+    if (remainder == 0) return this
+    val rounded = nanos - remainder + if (remainder >= 500) 1_000 else 0
+    return if (rounded >= 1_000_000_000) {
+        Instant.fromEpochSeconds(epochSeconds + 1, 0)
+    } else {
+        Instant.fromEpochSeconds(epochSeconds, rounded)
+    }
+}
+
+/**
  * Exposed column type mapping [kotlin.time.Instant] directly to PostgreSQL `TIMESTAMPTZ`
- * (`TIMESTAMP WITH TIME ZONE`) with full sub-second precision.
+ * (`TIMESTAMP WITH TIME ZONE`) normalized to PostgreSQL microsecond precision.
  */
 public class PostgresInstantColumnType : OffsetDateTimeColumnType<Instant>() {
-    override fun toOffsetDateTime(value: Instant): OffsetDateTime =
-        OffsetDateTime.ofInstant(
-            java.time.Instant.ofEpochSecond(value.epochSeconds, value.nanosecondsOfSecond.toLong()),
+    override fun toOffsetDateTime(value: Instant): OffsetDateTime {
+        val normalized = value.normalizeToPostgresMicros()
+        return OffsetDateTime.ofInstant(
+            java.time.Instant.ofEpochSecond(normalized.epochSeconds, normalized.nanosecondsOfSecond.toLong()),
             ZoneOffset.UTC,
         )
+    }
 
     override fun fromOffsetDateTime(datetime: OffsetDateTime): Instant {
         val javaInstant = datetime.toInstant()

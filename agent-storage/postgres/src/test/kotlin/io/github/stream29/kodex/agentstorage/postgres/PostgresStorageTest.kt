@@ -1203,4 +1203,73 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(AskId(2), second.askId)
         }
     }
+
+    test("sub-microsecond timestamps normalize consistently between TIMESTAMPTZ columns and JSON commit payloads") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val storage = PostgresAgentStorage.open(db, AgentId(0))
+            storage.initialize(pgSettings("sub-micro"))
+
+            // 1. appendMessageCommit normalizes sub-microsecond nanos (testing second rollover .999999999 -> +1s).
+            val msgRaw = Instant.fromEpochSeconds(1_700_000_001L, 999_999_999)
+            val msgExpected = Instant.fromEpochSeconds(1_700_000_002L, 0)
+            val msgCommit = storage.appendMessageCommit("note", timestamp = msgRaw)
+            assertEquals(msgExpected, msgCommit.createdAt)
+            assertEquals(msgExpected, storage.getCommitExact(msgCommit.index, AgentCommitType.MessageCommitTypes).single().createdAt)
+
+            // 2. createAskUser (round up .789) + answerAskUser (round down .499) match TIMESTAMPTZ and JSON.
+            val createRaw = Instant.fromEpochSeconds(1_700_000_002L, 123_456_789)
+            val createExpected = Instant.fromEpochSeconds(1_700_000_002L, 123_457_000)
+            val created = storage.createAskUser(questions, timestamp = createRaw)
+            assertEquals(createExpected, created.createdAt)
+            val createCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            assertEquals(createExpected, createCommit.createdAt)
+            assertEquals(createCommit.createdAt, (createCommit.commit as AskUserSnapshot).entries.single().createdAt)
+
+            val answerRaw = Instant.fromEpochSeconds(1_700_000_003L, 987_654_499)
+            val answerExpected = Instant.fromEpochSeconds(1_700_000_003L, 987_654_000)
+            val answered = storage.answerAskUser(created.askId, answer, timestamp = answerRaw)
+            assertEquals(answerExpected, answered.answer?.answeredAt)
+            val answerCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            assertEquals(answerExpected, answerCommit.createdAt)
+            assertEquals(answerCommit.createdAt, (answerCommit.commit as AskUserSnapshot).entries.single().answer?.answeredAt)
+
+            // 3. cancelAskUser + cancelPendingAskUsersInTransaction + cancelRetainedSynchronousAsks match TIMESTAMPTZ and JSON.
+            val pendingOne = storage.createAskUser(questions, timestamp = Instant.fromEpochSeconds(1_700_000_004L, 111_222_333))
+            val cancelOneRaw = Instant.fromEpochSeconds(1_700_000_005L, 555_666_777)
+            val cancelOneExpected = Instant.fromEpochSeconds(1_700_000_005L, 555_667_000)
+            val cancelledOne = assertNotNull(storage.cancelAskUser(pendingOne.askId, AskUserCancellationReason.WaiterDisconnected, timestamp = cancelOneRaw))
+            assertEquals(cancelOneExpected, cancelledOne.cancelled?.cancelledAt)
+            val cancelOneCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            assertEquals(cancelOneExpected, cancelOneCommit.createdAt)
+            assertEquals(cancelOneCommit.createdAt, (cancelOneCommit.commit as AskUserSnapshot).entries.last().cancelled?.cancelledAt)
+
+            val pendingTx = storage.createAskUser(questions, timestamp = Instant.fromEpochSeconds(1_700_000_006L, 444_555_666))
+            val cancelTxRaw = Instant.fromEpochSeconds(1_700_000_007L, 888_999_500)
+            val cancelTxExpected = Instant.fromEpochSeconds(1_700_000_007L, 889_000_000)
+            val cancelledTx = db.transaction {
+                cancelPendingAskUsersInTransaction(AgentId(0), AskUserCancellationReason.WaiterDisconnected, timestamp = cancelTxRaw)
+            }.single()
+            assertEquals(pendingTx.askId, cancelledTx.askId)
+            assertEquals(cancelTxExpected, cancelledTx.cancelled?.cancelledAt)
+            val cancelTxCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            assertEquals(cancelTxExpected, cancelTxCommit.createdAt)
+            assertEquals(cancelTxCommit.createdAt, (cancelTxCommit.commit as AskUserSnapshot).entries.last().cancelled?.cancelledAt)
+
+            val syncAsk = storage.createAskUser(
+                questions,
+                timestamp = Instant.fromEpochSeconds(1_700_000_008L, 123_456_789),
+                deliveryMode = AskUserDeliveryMode.SynchronousCli,
+            )
+            val syncCancelRaw = Instant.fromEpochSeconds(1_700_000_009L, 987_654_999)
+            val syncCancelExpected = Instant.fromEpochSeconds(1_700_000_009L, 987_655_000)
+            val didCancelSync = db.transaction { cancelRetainedSynchronousAsks(0, timestamp = syncCancelRaw) }
+            assertTrue(didCancelSync)
+            val syncCancelCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            val cancelledSync = (syncCancelCommit.commit as AskUserSnapshot).entries.single { it.askId == syncAsk.askId }
+            assertEquals(syncCancelExpected, syncCancelCommit.createdAt)
+            assertEquals(syncCancelCommit.createdAt, cancelledSync.cancelled?.cancelledAt)
+            assertEquals(0, syncCancelCommit.createdAt.nanosecondsOfSecond % 1_000)
+        }
+    }
 }

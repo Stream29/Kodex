@@ -1,10 +1,8 @@
 name: Product tests
 
 "on":
-  pull_request:
-  push:
-  schedule:
-    - cron: "20 2 * * 1"
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -16,7 +14,6 @@ env:
 
 jobs:
   fast-jvm:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -26,26 +23,9 @@ jobs:
           java-version: "25"
       - uses: gradle/actions/setup-gradle@v4
       - name: Run and audit JVM, Spec API, and lint gates
-        run: |
-          log=$(mktemp)
-          trap 'rm -f "$log"' EXIT
-          for attempt in 1 2 3; do
-            set +e
-            ./gradlew --no-configuration-cache testFastJvm checkSpecApiModule :lint:test -PauditProductTests 2>&1 | tee "$log"
-            status=${PIPESTATUS[0]}
-            set -e
-            if (( status == 0 )); then
-              exit 0
-            fi
-            if (( attempt == 3 )) || ! grep -Eq "https://repo\.maven\.apache\.org/maven2/.*status code 429" "$log"; then
-              exit "$status"
-            fi
-            echo "::warning::Maven Central rate limited Gradle (attempt $attempt); retrying with cached downloads."
-            sleep "$((attempt * 15))"
-          done
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache testFastJvm checkSpecApiModule :lint:test -PauditProductTests
 
   storage:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -143,17 +123,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
-          ./gradlew --no-configuration-cache :app-cli:linkDebugExecutableLinuxX64
+          bash scripts/gradlew-retry-429.sh --no-configuration-cache :app-cli:linkDebugExecutableLinuxX64
           cli="$GITHUB_WORKSPACE/app/cli/build/bin/linuxX64/debugExecutable/kodex-cli.kexe"
           test -x "$cli"
           echo "KODEX_TEST_CLOUD_CLI=$cli" >> "$GITHUB_ENV"
       - name: Build and precompress production Wasm before storage tests
-        run: ./gradlew --no-configuration-cache :app-cloud-backend:precompressWebResources
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache :app-cloud-backend:precompressWebResources
       - name: Run and audit real-service suites
-        run: ./gradlew --no-configuration-cache --no-build-cache testStorageIntegration -PauditProductTests
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --no-build-cache testStorageIntegration -PauditProductTests
 
   platform:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -194,4 +174,4 @@ jobs:
           command -v google-chrome
           echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Run and audit platform tests
-        run: ./gradlew --no-configuration-cache ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python

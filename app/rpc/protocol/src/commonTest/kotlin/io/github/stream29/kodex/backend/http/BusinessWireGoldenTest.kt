@@ -12,6 +12,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -141,11 +142,29 @@ class BusinessWireGoldenTest {
 
     @Test
     fun deepOpaqueArraysKeepTheirNumbersWithoutUsingTheCallStack() {
-        val wire = "[".repeat(5000) + "123456789012345678901234567890e2000" + "]".repeat(5000)
+        val depth = 5000
+        val expectedLeaf = "123456789012345678901234567890e2000"
+        val wire = "[".repeat(depth) + expectedLeaf + "]".repeat(depth)
         val serializer = JsonElement.serializer()
         val encoded = BusinessJson.encode(serializer, BusinessJson.decode(serializer, wire))
         assertEquals(wire, encoded)
-        assertEquals(readBusinessJson(wire), readBusinessJson(encoded))
+        // Avoid kotlinx.serialization JsonArray.equals recursion on 5000-deep trees (overflows smaller JVM stacks).
+        var left: JsonElement = readBusinessJson(wire)
+        var right: JsonElement = readBusinessJson(encoded)
+        repeat(depth) {
+            val leftArray = left as JsonArray
+            val rightArray = right as JsonArray
+            assertEquals(1, leftArray.size)
+            assertEquals(1, rightArray.size)
+            left = leftArray[0]
+            right = rightArray[0]
+        }
+        val leftLeaf = left as JsonPrimitive
+        val rightLeaf = right as JsonPrimitive
+        assertFalse(leftLeaf.isString)
+        assertFalse(rightLeaf.isString)
+        assertEquals(expectedLeaf, leftLeaf.content)
+        assertEquals(leftLeaf, rightLeaf)
     }
 
     @Test

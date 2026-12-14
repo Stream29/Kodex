@@ -63,7 +63,13 @@ native.configureNativeLaneGuards(nativeTarget, hostOs, hostArch, fixtureSmoke)
 web.configureWebLaneGuards(fixtureSmoke)
 live.configureLiveLaneGuards(nativeTarget, fixtureSmoke)
 
-val storageProjects = setOf(":agent-storage-postgres", ":agent-session-postgres", ":agent-schedule-postgres", ":agent-turn-redis")
+val storageProjects = setOf(
+    ":agent-storage-postgres",
+    ":agent-session-postgres",
+    ":agent-schedule-postgres",
+    ":agent-turn-redis",
+    ":scheduler-postgres",
+)
 val liveProject = ":integration-test"
 val acpProject = project(":acp-backend")
 val acpPostgres = "*postgresAcpClientConfigStoreTest*"

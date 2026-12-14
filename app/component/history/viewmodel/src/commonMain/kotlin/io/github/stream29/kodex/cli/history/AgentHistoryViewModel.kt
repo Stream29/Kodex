@@ -156,7 +156,7 @@ internal class AgentHistoryViewModelImpl(
         mutablePendingScrollEffect.asStateFlow()
     private var navigationIntent: HistoryNavigationIntent? = null
     private val pendingNavigation = MutableStateFlow<PendingNavigation?>(null)
-    private var visibleItems: List<HistoryItemViewModel> = emptyList()
+    private val mutableVisibleItems = MutableStateFlow<List<HistoryItemViewModel>>(emptyList())
 
     private fun showReadProgress(progress: AgentHistoryLoadState) {
         val failure = loadState.value as? AgentHistoryLoadState.Failed
@@ -330,8 +330,9 @@ internal class AgentHistoryViewModelImpl(
 
     private fun accessRange(items: List<HistoryItemViewModel>): IntRange? {
         val accessed = accessedItem.value
+        val visible = mutableVisibleItems.value
         val positions = items.indices.filter { position ->
-            items[position] === accessed || visibleItems.any { it === items[position] }
+            items[position] === accessed || visible.any { it === items[position] }
         }
         return if (positions.isEmpty()) null else positions.first()..positions.last()
     }
@@ -398,7 +399,7 @@ internal class AgentHistoryViewModelImpl(
         if (!isCurrent(window)) return
         val current = mutableHistoryItems.value.items
         if (visibleItems.any { visible -> current.none { it === visible } }) return
-        this.visibleItems = visibleItems.toList()
+        mutableVisibleItems.value = visibleItems.toList()
         // A measured viewport supersedes speculative composition/prefetch accesses.
         accessedItem.value = visibleItems.lastOrNull()
         scheduleAccessDemand()
@@ -478,7 +479,7 @@ internal class AgentHistoryViewModelImpl(
     override fun close() {
         closed = true
         withdrawNavigation()
-        visibleItems = emptyList()
+        mutableVisibleItems.value = emptyList()
         accessedItem.value = null
         commands.close()
         releaseAllCachedItems()
@@ -934,7 +935,7 @@ internal class AgentHistoryViewModelImpl(
             invalidate: Boolean,
         ) {
             accessedItem.value = null
-            visibleItems = emptyList()
+            mutableVisibleItems.value = emptyList()
             val currentGeneration = mutableHistoryItems.value.generation
             val replacementGeneration = observedGeneration ?: if (invalidate) {
                 check(currentGeneration < Long.MAX_VALUE) {
@@ -955,7 +956,7 @@ internal class AgentHistoryViewModelImpl(
                 withdrawNavigation(preserveGeneration = replacementGeneration.takeIf {
                     observedGeneration != null && it != currentGeneration
                 })
-                visibleItems = emptyList()
+                mutableVisibleItems.value = emptyList()
                 activeGeneration = replacementGeneration
                 initialized = false
                 typedOutput = null
@@ -1227,7 +1228,7 @@ internal class AgentHistoryViewModelImpl(
             }
             if (intent.exactAnchor && exact == null) return
             accessedItem.value = null
-            visibleItems = emptyList()
+            mutableVisibleItems.value = emptyList()
             observedLatestIndex = snapshotIndex
             windowSnapshotIndex = snapshotIndex
             updateOpenMessage(batch)
@@ -1536,7 +1537,9 @@ internal class AgentHistoryViewModelImpl(
         )
         mutablePresentation.value = HistoryPresentation(mutableHistoryItems.value, streaming)
         mutableStreamingItem.value = streaming
-        visibleItems = visibleItems.filter { visible -> items.any { it === visible } }
+        mutableVisibleItems.update { currentVisible ->
+            currentVisible.filter { visible -> items.any { it === visible } }
+        }
         accessedItem.value?.let { accessed ->
             if (items.none { it === accessed }) accessedItem.compareAndSet(accessed, null)
         }

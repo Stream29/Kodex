@@ -938,7 +938,7 @@ private class HistoryHeadSut(
                 if (prev.hasOlder && prev.size > 0) {
                     lastSupersededWindow = prev
                     val pos = (prev.size - HistoryPaging.PrefetchDistance / 2).coerceIn(0, prev.size - 1)
-                    val anchor = prev[pos]
+                    val anchor = prev.peek(pos)
                     lastPagingAnchor = anchor
                     model.reportViewport(prev, listOf(anchor))
                     awaitWindowChange(prev)
@@ -949,7 +949,7 @@ private class HistoryHeadSut(
                 if (prev.hasNewer && prev.size > 0) {
                     lastSupersededWindow = prev
                     val pos = (HistoryPaging.PrefetchDistance / 2).coerceIn(0, prev.size - 1)
-                    val anchor = prev[pos]
+                    val anchor = prev.peek(pos)
                     lastPagingAnchor = anchor
                     model.reportViewport(prev, listOf(anchor))
                     awaitWindowChange(prev)
@@ -1025,7 +1025,7 @@ private class HistoryHeadSut(
                 try {
                     val triggered = if (current.hasOlder && current.size > 0) {
                         val pos = (current.size - HistoryPaging.PrefetchDistance / 2).coerceIn(0, current.size - 1)
-                        val anchor = current[pos]
+                        val anchor = current.peek(pos)
                         model.reportViewport(current, listOf(anchor))
                         true
                     } else if (storage.head.value.headIndex >= 0) {

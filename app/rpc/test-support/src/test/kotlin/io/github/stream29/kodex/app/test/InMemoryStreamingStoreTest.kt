@@ -105,9 +105,9 @@ val inMemoryStreamingStoreTest by testSuite {
                         }
                     }
                 }
-                store.publish(agentId, stream, 0L, AgentStreamEvent.MessageStarted(phase = MessagePhase.Commentary))
-                store.publish(agentId, stream, 1L, AgentStreamEvent.TextDelta(delta = "step 1"))
-                store.publish(agentId, stream, 2L, AgentStreamEvent.PartEnded)
+                store.publish(agentId, stream, AgentStreamEvent.MessageStarted(phase = MessagePhase.Commentary))
+                store.publish(agentId, stream, AgentStreamEvent.TextDelta(delta = "step 1"))
+                store.publish(agentId, stream, AgentStreamEvent.PartEnded)
                 gotDeltas.await()
 
                 // Retiring RequestLlm(stream) after MainTrackCommitIndex advancement terminates follow.

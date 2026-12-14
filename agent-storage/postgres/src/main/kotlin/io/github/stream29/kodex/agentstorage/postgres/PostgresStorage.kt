@@ -295,6 +295,7 @@ private fun <T> JdbcTransaction.appendBatch(
     result: T,
     clearArchivedAt: Boolean = false,
 ): WriteOutcome<T> {
+    val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
     validateCommitBatch(commits)
     val projection = computeBatchProjection(sqlAgentId, locked, commitIndex, commits)
     val encoded = commits.map { it.commitType.wireName to it.encodePayloadJson(OpenAiJsonCodec) }
@@ -303,7 +304,7 @@ private fun <T> JdbcTransaction.appendBatch(
         this[AgentCommitsTable.commitIndex] = commitIndex
         this[AgentCommitsTable.ordinal] = row.index
         this[AgentCommitsTable.type] = row.value.first
-        this[AgentCommitsTable.createdAt] = timestamp
+        this[AgentCommitsTable.createdAt] = normalizedTimestamp
         this[AgentCommitsTable.payloadJson] = row.value.second
     }
     val settings = commits.filterIsInstance<KodexAgentSettings>().singleOrNull()
@@ -324,7 +325,7 @@ private fun <T> JdbcTransaction.appendBatch(
             }
         }
     }
-    if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, timestamp, settings, clearArchivedAt = clearArchivedAt)
+    if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, normalizedTimestamp, settings, clearArchivedAt = clearArchivedAt)
     return WriteOutcome(
         TimelineHead(locked.revertClock, commitIndex),
         result,
@@ -339,16 +340,24 @@ private fun JdbcTransaction.cancelPendingAskUsersLocked(
     reason: AskUserCancellationReason,
     timestamp: Instant,
 ): WriteOutcome<List<AskUserEntry>> {
-    val cancellation = AskUserCancellation(reason, timestamp)
+    val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+    val cancellation = AskUserCancellation(reason, normalizedTimestamp)
     val cancelled = mutableListOf<AskUserEntry>()
     val updated = latestAskUserEntries(sqlAgentId).map { entry ->
         if (entry.isPending) entry.copy(cancelled = cancellation).also { cancelled.add(it) } else entry
     }
     if (cancelled.isEmpty()) return WriteOutcome(head = null, result = emptyList())
-    return appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(updated)), timestamp, cancelled)
+    return appendBatch(
+        sqlAgentId,
+        locked,
+        nextIndex(tailUnsafe(sqlAgentId)),
+        listOf(AskUserSnapshot(updated)),
+        normalizedTimestamp,
+        cancelled,
+    )
 }
 
-private fun JdbcTransaction.cancelRetainedSynchronousAsks(
+internal fun JdbcTransaction.cancelRetainedSynchronousAsks(
     sqlAgentId: Int,
     timestamp: Instant = Clock.System.now(),
 ): Boolean {
@@ -356,7 +365,8 @@ private fun JdbcTransaction.cancelRetainedSynchronousAsks(
     if (retained.none { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }) {
         return false
     }
-    val cancellation = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, timestamp)
+    val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+    val cancellation = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, normalizedTimestamp)
     val updated = retained.map { entry ->
         if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
             entry.copy(cancelled = cancellation)
@@ -371,7 +381,7 @@ private fun JdbcTransaction.cancelRetainedSynchronousAsks(
         this[AgentCommitsTable.commitIndex] = commitIndex
         this[AgentCommitsTable.ordinal] = 0
         this[AgentCommitsTable.type] = commit.commitType.wireName
-        this[AgentCommitsTable.createdAt] = timestamp
+        this[AgentCommitsTable.createdAt] = normalizedTimestamp
         this[AgentCommitsTable.payloadJson] = commit.encodePayloadJson(OpenAiJsonCodec)
     }
     return true
@@ -962,9 +972,17 @@ public class PostgresAgentStorage private constructor(
         expectedRevertClock: RevertClock?,
     ): IndexedAgentCommit = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
+        val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val commit = StableMessageCommit(message)
-        appendBatch(sqlAgentId, locked, index, listOf(commit), timestamp, IndexedAgentCommit(index, commit, timestamp, ordinal = 0))
+        appendBatch(
+            sqlAgentId,
+            locked,
+            index,
+            listOf(commit),
+            normalizedTimestamp,
+            IndexedAgentCommit(index, commit, normalizedTimestamp, ordinal = 0),
+        )
     }
 
     public override suspend fun createAskUser(
@@ -978,11 +996,12 @@ public class PostgresAgentStorage private constructor(
         if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
             throw AskUserDisabledException(agentId)
         }
+        val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
         val entries = latestAskUserEntries(sqlAgentId)
         val maxAskId = entries.maxOfOrNull { it.askId.value } ?: 0
         check(maxAskId < Int.MAX_VALUE) { "Agent AskId is exhausted." }
-        val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode)
-        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), timestamp, entry)
+        val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode)
+        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
     }
 
     public override suspend fun answerAskUser(
@@ -1007,7 +1026,8 @@ public class PostgresAgentStorage private constructor(
         val entry = entries[position]
         if (entry.cancelled != null) throw AskUserAlreadyCancelled(askId)
         if (entry.answer != null) throw AskUserAlreadyAnswered(askId)
-        val answered = entry.copy(answer = AskUserAnswer(response, timestamp))
+        val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+        val answered = entry.copy(answer = AskUserAnswer(response, normalizedTimestamp))
         entries[position] = answered
         val reopened = if (locked.isRoot) false else reopenAgentInTransaction(agentId)
         val outcome = appendBatch(
@@ -1015,7 +1035,7 @@ public class PostgresAgentStorage private constructor(
             locked = locked,
             commitIndex = nextIndex(tailUnsafe(sqlAgentId)),
             commits = listOf(AskUserSnapshot(entries)),
-            timestamp = timestamp,
+            timestamp = normalizedTimestamp,
             result = answered,
             clearArchivedAt = locked.isRoot,
         )
@@ -1033,9 +1053,10 @@ public class PostgresAgentStorage private constructor(
         val entries = latestAskUserEntries(sqlAgentId)
         val position = entries.indexOfFirst { it.askId == askId && it.isPending }
         if (position < 0) return@writeTimeline WriteOutcome(head = null, result = null)
-        val cancelled = entries[position].copy(cancelled = AskUserCancellation(reason, timestamp))
+        val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+        val cancelled = entries[position].copy(cancelled = AskUserCancellation(reason, normalizedTimestamp))
         val updated = entries.toMutableList().apply { set(position, cancelled) }
-        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(updated)), timestamp, cancelled)
+        appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(updated)), normalizedTimestamp, cancelled)
     }
 
     public override suspend fun cancelPendingAskUsers(

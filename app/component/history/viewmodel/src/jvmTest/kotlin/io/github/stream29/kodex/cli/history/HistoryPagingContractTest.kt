@@ -61,7 +61,7 @@ val historyPagingContractTest by testSuite {
             var page = model.historyItems.value
             var peak = page.size
             while (page.hasOlder) {
-                val anchor = page[page.size - HistoryPaging.PrefetchDistance / 2]
+                val anchor = page.peek(page.size - HistoryPaging.PrefetchDistance / 2)
                 model.reportViewport(page, listOf(anchor))
                 val next = model.awaitPageAfter(page)
                 assertTrue((0 until next.size).any { next.peek(it) === anchor })
@@ -72,7 +72,7 @@ val historyPagingContractTest by testSuite {
             assertEquals(3, (page.peek(page.size - 1) as MessageHistoryItemViewModel).index)
             assertTrue(page.hasNewer)
             while (page.hasNewer) {
-                val anchor = page[HistoryPaging.PrefetchDistance / 2]
+                val anchor = page.peek(HistoryPaging.PrefetchDistance / 2)
                 model.reportViewport(page, listOf(anchor))
                 val next = model.awaitPageAfter(page)
                 assertTrue((0 until next.size).any { next.peek(it) === anchor })
