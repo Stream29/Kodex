@@ -32,6 +32,38 @@ public class OpenAiOperationContext(public val operation: OpenAiOperation) : Abs
 public enum class OpenAiAttemptStage { Send, ResponseHeaders, FirstValidEvent, Termination }
 public enum class OpenAiCallOutcome { Success, HttpError, TransportError, StreamError, ResponseError, Cancelled }
 
+internal object OpenAiTransportWireName {
+    const val HttpSse: String = "http_sse"
+    const val WebSocketV2: String = "ws_v2"
+    val Known: Set<String> = setOf(HttpSse, WebSocketV2)
+}
+
+internal object OpenAiRequestModeWireName {
+    const val Full: String = "full"
+    const val Incremental: String = "incremental"
+    val Known: Set<String> = setOf(Full, Incremental)
+}
+
+internal object OpenAiWebSocketCompression {
+    const val PerMessageDeflate: String = "permessage-deflate"
+    const val None: String = "none"
+    val Known: Set<String> = setOf(PerMessageDeflate, None)
+}
+
+internal object OpenAiWebSocketFallbackReason {
+    const val Http400: String = "http_400"
+    const val Http404: String = "http_404"
+    const val Http405: String = "http_405"
+    const val Http426: String = "http_426"
+    const val Http501: String = "http_501"
+    const val Http5xx: String = "http_5xx"
+    const val HandshakeTimeout: String = "handshake_timeout"
+    const val HandshakeTransportError: String = "handshake_transport_error"
+    const val InvalidMaxMessageBytes: String = "invalid_max_message_bytes"
+    const val MessageTooLarge: String = "message_too_large"
+    const val SendRejected: String = "send_rejected"
+}
+
 public data class OpenAiRequestShape(
     val provider: String,
     val model: String,
@@ -65,6 +97,11 @@ public data class OpenAiAttemptResult(
     val requestEncoding: String? = null,
     val responseEncoding: String? = null,
     val compressionDowngradeReason: String? = null,
+    val transport: String? = null,
+    val requestMode: String? = null,
+    val webSocketFallbackReason: String? = null,
+    val webSocketCompression: String? = null,
+    val requestFullRawBytes: Long? = null,
 ) {
     override fun toString(): String =
         "OpenAiAttemptResult(stage=$stage, outcome=$outcome, status=$status, " +
@@ -73,7 +110,9 @@ public data class OpenAiAttemptResult(
             "usage=$usage, errorMessage=${errorMessage.escaped()}, exceptionType=$exceptionType, " +
             "exceptionMessage=${exceptionMessage.escaped()}, requestRawBytes=$requestRawBytes, " +
             "requestEncodedBytes=$requestEncodedBytes, requestEncoding=$requestEncoding, " +
-            "responseEncoding=$responseEncoding, compressionDowngradeReason=$compressionDowngradeReason)"
+            "responseEncoding=$responseEncoding, compressionDowngradeReason=$compressionDowngradeReason, " +
+            "transport=$transport, requestMode=$requestMode, webSocketFallbackReason=$webSocketFallbackReason, " +
+            "webSocketCompression=$webSocketCompression, requestFullRawBytes=$requestFullRawBytes)"
 }
 
 private fun String?.escaped(): String? = this?.let(::escapeOpenAiDiagnosticText)
@@ -117,9 +156,16 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
     private var last: OpenAiCallOutcome? = null
     private var usage: TokenUsage? = null
 
-    fun beginAttempt() {
+    fun beginAttempt(
+        transport: String? = null,
+        requestMode: String? = null,
+    ) {
         endAttempt()
-        attempt = ObservedAttempt(observer.startAttempt(++count)).also { it.observer.stage(OpenAiAttemptStage.Send) }
+        attempt = ObservedAttempt(observer.startAttempt(++count)).also {
+            it.transport = transport?.takeIf(OpenAiTransportWireName.Known::contains)
+            it.requestMode = requestMode?.takeIf(OpenAiRequestModeWireName.Known::contains)
+            it.observer.stage(OpenAiAttemptStage.Send)
+        }
     }
 
     fun requestCompression(
@@ -127,10 +173,15 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
         encodedBytes: Long,
         encoding: String,
         downgradeReason: String?,
+        requestMode: String? = OpenAiRequestModeWireName.Full,
+        fullRawBytes: Long? = rawBytes.takeIf { requestMode == OpenAiRequestModeWireName.Full },
     ) {
         attempt?.let {
+            it.transport = OpenAiTransportWireName.HttpSse
+            it.requestMode = requestMode?.takeIf(OpenAiRequestModeWireName.Known::contains)
             it.requestRawBytes = rawBytes
             it.requestEncodedBytes = encodedBytes
+            it.requestFullRawBytes = fullRawBytes
             it.requestEncoding = encoding.takeIf(OpenAiHttpEncoding.Known::contains)
             it.compressionDowngradeReason = downgradeReason
         }
@@ -139,6 +190,60 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
     fun compressionDowngrade(reason: String) {
         attempt?.let {
             it.compressionDowngradeReason = reason
+        }
+    }
+
+    fun webSocketHandshake(
+        status: Int,
+        requestId: String?,
+        oaiRequestId: String?,
+        cfRay: String?,
+        compression: String?,
+        text: OpenAiDiagnosticText,
+    ) {
+        attempt?.let {
+            it.transport = OpenAiTransportWireName.WebSocketV2
+            it.status = status
+            it.requestId = requestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.oaiRequestId = oaiRequestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.cfRay = cfRay?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.webSocketCompression = compression?.takeIf(OpenAiWebSocketCompression.Known::contains)
+            it.stage = OpenAiAttemptStage.ResponseHeaders
+            it.observer.stage(it.stage)
+        }
+    }
+
+    fun webSocketRequestSent(
+        requestMode: String,
+        fullRawBytes: Long,
+        sentRawBytes: Long,
+    ) {
+        attempt?.let {
+            it.transport = OpenAiTransportWireName.WebSocketV2
+            it.requestMode = requestMode.takeIf(OpenAiRequestModeWireName.Known::contains)
+            it.requestFullRawBytes = fullRawBytes
+            it.requestRawBytes = sentRawBytes
+            it.requestEncodedBytes = null
+        }
+    }
+
+    fun webSocketFallback(
+        reason: String,
+        requestMode: String? = null,
+        fullRawBytes: Long? = null,
+    ) {
+        attempt?.let {
+            it.transport = OpenAiTransportWireName.WebSocketV2
+            it.webSocketFallbackReason = reason
+            if (requestMode != null) {
+                it.requestMode = requestMode.takeIf(OpenAiRequestModeWireName.Known::contains)
+            }
+            if (fullRawBytes != null) {
+                it.requestFullRawBytes = fullRawBytes
+            }
+            // Unsent payloads must never be counted as uploaded bytes.
+            it.requestRawBytes = null
+            it.requestEncodedBytes = null
         }
     }
 
@@ -178,7 +283,7 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
 
     fun event(event: ResponsesStreamEvent, text: OpenAiDiagnosticText) {
         val current = attempt ?: return
-        if (event is ResponsesStreamEvent.Other) return
+        if (!event.advancesResponse()) return
         if (current.stage == OpenAiAttemptStage.ResponseHeaders) {
             current.stage = OpenAiAttemptStage.FirstValidEvent
             current.observer.stage(current.stage)
@@ -192,6 +297,12 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
                 current.terminal = OpenAiCallOutcome.ResponseError
                 current.diagnostic = event.toFailureDiagnostic()?.cleanWith(text)
             }
+            is ResponsesStreamEvent.Error -> {
+                if (current.terminal == null) {
+                    current.terminal = OpenAiCallOutcome.ResponseError
+                    current.diagnostic = event.toFailureDiagnostic()?.cleanWith(text)
+                }
+            }
             else -> Unit
         }
     }
@@ -202,11 +313,16 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
         val diagnostic = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: current.diagnostic
         val exception = if (failure is OpenAiFailureDiagnosticCarrier) failure.cause ?: failure else failure
         val status = current.status ?: diagnostic?.httpStatus
+        val isAcceptedStatus = status != null && (
+            status in 200..299 ||
+                (current.transport == OpenAiTransportWireName.WebSocketV2 && status == 101)
+            )
         val outcome = when {
             failure is CancellationException -> OpenAiCallOutcome.Cancelled
-            status != null && status !in 200..299 -> OpenAiCallOutcome.HttpError
+            status != null && !isAcceptedStatus -> OpenAiCallOutcome.HttpError
             current.terminal == OpenAiCallOutcome.ResponseError -> OpenAiCallOutcome.ResponseError
-            failure == null && current.terminal == OpenAiCallOutcome.Success -> OpenAiCallOutcome.Success
+            failure == null && current.webSocketFallbackReason == null && current.terminal == OpenAiCallOutcome.Success ->
+                OpenAiCallOutcome.Success
             status == null -> OpenAiCallOutcome.TransportError
             else -> OpenAiCallOutcome.StreamError
         }
@@ -230,6 +346,11 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
             requestEncoding = current.requestEncoding,
             responseEncoding = current.responseEncoding,
             compressionDowngradeReason = current.compressionDowngradeReason,
+            transport = current.transport,
+            requestMode = current.requestMode,
+            webSocketFallbackReason = current.webSocketFallbackReason,
+            webSocketCompression = current.webSocketCompression,
+            requestFullRawBytes = current.requestFullRawBytes,
         ))
     }
 
@@ -257,4 +378,9 @@ private class ObservedAttempt(val observer: OpenAiAttemptObservation) {
     var requestEncoding: String? = null
     var responseEncoding: String? = null
     var compressionDowngradeReason: String? = null
+    var transport: String? = null
+    var requestMode: String? = null
+    var webSocketFallbackReason: String? = null
+    var webSocketCompression: String? = null
+    var requestFullRawBytes: Long? = null
 }

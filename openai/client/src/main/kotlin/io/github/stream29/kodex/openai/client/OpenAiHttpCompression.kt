@@ -22,6 +22,7 @@ import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
 import okhttp3.Interceptor
 import okhttp3.MediaType
+import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
@@ -38,6 +39,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPInputStream
@@ -464,6 +466,73 @@ internal fun Throwable.findResponseEncodingException(): OpenAiResponseEncodingEx
         current = current.cause
     }
     return null
+}
+
+internal const val DefaultOpenAiConnectTimeoutMillis: Long = 15_000L
+
+internal class OpenAiPrivateEngine internal constructor(
+    val httpClient: HttpClient,
+    val baseOkHttpClient: OkHttpClient,
+    val webSocketOkHttpClient: OkHttpClient,
+) : AutoCloseable {
+    override fun close() {
+        var firstFailure: Throwable? = null
+        fun closeStep(action: () -> Unit) {
+            try {
+                action()
+            } catch (failure: Throwable) {
+                if (firstFailure == null) {
+                    firstFailure = failure
+                } else {
+                    firstFailure.addSuppressed(failure)
+                }
+            }
+        }
+        closeStep { httpClient.close() }
+        closeStep { baseOkHttpClient.dispatcher.executorService.shutdown() }
+        closeStep { baseOkHttpClient.connectionPool.evictAll() }
+        if (firstFailure != null) {
+            throw firstFailure
+        }
+    }
+}
+
+internal fun createOpenAiPrivateEngine(
+    config: OpenAiClientConfig,
+    zstdSupport: OpenAiZstdSupport = ProcessOpenAiZstdSupport,
+    configureOkHttp: OkHttpClient.Builder.() -> Unit = {},
+    extraConfig: HttpClientConfig<OkHttpConfig>.() -> Unit = {},
+): OpenAiPrivateEngine {
+    val decodingFailures = OpenAiResponseDecodingFailureStore()
+    val connectTimeoutMillis = minOf(DefaultOpenAiConnectTimeoutMillis, config.requestTimeoutMillis)
+    val baseOkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
+        .apply(configureOkHttp)
+        .build()
+    val httpOkHttpClient = baseOkHttpClient.newBuilder()
+        .addInterceptor(OpenAiResponsesCompressionInterceptor(zstdSupport, decodingFailures))
+        .build()
+    val webSocketOkHttpClient = baseOkHttpClient.newBuilder()
+        .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
+        .readTimeout(0L, TimeUnit.MILLISECONDS)
+        .writeTimeout(config.sseSocketTimeoutMillis, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+    val httpClient = HttpClient(OkHttp) {
+        configureOpenAiClient(config)
+        engine {
+            preconfigured = httpOkHttpClient
+        }
+        extraConfig()
+    }.also { client ->
+        client.attributes.put(OpenAiResponseDecodingFailureStoreKey, decodingFailures)
+    }
+    return OpenAiPrivateEngine(
+        httpClient = httpClient,
+        baseOkHttpClient = baseOkHttpClient,
+        webSocketOkHttpClient = webSocketOkHttpClient,
+    )
 }
 
 internal fun createOpenAiOkHttpClient(

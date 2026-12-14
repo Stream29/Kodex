@@ -6,6 +6,7 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import kotlinx.io.IOException
 import kotlinx.serialization.json.JsonArray
@@ -77,6 +78,8 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
         providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Incomplete ->
         providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
+    is ResponsesStreamEvent.Error ->
+        providerFailureReason(error.code, error.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Other -> {
         val payload = payload as? JsonObject
         val type = (payload?.get("type") as? JsonPrimitive)?.contentOrNull
@@ -106,6 +109,7 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
         errorCode = response.error?.code,
         errorType = response.error?.type,
         errorMessage = response.error?.message,
+        errorParam = response.error?.param?.let(::escapeOpenAiDiagnosticText),
         incompleteReason = response.incompleteDetails?.reason,
     )
     is ResponsesStreamEvent.Incomplete -> OpenAiFailureDiagnostic(
@@ -116,8 +120,35 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
         errorCode = response.error?.code,
         errorType = response.error?.type,
         errorMessage = response.error?.message,
+        errorParam = response.error?.param?.let(::escapeOpenAiDiagnosticText),
         incompleteReason = response.incompleteDetails?.reason,
     )
+    is ResponsesStreamEvent.Error -> {
+        val reason = providerFailureReason(error.code, error.type)
+        val quotaInMessageReason = safeFailureReason(error.message?.trim())
+            ?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
+        OpenAiFailureDiagnostic(
+            termination = if (status != null && status !in 200..299) {
+                OpenAiFailureTermination.HttpError
+            } else {
+                OpenAiFailureTermination.ResponseFailed
+            },
+            httpStatus = status,
+            reason = if (quotaInMessageReason != null &&
+                reason?.isPolicyBlock() != true &&
+                reason?.isBillingOrQuotaExhausted() != true
+            ) {
+                quotaInMessageReason
+            } else {
+                reason
+            },
+            responseId = responseId?.takeIf { it.isNotEmpty() },
+            errorCode = error.code,
+            errorType = error.type,
+            errorMessage = error.message,
+            errorParam = error.param?.let(::escapeOpenAiDiagnosticText),
+        )
+    }
     else -> null
 }?.cleanWith(OpenAiDiagnosticText())
 

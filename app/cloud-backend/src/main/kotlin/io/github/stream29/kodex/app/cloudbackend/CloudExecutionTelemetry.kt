@@ -214,8 +214,15 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                     val label = result.outcome.wireName()
                     val attrs = dims.toBuilder().put("outcome", label).put("stage", result.stage.wireName())
                     result.status?.takeIf { it in 100..599 }?.let { attrs.put("http.status_code", it.toLong()) }
+                    result.transport?.let { attrs.put("kodex.transport", it) }
+                    result.requestMode?.let { attrs.put("kodex.request.mode", it) }
+                    result.webSocketFallbackReason?.let { attrs.put("kodex.ws.fallback_reason", it) }
+                    result.webSocketCompression?.let { attrs.put("kodex.ws.compression", it) }
                     val metricAttrs = attrs.build()
                     attempt.setAllAttributes(metricAttrs)
+                    if (result.transport == "ws_v2") {
+                        attempt.setAttribute("http.request.method", "GET")
+                    }
                     result.errorCode?.let { attrs.put("error.code", it) }
                     result.errorCode?.let { attempt.setAttribute("error.code", it) }
                     result.errorType?.let { attempt.setAttribute("error.type", it) }
@@ -224,7 +231,13 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                     result.requestId?.let { attempt.setAttribute("upstream.x_request_id", it) }
                     result.oaiRequestId?.let { attempt.setAttribute("upstream.x_oai_request_id", it) }
                     result.cfRay?.let { attempt.setAttribute("upstream.cf_ray", it) }
-                    result.requestRawBytes?.let { attempt.setAttribute("kodex.http.request.raw_bytes", it) }
+                    result.requestFullRawBytes?.let { attempt.setAttribute("kodex.request.full_raw_bytes", it) }
+                    result.requestRawBytes?.let { rawBytes ->
+                        attempt.setAttribute("kodex.request.raw_bytes", rawBytes)
+                        if (result.transport != "ws_v2") {
+                            attempt.setAttribute("kodex.http.request.raw_bytes", rawBytes)
+                        }
+                    }
                     result.requestEncodedBytes?.let { attempt.setAttribute("kodex.http.request.encoded_bytes", it) }
                     result.requestEncoding?.let { attempt.setAttribute("kodex.http.request.encoding", it) }
                     result.responseEncoding?.let { attempt.setAttribute("kodex.http.response.encoding", it) }

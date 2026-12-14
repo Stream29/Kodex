@@ -8,7 +8,9 @@ import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,8 +26,18 @@ internal data class DecodedResponseEvent(
     val reasoningRemovals: Map<String, Long>? = null,
 )
 
-internal fun decodeObservedResponseEvent(data: String): DecodedResponseEvent {
+internal fun decodeObservedResponseEvent(data: String): DecodedResponseEvent =
+    decodeObservedResponseEvent(OpenAiJsonCodec.parseToJsonElement(data))
+
+internal fun decodeObservedWebSocketEvent(data: String): DecodedResponseEvent {
     val payload = OpenAiJsonCodec.parseToJsonElement(data)
+    if (payload !is JsonObject) {
+        throw SerializationException("Expected a JSON object WebSocket event frame.")
+    }
+    return decodeObservedResponseEvent(payload)
+}
+
+private fun decodeObservedResponseEvent(payload: JsonElement): DecodedResponseEvent {
     if (payload is JsonObject && (payload["type"] as? JsonPrimitive)?.contentOrNull == "response.completed") {
         val response = payload["response"] as? JsonObject
         val reasoningRemovals = response?.let(::extractReasoningRemovals)
@@ -148,7 +160,7 @@ internal class ResponseAttemptObservation {
                 )
             }
 
-            is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete -> endAttempt()
+            is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete, is ResponsesStreamEvent.Error -> endAttempt()
             else -> Unit
         }
         return ObservedResponseEvent(event)
@@ -158,8 +170,8 @@ internal class ResponseAttemptObservation {
 }
 
 internal fun ResponsesStreamEvent.advancesResponse(): Boolean = when (this) {
-    is ResponsesStreamEvent.Created, is ResponsesStreamEvent.InProgress, is ResponsesStreamEvent.Metadata ->
+    is ResponsesStreamEvent.Created, is ResponsesStreamEvent.InProgress ->
         !responseIdentifier().isNullOrBlank()
-    is ResponsesStreamEvent.Other -> false
+    is ResponsesStreamEvent.Metadata, is ResponsesStreamEvent.Other -> false
     else -> true
 }

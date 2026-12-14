@@ -23,6 +23,16 @@ public data class OpenAiClientConfig(
      * for `/responses` calls. Keys are normalized exact endpoints; empty by default.
      */
     public val requestCompressionOverrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression> = emptyMap(),
+    /** Master switch for Turn-scoped Responses WebSocket v2 transport. Defaults to enabled. */
+    public val responsesWebSocketEnabled: Boolean = true,
+    /**
+     * Explicit per-endpoint boolean overrides for Turn-scoped Responses WebSocket v2
+     * transport. Keys are normalized exact endpoints; empty by default.
+     *
+     * Non-loopback overrides may only disable (`false`) a target; only loopback test
+     * fixtures may explicitly enable (`true`) a non-default endpoint.
+     */
+    public val responsesWebSocketEndpointOverrides: Map<OpenAiCompressionEndpoint, Boolean> = emptyMap(),
 ) {
     init {
         require(requestTimeoutMillis > 0) {
@@ -42,6 +52,16 @@ public data class OpenAiClientConfig(
         }
         require(requestCompressionOverrides.keys.all { it.scheme == "https" || it.isLoopbackHttp }) {
             "requestCompressionOverrides only allows HTTPS endpoints outside loopback fixtures."
+        }
+        require(responsesWebSocketEndpointOverrides.keys.all { it.scheme == "https" || it.isLoopbackHttp }) {
+            "responsesWebSocketEndpointOverrides only allows HTTPS endpoints outside loopback fixtures."
+        }
+        require(
+            responsesWebSocketEndpointOverrides.all { (endpoint, enabled) ->
+                !enabled || endpoint.isLoopback || endpoint == DefaultCodexResponsesEndpoint
+            },
+        ) {
+            "responsesWebSocketEndpointOverrides may only disable non-loopback endpoints or enable loopback test fixtures."
         }
     }
 }
@@ -70,8 +90,11 @@ public class OpenAiCompressionEndpoint private constructor(
     public val effectivePort: Int,
     public val basePath: String,
 ) {
+    internal val isLoopback: Boolean
+        get() = host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+
     internal val isLoopbackHttp: Boolean
-        get() = scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
+        get() = scheme == "http" && isLoopback
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -98,9 +121,13 @@ public class OpenAiCompressionEndpoint private constructor(
         public fun parse(url: String): OpenAiCompressionEndpoint =
             parseEndpoint(url = url, allowHttp = false, allowNonLoopbackHttp = false)
 
+        /** Parses an HTTPS or loopback HTTP endpoint URL for loopback test fixtures. */
+        public fun parseLoopbackHttp(url: String): OpenAiCompressionEndpoint =
+            parseEndpoint(url = url, allowHttp = true, allowNonLoopbackHttp = false)
+
         /** Parses an HTTPS or loopback HTTP endpoint URL for test fixtures. */
         internal fun parseLoopbackHttpForTest(url: String): OpenAiCompressionEndpoint =
-            parseEndpoint(url = url, allowHttp = true, allowNonLoopbackHttp = false)
+            parseLoopbackHttp(url)
 
         /** Parses a runtime base URL for exact compression routing without failing non-matching targets. */
         internal fun tryParseForRouting(url: String): OpenAiCompressionEndpoint? =

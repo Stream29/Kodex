@@ -65,9 +65,34 @@ public fun interface AgentContextPrefixSource {
         resolve(settings, includeWorkspaceDocs = true)
 }
 
+/**
+ * Turn-scoped stateful transport session held by the active Turn host and borrowed by
+ * per-step [AgentLlmProvider] instances within the same Turn lease.
+ *
+ * Implementations own connection lifecycle, in-memory continuation baselines, and
+ * Turn-scoped fallback or self-heal state. Never shared across Turns, leases, forks,
+ * or Agents.
+ */
+public interface AgentLlmTurnSession : AutoCloseable {
+    /**
+     * Resets active transport connections and clears in-memory continuation baselines
+     * while preserving Turn-scoped disable latches and per-Turn counters.
+     */
+    public fun reset()
+
+    /** Idempotently releases all transport connections and resources owned by this Turn. */
+    override fun close()
+}
+
 /** Protocol-specific transitions scoped to a Turn. The runtime owns the queue and lease. */
 public interface AgentLlmProvider {
     public val switchCodec: SwitchCodec
+
+    /**
+     * Optionally opens a Turn-scoped [AgentLlmTurnSession] to be held by the active Turn host
+     * for the lifetime of a single Turn lease. Returns `null` by default for stateless providers.
+     */
+    public fun openTurnSession(): AgentLlmTurnSession? = null
 
     /** Checks prerequisites such as environment availability before any queued input is consumed. */
     public suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {}
@@ -209,6 +234,20 @@ public interface ProviderHost {
         externalSessionId: String,
         reason: String,
     ): Boolean
+
+    /**
+     * Borrows or lazily installs the Turn-scoped [AgentLlmTurnSession] owned by this Turn host.
+     *
+     * Returns `null` when this host does not manage a Turn session slot, keeping providers
+     * stateless over HTTP SSE.
+     */
+    public fun turnSession(factory: () -> AgentLlmTurnSession?): AgentLlmTurnSession? = null
+
+    /**
+     * Resets any active [AgentLlmTurnSession] owned by this Turn host without clearing
+     * Turn-scoped disable latches or per-Turn counters.
+     */
+    public fun resetTurnSession(): Unit = Unit
 }
 
 /** Typed output sink scoped to the stream that produced it, not to the current output slot. */

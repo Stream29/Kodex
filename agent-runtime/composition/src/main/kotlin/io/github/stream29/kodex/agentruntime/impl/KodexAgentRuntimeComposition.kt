@@ -304,8 +304,14 @@ private class ComposedRuntime(
             try {
                 withContext(OwnedTurn(this@ComposedRuntime, runner) + (observation ?: EmptyCoroutineContext)) { action(runner) }
             } finally {
-                release.activeHost = null
-                ranTurn = runner.ranTurn
+                try {
+                    host.closeTurnSession()
+                } catch (closeFailure: Throwable) {
+                    logger.warn(closeFailure) { "Failed to close Turn LLM session for agent $agentId lease $leaseId." }
+                } finally {
+                    release.activeHost = null
+                    ranTurn = runner.ranTurn
+                }
             }
         }
         val controlsObserver = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -805,6 +811,7 @@ private class ComposedRuntime(
                             SwitchCommitPreparationResult.Rejected(reconciled.reason, reconciled.detail)
                     }
                 }
+                host.resetTurnSession()
                 domain(
                     active = targetProvider,
                     prepareSwitchSettlement = settlementPreparer,
@@ -837,6 +844,7 @@ private class ComposedRuntime(
         }
 
         suspend fun compactAt(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int {
+            host.resetTurnSession()
             host.phase(TurnPhase.Compacting)
             return domain().compact(trigger, reason, phase).also { host.phase(TurnPhase.Running) }
         }
@@ -957,6 +965,7 @@ private class ComposedRuntime(
                                     return@withContext
                                 }
                                 resetObligations(resetNoProgress = true)
+                                host.closeTurnSession()
                                 observation?.command(command, false)
                                 failActiveTurn(
                                     host.pendingCleanupHost(), leaseId, command.commandId, "fail_turn", "CANCELLED", command.message,
@@ -1163,6 +1172,7 @@ private class ComposedRuntime(
                                 // Storage truncates all tracks and cancels old timeouts in its revert transaction.
                                 withContext(NonCancellable) {
                                     resetObligations(resetNoProgress = true)
+                                    host.resetTurnSession()
                                     val updated = host.revert(command.untilExclusive)
                                     reverted = true
                                     release.parked = true
@@ -1303,6 +1313,7 @@ private class ComposedRuntime(
                     val before = host.currentFrontier()
                     val previouslyRanTurn = ranTurn
                     ranTurn = true
+                    host.turnSession { active.openTurnSession() }
                     val result = active.requestLlm(host, turn, prefixSource)
                     if (result == RequestFinish.Deferred || result == RequestFinish.Skipped) {
                         ranTurn = previouslyRanTurn

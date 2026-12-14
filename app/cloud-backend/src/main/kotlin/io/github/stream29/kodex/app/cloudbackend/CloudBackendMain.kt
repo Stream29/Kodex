@@ -26,6 +26,8 @@ import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.OpenAiClient
+import io.github.stream29.kodex.openai.client.OpenAiClientConfig
+import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
@@ -239,9 +241,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
 }
 
 internal open class ServeCommand(
-    private val createClient: (OpenAiAuthStore) -> ModelClient = {
-        OpenAiClient(it, transportObserver = CloudTelemetry.active()?.transportObserver)
-    },
+    private val createClient: ((OpenAiAuthStore) -> ModelClient)? = null,
     private val enableTurnWakeupWorker: Boolean = true,
     private val enableTurnWatchdog: Boolean = true,
     private val telemetryQueueSize: Int = 2048,
@@ -346,8 +346,17 @@ internal open class ServeCommand(
         "--inject-kodex-system-prompt",
         help = "Append Kodex CLI guidance on supported ACP clients.",
     ).flag("--no-inject-kodex-system-prompt", default = true)
+    private val openAiWsV2Raw: String? by option(
+        "--openai-ws-v2",
+        envvar = EnvOpenAiWsV2,
+        help = "Enable ChatGPT OAuth Responses WebSocket v2 transport (true or false; default true)",
+    )
+
+    internal var openAiWsV2Enabled: Boolean = true
+        private set
 
     override fun run() {
+        openAiWsV2Enabled = parseOpenAiWsV2Enabled(openAiWsV2Raw)
         val tls = when {
             tlsCert != null && tlsKey != null -> CloudTlsConfig(
                 certificatePath = requireNotNull(tlsCert),
@@ -401,7 +410,8 @@ internal open class ServeCommand(
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
                 "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
-                "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey"
+                "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey " +
+                "openAiWsV2=$openAiWsV2Enabled"
         }
 
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
@@ -466,10 +476,17 @@ internal open class ServeCommand(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
                                 val streaming = CloudTurnStreaming(streamingStore)
+                                val effectiveCreateClient: (OpenAiAuthStore) -> ModelClient = createClient ?: { authStore ->
+                                    createCloudOpenAiClient(
+                                        authStore = authStore,
+                                        responsesWebSocketEnabled = openAiWsV2Enabled,
+                                        transportObserver = CloudTelemetry.active()?.transportObserver,
+                                    )
+                                }
                                 var acpBridges: AcpBridgeRegistry? = null
                                 try {
                                     withBackendServicesWithPersistence(
-                                        createClient = createClient,
+                                        createClient = effectiveCreateClient,
                                         checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
                                         turnStore = turnStore,
                                         mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
@@ -686,3 +703,32 @@ internal fun parsePostgresSslMode(raw: String): PostgresSslMode = when (raw.trim
         "Invalid PostgreSQL sslmode '$raw'; expected disable, require, verify-ca, or verify-full.",
     )
 }
+
+internal const val EnvOpenAiWsV2: String = "KODEX_OPENAI_WS_V2"
+
+internal fun parseOpenAiWsV2Enabled(raw: String?): Boolean {
+    if (raw == null) return true
+    return when (raw.trim().lowercase()) {
+        "true" -> true
+        "false" -> false
+        else -> throw IllegalArgumentException(
+            "Invalid $EnvOpenAiWsV2 value '${raw.take(64)}'; expected 'true' or 'false'.",
+        )
+    }
+}
+
+internal fun createCloudOpenAiClientConfig(
+    responsesWebSocketEnabled: Boolean = true,
+): OpenAiClientConfig = OpenAiClientConfig(
+    responsesWebSocketEnabled = responsesWebSocketEnabled,
+)
+
+internal fun createCloudOpenAiClient(
+    authStore: OpenAiAuthStore,
+    responsesWebSocketEnabled: Boolean = true,
+    transportObserver: OpenAiTransportObserver? = null,
+): OpenAiClient = OpenAiClient(
+    authStore = authStore,
+    config = createCloudOpenAiClientConfig(responsesWebSocketEnabled = responsesWebSocketEnabled),
+    transportObserver = transportObserver,
+)

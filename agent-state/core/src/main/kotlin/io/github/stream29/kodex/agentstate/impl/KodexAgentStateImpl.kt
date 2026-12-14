@@ -332,6 +332,7 @@ private class KodexAgentStateImpl(
                 add(StableContinuationInvalid(reason = "switch_llm"))
             }
         }
+        host.resetTurnSession()
         val commitIndex = try {
             host.commit(frontier, commits, replayThrough = replayThrough)
         } catch (failure: Throwable) {

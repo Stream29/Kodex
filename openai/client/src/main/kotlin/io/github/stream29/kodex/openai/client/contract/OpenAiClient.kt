@@ -69,6 +69,152 @@ public sealed interface OpenAiModelCatalogFetchResult {
 }
 
 /**
+ * Explicit upstream provider protocol supplied when opening or using a
+ * Turn-scoped Responses transport session.
+ *
+ * Transport code must never guess protocol capabilities from an endpoint URL
+ * or account header alone.
+ */
+public enum class OpenAiResponsesProtocol {
+    /** Verified ChatGPT OAuth subscription protocol (`chatgpt_oauth`). */
+    ChatGptOAuth,
+
+    /** OpenAI-compatible API-key or relay protocol (`codex_api`), locked to stateless HTTP SSE (L0). */
+    CodexApi,
+
+    /** Protocol evidence was not supplied; treated conservatively as stateless HTTP SSE (L0). */
+    Unknown,
+}
+
+/** Concrete wire transport chosen for one Responses attempt. */
+public enum class OpenAiResponsesTransport(public val wireName: String) {
+    HttpSse("http_sse"),
+    WebSocketV2("ws_v2"),
+}
+
+/** Whether a Responses request sent the full projected input or an incremental delta. */
+public enum class OpenAiResponsesRequestMode(public val wireName: String) {
+    Full("full"),
+    Incremental("incremental"),
+}
+
+/**
+ * Context passed to the caller's incremental selection strategy after the
+ * client projects the full [ResponsesApiRequest] snapshot and has a live
+ * WebSocket v2 connection ready for the current Turn.
+ *
+ * Callers inspect [fullRequest] and [connectionGeneration] to decide between
+ * full and incremental delivery without constructing a second wire DTO.
+ */
+public data class OpenAiResponsesWebSocketContext(
+    /** Monotonic connection generation within this Turn session (increments on every handshake). */
+    public val connectionGeneration: Long,
+    /** `true` when sending on an already-open WebSocket connection rather than a fresh handshake. */
+    public val connectionReused: Boolean,
+    /** Full [ResponsesApiRequest] snapshot projected by the client from the operation arguments. */
+    public val fullRequest: ResponsesApiRequest,
+)
+
+/** Caller selection between full and incremental WebSocket v2 `response.create` delivery. */
+public sealed interface OpenAiResponsesWireSelection {
+    /** Send the full projected [ResponsesApiRequest] with `previous_response_id` omitted. */
+    public data object Full : OpenAiResponsesWireSelection
+
+    /**
+     * Send an incremental delta referencing [previousResponseId] with [deltaInput],
+     * reusing all other projected request options from the client's full snapshot.
+     */
+    public data class Incremental(
+        public val previousResponseId: String,
+        public val deltaInput: List<ResponseItem>,
+    ) : OpenAiResponsesWireSelection {
+        init {
+            require(previousResponseId.isNotBlank()) { "previousResponseId must not be blank." }
+            require(deltaInput.isNotEmpty()) { "Incremental deltaInput must not be empty." }
+        }
+    }
+}
+
+/**
+ * Final transport dispatch metadata reported once a Turn-scoped Responses
+ * request commits to either WebSocket v2 or HTTP SSE delivery.
+ */
+public data class OpenAiResponsesDispatch(
+    public val transport: OpenAiResponsesTransport,
+    public val requestMode: OpenAiResponsesRequestMode,
+    /** Active WebSocket connection generation when [transport] is [OpenAiResponsesTransport.WebSocketV2]; `null` for HTTP SSE. */
+    public val connectionGeneration: Long?,
+    /** Full [ResponsesApiRequest] snapshot projected by the client from the operation arguments. */
+    public val fullRequest: ResponsesApiRequest,
+    /** `true` when the wire request carried a non-blank `previous_response_id`. */
+    public val usedPreviousResponseId: Boolean,
+)
+
+/**
+ * Turn-scoped streaming Responses transport session capable of reusing a single
+ * WebSocket v2 connection across sequential requests within one Turn while
+ * degrading cleanly to full HTTP SSE on the same request snapshot when required.
+ *
+ * Instances are owned by a single Turn and must not be shared across Turns,
+ * leases, forks, or concurrent sampling calls.
+ */
+public interface OpenAiResponsesTurnSession : AutoCloseable {
+    /** Active live WebSocket connection generation, or `0L` when no live connection is open. */
+    public val currentConnectionGeneration: Long
+
+    /** Whether a live WebSocket connection is currently open for this Turn session. */
+    public val isConnectionOpen: Boolean
+
+    /** Whether WebSocket v2 has been disabled for the remainder of this Turn after a fallback. */
+    public val isWebSocketDisabledForTurn: Boolean
+
+    /**
+     * Closes any active WebSocket connection and invalidates its generation
+     * without clearing [isWebSocketDisabledForTurn].
+     */
+    public fun resetConnection()
+
+    /**
+     * Executes one streaming Responses operation within this Turn session using
+     * the same flattened operation arguments as [OpenAiClient.createResponse].
+     *
+     * The returned [Flow] is cold (connection setup happens on collection) and
+     * exposes client read observations via [withReadObservations].
+     */
+    public suspend fun createResponse(
+        model: OpenAiModelId,
+        input: List<ResponseItem>,
+        instructions: String = "",
+        store: Boolean = false,
+        previousResponseId: String? = null,
+        tools: List<ToolSpec> = emptyList(),
+        toolChoice: ToolChoice = ToolChoice.Auto,
+        parallelToolCalls: Boolean = false,
+        reasoning: Reasoning = Reasoning(),
+        include: Set<ResponseInclude> = emptySet(),
+        serviceTier: ServiceTier = ServiceTier.Default,
+        promptCacheKey: String? = null,
+        text: TextControls = TextControls(),
+        installationId: String? = null,
+        sessionId: String? = null,
+        threadId: String? = null,
+        turnId: String? = null,
+        windowId: String? = null,
+        threadSource: String? = null,
+        turnTrigger: String? = null,
+        turnState: String? = null,
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
+        target: ProviderTarget? = null,
+        protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
+        selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)? = null,
+        onDispatch: suspend (OpenAiResponsesDispatch) -> Unit = {},
+    ): Flow<ResponsesStreamEvent>
+
+    /** Idempotently releases any active or in-flight WebSocket connection owned by this Turn. */
+    override fun close()
+}
+
+/**
  * Bearer-authenticated OpenAI transport for one currently selected account.
  *
  * Every request observes the authentication store at submission time. JSON
@@ -310,6 +456,15 @@ public interface OpenAiClient : AutoCloseable {
         request: SearchRequest,
         target: ProviderTarget? = null,
     ): OpenAiResponseResult<SearchResponse>
+
+    /**
+     * Opens an optional Turn-scoped Responses transport session capable of
+     * WebSocket v2 reuse and HTTP SSE fallback.
+     *
+     * Returns `null` by default so test doubles and clients without stateful
+     * Turn transport support continue using stateless [createResponse] over SSE.
+     */
+    public fun openResponsesTurnSession(): OpenAiResponsesTurnSession? = null
 
     /** Releases transport resources owned by this client, if any. */
     override fun close(): Unit = Unit

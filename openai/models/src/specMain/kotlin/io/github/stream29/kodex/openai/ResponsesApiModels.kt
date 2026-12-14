@@ -59,6 +59,27 @@ public data class ResponsesApiRequest(
 }
 
 /**
+ * Client-to-server WebSocket v2 request frame for OpenAI's `/responses`
+ * WebSocket transport.
+ *
+ * Mirrors Rust `codex_api::ResponsesWsRequest` (`#[serde(tag = "type")]`),
+ * serialized as a flat JSON object merging `"type"` with the exact wire fields
+ * and encoding rules of [ResponsesApiRequest] without a nested `"response"`
+ * wrapper.
+ */
+@Serializable(with = ResponsesWsRequestSerializer::class)
+public sealed interface ResponsesWsRequest {
+    /**
+     * Mirrors Rust `ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest)`,
+     * encoded with `"type":"response.create"` at the top level alongside the
+     * projected fields of [request].
+     */
+    public data class ResponseCreate(
+        public val request: ResponsesApiRequest,
+    ) : ResponsesWsRequest
+}
+
+/**
  * @property usage Nullable because providers may omit token usage; `null`
  * means usage was not reported.
  * @property serviceTier Provider-reported service tier, independent of the
@@ -317,6 +338,31 @@ public sealed interface ResponsesStreamEvent {
     ) : Known
 
     /**
+     * Top-level or wrapped stream error event returned by Responses SSE or
+     * WebSocket v2 transports (such as `{"type":"error",...}`,
+     * `{"error":{...}}`, or a bare provider error object like
+     * `{"type":"invalid_request_error","message":"Invalid `previous_response_id`."}`).
+     *
+     * Recognized ahead of the unknown-event [Other] fallback so protocol errors
+     * are never silently skipped as extension events.
+     *
+     * @property error Structured provider error fields extracted from either a
+     * nested `error` object or top-level error properties.
+     * @property status Optional HTTP-equivalent status carried by wrapped
+     * WebSocket error frames; `null` when omitted.
+     * @property responseId Optional response identifier if present on the
+     * frame; `null` when omitted.
+     * @property headers Optional header object carried by wrapped WebSocket
+     * error frames (for example `retry-after`); `null` when omitted.
+     */
+    public data class Error(
+        public val error: ResponseError,
+        public val status: Int? = null,
+        public val responseId: String? = null,
+        public val headers: JsonObject? = null,
+    ) : ResponsesStreamEvent
+
+    /**
      * A server event outside the currently modeled Responses stream protocol.
      * The raw payload remains available to stream observers and is never sent
      * back to the API as an input event.
@@ -370,13 +416,39 @@ public data class IncompleteDetails(
  * no code was provided.
  * @property type Nullable because provider errors may omit type; `null` means
  * no type was provided.
+ * @property param Nullable because provider errors may omit param; `null`
+ * means no parameter name was provided.
  */
 @Serializable
 public data class ResponseError(
     public val message: String? = null,
     public val code: String? = null,
     public val type: String? = null,
+    public val param: String? = null,
 )
+
+/**
+ * Exact provider error type observed on ChatGPT OAuth WebSocket v2 when
+ * `previous_response_id` is rejected without `code` or `param`.
+ */
+public const val ObservedCodelessInvalidPreviousResponseIdErrorType: String = "invalid_request_error"
+
+/**
+ * Exact provider error message observed on ChatGPT OAuth WebSocket v2 when
+ * `previous_response_id` is rejected without `code` or `param`.
+ */
+public const val ObservedCodelessInvalidPreviousResponseIdErrorMessage: String = "Invalid `previous_response_id`."
+
+/**
+ * Returns `true` only when [errorType] and [errorMessage] exactly match the
+ * observed WebSocket v2 invalid `previous_response_id` error payload with
+ * neither `code` nor `param` present.
+ */
+public fun OpenAiFailureDiagnostic.isObservedCodelessInvalidPreviousResponseId(): Boolean =
+    errorType == ObservedCodelessInvalidPreviousResponseIdErrorType &&
+        errorMessage == ObservedCodelessInvalidPreviousResponseIdErrorMessage &&
+        errorCode == null &&
+        errorParam == null
 
 @Serializable(with = ToolChoiceSerializer::class)
 public sealed interface ToolChoice {

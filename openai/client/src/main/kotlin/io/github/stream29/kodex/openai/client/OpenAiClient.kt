@@ -46,6 +46,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient as OpenAiCli
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTurnSession
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.ktorclientext.SseCompatibility
@@ -123,11 +124,15 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okhttp3.OkHttpClient
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
@@ -138,9 +143,11 @@ import kotlin.time.TimeSource
 private val OpenAiStreamingRequestKey = AttributeKey<Unit>("OpenAiStreamingRequest")
 private val OpenAiStreamingOwnerKey = AttributeKey<Job>("OpenAiStreamingOwner")
 private val OpenAiResponseAttemptStartKey = AttributeKey<() -> Unit>("OpenAiResponseAttemptStart")
+private val OpenAiTransportKey = AttributeKey<String>("OpenAiTransport")
+private val OpenAiRequestModeKey = AttributeKey<String>("OpenAiRequestMode")
 private val ModelCatalogRequestKey = AttributeKey<Unit>("OpenAiModelCatalogRequest")
 internal const val MaxOpenAiErrorBodyBytes: Long = 1024 * 1024
-private const val MaxOpenAiErrorJsonDepth: Int = 64
+internal const val MaxOpenAiErrorJsonDepth: Int = 64
 private const val MaxOpenAiErrorPreviewChars: Int = 512
 
 // This interceptor runs inside HttpRequestRetry, where the response body is
@@ -157,7 +164,10 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
         val owner = request.attributes.getOrNull(OpenAiStreamingOwnerKey)
         budget?.beginHttpAttempt(text)
         val observed = request.attributes.getOrNull(ObservedOpenAiCallKey)
-        observed?.beginAttempt()
+        observed?.beginAttempt(
+            transport = request.attributes.getOrNull(OpenAiTransportKey),
+            requestMode = request.attributes.getOrNull(OpenAiRequestModeKey),
+        )
         val decodingFailures = client.attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
         val attemptToken = if (request.attributes.contains(OpenAiPreparedRequestBodyKey)) {
             val token = nextResponsesCompressionAttemptToken()
@@ -170,11 +180,14 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
             null
         }
         request.attributes.getOrNull(OpenAiPreparedRequestBodyKey)?.let { prepared ->
+            val requestMode = request.attributes.getOrNull(OpenAiRequestModeKey) ?: OpenAiRequestModeWireName.Full
             observed?.requestCompression(
                 rawBytes = prepared.rawByteCount,
                 encodedBytes = prepared.encodedByteCount,
                 encoding = prepared.sentCompression.wireName,
                 downgradeReason = prepared.downgradeReason,
+                requestMode = requestMode,
+                fullRawBytes = prepared.rawByteCount.takeIf { requestMode == OpenAiRequestModeWireName.Full },
             )
         }
         try {
@@ -319,6 +332,9 @@ public class OpenAiClient internal constructor(
     private val config: OpenAiClientConfig,
     private val transportObserver: OpenAiTransportObserver?,
     private val zstdSupport: OpenAiZstdSupport,
+    internal val clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    internal val webSocketEngineMaxMessageBytes: Long = OkHttpWebSocketMaxMessageBytes,
+    configureOkHttp: OkHttpClient.Builder.() -> Unit = {},
 ) : OpenAiClientContract {
     public constructor(
         authStore: OpenAiAuthStore? = null,
@@ -331,13 +347,41 @@ public class OpenAiClient internal constructor(
         zstdSupport = ProcessOpenAiZstdSupport,
     )
 
+    internal val clientConfig: OpenAiClientConfig
+        get() = config
+
     private val requestCompressionOverrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression> =
         Collections.unmodifiableMap(LinkedHashMap(config.requestCompressionOverrides))
+
+    internal val wsEndpointOverridesSnapshot: Map<OpenAiCompressionEndpoint, Boolean> =
+        Collections.unmodifiableMap(LinkedHashMap(config.responsesWebSocketEndpointOverrides))
 
     private val rejectedCompressionEndpoints: MutableSet<OpenAiCompressionEndpoint> =
         ConcurrentHashMap.newKeySet()
 
-    private val httpClient: HttpClient = createOpenAiOkHttpClient(config, zstdSupport)
+    private val privateEngine: OpenAiPrivateEngine = createOpenAiPrivateEngine(
+        config = config,
+        zstdSupport = zstdSupport,
+        configureOkHttp = configureOkHttp,
+    )
+
+    private val httpClient: HttpClient
+        get() = privateEngine.httpClient
+
+    internal val webSocketClient: OkHttpClient
+        get() = privateEngine.webSocketOkHttpClient
+
+    private val closed: AtomicBoolean = AtomicBoolean(false)
+    private val activeTurnSessions: MutableSet<OpenAiResponsesTurnSessionImpl> = ConcurrentHashMap.newKeySet()
+    private val closeSchedulerLazy: Lazy<ScheduledExecutorService> = lazy {
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "kodex-openai-ws-close").apply { isDaemon = true }
+        }
+    }
+
+    internal fun isClosed(): Boolean = closed.get()
+
+    internal fun webSocketCloseScheduler(): ScheduledExecutorService = closeSchedulerLazy.value
 
     override suspend fun listModels(target: ProviderTarget?): OpenAiResponseResult<ModelsResponse> {
         val response = httpClient.get(endpoint(target, "models")) {
@@ -423,6 +467,21 @@ public class OpenAiClient internal constructor(
         return response.httpStatusResponseResult(CodexTokenUsageProfile.serializer())
     }
 
+    override fun openResponsesTurnSession(): OpenAiResponsesTurnSession {
+        check(!closed.get()) { "OpenAiClient is closed." }
+        val session = OpenAiResponsesTurnSessionImpl(
+            client = this,
+            onClose = { activeTurnSessions.remove(it) },
+        )
+        activeTurnSessions.add(session)
+        if (closed.get()) {
+            activeTurnSessions.remove(session)
+            session.closeImmediately()
+            throw IllegalStateException("OpenAiClient is closed.")
+        }
+        return session
+    }
+
     override suspend fun createResponse(
         model: OpenAiModelId,
         input: List<ResponseItem>,
@@ -448,7 +507,7 @@ public class OpenAiClient internal constructor(
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
         target: ProviderTarget?,
     ): Flow<ResponsesStreamEvent> {
-        val request = ResponsesApiRequest(
+        val request = projectResponsesApiRequest(
             model = model,
             input = input,
             instructions = instructions,
@@ -457,40 +516,79 @@ public class OpenAiClient internal constructor(
             tools = tools,
             toolChoice = toolChoice,
             parallelToolCalls = parallelToolCalls,
-            reasoning = reasoning.toOpenAiRequestReasoning(),
+            reasoning = reasoning,
             include = include,
             serviceTier = serviceTier,
-            promptCacheKey = promptCacheKey ?: threadId,
+            promptCacheKey = promptCacheKey,
             text = text,
-            clientMetadata = codexTurnClientMetadataOrNull(
-                json = OpenAiJsonCodec,
-                installationId = installationId,
-                sessionId = sessionId,
-                threadId = threadId,
-                turnId = turnId,
-                windowId = windowId,
-                threadSource = threadSource,
-                turnTrigger = turnTrigger,
-                turnState = turnState,
-            ),
+            installationId = installationId,
+            sessionId = sessionId,
+            threadId = threadId,
+            turnId = turnId,
+            windowId = windowId,
+            threadSource = threadSource,
+            turnTrigger = turnTrigger,
+            turnState = turnState,
         )
-        return httpClient.streamResponseEvents(
+        val observed = streamResponsesOverHttpSse(
+            request = request,
+            turnState = turnState,
+            onResponseHeaders = onResponseHeaders,
+            target = target,
+            existingObservation = null,
+        )
+        val wire = observed.map { it.event }
+        return object : Flow<ResponsesStreamEvent> by wire, OpenAiResponseObservationSource {
+            override val eventsWithObservations: Flow<ObservedResponseEvent> = observed
+        }
+    }
+
+    internal suspend fun beginResponsesObservation(
+        request: ResponsesApiRequest,
+        target: ProviderTarget?,
+        hasTurnState: Boolean,
+    ): ObservedOpenAiCall? = transportObserver?.let { observer ->
+        val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
+        observer.begin(request, target, operation, hasTurnState)
+    }
+
+    internal fun streamResponsesOverHttpSse(
+        request: ResponsesApiRequest,
+        turnState: String?,
+        onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+        target: ProviderTarget?,
+        existingObservation: ObservedOpenAiCall? = null,
+    ): Flow<ObservedResponseEvent> {
+        val requestMode = if (request.previousResponseId.isNullOrBlank()) {
+            OpenAiRequestModeWireName.Full
+        } else {
+            OpenAiRequestModeWireName.Incremental
+        }
+        return httpClient.streamObservedResponseEvents(
             socketTimeoutMillis = config.sseSocketTimeoutMillis,
             idleTimeoutMillis = config.sseIdleTimeoutMillis,
             retry = config.retry,
             onResponseHeaders = onResponseHeaders,
-            beginObservation = transportObserver?.let { observer ->
-                {
-                    val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
-                    observer.begin(request, target, operation, turnState != null)
+            clock = clock,
+            beginObservation = if (existingObservation == null) {
+                transportObserver?.let { observer ->
+                    {
+                        val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation
+                            ?: OpenAiOperation.Responses
+                        observer.begin(request, target, operation, turnState != null)
+                    }
                 }
+            } else {
+                null
             },
+            existingObservation = existingObservation,
             prepare = {
                 prepareResponsesRequest(request, target) to zstdSupport.isAvailable()
             },
         ) { (prepared, zstdAvailable) ->
             authenticate(target)
             url(endpoint(target, "responses"))
+            attributes.put(OpenAiRequestModeKey, requestMode)
             request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
             request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
             request.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
@@ -587,7 +685,31 @@ public class OpenAiClient internal constructor(
     }
 
     override fun close() {
-        httpClient.close()
+        closed.set(true)
+        val sessions = activeTurnSessions.toList()
+        activeTurnSessions.clear()
+        var firstFailure: Throwable? = null
+        fun closeStep(action: () -> Unit) {
+            try {
+                action()
+            } catch (failure: Throwable) {
+                if (firstFailure == null) {
+                    firstFailure = failure
+                } else {
+                    firstFailure.addSuppressed(failure)
+                }
+            }
+        }
+        for (session in sessions) {
+            closeStep { session.closeImmediately() }
+        }
+        if (closeSchedulerLazy.isInitialized()) {
+            closeStep { closeSchedulerLazy.value.shutdownNow() }
+        }
+        closeStep { privateEngine.close() }
+        if (firstFailure != null) {
+            throw firstFailure
+        }
     }
 
     private fun prepareResponsesRequest(
@@ -653,10 +775,10 @@ public class OpenAiClient internal constructor(
         }
     }
 
-    private fun HttpRequestBuilder.authenticate(
+    internal fun resolveAuth(
         target: ProviderTarget? = null,
         expectedAccount: OpenAiSubscriptionAuthState? = null,
-    ) {
+    ): OpenAiResolvedAuth {
         if (target != null) {
             if (expectedAccount != null) {
                 check(
@@ -667,11 +789,10 @@ public class OpenAiClient internal constructor(
                     "The authenticated OpenAI account changed before the request started."
                 }
             }
-            bearerAuth(target.bearerToken)
-            target.chatGptAccountId
-                ?.takeIf(String::isNotBlank)
-                ?.let { accountId -> headers[HttpHeaders.ChatGptAccountId] = accountId }
-            return
+            return OpenAiResolvedAuth(
+                bearerToken = target.bearerToken,
+                chatGptAccountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
+            )
         }
         val state = authStore?.state?.value ?: OpenAiAuthState.Unavailable.NotSelected
         val account = when (state) {
@@ -683,12 +804,77 @@ public class OpenAiClient internal constructor(
         check(expectedAccount == null || account == expectedAccount) {
             "The authenticated OpenAI account changed before the request started."
         }
-        bearerAuth(account.accessToken)
-        account.accountId
-            ?.takeIf(String::isNotBlank)
-            ?.let { accountId -> headers[HttpHeaders.ChatGptAccountId] = accountId }
+        return OpenAiResolvedAuth(
+            bearerToken = account.accessToken,
+            chatGptAccountId = account.accountId?.takeIf(String::isNotBlank),
+        )
+    }
+
+    private fun HttpRequestBuilder.authenticate(
+        target: ProviderTarget? = null,
+        expectedAccount: OpenAiSubscriptionAuthState? = null,
+    ) {
+        val resolved = resolveAuth(target = target, expectedAccount = expectedAccount)
+        bearerAuth(resolved.bearerToken)
+        resolved.chatGptAccountId?.let { accountId ->
+            headers[HttpHeaders.ChatGptAccountId] = accountId
+        }
     }
 }
+
+internal data class OpenAiResolvedAuth(
+    val bearerToken: String,
+    val chatGptAccountId: String?,
+)
+
+internal fun projectResponsesApiRequest(
+    model: OpenAiModelId,
+    input: List<ResponseItem>,
+    instructions: String = "",
+    store: Boolean = false,
+    previousResponseId: String? = null,
+    tools: List<ToolSpec> = emptyList(),
+    toolChoice: ToolChoice = ToolChoice.Auto,
+    parallelToolCalls: Boolean = false,
+    reasoning: Reasoning = Reasoning(),
+    include: Set<ResponseInclude> = emptySet(),
+    serviceTier: ServiceTier = ServiceTier.Default,
+    promptCacheKey: String? = null,
+    text: TextControls = TextControls(),
+    installationId: String? = null,
+    sessionId: String? = null,
+    threadId: String? = null,
+    turnId: String? = null,
+    windowId: String? = null,
+    threadSource: String? = null,
+    turnTrigger: String? = null,
+    turnState: String? = null,
+): ResponsesApiRequest = ResponsesApiRequest(
+    model = model,
+    input = input,
+    instructions = instructions,
+    store = store,
+    previousResponseId = previousResponseId,
+    tools = tools,
+    toolChoice = toolChoice,
+    parallelToolCalls = parallelToolCalls,
+    reasoning = reasoning.toOpenAiRequestReasoning(),
+    include = include,
+    serviceTier = serviceTier,
+    promptCacheKey = promptCacheKey ?: threadId,
+    text = text,
+    clientMetadata = codexTurnClientMetadataOrNull(
+        json = OpenAiJsonCodec,
+        installationId = installationId,
+        sessionId = sessionId,
+        threadId = threadId,
+        turnId = turnId,
+        windowId = windowId,
+        threadSource = threadSource,
+        turnTrigger = turnTrigger,
+        turnState = turnState,
+    ),
+)
 
 /** Authentication was unavailable before a request could be sent to the provider. */
 public class OpenAiAuthenticationUnavailable(message: String) : IllegalStateException(message)
@@ -697,15 +883,16 @@ private const val RemoteCompactionV2Feature: String = "remote_compaction_v2"
 /** Request-local routing from the exact body snapshot, never from live settings. */
 private fun HttpRequestBuilder.ultrafastRouting(request: ResponsesApiRequest) {
     if (request.serviceTier == ServiceTier.Ultrafast) {
-        headers["x-codex-routing-hint"] = "model=${request.model.value};tier=${request.serviceTier.requestValue}"
+        headers[HeaderCodexRoutingHint] = "model=${request.model.value};tier=${request.serviceTier.requestValue}"
     }
 }
 
 private const val HeaderCodexBetaFeatures: String = "x-codex-beta-features"
-private const val HeaderCodexInstallationId: String = "x-codex-installation-id"
-private const val HeaderCodexTurnMetadata: String = "x-codex-turn-metadata"
-private const val HeaderCodexWindowId: String = "x-codex-window-id"
-private const val HeaderCodexTurnState: String = "x-codex-turn-state"
+internal const val HeaderCodexRoutingHint: String = "x-codex-routing-hint"
+internal const val HeaderCodexInstallationId: String = "x-codex-installation-id"
+internal const val HeaderCodexTurnMetadata: String = "x-codex-turn-metadata"
+internal const val HeaderCodexWindowId: String = "x-codex-window-id"
+internal const val HeaderCodexTurnState: String = "x-codex-turn-state"
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun HttpClient.streamResponseEvents(
@@ -774,12 +961,14 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
     clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    existingObservation: ObservedOpenAiCall? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     prepare: suspend () -> Prepared,
     configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
 ): Flow<ObservedResponseEvent> =
     flow {
-        val telemetry = beginObservation?.invoke()
+        val ownsObservation = existingObservation == null
+        val telemetry = existingObservation ?: beginObservation?.invoke()
         var finalFailure: Throwable? = null
         var text = OpenAiDiagnosticText()
         var acceptedStatus: Int? = null
@@ -817,6 +1006,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                                 attributes.put(OpenAiStreamingOwnerKey, owner)
                                 attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
                                 attributes.put(OpenAiResponseAttemptStartKey) { observation.requestSentAt = clock.markNow() }
+                                attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
                                 telemetry?.let { attributes.put(ObservedOpenAiCallKey, it) }
                             },
                         )
@@ -906,7 +1096,11 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
             finalFailure = failure
             throw failure
         } finally {
-            telemetry?.finish(finalFailure, text)
+            if (ownsObservation) {
+                telemetry?.finish(finalFailure, text)
+            } else {
+                telemetry?.endAttempt(finalFailure, text)
+            }
         }
     }
 
@@ -1186,6 +1380,8 @@ internal fun HttpClient.streamRemoteCompactionEvents(
                     attributes.put(OpenAiStreamingRequestKey, Unit)
                     attributes.put(OpenAiStreamingOwnerKey, budget.owner)
                     attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
+                    attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
+                    attributes.put(OpenAiRequestModeKey, OpenAiRequestModeWireName.Full)
                     attributes.put(RemoteCompactionRetryBudgetKey, budget)
                     observed?.let { attributes.put(ObservedOpenAiCallKey, it) }
                 },
@@ -1268,6 +1464,13 @@ internal suspend fun Flow<RemoteCompactionStreamEvent>.collectRemoteCompactionV2
                 }
 
                 is ResponsesStreamEvent.Incomplete -> {
+                    event.moderationFailureOrNull()?.let { throw it }
+                    throw OpenAiRemoteCompactionV2StreamFailureException().apply {
+                        failureDiagnostic = event.toFailureDiagnostic()
+                    }
+                }
+
+                is ResponsesStreamEvent.Error -> {
                     event.moderationFailureOrNull()?.let { throw it }
                     throw OpenAiRemoteCompactionV2StreamFailureException().apply {
                         failureDiagnostic = event.toFailureDiagnostic()
@@ -1443,7 +1646,7 @@ private fun Throwable.remoteCompactionTermination(): String = when (this) {
     else -> if (openAiHttpStatus()?.let { it !in 200..299 } == true) "http_status" else "transport_error"
 }
 
-private fun ResponsesStreamEvent.moderationFailureOrNull(
+internal fun ResponsesStreamEvent.moderationFailureOrNull(
     httpStatus: Int? = null,
     requestId: String? = null,
     responseId: String? = null,
@@ -1467,6 +1670,7 @@ internal fun ResponsesStreamEvent.responseIdentifier(): String? = when (this) {
     is ResponsesStreamEvent.Completed -> response.id
     is ResponsesStreamEvent.Failed -> response.id
     is ResponsesStreamEvent.Incomplete -> response.id
+    is ResponsesStreamEvent.Error -> responseId
     else -> null
 }
 
@@ -1476,6 +1680,7 @@ internal fun Throwable.isRetryableOpenAiException(
     val cause = openAiRootCause()
     if (cause is CancellationException) return false
     if (cause is OpenAiModerationBlockedException) return false
+    if (cause is OpenAiWebSocketUnknownOutcomeException) return false
     if (findResponseEncodingException() != null) return false
     if (cause is OpenAiFailureDiagnosticCarrier &&
         cause.failureDiagnostic?.reason?.isTerminalNonRetryable() == true
@@ -1642,7 +1847,7 @@ internal fun String.httpFailureDiagnostic(text: OpenAiDiagnosticText = OpenAiDia
     }
 }
 
-private fun httpBodyIssue(
+internal fun httpBodyIssue(
     reason: String,
     body: String? = null,
     text: OpenAiDiagnosticText = OpenAiDiagnosticText(),
@@ -1668,7 +1873,7 @@ internal fun OpenAiFailureDiagnostic.cleanWith(text: OpenAiDiagnosticText): Open
     incompleteReason = incompleteReason?.let(text::clean),
 )
 
-private fun String.hasSafeJsonDepth(): Boolean {
+internal fun String.hasSafeJsonDepth(): Boolean {
     var depth = 0
     var quoted = false
     var escaped = false

@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.auth
 
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
@@ -117,10 +118,15 @@ public data class StoredProvider(
             is ProviderCompactionStrategy.LocalSummary -> ResponsesCompactionMode.LocalSummary(strategy.summaryModel)
             ProviderCompactionStrategy.Disabled -> ResponsesCompactionMode.Disabled
         }
+        val executionProtocol = when (protocol) {
+            ProviderProtocol.ChatGptOAuth -> ResponsesProviderProtocol.ChatGptOAuth
+            ProviderProtocol.CodexApi -> ResponsesProviderProtocol.CodexApi
+        }
         return ProviderExecutionTarget(
             providerId = id,
             target = target,
             compactionMode = mode,
+            protocol = executionProtocol,
         )
     }
 

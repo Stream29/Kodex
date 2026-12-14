@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.openai
 
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.elementNames
@@ -15,6 +16,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 public object ResponseItemSerializer : KSerializer<ResponseItem> {
@@ -86,6 +88,54 @@ public object ResponseItemSerializer : KSerializer<ResponseItem> {
     }
 }
 
+public object ResponsesWsRequestSerializer : KSerializer<ResponsesWsRequest> {
+    private val requestDelegate = ResponsesApiRequest.serializer()
+
+    override val descriptor: SerialDescriptor = JsonObject.serializer().descriptor
+
+    override fun serialize(encoder: Encoder, value: ResponsesWsRequest) {
+        require(encoder is JsonEncoder) {
+            "ResponsesWsRequest can only be encoded as JSON."
+        }
+        val element = when (value) {
+            is ResponsesWsRequest.ResponseCreate -> {
+                val fields = encoder.json.encodeToJsonElement(requestDelegate, value.request) as JsonObject
+                JsonObject(
+                    buildMap(fields.size + 1) {
+                        put("type", JsonPrimitive(responsesWsCreateType))
+                        for ((key, fieldValue) in fields) {
+                            if (key == "type") continue
+                            if (key == "previous_response_id" && value.request.previousResponseId == null) continue
+                            put(key, fieldValue)
+                        }
+                    },
+                )
+            }
+        }
+        encoder.encodeJsonElement(element)
+    }
+
+    override fun deserialize(decoder: Decoder): ResponsesWsRequest {
+        require(decoder is JsonDecoder) {
+            "ResponsesWsRequest can only be decoded from JSON."
+        }
+        val element = decoder.decodeJsonElement()
+        val obj = element as? JsonObject
+            ?: throw SerializationException("Expected JSON object for ResponsesWsRequest.")
+        val type = obj.wireTypeOrNull()
+        if (type != responsesWsCreateType) {
+            throw SerializationException("Unsupported ResponsesWsRequest type: ${type ?: "<missing>"}.")
+        }
+        if ("response" in obj && "model" !in obj) {
+            throw SerializationException(
+                "ResponsesWsRequest.ResponseCreate must use flat top-level fields without a nested response wrapper.",
+            )
+        }
+        val request = decoder.json.decodeFromJsonElement(requestDelegate, obj.withoutKeys("type"))
+        return ResponsesWsRequest.ResponseCreate(request)
+    }
+}
+
 public object ResponsesStreamEventSerializer : KSerializer<ResponsesStreamEvent> {
     private val knownDelegate = ResponsesStreamEvent.Known.serializer()
     private val knownTypes = knownDelegate.sealedSubtypeSerialNames()
@@ -95,7 +145,7 @@ public object ResponsesStreamEventSerializer : KSerializer<ResponsesStreamEvent>
     override fun serialize(encoder: Encoder, value: ResponsesStreamEvent) {
         if (encoder !is JsonEncoder) {
             require(value is ResponsesStreamEvent.Known) {
-                "ResponsesStreamEvent.Other can only be encoded as JSON."
+                "ResponsesStreamEvent.${value::class.simpleName} can only be encoded as JSON."
             }
             knownDelegate.serialize(encoder, value)
             return
@@ -103,6 +153,15 @@ public object ResponsesStreamEventSerializer : KSerializer<ResponsesStreamEvent>
 
         val element = when (value) {
             is ResponsesStreamEvent.Known -> encoder.json.encodeToJsonElement(knownDelegate, value)
+            is ResponsesStreamEvent.Error -> JsonObject(
+                buildMap {
+                    put("type", JsonPrimitive(streamErrorEventType))
+                    value.status?.let { put("status", JsonPrimitive(it)) }
+                    value.responseId?.let { put("response_id", JsonPrimitive(it)) }
+                    put("error", encoder.json.encodeToJsonElement(ResponseError.serializer(), value.error))
+                    value.headers?.let { put("headers", it) }
+                },
+            )
             is ResponsesStreamEvent.Other -> value.payload
         }
         encoder.encodeJsonElement(element)
@@ -111,7 +170,13 @@ public object ResponsesStreamEventSerializer : KSerializer<ResponsesStreamEvent>
     override fun deserialize(decoder: Decoder): ResponsesStreamEvent {
         if (decoder !is JsonDecoder) return knownDelegate.deserialize(decoder)
         val element = decoder.decodeJsonElement()
-        if (element !is JsonObject) return ResponsesStreamEvent.Other(element)
+        if (element is JsonObject) {
+            val type = element.wireTypeOrNull()
+            if (type != null && type in knownTypes) {
+                return decoder.json.decodeFromJsonElement(knownDelegate, element)
+            }
+            element.decodeStreamErrorOrNull(type)?.let { return it }
+        }
         val knownElement = element.knownTaggedObjectOrNull(knownTypes) ?: return ResponsesStreamEvent.Other(element)
         return decoder.json.decodeFromJsonElement(knownDelegate, knownElement)
     }
@@ -226,10 +291,57 @@ public object FunctionCallOutputPayloadSerializer : KSerializer<FunctionCallOutp
 }
 
 private fun JsonElement.wireTypeOrNull(): String? =
-    (this as? JsonObject)
-        ?.get("type")
-        ?.jsonPrimitive
-        ?.contentOrNull
+    (this as? JsonObject)?.stringFieldOrNull("type")
+
+private fun JsonObject.decodeStreamErrorOrNull(type: String?): ResponsesStreamEvent.Error? {
+    val nestedError = this["error"] as? JsonObject
+    val isTopLevelErrorType = type == streamErrorEventType ||
+        (type != null && (type in topLevelStreamErrorTypes || ('.' !in type && type.endsWith("_error") && hasTopLevelErrorDetail())))
+    if (!isTopLevelErrorType && nestedError == null) {
+        return null
+    }
+    val nestedType = nestedError?.stringFieldOrNull("type")
+    val nestedCode = nestedError?.stringFieldOrNull("code")
+    val nestedMessage = nestedError?.stringFieldOrNull("message")
+    val nestedParam = nestedError?.stringFieldOrNull("param")
+    val topType = type?.takeUnless { it == streamErrorEventType }
+    val topCode = stringFieldOrNull("code")
+    val topMessage = stringFieldOrNull("message")
+        ?: (this["error"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    val topParam = stringFieldOrNull("param")
+    val error = ResponseError(
+        message = nestedMessage ?: topMessage,
+        code = nestedCode ?: topCode,
+        type = nestedType ?: topType,
+        param = nestedParam ?: topParam,
+    )
+    val status = intFieldOrNull("status") ?: nestedError?.intFieldOrNull("status")
+    val responseId = stringFieldOrNull("response_id") ?: nestedError?.stringFieldOrNull("response_id")
+    val topHeaders = this["headers"] as? JsonObject
+    val nestedHeaders = nestedError?.get("headers") as? JsonObject
+    val headers = when {
+        topHeaders != null && nestedHeaders != null -> JsonObject(topHeaders + nestedHeaders)
+        nestedHeaders != null -> nestedHeaders
+        else -> topHeaders
+    }
+    return ResponsesStreamEvent.Error(
+        error = error,
+        status = status,
+        responseId = responseId,
+        headers = headers,
+    )
+}
+
+private fun JsonObject.hasTopLevelErrorDetail(): Boolean =
+    stringFieldOrNull("message") != null ||
+        stringFieldOrNull("code") != null ||
+        stringFieldOrNull("param") != null
+
+private fun JsonObject.stringFieldOrNull(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+private fun JsonObject.intFieldOrNull(name: String): Int? =
+    (this[name] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
 
 private fun JsonObject.decodeToolSearchCall(json: Json): ResponseItem =
     when (this["execution"]?.jsonPrimitive?.contentOrNull) {
@@ -308,6 +420,22 @@ private fun <T> Json.encodeToolSearchItem(
     )
 }
 
+private const val responsesWsCreateType: String = "response.create"
+private const val streamErrorEventType: String = "error"
+private val topLevelStreamErrorTypes: Set<String> = setOf(
+    "invalid_request_error",
+    "server_error",
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "insufficient_quota",
+    "usage_limit_reached",
+    "api_error",
+    "overloaded_error",
+    "content_policy_violation",
+)
 private const val toolSearchCallType: String = "tool_search_call"
 private const val toolSearchOutputType: String = "tool_search_output"
 private const val clientToolSearchExecution: String = "client"

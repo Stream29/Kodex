@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
+import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -208,7 +209,54 @@ internal class RuntimeProviderHost(
     private var activeOutput: OutputScope? = null
     @Volatile
     private var currentStream: TurnStream? = null
+    private val turnSessionLock = Any()
+    private var activeTurnSession: AgentLlmTurnSession? = null
+    private var turnSessionClosed: Boolean = false
     val turnClock = initial.turnClock
+
+    override fun turnSession(factory: () -> AgentLlmTurnSession?): AgentLlmTurnSession? {
+        synchronized(turnSessionLock) {
+            if (turnSessionClosed) return null
+            activeTurnSession?.let { return it }
+        }
+        val created = factory() ?: return null
+        var discard: AgentLlmTurnSession? = null
+        val installed = synchronized(turnSessionLock) {
+            when {
+                turnSessionClosed -> {
+                    discard = created
+                    null
+                }
+                activeTurnSession == null -> {
+                    activeTurnSession = created
+                    created
+                }
+                else -> {
+                    discard = created
+                    activeTurnSession
+                }
+            }
+        }
+        if (discard != null) {
+            runCatching { discard.close() }
+        }
+        return installed
+    }
+
+    override fun resetTurnSession() {
+        val current = synchronized(turnSessionLock) { activeTurnSession }
+        current?.reset()
+    }
+
+    fun closeTurnSession() {
+        val current = synchronized(turnSessionLock) {
+            turnSessionClosed = true
+            val existing = activeTurnSession
+            activeTurnSession = null
+            existing
+        }
+        current?.close()
+    }
 
     private suspend fun ownState(): TurnState.Active {
         currentCoroutineContext().ensureActive()
@@ -239,6 +287,8 @@ internal class RuntimeProviderHost(
 
     /** Used only after the worker joins. Allows pending settlement, not provider execution. */
     fun pendingCleanupHost(): ProviderHost = object : ProviderHost by this@RuntimeProviderHost {
+        override fun turnSession(factory: () -> AgentLlmTurnSession?): AgentLlmTurnSession? = null
+
         override suspend fun requireActiveTurn() {
             ownedLease()
         }
@@ -529,6 +579,7 @@ internal class RuntimeProviderHost(
 
     suspend fun revert(untilExclusive: Int) = writes.withLock {
         val current = ownedFrontier()
+        resetTurnSession()
         mutableStorage.revertTo(current.revertClock, turnClock, untilExclusive - 1).also {
             revertClock = it.revertClock
             notifyCallbacks("revert notification") { onTurnReverted(agentId, leaseId) }

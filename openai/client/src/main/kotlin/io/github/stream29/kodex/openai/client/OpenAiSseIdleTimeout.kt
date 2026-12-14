@@ -46,7 +46,9 @@ internal fun Flow<ObservedResponseEvent>.withSseIdleTimeout(timeoutMillis: Long)
                 val progress = event.event.advancesResponse()
                 if (progress) idle.cancel()
                 terminalSeen = terminalSeen || event.event is ResponsesStreamEvent.Completed ||
-                    event.event is ResponsesStreamEvent.Failed || event.event is ResponsesStreamEvent.Incomplete
+                    event.event is ResponsesStreamEvent.Failed ||
+                    event.event is ResponsesStreamEvent.Incomplete ||
+                    event.event is ResponsesStreamEvent.Error
                 emit(event)
                 if (progress) idle = idleTimer()
             }
