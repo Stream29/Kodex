@@ -506,7 +506,6 @@ public class BackendProviderStore(
         writes.withLock {
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
-            mutableProviders.value = rows.map(StoredProvider::toSummary)
 
             val activeIds = rows.mapTo(HashSet()) { it.id }
             for (existingId in usageStores.keys.toList()) {
@@ -542,6 +541,10 @@ public class BackendProviderStore(
             val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
             mutableDefaultAuthState.value = nextAuthState
             fallbackAuthStateSink?.value = nextAuthState
+            // Publish provider summaries only after usageStores and defaultAuthState are synchronized,
+            // so eager collectors (e.g. providers.flatMapLatest { getAccountUsageFlow(...) }) never
+            // observe a newly added OAuth provider before its usage store exists.
+            mutableProviders.value = rows.map(StoredProvider::toSummary)
         }
         removedUsageStores.forEach { runCatching { it.close() } }
         catalogManager.syncProviders(catalogConfigs)

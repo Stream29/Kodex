@@ -15,6 +15,7 @@ env:
 jobs:
   fast-jvm:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -23,10 +24,11 @@ jobs:
           java-version: "25"
       - uses: gradle/actions/setup-gradle@v4
       - name: Run and audit JVM, Spec API, and lint gates
-        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache testFastJvm checkSpecApiModule :lint:test -PauditProductTests
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache testFastJvm checkSpecApiModule :lint:test -PauditProductTests -PkodexTestProgress=true
 
   storage:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:17
@@ -149,6 +151,7 @@ jobs:
           - runner: windows-2025
             tasks: testNativeHost
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash

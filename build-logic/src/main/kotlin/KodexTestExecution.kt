@@ -5,6 +5,7 @@ import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.testing.AbstractTestTask
 import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.logging.TestLogEvent
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
 /**
@@ -33,10 +34,19 @@ internal fun Project.configureSafeJvmTestExecution() {
     if (extensions.extraProperties.has(SAFE_JVM_EXECUTION_APPLIED_KEY)) return
     extensions.extraProperties.set(SAFE_JVM_EXECUTION_APPLIED_KEY, true)
 
+    val logTestProgress = providers.gradleProperty("kodexTestProgress")
+        .map { it.equals("true", ignoreCase = true) }
+        .getOrElse(false)
+
     tasks.withType(Test::class.java).configureEach {
         val testTask = this
         if (!testTask.extensions.extraProperties.has(EXPLICIT_PARALLEL_FORKS_KEY)) {
             testTask.maxParallelForks = DEFAULT_JVM_MAX_PARALLEL_FORKS
+        }
+        if (logTestProgress) {
+            testTask.testLogging {
+                events(TestLogEvent.STARTED, TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+            }
         }
     }
 }

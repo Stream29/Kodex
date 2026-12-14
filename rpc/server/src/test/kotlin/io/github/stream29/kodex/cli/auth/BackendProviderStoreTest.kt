@@ -12,6 +12,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
@@ -33,6 +34,9 @@ import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.CodexAccountUsageResponse
+import io.github.stream29.kodex.openai.CodexRateLimitResetCreditsResponse
+import io.github.stream29.kodex.openai.CodexTokenUsageProfile
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -41,10 +45,15 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
@@ -57,6 +66,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -507,6 +517,51 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 // Exact rule "gpt-6-sol" must NOT leak to unlisted suffix "gpt-6-sol-preview"
                 assertEquals(272_000L, store.resolveModelInfo(llmRelay.id, OpenAiModelId("gpt-6-sol-preview")).contextWindow)
                 assertEquals(64_000L, store.resolveModelInfo(llmRelay.id, OpenAiModelId("custom-extra")).contextWindow)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    test("syncFromRepository publishes providers only after OAuth usageStores and defaultAuthState are populated") {
+        coroutineScope {
+            val clock = MutableClock(Instant.parse("2026-12-14T00:00:00Z"))
+            val repo = InMemoryProviderRepository()
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val store = BackendProviderStore(
+                owner = this,
+                repository = repo,
+                settingsStore = unified.backendStore,
+                loginClient = ControlledRefreshLoginClient(),
+                openAiClient = mockOpenAiClient {
+                    listModels { OpenAiResult.Success(ModelsResponse()) }
+                    getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
+                    listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
+                    getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
+                },
+                clock = clock,
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+                val usageFlow = store.providers.flatMapLatest { list ->
+                    val oauthId = store.defaultOAuthProviderIdOrNull()
+                        ?: list.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }?.id
+                    if (oauthId == null) flowOf(SettingsAccountUsageState.Unavailable)
+                    else store.getAccountUsageFlow(oauthId)
+                }
+                val firstAvailable = async {
+                    withTimeout(10.seconds) {
+                        usageFlow.filterIsInstance<SettingsAccountUsageState.Available>().first()
+                    }
+                }
+                store.commitOAuthLogin(
+                    OpenAiOAuthTarget.CreateNew("work"),
+                    providerTokens("acct-sync", "sync@example.com", "plus", "acc-sync", "ref-sync", clock.now()),
+                )
+                firstAvailable.await()
+                assertIs<OpenAiAuthState.Authenticated>(store.defaultAuthState.value)
             } finally {
                 store.close()
             }
