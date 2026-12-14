@@ -118,9 +118,9 @@ class ComposePublicationTest(unittest.TestCase):
         self.assertEqual(compose.ACTIVE_RECIPE["pinnedUiWasmVersion"], "1.11.1-kodex.f055e1ea6835")
         self.assertEqual(
             compose.ACTIVE_RECIPE["authorizedCommit"],
-            "a1c29f20343b7bebd358949b3debd541872e0ead",
+            "6e550fd2196e03e66eef40d6a1687bb266b415cd",
         )
-        expected_version = "1.11.1-kodex.a1c29f20343b"
+        expected_version = "1.11.1-kodex.6e550fd2196e"
         authorized_files = compose.ACTIVE_RECIPE["authorizedFiles"]
         self.assertEqual(
             set(authorized_files),

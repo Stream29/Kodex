@@ -77,22 +77,22 @@ LEAVES = {
 ACTIVE_RECIPE = {
     "leaf": "ui-text",
     "pinnedUiWasmVersion": PINNED_UI_WASM_VERSION,
-    "authorizedCommit": "a1c29f20343b7bebd358949b3debd541872e0ead",
+    "authorizedCommit": "6e550fd2196e03e66eef40d6a1687bb266b415cd",
     "authorizedFiles": {
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.a1c29f20343b/ui-text-wasm-js-1.11.1-kodex.a1c29f20343b-sources.jar": (
+        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e-sources.jar": (
             "474ad327d83f02a9ec51921e978b8cb6e8d0ead58781f5f4efd1e39e48b3aca7"
         ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.a1c29f20343b/ui-text-wasm-js-1.11.1-kodex.a1c29f20343b.klib": (
-            "5fddf544557a384b3272670819f052f7d79deb079a5ed49e8e94ac88b812cdc8"
+        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.klib": (
+            "3acef54bd37a4151de58e4715ace774775fafdf8984dcf36058858873b7a5d56"
         ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.a1c29f20343b/ui-text-wasm-js-1.11.1-kodex.a1c29f20343b.module": (
-            "51eb52c1b9e802a476ec11f35b52ca0f9eb3682dd1f2000548bb83a978ce94ea"
+        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.module": (
+            "bd9a804407547d5b7e514f695e407d2373cda896d0f62c4beaa15b88b0a64f87"
         ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.a1c29f20343b/ui-text-wasm-js-1.11.1-kodex.a1c29f20343b.pom": (
-            "ed152b8d144a665f800c9e89b0a083b3fce82a2da4cc8c1f0ba3e9a98c1b4a68"
+        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.pom": (
+            "1e305f47899247f9d05dca26bbc3906ed09559431d8527c224e08175cd5d3d17"
         ),
     },
-    "authorizedPayloadSha256": "ee8d1958f30d7733f66169ebcd0fd8e6b6d25ed2f3969a82e31c1172964cf508",
+    "authorizedPayloadSha256": "75142c04f3c7a91c28eca3ca873834d58a72ae3bce99f9d55b06c9a1f4e637f4",
 }
 
 
