@@ -20,6 +20,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
@@ -258,11 +259,19 @@ internal fun SidebarMenuRow(
     val anchor = remember(identity, fallback) { CatalogRowAnchor(identity, fallback, focus) }
     var hovered by remember(anchor) { mutableStateOf(false) }
     var focused by remember(anchor) { mutableStateOf(false) }
-    DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
-    fun focusRow(): Boolean =
-        anchor.bounds?.let { it.width > 0 && it.height > 0 } == true &&
+    DisposableEffect(anchor) {
+        onDispose {
+            anchor.coordinates = null
+            anchor.bounds = null
+        }
+    }
+    fun focusRow(): Boolean {
+        anchor.refreshPlacement()
+        return anchor.bounds?.let { it.width > 0 && it.height > 0 } == true &&
             focus.requestMenuFocus()
+    }
     fun showMenu(point: Offset? = null) {
+        anchor.refreshPlacement()
         val bounds = anchor.bounds ?: return
         val relativePoint = point?.let { anchor.windowOrigin + it - bounds.topLeft }
         onMenu(ComposeCatalogOrigin(anchor, relativePoint))
@@ -271,6 +280,7 @@ internal fun SidebarMenuRow(
     Row(
         Modifier.fillMaxWidth()
             .onGloballyPositioned {
+                anchor.coordinates = it
                 anchor.windowOrigin = it.localToWindow(Offset.Zero)
                 anchor.bounds = it.boundsInWindow()
             }
@@ -283,6 +293,10 @@ internal fun SidebarMenuRow(
                     it.changes.forEach { change -> change.consume() }
                     showMenu(it.changes.firstOrNull()?.position)
                 }
+            }
+            .onTouchLongPress(anchor) { point ->
+                focusRow()
+                showMenu(point)
             }
             .onPreviewKeyEvent {
                 if (it.type == KeyEventType.KeyDown && (it.key == Key.Menu || it.key == Key.F10 && it.isShiftPressed)) {
@@ -370,6 +384,13 @@ internal fun SidebarSessionStatus(
 internal class CatalogRowAnchor(val identity: Any, val fallback: FocusRequester, val focus: FocusRequester) {
     var bounds by mutableStateOf<Rect?>(null)
     var windowOrigin = Offset.Zero
+    internal var coordinates: LayoutCoordinates? = null
+
+    internal fun refreshPlacement() {
+        val coords = coordinates?.takeIf { it.isAttached } ?: return
+        windowOrigin = coords.localToWindow(Offset.Zero)
+        bounds = coords.boundsInWindow()
+    }
 }
 
 internal class ComposeCatalogOrigin(

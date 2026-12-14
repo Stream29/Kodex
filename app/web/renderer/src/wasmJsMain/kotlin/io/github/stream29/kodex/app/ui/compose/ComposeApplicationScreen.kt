@@ -177,6 +177,7 @@ private fun GraphicalApplication(
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
     val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
     val overlayBack = remember { InSceneOverlayBack() }
+    val touchContextMenu = remember { TouchContextMenuCoordinator() }
     var workspaceHasFocus by remember { mutableStateOf(false) }
     Surface(Modifier.fillMaxSize()) {
         CompositionLocalProvider(
@@ -186,8 +187,9 @@ private fun GraphicalApplication(
             LocalHistoryIndexNavigation provides indexNavigation,
             LocalHistorySubagentNavigation provides historySubagentNavigation,
             LocalSettingsEntryFocus provides settingsFocus,
+            LocalTouchContextMenuCoordinator provides touchContextMenu,
         ) {
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize().touchContextMenuRoot(touchContextMenu)) {
             Column(
                 Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent)
                     .onFocusChanged { workspaceHasFocus = it.hasFocus }.focusGroup(),

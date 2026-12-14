@@ -22,6 +22,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -217,12 +218,22 @@ private class ComposeSessionTabBarRenderer(
     ) {
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         val focus = remember(origin) { FocusRequester() }
-        DisposableEffect(origin) { onDispose { origin.bounds = null } }
+        val coordinatesRef = remember(origin) { object { var value: LayoutCoordinates? = null } }
+        DisposableEffect(origin) {
+            onDispose {
+                coordinatesRef.value = null
+                origin.bounds = null
+            }
+        }
         val colors = MaterialTheme.colorScheme
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
         val closeWidth = 28.dp
         fun showMenu(point: Offset? = null): Boolean {
+            coordinatesRef.value?.takeIf { it.isAttached }?.let { coords ->
+                origin.windowOrigin = coords.localToWindow(Offset.Zero)
+                origin.bounds = coords.boundsInWindow()
+            }
             val bounds = origin.bounds?.takeIf { origin.isPlaced } ?: return false
             focus.requestMenuFocus()
             onMenu(ComposeSessionTabPlacement(origin, bounds, point?.let { origin.windowOrigin + it - bounds.topLeft }, focus))
@@ -230,6 +241,7 @@ private class ComposeSessionTabBarRenderer(
         }
         Row(
             Modifier.widthIn(max = tabMaximum).onGloballyPositioned {
+                coordinatesRef.value = it
                 origin.windowOrigin = it.localToWindow(Offset.Zero)
                 origin.bounds = it.boundsInWindow()
             }
@@ -246,6 +258,7 @@ private class ComposeSessionTabBarRenderer(
                         else -> Unit
                     }
                 }
+                .onTouchLongPress(origin) { point -> showMenu(point) }
                 .onPreviewKeyEvent {
                     if (it.type == KeyEventType.KeyDown && (it.key == Key.Menu || it.key == Key.F10 && it.isShiftPressed)) {
                         showMenu()

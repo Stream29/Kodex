@@ -21,6 +21,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -52,11 +53,19 @@ internal abstract class ComposeSidebarRowOrigin(
     final override val fallback: FocusRequester?,
 ) : ComposeSidebarMenuPlacement {
     final override var bounds: Rect? by mutableStateOf(null)
+    var windowOrigin: Offset = Offset.Zero
+    internal var coordinates: LayoutCoordinates? = null
     var hoverBounds: Rect? by mutableStateOf(null)
     var openingPoint: Offset? = null
     // A row handle without an opening snapshot uses the row's keyboard anchor.
     final override val point: Offset? get() = null
     final override val isPlaced: Boolean get() = bounds?.let { it.width > 0 && it.height > 0 } == true
+
+    internal fun refreshPlacement() {
+        val coords = coordinates?.takeIf { it.isAttached } ?: return
+        windowOrigin = coords.localToWindow(Offset.Zero)
+        bounds = coords.boundsInWindow()
+    }
 }
 
 @Composable
@@ -80,31 +89,56 @@ internal fun SidebarPopupRow(
     var hovered by remember(origin) { mutableStateOf(false) }
     DisposableEffect(origin) {
         onDispose {
+            origin.coordinates = null
             origin.bounds = null
             origin.hoverBounds = null
         }
     }
+    fun relativePoint(point: Offset?): Offset? {
+        origin.refreshPlacement()
+        return point?.let { p -> origin.bounds?.let { b -> origin.windowOrigin + p - b.topLeft } }
+    }
+    fun openMenuAt(point: Offset?) {
+        try {
+            origin.openingPoint = relativePoint(point)
+            onOpenMenu()
+        } finally {
+            origin.openingPoint = null
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp)
-            .onGloballyPositioned { origin.bounds = it.boundsInWindow() }
+            .onGloballyPositioned {
+                origin.coordinates = it
+                origin.windowOrigin = it.localToWindow(Offset.Zero)
+                origin.bounds = it.boundsInWindow()
+            }
             .onPointerEvent(PointerEventType.Enter) {
                 hovered = true
                 onHoverChanged(true)
             }
             .onPointerEvent(PointerEventType.Exit) { hovered = false; onHoverChanged(false) }
             .onPointerEvent(PointerEventType.Press) {
+                if (it.changes.any { c -> c.type == PointerType.Touch }) {
+                    origin.openingPoint = null
+                }
                 when {
                     it.buttons.isSecondaryPressed -> {
-                        origin.openingPoint = it.changes.firstOrNull()?.position
-                        onOpenMenu()
+                        openMenuAt(it.changes.firstOrNull()?.position)
                     }
                     onClick != null && it.buttons.isPrimaryPressed -> {
-                        origin.openingPoint = it.changes.firstOrNull()?.position
+                        origin.openingPoint = relativePoint(it.changes.firstOrNull()?.position)
                     }
                 }
             }
+            .onTouchLongPress(origin) { point ->
+                hovered = false
+                onHoverChanged(false)
+                openMenuAt(point)
+            }
             .onPreviewKeyEvent {
                 if (it.type == KeyEventType.KeyDown && (it.key == Key.Menu || it.key == Key.F10 && it.isShiftPressed)) {
+                    origin.refreshPlacement()
                     origin.openingPoint = null
                     onOpenMenu()
                     true
@@ -155,6 +189,7 @@ internal fun SidebarPopupRow(
             )
         }
         SemanticRowMenuAction(menuActionDescription) {
+            origin.refreshPlacement()
             val requested = origin.isPlaced && try { focus.requestFocus() } catch (_: IllegalStateException) { false }
             if (!requested) false else {
                 origin.openingPoint = null
