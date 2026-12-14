@@ -12,16 +12,7 @@ private val CLOCK = """
 
 internal const val STORED_JSON_DECODE_ERROR = "KODEX_TURN_STORED_JSON"
 
-// Active ownership expires in Redis, but Watchdog retains the last state until recovery resolves.
-// Keys and argument positions here match RedisTurnStoreImpl.runTurnScript.
-private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
-    """
-    $CLOCK
-    local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
-    local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
-    local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
-    local now = nowMs(ARGV[1])
-
+private val LEASE_HELPERS = """
     local function corruptRecord(key, reason)
       error('$STORED_JSON_DECODE_ERROR key ' .. key .. ': ' .. reason)
     end
@@ -42,14 +33,6 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       return state
     end
 
-    local function decodeRoutingControl(raw)
-      local control = decodeRecord(raw, controls)
-      if type(control.type) ~= 'string' or type(control.commandId) ~= 'string' or control.commandId:match('^%s*$') then
-        corruptRecord(controls, 'Expected a control with a type and commandId')
-      end
-      return control
-    end
-
     local function liveTurn()
       local raw = redis.call('GET', turn)
       if not raw then return nil end
@@ -64,6 +47,27 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       local state = decodeLease(raw, turn)
       if state.leaseId == leaseId then return state end
       return nil
+    end
+""".trimIndent()
+
+// Active ownership expires in Redis, but Watchdog retains the last state until recovery resolves.
+// Keys and argument positions here match RedisTurnStoreImpl.runTurnScript.
+private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
+    """
+    $CLOCK
+    local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
+    local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
+    local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
+    local now = nowMs(ARGV[1])
+
+    $LEASE_HELPERS
+
+    local function decodeRoutingControl(raw)
+      local control = decodeRecord(raw, controls)
+      if type(control.type) ~= 'string' or type(control.commandId) ~= 'string' or control.commandId:match('^%s*$') then
+        corruptRecord(controls, 'Expected a control with a type and commandId')
+      end
+      return control
     end
 
     local function saveState(raw)
@@ -214,7 +218,8 @@ internal val LUA_RELEASE_TURN = turnScript("""
       queueWakeup()
     end
     redis.call('PUBLISH', turnEvents, 'changed')
-    return 'OK'
+    if cancelling then return 'OK_CANCELLING' end
+    return 'OK_ACTIVE'
 """)
 
 internal val LUA_ENQUEUE_CONTROL = turnScript("""
@@ -446,3 +451,119 @@ internal val LUA_DRAIN_LEGACY_COMPLETION_CLEAR_PENDING = RedisLuaScript("""
     redis.call('PUBLISH', controlEvents, 'changed')
     return removed
 """.trimIndent())
+
+// Single-RTT stream fence scripts: reuse liveTurn()/ownedTurn() and compare only string fields
+// (leaseId, phase.type, phase.stream.flowId). Never compare 64-bit numeric clocks in Lua.
+private fun streamScript(body: String): RedisLuaScript = RedisLuaScript(
+    """
+    $CLOCK
+    local turn, watchdog, streamKey, wakeupChannel = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+    local now = nowMs(ARGV[1])
+    local member, expectedLeaseId, expectedFlowId = ARGV[2], ARGV[3], ARGV[4]
+
+    $LEASE_HELPERS
+
+    local function ownedStreamingTurn()
+      local state = ownedTurn(expectedLeaseId)
+      if not state then return nil end
+      if state.phase.type ~= 'request_llm' then return nil end
+      local stream = state.phase.stream
+      if type(stream) ~= 'table' or type(stream.flowId) ~= 'string' or stream.flowId ~= expectedFlowId then
+        return nil
+      end
+      return state
+    end
+
+    ${body.trimIndent()}
+    """.trimIndent(),
+)
+
+internal val LUA_APPEND_TURN_STREAM_BATCH = streamScript("""
+    local retentionMs = ARGV[5]
+    local expectedPrevId = ARGV[6]
+    local count = tonumber(ARGV[7])
+    if not count or count <= 0 or #ARGV ~= 7 + count * 2 then
+      return {'CONFLICT', 'invalid_batch'}
+    end
+    if not ownedStreamingTurn() then
+      return {'FENCED'}
+    end
+    local tailEntries = redis.call('XREVRANGE', streamKey, '+', '-', 'COUNT', 1)
+    local tailEntry = tailEntries[1]
+    if not tailEntry then
+      return {'CONFLICT', 'stream_not_retained'}
+    end
+    local function parseSeq(id)
+      return id:match('^1%-(%d+)$')
+    end
+    local function compareUInt64(a, b)
+      if a == b then return 0 end
+      if #a ~= #b then return #a < #b and -1 or 1 end
+      return a < b and -1 or 1
+    end
+    local tailSeq = parseSeq(tailEntry[1])
+    local prevSeq = parseSeq(expectedPrevId)
+    local firstId = ARGV[8]
+    local lastId = ARGV[8 + (count - 1) * 2]
+    local lastSeq = parseSeq(lastId)
+    if not tailSeq or not prevSeq or not lastSeq then
+      return {'CONFLICT', 'invalid_stream_id'}
+    end
+    local cmp = compareUInt64(tailSeq, prevSeq)
+    if cmp < 0 then
+      return {'CONFLICT', 'offset_gap'}
+    end
+    if cmp == 0 then
+      -- Pre-validate the entire batch before executing the first XADD to prevent partial writes.
+      local priorSeq = prevSeq
+      for i = 1, count do
+        local entryId = ARGV[8 + (i - 1) * 2]
+        local seq = parseSeq(entryId)
+        if not seq or compareUInt64(seq, priorSeq) <= 0 then
+          return {'CONFLICT', 'non_monotonic_batch'}
+        end
+        priorSeq = seq
+      end
+      for i = 1, count do
+        local base = 8 + (i - 1) * 2
+        redis.call('XADD', streamKey, ARGV[base], 'delta', ARGV[base + 1])
+      end
+      redis.call('PEXPIRE', streamKey, retentionMs)
+      redis.call('PUBLISH', wakeupChannel, '')
+      return {'APPENDED'}
+    end
+    -- tailSeq > prevSeq: must fully cover the duplicate range with byte-identical payloads.
+    if compareUInt64(tailSeq, lastSeq) < 0 then
+      return {'CONFLICT', 'partial_overlap'}
+    end
+    local existing = redis.call('XRANGE', streamKey, firstId, lastId)
+    if #existing ~= count then
+      return {'CONFLICT', 'missing_retained_frame'}
+    end
+    for i = 1, count do
+      local base = 8 + (i - 1) * 2
+      local row = existing[i]
+      if row[1] ~= ARGV[base] or not row[2] or row[2][1] ~= 'delta' or row[2][2] ~= ARGV[base + 1] then
+        return {'CONFLICT', 'payload_mismatch'}
+      end
+    end
+    return {'DUPLICATE'}
+""")
+
+internal val LUA_RENEW_TURN_STREAM = streamScript("""
+    if not ownedStreamingTurn() then return 0 end
+    return redis.call('PEXPIRE', streamKey, ARGV[5])
+""")
+
+internal val LUA_CLOSE_TURN_STREAM = streamScript("""
+    local raw = liveTurn()
+    if raw then
+      local state = decodeLease(raw, turn)
+      if state.leaseId ~= expectedLeaseId then return 0 end
+    end
+    if redis.call('EXISTS', streamKey) == 1 then
+      redis.call('PUBLISH', wakeupChannel, '')
+      return 1
+    end
+    return 0
+""")

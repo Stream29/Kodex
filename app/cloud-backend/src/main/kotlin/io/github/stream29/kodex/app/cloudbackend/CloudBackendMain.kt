@@ -465,13 +465,13 @@ internal open class ServeCommand(
                                 val streamingStore = RedisStreamingStore(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
-                                val streaming = CloudTurnStreaming(turnStore, streamingStore, database, this)
+                                val streaming = CloudTurnStreaming(streamingStore)
                                 var acpBridges: AcpBridgeRegistry? = null
                                 try {
                                     withBackendServicesWithPersistence(
                                         createClient = createClient,
                                         checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
-                                        turnStore = streaming,
+                                        turnStore = turnStore,
                                         mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
                                         providerRepository = PostgresProviderRepository(database),
                                         executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
@@ -493,7 +493,7 @@ internal open class ServeCommand(
                                             ).also { acpBridges = it.acpBridgeRegistry }
                                         },
                                     ) { services ->
-                                        withCloudBackendServer(
+                                        withCloudBackendServerInternal(
                                             protocolVersion = CloudBackendBuildInfo.version,
                                             config = serverConfig,
                                             database = database,
@@ -504,12 +504,13 @@ internal open class ServeCommand(
                                             sharedRedis = sharedRedis,
                                             environmentBridge = environmentBridge,
                                             agentCliRegistry = agentCliRegistry,
-                                            turnStore = streaming,
+                                            turnStore = turnStore,
                                             turnWakeupSource = turnWakeups.asTurnWakeupSource(),
                                             enableTurnWakeupWorker = enableTurnWakeupWorker,
                                             enableTurnWatchdog = enableTurnWatchdog,
                                             drainSessionsOnShutdown = services::shutdownSessions,
                                             acpBridges = acpBridges,
+                                            turnStreaming = streaming,
                                         ) { handle ->
                                             cliLogger.info {
                                                 "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"

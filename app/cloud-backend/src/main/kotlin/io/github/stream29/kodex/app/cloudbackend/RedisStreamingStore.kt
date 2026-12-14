@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStreamAppendResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -43,22 +45,21 @@ private val initializeStreaming = RedisLuaScript(
     """.trimIndent(),
 )
 
-private val appendStreaming = RedisLuaScript(
-    """
-    local key = KEYS[1]
-    local tail = redis.call('XREVRANGE', key, '+', '-', 'COUNT', 1)[1]
-    if not tail then return 0 end
-    if tail[1] ~= ARGV[1] then
-        local previous = redis.call('XRANGE', key, ARGV[2], ARGV[2], 'COUNT', 1)[1]
-        if previous and previous[2][2] == ARGV[3] then return 1 end
-        return 0
-    end
-    redis.call('XADD', key, ARGV[2], 'delta', ARGV[3])
-    redis.call('PEXPIRE', key, ARGV[4])
-    redis.call('PUBLISH', KEYS[2], '')
-    return 1
-    """.trimIndent(),
-)
+internal interface StreamingLogBackend {
+    suspend fun initialize(agentId: AgentId, stream: TurnStream): Boolean
+
+    suspend fun appendBatch(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+        startOffset: ULong,
+        payloads: List<String>,
+    ): RedisTurnStreamAppendResult
+
+    suspend fun renew(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean
+
+    suspend fun closeStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean
+}
 
 /**
  * One append-only log per published flow, shared by all readers. TurnStore owns which flow is
@@ -67,11 +68,11 @@ private val appendStreaming = RedisLuaScript(
  */
 internal class RedisStreamingStore(
     private val sharedRedis: SharedRedisClient,
-    private val turnStore: TurnStore,
+    private val turnStore: RedisTurnStoreHandle,
     keyPrefix: String = "kodex:streaming:v1",
     private val retention: Duration = StreamingContentRetention,
     private val readFallbackInterval: Duration = 1.seconds,
-) : AutoCloseable {
+) : StreamingLogBackend, AutoCloseable {
     private val keyPrefix = keyPrefix.trimEnd(':')
     private val closed = AtomicBoolean()
     private val connectionLock = Mutex()
@@ -82,10 +83,8 @@ internal class RedisStreamingStore(
         require(this.keyPrefix.isNotBlank() && retention.inWholeMilliseconds > 0 && readFallbackInterval.isPositive())
     }
 
-    val renewalInterval: Duration get() = retention / 3
-
     /** Allocate before publishing RequestLlm(stream). Never reuse a flow ID, including on retry. */
-    suspend fun initialize(agentId: AgentId, stream: TurnStream): Boolean {
+    override suspend fun initialize(agentId: AgentId, stream: TurnStream): Boolean {
         val key = key(agentId, stream.streamingCursor())
         return connection().evalLuaScript<String, String, Long>(
             initializeStreaming, ScriptOutputType.INTEGER, arrayOf(key), arrayOf(retention.inWholeMilliseconds.toString()),
@@ -93,26 +92,72 @@ internal class RedisStreamingStore(
     }
 
     /**
-     * The producer retains [cursor] until success. An exact duplicate is safe; holes and
-     * conflicting duplicates are rejected. Losing retention never recreates an active log.
+     * Atomically appends an ordered batch of pre-encoded delta payloads in a single 64-bit-safe
+     * Redis Lua RTT fenced by `(agentId, leaseId, flowId)`.
      */
-    suspend fun append(agentId: AgentId, cursor: StreamingCursor, delta: StreamingDelta): Boolean {
-        if (cursor.offset == ULong.MAX_VALUE || !isCurrent(agentId, cursor)) return false
+    override suspend fun appendBatch(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+        startOffset: ULong,
+        payloads: List<String>,
+    ): RedisTurnStreamAppendResult {
+        val key = key(agentId, stream.streamingCursor(startOffset))
+        return turnStore.appendTurnStreamBatch(
+            agentId = agentId,
+            leaseId = leaseId,
+            flowId = stream.flowId,
+            streamKey = key,
+            wakeupChannel = wakeup(key),
+            startOffset = startOffset,
+            payloads = payloads,
+            retentionMs = retention.inWholeMilliseconds,
+        )
+    }
+
+    /**
+     * The producer retains [cursor] until success. Exact duplicates are idempotent; gaps,
+     * conflicts, and lease/flow fencing are returned explicitly in a single Redis Lua RTT.
+     */
+    suspend fun append(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        cursor: StreamingCursor,
+        delta: StreamingDelta,
+    ): RedisTurnStreamAppendResult {
         val key = key(agentId, cursor)
-        return connection().evalLuaScript<String, String, Long>(
-            appendStreaming, ScriptOutputType.INTEGER, arrayOf(key, wakeup(key)),
-            arrayOf(
-                id(cursor.offset), id(cursor.offset + 1uL), BusinessJson.encode(StreamingDelta.serializer(), delta),
-                retention.inWholeMilliseconds.toString(),
-            ),
-        ) == 1L
+        return turnStore.appendTurnStreamBatch(
+            agentId = agentId,
+            leaseId = leaseId,
+            flowId = cursor.flowId,
+            streamKey = key,
+            wakeupChannel = wakeup(key),
+            startOffset = cursor.offset,
+            payloads = listOf(BusinessJson.encode(StreamingDelta.serializer(), delta)),
+            retentionMs = retention.inWholeMilliseconds,
+        )
     }
 
     /** The owning Turn calls this during its heartbeat, even if the provider is silent. */
-    suspend fun renew(agentId: AgentId, stream: TurnStream): Boolean {
-        val cursor = stream.streamingCursor()
-        if (!isCurrent(agentId, cursor)) return false
-        return connection().async().pexpire(key(agentId, cursor), retention.inWholeMilliseconds).awaitRedisCancellable()
+    override suspend fun renew(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean =
+        turnStore.renewTurnStream(
+            agentId = agentId,
+            leaseId = leaseId,
+            flowId = stream.flowId,
+            streamKey = key(agentId, stream.streamingCursor()),
+            retentionMs = retention.inWholeMilliseconds,
+        )
+
+    /** Lease-fenced close wakeup so live readers immediately observe stream retirement. */
+    override suspend fun closeStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean {
+        val key = key(agentId, stream.streamingCursor())
+        return turnStore.closeTurnStream(
+            agentId = agentId,
+            leaseId = leaseId,
+            flowId = stream.flowId,
+            streamKey = key,
+            wakeupChannel = wakeup(key),
+        )
     }
 
     fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {

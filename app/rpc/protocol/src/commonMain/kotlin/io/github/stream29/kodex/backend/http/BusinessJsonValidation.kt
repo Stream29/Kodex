@@ -70,16 +70,61 @@ internal fun readBusinessJson(text: String): JsonElement {
     return readElement(Unit).also { if (peek() != null) invalidJson(index, "Unexpected data after the JSON value", "end of input") }
 }
 
-/** Renders opaque trees without recursive JsonElement.toString() or numeric conversions. */
+private const val HEX_DIGITS: String = "0123456789abcdef"
+
+/** Validates that a string contains only well-formed Unicode scalar values (no unpaired surrogates). */
+internal fun validateBusinessString(text: String, field: String? = null) {
+    var high = false
+    for (index in text.indices) {
+        val ch = text[index]
+        if (high != (ch in '\uDC00'..'\uDFFF')) {
+            invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", field = field, offset = index)
+        }
+        high = ch in '\uD800'..'\uDBFF'
+    }
+    if (high) invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", field = field, offset = text.length)
+}
+
+/** Validates an opaque JSON tree without recursing on the call stack or reinterpreting numbers. */
+internal fun validateBusinessElement(element: JsonElement, field: String? = null): JsonElement {
+    val validate = DeepRecursiveFunction<JsonElement, Unit> { value ->
+        when (value) {
+            JsonNull -> Unit
+            is JsonObject -> {
+                for ((key, child) in value) {
+                    validateBusinessString(key, field)
+                    callRecursive(child)
+                }
+            }
+            is JsonArray -> {
+                for (child in value) callRecursive(child)
+            }
+            is JsonPrimitive -> if (value.isString) {
+                validateBusinessString(value.content, field)
+            } else {
+                validateUnquotedLiteral(value.content, field)
+            }
+        }
+    }
+    validate(element)
+    return element
+}
+
+/**
+ * Renders opaque trees in one stack-safe pass while enforcing string Unicode validity,
+ * JSON control-character escaping, and strict unquoted literal syntax without re-parsing.
+ */
 internal fun renderBusinessTree(element: JsonElement): String = buildString {
     val render = DeepRecursiveFunction<JsonElement, Unit> { value ->
         when (value) {
+            JsonNull -> append("null")
             is JsonObject -> {
                 append('{')
                 var comma = false
                 for ((key, child) in value) {
                     if (comma) append(',')
-                    append(JsonPrimitive(key)).append(':')
+                    appendValidatedJsonString(key)
+                    append(':')
                     callRecursive(child)
                     comma = true
                 }
@@ -93,10 +138,57 @@ internal fun renderBusinessTree(element: JsonElement): String = buildString {
                 }
                 append(']')
             }
-            is JsonPrimitive -> append(value)
+            is JsonPrimitive -> if (value.isString) {
+                appendValidatedJsonString(value.content)
+            } else {
+                val raw = value.content
+                validateUnquotedLiteral(raw)
+                append(raw)
+            }
         }
     }
     render(element)
+}
+
+private fun validateUnquotedLiteral(raw: String, field: String? = null) {
+    if (raw != "true" && raw != "false" && raw != "null" && !isJsonNumber(raw)) {
+        invalidBusinessWire(
+            "json_syntax",
+            "Invalid unquoted JSON literal",
+            field = field,
+            expected = "number, boolean, or null",
+        )
+    }
+}
+
+private fun StringBuilder.appendValidatedJsonString(text: String) {
+    append('"')
+    var high = false
+    for (index in text.indices) {
+        val ch = text[index]
+        if (high != (ch in '\uDC00'..'\uDFFF')) {
+            invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", offset = index)
+        }
+        high = ch in '\uD800'..'\uDBFF'
+        when (ch) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\b' -> append("\\b")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch < ' ') {
+                append("\\u00")
+                val code = ch.code
+                append(HEX_DIGITS[code ushr 4])
+                append(HEX_DIGITS[code and 0x0F])
+            } else {
+                append(ch)
+            }
+        }
+    }
+    if (high) invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", offset = text.length)
+    append('"')
 }
 
 private fun scanString(text: String, start: Int, decoded: StringBuilder): Int {

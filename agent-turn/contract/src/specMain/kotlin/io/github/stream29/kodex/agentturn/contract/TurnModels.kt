@@ -32,13 +32,19 @@ public value class TurnLeaseId(public val value: String) {
 }
 
 /**
- * Exclusive runtime lease identifying the active Turn owner and its Watchdog deadline.
+ * Exclusive runtime lease identifying the active Turn owner, its Watchdog deadline,
+ * and the positive relative lease TTL granted by the store for monotonic local scheduling.
  */
 @Serializable
 public data class TurnLease(
     public val leaseId: TurnLeaseId,
     public val deadlineEpochMs: Long,
-)
+    public val ttlMs: Long,
+) {
+    init {
+        require(ttlMs > 0L) { "TurnLease.ttlMs must be positive, got $ttlMs." }
+    }
+}
 
 /** Why an idle or interrupted turn is being resumed. */
 @Serializable

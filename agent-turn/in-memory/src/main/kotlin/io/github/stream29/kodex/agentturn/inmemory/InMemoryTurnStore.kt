@@ -18,11 +18,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -30,13 +32,18 @@ import java.util.PriorityQueue
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
-private class Topic<T : Any>(private val capacity: Int = Channel.CONFLATED) {
+private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
+
+private class Topic<T : Any>(
+    private val capacity: Int = Channel.CONFLATED,
+    private val onBufferOverflow: BufferOverflow = BufferOverflow.SUSPEND,
+) {
     private val subscribers = mutableSetOf<Channel<T>>()
     private val pending = ArrayDeque<Pair<T, List<Channel<T>>>>()
     private var publishing = false
     val isObserved: Boolean get() = subscribers.isNotEmpty()
 
-    fun subscribe(initial: T?): Channel<T> = Channel<T>(capacity).also {
+    fun subscribe(initial: T?): Channel<T> = Channel<T>(capacity, onBufferOverflow).also {
         if (initial != null) it.trySend(initial)
         subscribers.add(it)
     }
@@ -81,7 +88,7 @@ private class AgentSlot {
     val states = Topic<TurnState>()
     val queues = Topic<ControlsSnapshot>()
     val heads = Topic<TimelineHead>()
-    val errors = Topic<TurnError>(Channel.UNLIMITED)
+    val errors = Topic<TurnError>(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST)
 
     fun snapshot() = ControlsSnapshot(version, controls.toList())
 
@@ -187,7 +194,7 @@ public class InMemoryTurnStore(
         slot.wakeupUntil = null
         watchdog[agentId] = deadline
         slot.states.publish(state)
-        TurnLease(leaseId, deadline)
+        TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
     override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease = access {
@@ -195,7 +202,7 @@ public class InMemoryTurnStore(
         requireLease(agentId, leaseId, now)
         val deadline = now + leaseTtlMs
         watchdog[agentId] = deadline
-        TurnLease(leaseId, deadline)
+        TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
     override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean = access {
@@ -208,13 +215,16 @@ public class InMemoryTurnStore(
         true
     }
 
-    override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId) {
-        val wake = access {
+    override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleasePhase {
+        val (phase, wake) = access {
             val now = nowMs()
             val state = requireLease(agentId, leaseId, now)
             val slot = agents.getValue(agentId)
-            if (state.phase == TurnPhase.Cancelling) {
+            val releasePhase = if (state.phase == TurnPhase.Cancelling) {
                 slot.popLeadingFailTurns()
+                TurnReleasePhase.Cancelling
+            } else {
+                TurnReleasePhase.Active
             }
             slot.active = null
             disarm(agentId, slot)
@@ -225,9 +235,10 @@ public class InMemoryTurnStore(
                 false
             }
             slot.states.publish(TurnState.NotActive)
-            wake
+            releasePhase to wake
         }
         if (wake) onWakeup?.invoke(agentId)
+        return phase
     }
 
     override suspend fun transitionTurnState(

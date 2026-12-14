@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
@@ -52,6 +54,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 
 internal val testAgent = AgentId(101)
 internal val testSettings = KodexAgentSettings(
@@ -96,6 +99,9 @@ internal fun runtimeForTest(
     isSubagent: Boolean = false,
     readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
+    streamSink: TurnStreamSink? = publisher as? TurnStreamSink,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = publisher as? TurnNotificationCallbacks,
+    timeSource: TimeSource = TimeSource.Monotonic,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
         client = client,
@@ -110,10 +116,13 @@ internal fun runtimeForTest(
     turnStore = store,
     responsesProvider = provider,
     streamPublisher = publisher,
+    streamSink = streamSink,
+    turnNotificationCallbacks = turnNotificationCallbacks,
     recoverInterruptedTurns = recoverInterrupted,
     executionReconfigureHooks = reconfigureHooks,
     acpBridgeRegistry = acpBridgeRegistry,
     isSubagent = isSubagent,
+    timeSource = timeSource,
 )
 
 internal suspend fun <T> CoroutineScope.fixture(
@@ -131,8 +140,12 @@ internal suspend fun <T> CoroutineScope.fixture(
     isSubagent: Boolean = false,
     readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
+    leaseTtlMs: Long = 5_000L,
+    streamSink: TurnStreamSink? = publisher as? TurnStreamSink,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = publisher as? TurnNotificationCallbacks,
+    timeSource: TimeSource = TimeSource.Monotonic,
     block: suspend (RuntimeFixture) -> T,
-): T = InMemoryTurnStore(nowMs = nowMs, onWakeup = onWakeup).use { store ->
+): T = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = nowMs, onWakeup = onWakeup).use { store ->
     mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
         ownedOpenAiModelCatalog(client).use { catalog ->
             val errors = mutableListOf<TurnError>()
@@ -145,7 +158,9 @@ internal suspend fun <T> CoroutineScope.fixture(
             val runtime = runtimeForTest(storage, recordingStore, catalog, client, provider, tools, publisher,
                 clock = clock, recoverInterrupted = recoverInterrupted, execClient = execClient,
                 reconfigureHooks = reconfigureHooks, acpFactory = acpFactory, isSubagent = isSubagent,
-                readCompletionStatus = readCompletionStatus, acpBridgeRegistry = acpBridgeRegistry)
+                readCompletionStatus = readCompletionStatus, acpBridgeRegistry = acpBridgeRegistry,
+                streamSink = streamSink, turnNotificationCallbacks = turnNotificationCallbacks,
+                timeSource = timeSource)
             block(RuntimeFixture(runtime, store, storage, errors))
         }
     }

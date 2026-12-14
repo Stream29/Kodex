@@ -110,7 +110,7 @@ val turnRunnerTest by testSuite {
                     }
                 }
             }
-            fixture(provider, nowMs = now::get, publisher = TurnStreamPublisher { _, _, _, event -> frames += event }) { f ->
+            fixture(provider, nowMs = now::get, publisher = TurnStreamPublisher { _, _, event -> frames += event }) { f ->
                 f.store.enqueueControl(testAgent, steer("first"))
                 val work = async { f.runtime.drainControls() }
                 withTimeout(5_000) { entered.await() }
@@ -146,9 +146,9 @@ val turnRunnerTest by testSuite {
         }
     }
 
-    test("provider output is a single fenced stream with zero-based offsets, including observation writes") {
+    test("provider output is a single fenced stream across observation writes and rotates across scopes") {
         coroutineScope {
-            val frames = mutableListOf<Pair<TurnStream, Long>>()
+            val frames = mutableListOf<Pair<TurnStream, AgentStreamEvent>>()
             var first: ProviderStreamSink? = null
             val provider = ScriptedProvider {
                 withStreamingOutput {
@@ -163,10 +163,17 @@ val turnRunnerTest by testSuite {
                 }
                 RequestFinish.Finish
             }
-            fixture(provider, publisher = TurnStreamPublisher { _, stream, offset, _ -> frames += stream to offset }) { f ->
+            fixture(provider, publisher = TurnStreamPublisher { _, stream, event -> frames += stream to event }) { f ->
                 f.store.enqueueControl(testAgent, steer("input"))
                 f.runtime.drainControls()
-                assertEquals(listOf(0L, 1L, 0L), frames.map { it.second })
+                assertEquals(
+                    listOf(
+                        AgentStreamEvent.TextDelta(delta = "a"),
+                        AgentStreamEvent.PartEnded,
+                        AgentStreamEvent.PartEnded,
+                    ),
+                    frames.map { it.second },
+                )
                 assertEquals(frames[0].first, frames[1].first)
                 assertNotEquals(frames[1].first.flowId, frames[2].first.flowId)
             }
@@ -175,7 +182,7 @@ val turnRunnerTest by testSuite {
 
     test("a stable provider part retires its display cursor while the same ACP-style prompt can continue") {
         coroutineScope {
-            val frames = mutableListOf<Pair<TurnStream, Long>>()
+            val frames = mutableListOf<Pair<TurnStream, AgentStreamEvent>>()
             val provider = ScriptedProvider {
                 withStreamingOutput {
                     emit(AgentStreamEvent.TextDelta(delta = "part one"))
@@ -187,10 +194,17 @@ val turnRunnerTest by testSuite {
                 }
                 RequestFinish.Finish
             }
-            fixture(provider, publisher = TurnStreamPublisher { _, stream, offset, _ -> frames += stream to offset }) { f ->
+            fixture(provider, publisher = TurnStreamPublisher { _, stream, event -> frames += stream to event }) { f ->
                 f.store.enqueueControl(testAgent, steer("input"))
                 f.runtime.drainControls()
-                assertEquals(listOf(0L, 0L, 1L), frames.map { it.second })
+                assertEquals(
+                    listOf(
+                        AgentStreamEvent.TextDelta(delta = "part one"),
+                        AgentStreamEvent.PartEnded,
+                        AgentStreamEvent.TextDelta(delta = "part two"),
+                    ),
+                    frames.map { it.second },
+                )
                 assertNotEquals(frames[0].first.flowId, frames[1].first.flowId)
                 assertEquals(frames[1].first, frames[2].first)
                 assertTrue(frames[1].first.mainTrackIndex > frames[0].first.mainTrackIndex)

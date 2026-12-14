@@ -60,6 +60,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -90,6 +91,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.StreamingContentReader
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -154,6 +156,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 // The caller owns both services; tests own only their schemas and key namespaces.
 internal typealias ManagedTwoPieceStack = CloudTestServices
@@ -201,6 +204,10 @@ internal suspend fun withDualCloudBackend(
     beforeAcpRelease: (suspend (AgentId, String) -> Unit)? = null,
     turnWakeupPrefetchB: Int = CloudBackendServerConfig.DefaultTurnWakeupPrefetch,
     beforeStartTurnB: (suspend (AgentId) -> Unit)? = null,
+    onHeartbeatB: (() -> Unit)? = null,
+    clockB: Clock = Clock.System,
+    onTurnHookEventB: ((CloudNotificationHookEvent) -> Unit)? = null,
+    onTurnStreamingB: ((CloudTurnStreaming) -> Unit)? = null,
     decorateWakeupSourceB: (TurnWakeupSource) -> TurnWakeupSource = { it },
     beforeDrainSessionsB: suspend () -> Unit = {},
     daemonExecutorB: (CoroutineScope.() -> io.github.stream29.kodex.clientagent.ClientAgentExecutor)? = null,
@@ -261,11 +268,19 @@ internal suspend fun withDualCloudBackend(
                                     return turnStoreB.startTurn(agentId, leaseId)
                                 }
 
+                                override suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
+                                    onHeartbeatB?.invoke()
+                                    return turnStoreB.heartbeatTurn(agentId, leaseId)
+                                }
+
                                 override suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean {
                                     beforeAcpRelease?.invoke(agentId, leaseId.value)
                                     return turnStoreB.finishTurnIfIdle(agentId, leaseId)
                                 }
                             }
+                            RedisStreamingStore(redisB, turnStoreB, keyPrefix = "$turnPrefix:streaming").use { streamingStoreB ->
+                                CloudTurnStreaming(streamingStoreB, onTurnHookEventB).use { streamingB ->
+                                    onTurnStreamingB?.invoke(streamingB)
                             RedisTurnWakeups(sharedClient = redisA, streamKey = wakeupStreamKey).use { wakeupsA ->
                                 RedisTurnWakeups(sharedClient = redisB, streamKey = wakeupStreamKey).use { wakeupsB ->
                                     val oauthA = CloudOAuthCallbackHub()
@@ -316,8 +331,10 @@ internal suspend fun withDualCloudBackend(
                                             ),
                                             createLoginClient = { TurnTestLoginClient },
                                             createClient = { clientB() },
+                                            clock = clockB,
                                             providerRepository = providerRepository,
                                             turnStore = runtimeTurnStoreB,
+                                            streamingContentReader = StreamingContentReader(streamingStoreB::follow),
                                             openOAuthListener = { scope, target, candidates ->
                                                 oauthB.openListener(scope, target, candidates)
                                             },
@@ -328,6 +345,7 @@ internal suspend fun withDualCloudBackend(
                                                     dependencies = deps,
                                                     checkAdmission = admission,
                                                     environmentBridge = bridgeB,
+                                                    streamPublisher = streamingB,
                                                 ).also { acpBridgesB = it.acpBridgeRegistry }
                                             },
                                         ) { servicesB ->
@@ -412,6 +430,8 @@ internal suspend fun withDualCloudBackend(
                                             }
                                         }
                                     }
+                                }
+                            }
                                 }
                             }
                         }
@@ -982,7 +1002,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(leaseId, turns.activeLease(parent))
             assertEquals(resume.commandId, assertIs<TurnControl.Resume>(turns.listControlsWithVersion(parent).commands.single()).commandId)
 
-            turns.releaseAndWake(parent, leaseId)
+            assertEquals(TurnReleasePhase.Active, turns.releaseAndWake(parent, leaseId))
             handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             ctx.awaitWakeupFinal(parent, "Handled unfinished child task")
             turns.awaitIdle(parent)
@@ -1658,6 +1678,64 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 val committedIndex = directStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("fresh-next-epoch-write"))))
                 assertEquals(1, committedIndex)
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
+            }
+        }
+    }
+
+    test("Scenario 7: dual-node +-30s wall clock skew with 600ms lease streams cleanly via CloudTurnStreaming and emits completion hook once") {
+        val stack = stackFixture()
+        withTimeout(60.seconds) {
+            for (skew in listOf(30.seconds, (-30).seconds)) {
+                val heartbeats = AtomicInteger(0)
+                val hookEvents = CopyOnWriteArrayList<CloudNotificationHookEvent>()
+                var streamingBRef: CloudTurnStreaming? = null
+                val skewedClock = object : Clock {
+                    override fun now(): Instant = Clock.System.now() + skew
+                }
+                val streamingClient = wakeupTestClient { prompt ->
+                    val itemId = "msg-${UUID.randomUUID()}"
+                    val msg = ResponseItem.Message(
+                        id = ResponseItemId(itemId),
+                        role = MessageRole.Assistant,
+                        content = listOf(ContentItem.OutputText("streamed-$prompt")),
+                    )
+                    emit(ResponsesStreamEvent.OutputItemAdded(0, msg.copy(content = emptyList())))
+                    emit(ResponsesStreamEvent.OutputTextDelta(itemId, 0L, 0L, "streamed-"))
+                    delay(350)
+                    emit(ResponsesStreamEvent.OutputTextDelta(itemId, 0L, 0L, prompt))
+                    delay(350)
+                    emit(ResponsesStreamEvent.OutputItemDone(0, msg))
+                    emit(ResponsesStreamEvent.Completed(Response(id = "resp-${UUID.randomUUID()}", endTurn = true)))
+                }
+                withDualCloudBackend(
+                    stack = stack,
+                    clientB = { streamingClient },
+                    turnLeaseTtlMs = 600L,
+                    turnClaimTtlMs = 2_000L,
+                    enableWakeupWorkerA = false,
+                    enableWakeupWorkerB = true,
+                    clockB = skewedClock,
+                    onHeartbeatB = { heartbeats.incrementAndGet() },
+                    onTurnHookEventB = { hookEvents += it },
+                    onTurnStreamingB = { streamingBRef = it },
+                ) { ctx ->
+                    val agentId = createInitializedUnopenedRootAgent(ctx, cwd = "/scenario-7-${skew.inWholeSeconds}")
+                    ctx.nodeA.submit(agentId, "hello")
+                    ctx.awaitWakeupFinal(agentId, "streamed-hello")
+                    ctx.nodeA.turnStore.awaitIdle(agentId)
+
+                    val hbCount = heartbeats.get()
+                    assertTrue(
+                        hbCount in 2..10,
+                        "Expected bounded ttlMs/3 heartbeats (not 10ms spin loop) for skew=$skew, got $hbCount",
+                    )
+                    val completed = hookEvents.filterIsInstance<CloudNotificationHookEvent.TurnCompleted>()
+                    assertEquals(1, completed.size, "finishTurnIfIdle must emit StopAssistantMessage once for skew=$skew")
+                    assertEquals(agentId, completed.single().agentId)
+                    val streaming = assertNotNull(streamingBRef)
+                    assertEquals(0, streaming.activeStreamCount())
+                    assertEquals(0, streaming.pendingCompletionCount())
+                }
             }
         }
     }

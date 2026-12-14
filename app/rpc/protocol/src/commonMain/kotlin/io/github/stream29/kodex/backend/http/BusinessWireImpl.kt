@@ -33,7 +33,7 @@ private val valueJson = Json {
 
 public actual object BusinessJson {
     public actual fun <T> encode(serializer: SerializationStrategy<T>, value: T): String =
-        renderBusinessTree(encodeToElement(serializer, value)).also { readBusinessJson(it) }
+        renderBusinessTree(encodeToElement(serializer, value))
 
     public actual fun <T> encodeToElement(serializer: SerializationStrategy<T>, value: T): JsonElement {
         val tree = try {
@@ -158,7 +158,9 @@ private fun toWire(
         return value
     }
     val name = shape.serialName.removeSuffix("?")
-    if (name.startsWith("kotlinx.serialization.json.")) return value
+    if (name.startsWith("kotlinx.serialization.json.")) {
+        return if (writing) validateBusinessElement(value, field) else value
+    }
     if (name == "kotlin.ULong" || shape.kind == PrimitiveKind.LONG) {
         val expected = if (writing && !mapKey) "$name decimal number" else "$name decimal string"
         val token = primitive(value, field, expected)
@@ -220,8 +222,11 @@ private fun toWire(
             requireField(if (shape.kind == PrimitiveKind.FLOAT) token.toFloatOrNull()?.isFinite() == true
             else token.toDoubleOrNull()?.isFinite() == true, field, "finite $name")
         }
-        PrimitiveKind.STRING, PrimitiveKind.CHAR, SerialKind.ENUM ->
-            requireField(primitive(value, field, name).isString, field, name)
+        PrimitiveKind.STRING, PrimitiveKind.CHAR, SerialKind.ENUM -> {
+            val token = primitive(value, field, name)
+            requireField(token.isString, field, name)
+            if (writing) validateBusinessString(token.content, field)
+        }
         PrimitiveKind.BOOLEAN ->
             requireField(numericToken(value, mapKey, field, name).let { it == "true" || it == "false" }, field, name)
         StructureKind.LIST -> return JsonArray(array(value, field).mapIndexed { index, child ->
@@ -233,8 +238,9 @@ private fun toWire(
             return JsonObject(obj(value, field).entries.associate { (key, element) ->
                 val keyField = childField(entry, ".key")
                 val projected = toWire(JsonPrimitive(key), shape.getElementDescriptor(0), writing, keyField, mapKey = true)
-                primitive(projected, keyField, "object member name").content to
-                    toWire(element, shape.getElementDescriptor(1), writing, entry)
+                val keyText = primitive(projected, keyField, "object member name").content
+                if (writing) validateBusinessString(keyText, keyField)
+                keyText to toWire(element, shape.getElementDescriptor(1), writing, entry)
             })
         }
         PolymorphicKind.SEALED -> {
@@ -248,9 +254,10 @@ private fun toWire(
             if (index >= 0) return record(fields, variants.getElementDescriptor(index), writing, field, tag)
             // Some existing provider serializers accept unknown/custom variants. In those cases
             // the delegate owns the opaque JSON and the provider's discriminator mapping.
+            if (writing) return validateBusinessElement(fields, field)
         }
         StructureKind.CLASS, StructureKind.OBJECT -> return record(obj(value, field), shape, writing, field, null)
-        else -> Unit
+        else -> if (writing) return validateBusinessElement(value, field)
     }
     return value
 }
@@ -258,8 +265,11 @@ private fun toWire(
 private fun record(fields: JsonObject, descriptor: SerialDescriptor, writing: Boolean, field: String, tag: String?): JsonObject =
     JsonObject(fields.mapValues { (name, element) ->
         val index = descriptor.getElementIndex(name)
-        if (name == tag || index < 0) element else
-            toWire(element, descriptor.getElementDescriptor(index), writing, childField(field, ".${descriptor.getElementName(index)}"))
+        when {
+            name == tag -> element
+            index < 0 -> if (writing) validateBusinessElement(element, field) else element
+            else -> toWire(element, descriptor.getElementDescriptor(index), writing, childField(field, ".${descriptor.getElementName(index)}"))
+        }
         // Let the original strict decoder reject unknown keys and fill only its declared defaults.
     })
 

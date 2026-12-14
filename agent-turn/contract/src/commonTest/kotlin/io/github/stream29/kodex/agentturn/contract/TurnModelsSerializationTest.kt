@@ -193,7 +193,7 @@ val turnModelsSerializationTest by testSuite {
             ),
         )
 
-        val lease = TurnLease(leaseId = TurnLeaseId("turn-1"), deadlineEpochMs = 123456L)
+        val lease = TurnLease(leaseId = TurnLeaseId("turn-1"), deadlineEpochMs = 123456L, ttlMs = 5_000L)
         assertEquals(
             lease,
             TurnControlJson.decodeFromString(
@@ -201,6 +201,8 @@ val turnModelsSerializationTest by testSuite {
                 TurnControlJson.encodeToString(TurnLease.serializer(), lease),
             ),
         )
+        assertFailsWith<IllegalArgumentException> { TurnLease(TurnLeaseId("turn-1"), 123456L, ttlMs = 0L) }
+        assertFailsWith<IllegalArgumentException> { TurnLease(TurnLeaseId("turn-1"), 123456L, ttlMs = -10L) }
 
         val watchdog = WatchdogEntry(
             agentId = AgentId(3),

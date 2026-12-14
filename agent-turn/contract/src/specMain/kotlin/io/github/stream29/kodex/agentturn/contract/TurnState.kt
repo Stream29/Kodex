@@ -54,6 +54,14 @@ public sealed interface TurnPhase {
 }
 
 /**
+ * Pre-release phase observed atomically by [TurnStore.releaseAndWake] before releasing the lease.
+ */
+public enum class TurnReleasePhase {
+    Active,
+    Cancelling,
+}
+
+/**
  * The one active display stream, identified by `(revertClock, turnClock, flowId)`.
  * Offsets belong to the ordered content stream, not to this state. Each new stream (including
  * regeneration at the same frontier) gets a fresh [flowId]; late fragments cannot enter it.

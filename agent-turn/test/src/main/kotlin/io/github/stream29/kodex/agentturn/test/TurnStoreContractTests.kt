@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -117,7 +118,8 @@ public object TurnStoreContractTests {
         assertEquals(1, contenders.count { it.await() }, "only the successful dequeue allows execution")
         assertEquals(ControlsSnapshot(current.version + 1, listOf(second)), store.listControlsWithVersion(agent))
         val unconsumed = assertNotNull(store.claimHead(agent, lease))
-        store.releaseAndWake(agent, lease)
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, lease))
+        assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, lease) }
         assertFailsWith<TurnInvalidException> { store.dequeueHead(agent, lease, unconsumed) }
         val replacement = store.startTurn(agent, TurnLeaseId("replacement")).leaseId
         val next = assertNotNull(store.claimHead(agent, replacement))
@@ -186,7 +188,7 @@ public object TurnStoreContractTests {
             assertFailsWith<TurnCancellingException> { store.claimHead(agent, lease) }
             assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, lease, preStopClaim) }
             assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease) }
-            store.releaseAndWake(agent, lease)
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease))
             assertEquals(TurnState.NotActive, updates.receive())
         }
         assertEquals(queued, store.listControlsWithVersion(agent))
@@ -270,7 +272,7 @@ public object TurnStoreContractTests {
             assertEquals(cancelling, updates.receive())
             assertFalse(store.transitionTurnState(agent, tool, streaming))
             assertFalse(store.transitionTurnState(agent, cancelling, streaming))
-            store.releaseAndWake(agent, lease)
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease))
             assertEquals(TurnState.NotActive, updates.receive())
             assertFalse(store.transitionTurnState(agent, streaming, tool))
         }
@@ -326,6 +328,8 @@ public object TurnStoreContractTests {
         advanceMs(1L)
         val renewed = store.heartbeatTurn(agent, owner)
         assertEquals(initial.leaseId, renewed.leaseId)
+        assertTrue(initial.ttlMs > 0L)
+        assertEquals(initial.ttlMs, renewed.ttlMs)
         assertTrue(renewed.deadlineEpochMs > initial.deadlineEpochMs)
         assertEquals(TurnState.Active(owner), store.getTurnState(agent))
         assertTrue(store.finishTurnIfIdle(agent, owner))

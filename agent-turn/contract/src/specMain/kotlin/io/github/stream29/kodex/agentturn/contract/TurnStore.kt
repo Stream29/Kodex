@@ -29,13 +29,14 @@ public interface TurnStore : AutoCloseable {
     public suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean
 
     /**
-     * Releases the exact lease. When cancelling, atomically pops any consecutive leading
-     * [TurnControl.FailTurn] commands before checking remaining work. If work remains queued,
-     * re-arms Watchdog and requests a coalesced wakeup; otherwise disarms Watchdog. An unexpected
-     * worker loss instead lets the lease expire.
+     * Releases the exact lease and returns the phase observed atomically before release.
+     * When cancelling, atomically pops any consecutive leading [TurnControl.FailTurn] commands
+     * before checking remaining work. If work remains queued, re-arms Watchdog and requests a
+     * coalesced wakeup; otherwise disarms Watchdog. An unexpected worker loss instead lets the
+     * lease expire.
      * @throws TurnInvalidException if the lease no longer owns the slot.
      */
-    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId)
+    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleasePhase
 
     /**
      * Compare-and-set of the complete live state, including lease identity, without extending the

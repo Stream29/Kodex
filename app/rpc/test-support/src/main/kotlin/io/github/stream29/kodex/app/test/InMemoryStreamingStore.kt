@@ -92,7 +92,7 @@ public class InMemoryStreamingStore(
         }
     }
 
-    override suspend fun publish(agentId: AgentId, stream: TurnStream, offset: Long, event: AgentStreamEvent) {
+    override suspend fun publish(agentId: AgentId, stream: TurnStream, event: AgentStreamEvent) {
         val cursor = stream.streamingCursor()
         if (!isCurrent(agentId, cursor)) return
         synchronized(lock) {

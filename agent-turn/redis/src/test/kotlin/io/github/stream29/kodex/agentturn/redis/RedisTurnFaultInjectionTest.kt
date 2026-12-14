@@ -13,27 +13,34 @@ import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.lettuce.core.KillArgs
+import io.lettuce.core.XAddArgs
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -329,7 +336,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(blockedAgent, TurnControl.Resume("br1")))
                     val blockedLease = store.startTurn(blockedAgent, TurnLeaseId("blocked-owner")).leaseId
                     assertNull(store.claimHead(blockedAgent, blockedLease, ControlSelection.ResumeBehindSteers))
-                    store.releaseAndWake(blockedAgent, blockedLease)
+                    assertEquals(TurnReleasePhase.Active, store.releaseAndWake(blockedAgent, blockedLease))
 
                     // Signal cancel preempts claims, dequeues, and finishTurnIfIdle immediately.
                     assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
@@ -446,7 +453,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
                     assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, replacement, cleanup) }
                     assertFalse(store.wakeWatchdogWorkIfClaimed(current, clear))
-                    store.releaseAndWake(agent, replacement)
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, replacement))
                     assertEquals(TurnState.NotActive, store.getTurnState(agent))
                     assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
                 }
@@ -499,7 +506,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertTrue(store.dequeueFailTurn(agent, lease2, headClaim))
                     assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
                     // Still has failCmd at head, followed by clientCmd; releaseAndWake pops failCmd and wakes clientCmd.
-                    store.releaseAndWake(agent, lease2)
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease2))
                     assertEquals(listOf(clientCmd), store.listControlsWithVersion(agent).commands)
                     assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
 
@@ -525,6 +532,107 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 }
             }
         } finally {
+            cleanupAgentKeys(client, keys, listOf(agent))
+        }
+    }
+
+    test("subscribeTurnErrors bounds slow consumers with DROP_OLDEST capacity 16 without OOM") {
+        val client = sharedClient()
+        val keys = faultKeys()
+        val agent = AgentId(311)
+
+        try {
+            RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                coroutineScope {
+                    val firstReceived = CompletableDeferred<Unit>()
+                    val releaseConsumer = CompletableDeferred<Unit>()
+                    val collected = async(start = CoroutineStart.UNDISPATCHED) {
+                        val list = mutableListOf<TurnError>()
+                        store.subscribeTurnErrors(agent).take(17).collect { error ->
+                            list += error
+                            if (list.size == 1) {
+                                firstReceived.complete(Unit)
+                                releaseConsumer.await()
+                            }
+                        }
+                        list
+                    }
+                    // Wait until Redis wire subscription receives the probe message.
+                    withTimeout(5.seconds) {
+                        while (!firstReceived.isCompleted) {
+                            store.publishTurnError(agent, TurnError("probe", "turn", "CODE", "probe"))
+                            delay(10.milliseconds)
+                        }
+                    }
+                    // Burst 64 errors while consumer is blocked: bounded capacity 16 must drop oldest.
+                    for (i in 1..64) {
+                        store.publishTurnError(agent, TurnError("burst-$i", "turn", "CODE", "msg-$i"))
+                    }
+                    delay(100.milliseconds)
+                    releaseConsumer.complete(Unit)
+                    val items = withTimeout(5.seconds) { collected.await() }
+                    assertEquals(17, items.size)
+                    assertEquals("probe", items.first().commandId)
+                    assertEquals("burst-64", items.last().commandId)
+                    assertTrue(items.drop(1).all { it.commandId.removePrefix("burst-").toInt() > 16 })
+                }
+            }
+        } finally {
+            cleanupAgentKeys(client, keys, listOf(agent))
+        }
+    }
+
+    test("appendTurnStreamBatch classifies transport/execution faults as UnknownTransportFailure and keeps frozen retry idempotent") {
+        val client = sharedClient()
+        val keys = faultKeys()
+        val agent = AgentId(312)
+        val lease = TurnLeaseId("fault-stream-lease")
+        val stream = TurnStream(RevertClock(9_007_199_254_740_993L), TurnClock(9_007_199_254_740_995L), "fault-flow", 1)
+        val streamKey = "${keys.prefix}:stream:${agent.value}:${stream.revertClock.value}:${stream.turnClock.value}:${stream.flowId}"
+        val wakeupChannel = "$streamKey:wakeup"
+
+        try {
+            client.connectStrings().use { conn ->
+                val raw = conn.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    store.startTurn(agent, lease)
+                    val active = TurnState.Active(lease, stream.turnClock, TurnPhase.RequestLlm(stream))
+                    assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), active))
+
+                    // Inject a Redis command execution failure (WRONGTYPE on streamKey) -> UnknownTransportFailure.
+                    raw.set(streamKey, "corrupted-non-stream-type").awaitRedisCancellable()
+                    val frozenBatch = listOf("frozen-0", "frozen-1")
+                    val fault = assertIs<RedisTurnStreamAppendResult.UnknownTransportFailure>(
+                        store.appendTurnStreamBatch(
+                            agent, lease, stream.flowId, streamKey, wakeupChannel,
+                            0uL, frozenBatch, 60_000L,
+                        ),
+                    )
+                    assertNotNull(fault.cause)
+
+                    // Restore stream header and replay exact frozen batch -> succeeds cleanly, then duplicate retry is idempotent.
+                    raw.del(streamKey).awaitRedisCancellable()
+                    raw.xadd(streamKey, XAddArgs().id("1-0"), mapOf("header" to "1")).awaitRedisCancellable()
+                    raw.pexpire(streamKey, 60_000L).awaitRedisCancellable()
+                    assertEquals(
+                        RedisTurnStreamAppendResult.Appended(2uL),
+                        store.appendTurnStreamBatch(
+                            agent, lease, stream.flowId, streamKey, wakeupChannel,
+                            0uL, frozenBatch, 60_000L,
+                        ),
+                    )
+                    assertEquals(
+                        RedisTurnStreamAppendResult.DuplicateIdempotent(2uL),
+                        store.appendTurnStreamBatch(
+                            agent, lease, stream.flowId, streamKey, wakeupChannel,
+                            0uL, frozenBatch, 60_000L,
+                        ),
+                    )
+                    assertEquals(3L, raw.xlen(streamKey).awaitRedisCancellable())
+                }
+            }
+        } finally {
+            client.connectStrings().use { conn -> conn.async().del(streamKey).awaitRedisCancellable() }
             cleanupAgentKeys(client, keys, listOf(agent))
         }
     }

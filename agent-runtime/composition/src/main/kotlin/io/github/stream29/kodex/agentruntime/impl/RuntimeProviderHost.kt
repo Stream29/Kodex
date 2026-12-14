@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
@@ -24,6 +28,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -70,11 +75,7 @@ internal class ControlsMirror(
     }
 
     suspend fun observe() {
-        store.subscribeControls(agentId).collect { next ->
-            val version = snapshots.value?.version
-            if (version != null && next.version > version + 1) refresh()
-            merge(next)
-        }
+        store.subscribeControls(agentId).collect(::merge)
     }
 
     fun current(): ControlsSnapshot = checkNotNull(snapshots.value)
@@ -149,12 +150,16 @@ internal class RuntimeProviderHost(
     private val controls: ControlsMirror,
     private val clock: Clock,
     private val streamPublisher: TurnStreamPublisher?,
+    private val streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
+    private val turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
 ) : ProviderHost, AskUserWaiterCleanup {
     override val storage: KodexAgentStorage get() = mutableStorage
     private val writes = Mutex()
     @Volatile
     private var revertClock = initial.revertClock
     private var activeOutput: OutputScope? = null
+    @Volatile
+    private var currentStream: TurnStream? = null
     val turnClock = initial.turnClock
 
     private suspend fun ownState(): TurnState.Active {
@@ -198,7 +203,7 @@ internal class RuntimeProviderHost(
             if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
             mutableStorage.commitIfAt(
                 expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(),
-            ).also { onCommit(commits) }
+            ).also { commitIndex -> onCommit(expected.revertClock, commitIndex, commits) }
         }
 
         override suspend fun append(
@@ -208,7 +213,7 @@ internal class RuntimeProviderHost(
             check(patchSettings == null)
             val current = ownedFrontier(cleanup = true)
             mutableStorage.commitIfAt(current.revertClock, turnClock, current.mainTrackIndex, commits, clock.now())
-                .also { onCommit(commits) }
+                .also { commitIndex -> onCommit(current.revertClock, commitIndex, commits) }
         }
 
         override suspend fun settlePending(
@@ -240,6 +245,11 @@ internal class RuntimeProviderHost(
         }
     }
 
+    suspend fun renewActiveStream() {
+        val active = currentStream ?: return
+        streamSink?.renewStream(agentId, leaseId, active)
+    }
+
     override suspend fun <T> withStreamingOutput(
         block: suspend ProviderStreamSink.() -> T,
     ): T {
@@ -252,15 +262,17 @@ internal class RuntimeProviderHost(
         }
         try {
             return ProviderStreamSink { event ->
+                if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) {
+                    return@ProviderStreamSink
+                }
                 writes.withLock {
-                    val current = ownedFrontier()
+                    currentCoroutineContext().ensureActive()
+                    job.ensureActive()
                     if (activeOutput !== output) throw TurnOwnershipLost()
                     // ACP commits stable parts before continuing to stream. Only this same
                     // structured output scope may publish the next display generation.
-                    val stream = output.stream ?: output.open(current)
-                    if ((ownState().phase as? TurnPhase.RequestLlm)?.stream != stream) throw TurnOwnershipLost()
-                    streamPublisher?.publish(agentId, stream, output.offset, event)
-                    output.offset++
+                    val stream = output.stream ?: output.open(ownedFrontier())
+                    publishStreamEvent(stream, event)
                 }
             }.block()
         } finally {
@@ -273,23 +285,89 @@ internal class RuntimeProviderHost(
         }
     }
 
+    private suspend fun publishStreamEvent(stream: TurnStream, event: AgentStreamEvent) {
+        val sink = streamSink
+        if (sink != null) {
+            when (val result = sink.publish(agentId, leaseId, stream, event)) {
+                TurnStreamPublishResult.NoDelta,
+                is TurnStreamPublishResult.Appended,
+                is TurnStreamPublishResult.DuplicateIdempotent,
+                -> Unit
+                TurnStreamPublishResult.FencedRejected -> throw TurnOwnershipLost()
+                is TurnStreamPublishResult.GapOrConflict -> {
+                    runtimeHostLogger.error {
+                        "Streaming output gap/conflict for agent $agentId flow ${stream.flowId}: ${result.reason}"
+                    }
+                    try {
+                        store.publishTurnError(
+                            agentId,
+                            TurnError(leaseId.value, "stream", "STREAM_CONFLICT", result.reason),
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        runtimeHostLogger.warn(failure) {
+                            "Failed to report streaming conflict for agent $agentId."
+                        }
+                    }
+                }
+                is TurnStreamPublishResult.UnknownTransportFailure -> {
+                    runtimeHostLogger.warn(result.cause) {
+                        "Streaming output transport failure for agent $agentId flow ${stream.flowId}; frozen batch kept for retry."
+                    }
+                }
+            }
+            return
+        }
+        streamPublisher?.publish(agentId, stream, event)
+    }
+
     private inner class OutputScope {
         var stream: TurnStream? = null
-        var offset = 0L
 
-        suspend fun open(frontier: MainTrackFrontier): TurnStream =
-            TurnStream(frontier.revertClock, frontier.turnClock, Uuid.random().toString(), frontier.mainTrackIndex).also {
-                phase(TurnPhase.RequestLlm(it))
-                stream = it
-                offset = 0
+        suspend fun open(frontier: MainTrackFrontier): TurnStream {
+            val next = TurnStream(frontier.revertClock, frontier.turnClock, Uuid.random().toString(), frontier.mainTrackIndex)
+            streamSink?.openStream(agentId, leaseId, next)
+            try {
+                phase(TurnPhase.RequestLlm(next))
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    try {
+                        streamSink?.closeStream(agentId, leaseId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (closeFailure: Exception) {
+                        failure.addSuppressed(closeFailure)
+                    }
+                }
+                throw failure
             }
+            stream = next
+            currentStream = next
+            return next
+        }
 
         suspend fun retire() {
             val retired = stream ?: return
             stream = null
-            val live = store.getTurnState(agentId) as? TurnState.Active
-            if (live?.leaseId == leaseId && (live.phase as? TurnPhase.RequestLlm)?.stream == retired) {
-                store.transitionTurnState(agentId, live, live.copy(phase = TurnPhase.RequestLlm()))
+            currentStream = null
+            try {
+                val live = store.getTurnState(agentId) as? TurnState.Active
+                if (live?.leaseId == leaseId && (live.phase as? TurnPhase.RequestLlm)?.stream == retired) {
+                    store.transitionTurnState(agentId, live, live.copy(phase = TurnPhase.RequestLlm()))
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        streamSink?.closeStream(agentId, leaseId)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        runtimeHostLogger.warn(failure) {
+                            "Failed to close display stream for agent $agentId lease $leaseId."
+                        }
+                    }
+                }
             }
         }
     }
@@ -300,7 +378,7 @@ internal class RuntimeProviderHost(
         if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
         mutableStorage.commitIfAt(
             expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(),
-        ).also { onCommit(commits) }
+        ).also { commitIndex -> onCommit(expected.revertClock, commitIndex, commits) }
     }
 
     override suspend fun append(
@@ -316,7 +394,7 @@ internal class RuntimeProviderHost(
             commits.isEmpty() -> null
             else -> mutableStorage.commitIfAt(current.revertClock, turnClock, null, commits, timestamp)
         }
-        index?.also { onCommit(commits) } ?: current.mainTrackIndex
+        index?.also { commitIndex -> onCommit(current.revertClock, commitIndex, commits) } ?: current.mainTrackIndex
     }
 
     override suspend fun addPending(pending: PendingRecord): Int = writes.withLock {
@@ -343,10 +421,12 @@ internal class RuntimeProviderHost(
             val current = ownedFrontier(cleanup)
             mutableStorage.settlePendingIfAt(
                 current.revertClock, turnClock, pending, completed, clock.now(), trailingCommits, patchSettings,
-            ).also { onCommit(listOfNotNull(completed) + trailingCommits) }
+            ).also { commitIndex ->
+                onCommit(current.revertClock, commitIndex, listOfNotNull(completed) + trailingCommits)
+            }
         }
 
-    private suspend fun onCommit(commits: List<AgentCommit>) {
+    private suspend fun onCommit(revertClock: RevertClock, commitIndex: Int, commits: List<AgentCommit>) {
         if (commits.any { it.commitType.track.invalidatesDisplayStream }) {
             try {
                 activeOutput?.retire()
@@ -359,6 +439,9 @@ internal class RuntimeProviderHost(
             }
         }
         publishHead()
+        notifyCallbacks("commit notification") {
+            onCommitsCommitted(agentId, leaseId, revertClock, commitIndex, commits)
+        }
     }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
@@ -372,14 +455,31 @@ internal class RuntimeProviderHost(
         val current = ownedFrontier()
         mutableStorage.revertTo(current.revertClock, turnClock, untilExclusive - 1).also {
             revertClock = it.revertClock
+            notifyCallbacks("revert notification") { onTurnReverted(agentId, leaseId) }
         }
     }
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         writes.withLock {
             val current = ownedFrontier()
-            mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock).also { publishHead() }
+            mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock).also { entry ->
+                publishHead()
+                notifyCallbacks("ask user notification") {
+                    onAskUserCreated(agentId, leaseId, current.revertClock, entry)
+                }
+            }
         }
+
+    private inline fun notifyCallbacks(action: String, block: TurnNotificationCallbacks.() -> Unit) {
+        val callbacks = turnNotificationCallbacks ?: return
+        try {
+            callbacks.block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            runtimeHostLogger.warn(failure) { "Failed to deliver $action for agent $agentId." }
+        }
+    }
 
     override suspend fun cancelPendingAskUsers(reason: AskUserCancellationReason) = writes.withLock {
         ownedFrontier(cleanup = true)

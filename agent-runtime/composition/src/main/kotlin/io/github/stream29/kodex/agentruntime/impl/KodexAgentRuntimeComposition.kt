@@ -12,6 +12,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentLlmProviderRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -79,6 +81,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.candidateIndex
@@ -109,6 +112,7 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
@@ -126,16 +130,22 @@ internal fun composeMasterAgentRuntime(
     recoverInterruptedTurns: Boolean,
     acpBridgeRegistry: AcpBridgeRegistry?,
     streamPublisher: TurnStreamPublisher?,
+    streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
     executionReconfigureHooks: ExecutionReconfigureHooks,
     isSubagent: Boolean,
+    timeSource: TimeSource = TimeSource.Monotonic,
 ): AgentRuntime = KodexAgentState(storage, answerAskUser, clock = dependencies.clock).buildMasterAgentRuntime(
     dependencies = dependencies,
     turnStore = turnStore,
     recoverInterruptedTurns = recoverInterruptedTurns,
     acpBridgeRegistry = acpBridgeRegistry,
     streamPublisher = streamPublisher,
+    streamSink = streamSink,
+    turnNotificationCallbacks = turnNotificationCallbacks,
     executionReconfigureHooks = executionReconfigureHooks,
     isSubagent = isSubagent,
+    timeSource = timeSource,
 )
 
 /**
@@ -153,10 +163,13 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     defaultResponsesProviderId: String? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     isSubagent: Boolean = false,
+    streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
+    timeSource: TimeSource = TimeSource.Monotonic,
 ): AgentRuntime = ComposedRuntime(
     this, dependencies, turnStore, recoverInterruptedTurns,
-    responsesProvider, acpBridgeRegistry, streamPublisher, defaultResponsesProviderId, executionReconfigureHooks,
-    isSubagent,
+    responsesProvider, acpBridgeRegistry, streamPublisher, streamSink, turnNotificationCallbacks,
+    defaultResponsesProviderId, executionReconfigureHooks, isSubagent, timeSource,
     Uuid.random().toString(),
 )
 
@@ -169,9 +182,12 @@ private class ComposedRuntime(
     private val responsesOverride: AgentLlmProvider?,
     private val acpBridgeRegistry: AcpBridgeRegistry?,
     private val streamPublisher: TurnStreamPublisher?,
+    private val streamSink: TurnStreamSink?,
+    private val turnNotificationCallbacks: TurnNotificationCallbacks?,
     private val defaultResponsesProviderId: String?,
     private val executionReconfigureHooks: ExecutionReconfigureHooks,
     private val isSubagent: Boolean,
+    private val timeSource: TimeSource,
     override val invocationId: String,
 ) : AgentRuntime, KodexAgentState by state {
     private val mutableStorage = state.storage as? MutableKodexAgentStorage
@@ -248,6 +264,7 @@ private class ComposedRuntime(
         action: suspend TurnRunner.() -> T,
     ): T = supervisorScope {
         val leaseId = TurnLeaseId(Uuid.random().toString())
+        val leaseAcquiredMark = timeSource.markNow()
         val lease = store.startTurn(agentId, leaseId)
         val release = TurnRelease()
         val controls = ControlsMirror(store, agentId, leaseId)
@@ -256,12 +273,11 @@ private class ComposedRuntime(
         var ranTurn = false
         var failure: Throwable? = null
         val worker = async(start = CoroutineStart.LAZY) {
-            val initial = (store.getTurnState(agentId) as? TurnState.Active)
-                ?.takeIf { it.leaseId == leaseId } ?: throw TurnOwnershipLost()
-            if (initial.phase == TurnPhase.Cancelling) throw TurnStopRequested()
+            val initial = TurnState.Active(leaseId)
             val (_, frontier) = mutableStorage.beginTurn()
             if (!store.transitionTurnState(agentId, initial, initial.copy(turnClock = frontier.turnClock))) {
-                if ((store.getTurnState(agentId) as? TurnState.Active)?.phase == TurnPhase.Cancelling) throw TurnStopRequested()
+                val live = store.getTurnState(agentId) as? TurnState.Active
+                if (live?.leaseId == leaseId && live.phase == TurnPhase.Cancelling) throw TurnStopRequested()
                 throw TurnOwnershipLost()
             }
             onLeaseAcquired()
@@ -269,13 +285,16 @@ private class ComposedRuntime(
             val host = RuntimeProviderHost(
                 mutableStorage, store, agentId, leaseId, frontier,
                 currentCoroutineContext().job, controls, dependencies.clock, streamPublisher,
+                streamSink, turnNotificationCallbacks,
             )
+            release.activeHost = host
             val observation = currentCoroutineContext()[TurnExecutionObserver]?.start?.invoke(agentId, leaseId.value, false)
                 .also { observation = it }
             val runner = TurnRunner(host, controls, leaseId, release, observation)
             try {
                 withContext(OwnedTurn(this@ComposedRuntime, runner) + (observation ?: EmptyCoroutineContext)) { action(runner) }
             } finally {
+                release.activeHost = null
                 ranTurn = runner.ranTurn
             }
         }
@@ -303,13 +322,23 @@ private class ComposedRuntime(
             }
         }
         val heartbeats = launch {
-            val interval = ((lease.deadlineEpochMs - dependencies.clock.now().toEpochMilliseconds()) / 3)
-                .coerceIn(10L, 1_000L)
+            var currentLease = lease
+            var leaseMark = leaseAcquiredMark
             while (true) {
-                delay(interval)
-                if (release.finishing) continue
+                val targetIntervalMs = (currentLease.ttlMs / 3L).coerceAtLeast(1L)
+                val elapsedMs = leaseMark.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L)
+                val sleepMs = (targetIntervalMs - elapsedMs).coerceAtLeast(0L)
+                if (sleepMs > 0L) {
+                    delay(sleepMs)
+                }
+                if (release.finishing) {
+                    delay(targetIntervalMs.coerceAtMost(50L))
+                    continue
+                }
+                val attemptMark = timeSource.markNow()
                 try {
-                    store.heartbeatTurn(agentId, leaseId)
+                    currentLease = store.heartbeatTurn(agentId, leaseId)
+                    leaseMark = attemptMark
                 } catch (e: TurnInvalidException) {
                     worker.cancel(TurnOwnershipLost().apply { initCause(e) })
                     break
@@ -318,6 +347,13 @@ private class ComposedRuntime(
                 } catch (e: Exception) {
                     worker.cancel(CancellationException("Turn heartbeat failed.", e))
                     break
+                }
+                try {
+                    release.activeHost?.renewActiveStream()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    logger.warn(e) { "Failed to renew active display stream for agent $agentId lease $leaseId." }
                 }
             }
         }
@@ -382,9 +418,9 @@ private class ComposedRuntime(
                                                 if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
                                                 val host = RuntimeProviderHost(
                                                     mutableStorage, store, agentId, leaseId, frontier, worker, controls,
-                                                    dependencies.clock, streamPublisher,
+                                                    dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
                                                 ).pendingCleanupHost()
-                                                failActiveTurn(host, leaseId.value, "stop", "CANCELLED", "Turn cancelled.")
+                                                failActiveTurn(host, leaseId, leaseId.value, "stop", "CANCELLED", "Turn cancelled.")
                                             }
                                         } catch (e: Throwable) {
                                             cleanupFailure = e
@@ -410,10 +446,10 @@ private class ComposedRuntime(
                                             if (storage.lastErrorTurnClock() != live.turnClock) {
                                                 val host = RuntimeProviderHost(
                                                     mutableStorage, store, agentId, leaseId, frontier, worker, controls,
-                                                    dependencies.clock, streamPublisher,
+                                                    dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
                                                 ).pendingCleanupHost()
                                                 failActiveTurn(
-                                                    host, leaseId.value, "turn", "EXECUTION_FAILED",
+                                                    host, leaseId, leaseId.value, "turn", "EXECUTION_FAILED",
                                                     terminalFailure.failureMessage(),
                                                 )
                                             } else {
@@ -432,7 +468,7 @@ private class ComposedRuntime(
                                             if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
                                             val host = RuntimeProviderHost(
                                                 mutableStorage, store, agentId, leaseId, frontier, worker, controls,
-                                                dependencies.clock, streamPublisher,
+                                                dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
                                             ).pendingCleanupHost()
                                             val current = host.currentFrontier()
                                             val active = resolveProvider(current)
@@ -446,8 +482,13 @@ private class ComposedRuntime(
                                     } finally {
                                         // A storage/provider failure must not strand a non-Cancelling owned lease and its queue.
                                         try {
-                                            store.releaseAndWake(agentId, leaseId)
+                                            val releasePhase = store.releaseAndWake(agentId, leaseId)
                                             release.released = true
+                                            if (releasePhase == TurnReleasePhase.Active && failure == null && pendingCleanupFailure == null) {
+                                                release.completedNotified = true
+                                                closeStreamBestEffort(leaseId)
+                                                notifyTurnCompletedBestEffort(leaseId)
+                                            }
                                         } catch (_: TurnInvalidException) {
                                             // Watchdog owns eviction.
                                         } catch (releaseFailure: Throwable) {
@@ -465,17 +506,56 @@ private class ComposedRuntime(
                     if (primary == null) throw cleanup
                     if (primary !== cleanup) primary.addSuppressed(cleanup)
                 } finally {
+                    if (!release.completedNotified) {
+                        closeStreamBestEffort(leaseId)
+                        notifyTurnTerminatedBestEffort(leaseId)
+                    }
                     observation?.finish(outcome, ranTurn)
                 }
             }
         }
     }
 
+    private suspend fun closeStreamBestEffort(leaseId: TurnLeaseId) {
+        val sink = streamSink ?: return
+        try {
+            sink.closeStream(agentId, leaseId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Failed to close display stream for agent $agentId lease $leaseId." }
+        }
+    }
+
+    private fun notifyTurnCompletedBestEffort(leaseId: TurnLeaseId) {
+        val callbacks = turnNotificationCallbacks ?: return
+        try {
+            callbacks.onTurnCompleted(agentId, leaseId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Failed to notify turn completion for agent $agentId lease $leaseId." }
+        }
+    }
+
+    private fun notifyTurnTerminatedBestEffort(leaseId: TurnLeaseId) {
+        val callbacks = turnNotificationCallbacks ?: return
+        try {
+            callbacks.onTurnTerminated(agentId, leaseId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Failed to notify turn termination for agent $agentId lease $leaseId." }
+        }
+    }
+
     private class TurnRelease {
         @Volatile var finishing = false
         @Volatile var suppressStopCancel = false
+        @Volatile var activeHost: RuntimeProviderHost? = null
         var released = false
         var parked = false
+        var completedNotified = false
     }
 
     private suspend fun resolveProvider(frontier: MainTrackFrontier): AgentLlmProvider {
@@ -486,6 +566,7 @@ private class ComposedRuntime(
 
     private suspend fun failActiveTurn(
         host: ProviderHost,
+        leaseId: TurnLeaseId,
         commandId: String,
         kind: String,
         code: String,
@@ -541,12 +622,20 @@ private class ComposedRuntime(
             }
         }
 
+        val turnError = TurnError(commandId, kind, code, message)
         try {
-            store.publishTurnError(agentId, TurnError(commandId, kind, code, message))
+            store.publishTurnError(agentId, turnError)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             logger.warn(failure) { "Failed to publish live turn error for agent $agentId after durable StableError." }
+        }
+        try {
+            turnNotificationCallbacks?.onTurnFailed(agentId, leaseId, frontier.revertClock, turnError)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Failed to deliver turn failure notification for agent $agentId." }
         }
     }
 
@@ -703,7 +792,7 @@ private class ComposedRuntime(
                                 resetObligations(resetNoProgress = true)
                                 observation?.command(command, false)
                                 failActiveTurn(
-                                    host.pendingCleanupHost(), command.commandId, "fail_turn", "CANCELLED", command.message,
+                                    host.pendingCleanupHost(), leaseId, command.commandId, "fail_turn", "CANCELLED", command.message,
                                 )
                                 release.finishing = true
                                 try {
@@ -900,7 +989,7 @@ private class ComposedRuntime(
                         val message = rejection.cause?.let { listOfNotNull(detail, openAiFailureSummary(it)).joinToString(" ") }
                             ?: detail ?: openAiFailureSummary(rejection)
                         if (command is TurnControl.Steer || command is TurnControl.Resume && rejection.code != "PRECONDITION_FAILED") {
-                            failActiveTurn(host, command.commandId, "turn", rejection.code, message)
+                            failActiveTurn(host, leaseId, command.commandId, "turn", rejection.code, message)
                             return
                         }
                         report(command, rejection.code, message, rejection)
@@ -918,7 +1007,7 @@ private class ComposedRuntime(
                             e.isProviderWriteOwnershipLost() || command is TurnControl.FailTurn
                         ) throw e
                         if (command is TurnControl.Steer || command is TurnControl.Resume) {
-                            failActiveTurn(host, command.commandId, "turn", "EXECUTION_FAILED", e.failureMessage())
+                            failActiveTurn(host, leaseId, command.commandId, "turn", "EXECUTION_FAILED", e.failureMessage())
                             return
                         }
                         report(command, "EXECUTION_FAILED", openAiFailureSummary(e), e)
@@ -1217,7 +1306,14 @@ private class ComposedRuntime(
         private suspend fun finishIfIdle(): Boolean = withContext(NonCancellable) {
             release.finishing = true
             try {
-                store.finishTurnIfIdle(agentId, leaseId).also { release.released = it }
+                store.finishTurnIfIdle(agentId, leaseId).also { finished ->
+                    release.released = finished
+                    if (finished) {
+                        release.completedNotified = true
+                        closeStreamBestEffort(leaseId)
+                        notifyTurnCompletedBestEffort(leaseId)
+                    }
+                }
             } finally {
                 if (!release.released) release.finishing = false
             }

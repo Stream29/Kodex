@@ -1,152 +1,285 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStreamAppendResult
+import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.rpc.models.StreamingDelta
-import io.github.stream29.kodex.rpc.models.streamingCursor
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
-import io.github.oshai.kotlinlogging.KotlinLogging
 
 private val streamingLogger = KotlinLogging.logger {}
+private val TerminalErrorKinds: Set<String> = setOf("turn", "stop", "fail_turn")
+private const val MaxCompletionDedupEntries: Int = 4096
 
-/** Adapts TurnRunner's structured provider output to the one retained Redis stream. */
+/**
+ * Explicit [TurnStreamSink] and [TurnNotificationCallbacks] adapter for Cloud Backend.
+ *
+ * Replaces the former TurnStore decorator: stream opening, batched atomic appending, renewal,
+ * and lease-fenced closing are driven explicitly by the runtime lifecycle, and notification hook
+ * events are produced directly from commit/release facts without reverse-querying PG or Redis.
+ */
 internal class CloudTurnStreaming(
-    private val turns: TurnStore,
-    private val streams: RedisStreamingStore,
-    private val database: PostgresDatabase,
-    private val scope: CoroutineScope,
-) : TurnStore by turns, TurnStreamPublisher, AutoCloseable {
-    private val active = ConcurrentHashMap<Pair<AgentId, TurnStream>, Output>()
-    private val hooks = MutableSharedFlow<CloudNotificationHookEvent>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    val hookEvents = hooks.asSharedFlow()
-    private val finalMessages = ConcurrentHashMap<Pair<AgentId, TurnLeaseId>, CloudNotificationHookEvent.TurnCompleted>()
+    private val streams: StreamingLogBackend,
+    initialHookSink: ((CloudNotificationHookEvent) -> Unit)? = null,
+) : TurnStreamSink, TurnNotificationCallbacks, AutoCloseable {
+    private val active = ConcurrentHashMap<Pair<AgentId, TurnLeaseId>, Output>()
+    private val finalMessages = ConcurrentHashMap<Pair<AgentId, TurnLeaseId>, PendingCompletion>()
+    private val dedupLock = Any()
+    private val emittedCompletions = LinkedHashSet<CompletionDedupKey>()
+    @Volatile
+    private var hookSink: ((CloudNotificationHookEvent) -> Unit)? = initialHookSink
 
-    override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
-        turns.publishHead(agentId, head)
-        if (head.headIndex < 0) return
-        observeHook {
-            val turn = turns.getTurnState(agentId) as? TurnState.Active ?: return@observeHook
-            val storage = PostgresAgentStorage.open(database, agentId)
-            val commits = storage.getCommitExact(head.headIndex, expectedRevertClock = head.revertClock)
-            val key = agentId to turn.leaseId
-            val final = commits.lastOrNull { it.commit.commitType == AgentCommitType.AssistantMessageFinal }
-            if (commits.any { it.commit.commitType == AgentCommitType.Error } ||
-                commits.any { it.commit is AskUserSnapshot } &&
-                storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.TurnTerminalTypes, 1, head.revertClock)
-                    .lastOrNull()?.commit?.commitType == AgentCommitType.Error
+    fun setHookSink(sink: ((CloudNotificationHookEvent) -> Unit)?) {
+        hookSink = sink
+    }
+
+    fun activeStreamCount(): Int = active.size
+
+    fun pendingCompletionCount(): Int = finalMessages.size
+
+    override suspend fun openStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream) {
+        check(streams.initialize(agentId, stream)) { "Streaming flow ID was already used." }
+        active[agentId to leaseId] = Output(leaseId, stream)
+    }
+
+    override suspend fun publish(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+        event: AgentStreamEvent,
+    ): TurnStreamPublishResult {
+        if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) {
+            return TurnStreamPublishResult.NoDelta
+        }
+        val key = agentId to leaseId
+        val output = active[key]?.takeIf { it.stream == stream }
+            ?: return TurnStreamPublishResult.FencedRejected
+        // Flush any frozen batch from a prior unknown transport failure before projecting new deltas.
+        output.pendingBatch?.let { frozen ->
+            val retryResult = appendBatchToStore(key, output, frozen)
+            if (retryResult !is TurnStreamPublishResult.Appended &&
+                retryResult !is TurnStreamPublishResult.DuplicateIdempotent
             ) {
-                finalMessages.remove(key)
-            } else if (final != null) {
-                finalMessages[key] = CloudNotificationHookEvent.TurnCompleted(agentId, head.revertClock, head.headIndex, final.ordinal)
-            } else if (commits.any { it.commit.commitType == AgentCommitType.UserMessage }) {
-                finalMessages.remove(key)
+                return retryResult
             }
-            val snapshot = commits.lastOrNull { it.commit is AskUserSnapshot }?.commit as? AskUserSnapshot
-            if (snapshot != null) {
-                val previous = if (head.headIndex == 0) emptyList() else storage.getAskUsersAt(head.headIndex - 1)
-                for (ask in snapshot.entries) {
-                    if (ask.isPending && previous.none { it.askId == ask.askId }) {
-                        hooks.tryEmit(CloudNotificationHookEvent.AskUserCreated(agentId, head.revertClock, ask.askId))
-                    }
+            output.pendingBatch = null
+        }
+        val deltas = output.project(event)
+        if (deltas.isEmpty()) return TurnStreamPublishResult.NoDelta
+        val payloads = deltas.map { BusinessJson.encode(StreamingDelta.serializer(), it) }
+        val batch = FrozenBatch(startOffset = output.confirmedOffset, payloads = payloads)
+        val result = appendBatchToStore(key, output, batch)
+        if (result is TurnStreamPublishResult.UnknownTransportFailure) {
+            output.pendingBatch = batch
+        }
+        return result
+    }
+
+    /** Retries the frozen batch retained after [TurnStreamPublishResult.UnknownTransportFailure] without re-projecting. */
+    suspend fun retryPending(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+    ): TurnStreamPublishResult {
+        val key = agentId to leaseId
+        val output = active[key]?.takeIf { it.stream == stream }
+            ?: return TurnStreamPublishResult.FencedRejected
+        val frozen = output.pendingBatch ?: return TurnStreamPublishResult.NoDelta
+        val result = appendBatchToStore(key, output, frozen)
+        if (result is TurnStreamPublishResult.Appended || result is TurnStreamPublishResult.DuplicateIdempotent) {
+            output.pendingBatch = null
+        }
+        return result
+    }
+
+    private suspend fun appendBatchToStore(
+        key: Pair<AgentId, TurnLeaseId>,
+        output: Output,
+        batch: FrozenBatch,
+    ): TurnStreamPublishResult = when (
+        val result = streams.appendBatch(key.first, output.leaseId, output.stream, batch.startOffset, batch.payloads)
+    ) {
+        is RedisTurnStreamAppendResult.Appended -> {
+            output.confirmedOffset = result.nextOffset
+            TurnStreamPublishResult.Appended(result.nextOffset)
+        }
+        is RedisTurnStreamAppendResult.DuplicateIdempotent -> {
+            output.confirmedOffset = result.nextOffset
+            TurnStreamPublishResult.DuplicateIdempotent(result.nextOffset)
+        }
+        RedisTurnStreamAppendResult.FencedRejected -> {
+            active.remove(key, output)
+            TurnStreamPublishResult.FencedRejected
+        }
+        is RedisTurnStreamAppendResult.GapOrConflict -> {
+            streamingLogger.error {
+                "Streaming output gap/conflict for agent=${key.first.value} lease=${output.leaseId.value} " +
+                    "flow=${output.stream.flowId} offset=${batch.startOffset}: ${result.reason}"
+            }
+            TurnStreamPublishResult.GapOrConflict(result.reason)
+        }
+        is RedisTurnStreamAppendResult.UnknownTransportFailure -> {
+            streamingLogger.warn(result.cause) {
+                "Streaming output transport failure for agent=${key.first.value} lease=${output.leaseId.value} " +
+                    "flow=${output.stream.flowId} offset=${batch.startOffset}; batch frozen for retry."
+            }
+            TurnStreamPublishResult.UnknownTransportFailure(result.cause)
+        }
+    }
+
+    override suspend fun renewStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean {
+        val output = active[agentId to leaseId]?.takeIf { it.stream == stream } ?: return false
+        return streams.renew(agentId, leaseId, output.stream)
+    }
+
+    override suspend fun closeStream(agentId: AgentId, leaseId: TurnLeaseId) {
+        val output = active.remove(agentId to leaseId) ?: return
+        streams.closeStream(agentId, leaseId, output.stream)
+    }
+
+    override fun onCommitsCommitted(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        revertClock: RevertClock,
+        commitIndex: Int,
+        commits: List<AgentCommit>,
+    ) {
+        val key = agentId to leaseId
+        var lastFinalOrdinal = -1
+        var lastFinalMessage: StableAssistantMessage? = null
+        var clearsFinal = false
+        for (ordinal in commits.indices) {
+            val commit = commits[ordinal]
+            when (commit.commitType) {
+                AgentCommitType.Error, AgentCommitType.UserMessage -> {
+                    clearsFinal = true
+                    lastFinalOrdinal = -1
+                    lastFinalMessage = null
                 }
-            }
-        }
-    }
-
-    override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId) {
-        // Sample the exact owner before release; never infer a stop from a later lease.
-        val turn = turns.getTurnState(agentId) as? TurnState.Active
-        turns.releaseAndWake(agentId, leaseId)
-        val final = finalMessages.remove(agentId to leaseId)
-        if (turn?.leaseId == leaseId && turn.phase != TurnPhase.Cancelling && final != null) hooks.tryEmit(final)
-    }
-
-    override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        turns.publishTurnError(agentId, error)
-        if (error.kind !in setOf("turn", "stop", "fail_turn")) return
-        observeHook {
-            val lease = turns.getTurnState(agentId) as? TurnState.Active
-            if (lease != null) finalMessages.remove(agentId to lease.leaseId)
-            val head = PostgresAgentStorage.open(database, agentId).currentHead()
-            hooks.tryEmit(CloudNotificationHookEvent.TurnFailed(agentId, head.revertClock, error))
-        }
-    }
-
-    private suspend inline fun observeHook(block: () -> Unit) {
-        try {
-            block()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            streamingLogger.warn(failure) { "Could not project a live notification hook event." }
-        }
-    }
-
-    override suspend fun transitionTurnState(agentId: AgentId, expected: TurnState.Active, next: TurnState.Active): Boolean {
-        val previous = (expected.phase as? TurnPhase.RequestLlm)?.stream
-        val stream = (next.phase as? TurnPhase.RequestLlm)?.stream
-        if (stream == previous) return turns.transitionTurnState(agentId, expected, next)
-        if (stream != null) check(streams.initialize(agentId, stream)) { "Streaming flow ID was already used." }
-        if (!turns.transitionTurnState(agentId, expected, next)) return false
-        if (previous != null) active.remove(agentId to previous)?.renewal?.cancel()
-        if (stream != null) {
-            val key = agentId to stream
-            val output = Output()
-            active[key] = output
-            output.renewal = scope.launch {
-                try {
-                    do {
-                        delay(streams.renewalInterval)
-                    } while (streams.renew(agentId, stream))
-                } finally {
-                    active.remove(key, output)
+                AgentCommitType.AssistantMessageFinal -> {
+                    clearsFinal = false
+                    lastFinalOrdinal = ordinal
+                    lastFinalMessage = commit as? StableAssistantMessage
                 }
+                else -> Unit
             }
         }
-        return true
+        if (lastFinalOrdinal >= 0) {
+            finalMessages[key] = PendingCompletion(
+                revertClock = revertClock,
+                commitIndex = commitIndex,
+                ordinal = lastFinalOrdinal,
+                message = lastFinalMessage,
+            )
+        } else if (clearsFinal) {
+            finalMessages.remove(key)
+        }
     }
 
-    override suspend fun publish(agentId: AgentId, stream: TurnStream, offset: Long, event: AgentStreamEvent) {
-        val output = active[agentId to stream] ?: return
-        for (delta in output.project(event)) {
-            if (!streams.append(agentId, stream.streamingCursor(output.offset), delta)) return
-            output.offset++
+    override fun onAskUserCreated(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        revertClock: RevertClock,
+        entry: AskUserEntry,
+    ) {
+        if (entry.isPending) {
+            hookSink?.invoke(CloudNotificationHookEvent.AskUserCreated(agentId, revertClock, entry.askId, entry))
         }
+    }
+
+    override fun onTurnFailed(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        revertClock: RevertClock,
+        error: TurnError,
+    ) {
+        finalMessages.remove(agentId to leaseId)
+        if (error.kind in TerminalErrorKinds) {
+            hookSink?.invoke(CloudNotificationHookEvent.TurnFailed(agentId, revertClock, error))
+        }
+    }
+
+    override fun onTurnReverted(agentId: AgentId, leaseId: TurnLeaseId) {
+        finalMessages.remove(agentId to leaseId)
+    }
+
+    override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) {
+        val pending = finalMessages.remove(agentId to leaseId) ?: return
+        val dedupKey = CompletionDedupKey(agentId, leaseId, pending.revertClock, pending.commitIndex)
+        if (!recordCompletionDedupKey(dedupKey)) return
+        hookSink?.invoke(
+            CloudNotificationHookEvent.TurnCompleted(
+                agentId = agentId,
+                revertClock = pending.revertClock,
+                commitIndex = pending.commitIndex,
+                ordinal = pending.ordinal,
+                message = pending.message,
+            ),
+        )
+    }
+
+    override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) {
+        finalMessages.remove(agentId to leaseId)
+        active.remove(agentId to leaseId)
     }
 
     override fun close() {
-        for (output in active.values) output.renewal?.cancel()
         active.clear()
         finalMessages.clear()
+        synchronized(dedupLock) { emittedCompletions.clear() }
     }
 
+    private fun recordCompletionDedupKey(key: CompletionDedupKey): Boolean = synchronized(dedupLock) {
+        if (!emittedCompletions.add(key)) return false
+        if (emittedCompletions.size > MaxCompletionDedupEntries) {
+            val iterator = emittedCompletions.iterator()
+            if (iterator.hasNext()) {
+                iterator.next()
+                iterator.remove()
+            }
+        }
+        true
+    }
+
+    private data class PendingCompletion(
+        val revertClock: RevertClock,
+        val commitIndex: Int,
+        val ordinal: Int,
+        val message: StableAssistantMessage?,
+    )
+
+    private data class CompletionDedupKey(
+        val agentId: AgentId,
+        val leaseId: TurnLeaseId,
+        val revertClock: RevertClock,
+        val headIndex: Int,
+    )
+
+    private data class FrozenBatch(
+        val startOffset: ULong,
+        val payloads: List<String>,
+    )
+
     // TurnRunner serializes callbacks. Source events may yield zero or several append-only frames.
-    private class Output {
-        var renewal: Job? = null
-        var offset = 0uL
+    private class Output(
+        val leaseId: TurnLeaseId,
+        val stream: TurnStream,
+    ) {
+        var confirmedOffset: ULong = 0uL
+        var pendingBatch: FrozenBatch? = null
         private var nextPart = 0u
         private var part: UInt? = null
         private var phase: MessagePhase? = null

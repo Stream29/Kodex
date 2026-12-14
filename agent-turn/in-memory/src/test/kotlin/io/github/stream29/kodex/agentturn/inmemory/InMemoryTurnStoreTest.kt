@@ -14,17 +14,21 @@ import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
@@ -184,12 +188,13 @@ val inMemoryTurnStoreTest by testSuite(
             val firstLease = store.startTurn(agent, TurnLeaseId("running")).leaseId
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("second")))
             assertEquals(2, wakes.size)
-            store.releaseAndWake(agent, firstLease)
+            assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, firstLease))
+            assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, firstLease) }
             assertEquals(3, wakes.size)
 
             val stopped = store.startTurn(agent, TurnLeaseId("stopped")).leaseId
             store.signalCancel(agent, stopped)
-            store.releaseAndWake(agent, stopped)
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopped))
             assertEquals(4, wakes.size, "Stop release wakes remaining queued work")
             assertEquals(listOf("first", "fresh", "second"), store.listControlsWithVersion(agent).commands.map { it.commandId })
             clock.advance(10_000L)
@@ -253,7 +258,7 @@ val inMemoryTurnStoreTest by testSuite(
             store.enqueueControl(agent, f2, ControlDeduplicationScope.System)
             val versionBefore = store.listControlsWithVersion(agent).version
 
-            store.releaseAndWake(agent, lease1)
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease1))
             val afterRelease = store.listControlsWithVersion(agent)
             assertEquals(listOf(steer), afterRelease.commands)
             assertEquals(versionBefore + 1, afterRelease.version, "popLeadingFailTurns bumps version once")
@@ -265,7 +270,7 @@ val inMemoryTurnStoreTest by testSuite(
             assertEquals(StopResult.Requested, store.signalCancel(agent, lease2))
             store.enqueueControl(agent, TurnControl.FailTurn("f3", RevertClock(1), "cancel-3"), ControlDeduplicationScope.System)
             wakes.clear()
-            store.releaseAndWake(agent, lease2)
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease2))
             assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
             assertTrue(wakes.isEmpty())
 
@@ -348,6 +353,37 @@ val inMemoryTurnStoreTest by testSuite(
             withTimeout(5_000L) { collectors.forEach { it.await() } }
             assertFailsWith<IllegalStateException> { store.getTurnState(agent) }
             assertFailsWith<IllegalStateException> { store.startTurn(agent, TurnLeaseId("closed")) }
+        }
+    }
+
+    test("subscribeTurnErrors uses bounded DROP_OLDEST capacity 16 for slow subscribers") {
+        coroutineScope {
+            InMemoryTurnStore().use { store ->
+                val agent = AgentId(22)
+                val releaseCollector = CompletableDeferred<Unit>()
+                val firstSeen = CompletableDeferred<Unit>()
+                val collector = async(start = CoroutineStart.UNDISPATCHED) {
+                    val observed = mutableListOf<TurnError>()
+                    store.subscribeTurnErrors(agent).take(17).collect { error ->
+                        observed += error
+                        if (observed.size == 1) {
+                            firstSeen.complete(Unit)
+                            releaseCollector.await()
+                        }
+                    }
+                    observed
+                }
+                store.publishTurnError(agent, TurnError("err-0", "turn", "CODE", "msg-0"))
+                withTimeout(5_000L) { firstSeen.await() }
+                for (i in 1..64) {
+                    store.publishTurnError(agent, TurnError("err-$i", "turn", "CODE", "msg-$i"))
+                }
+                releaseCollector.complete(Unit)
+                val collected = withTimeout(5_000L) { collector.await() }
+                assertEquals(17, collected.size)
+                assertEquals("err-0", collected.first().commandId)
+                assertEquals((49..64).map { "err-$it" }, collected.drop(1).map { it.commandId })
+            }
         }
     }
 }

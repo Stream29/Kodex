@@ -16,7 +16,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -28,6 +30,7 @@ import io.lettuce.core.FlushMode
 import io.lettuce.core.Limit
 import io.lettuce.core.Range
 import io.lettuce.core.SetArgs
+import io.lettuce.core.XAddArgs
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -45,6 +48,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -519,11 +523,12 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                     assertTrue(store.wakeWatchdogWorkIfClaimed(entry))
                     assertEquals(2L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     val running = store.startTurn(agent, TurnLeaseId("run")).leaseId
-                    store.releaseAndWake(agent, running)
+                    assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, running))
                     assertEquals(3L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     val stopping = store.startTurn(agent, TurnLeaseId("stop")).leaseId
                     assertEquals(StopResult.Requested, store.signalCancel(agent, stopping))
-                    store.releaseAndWake(agent, stopping)
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopping))
+                    assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, stopping) }
                     assertEquals(4L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     now.addAndGet(ttlMs)
                     assertEquals(1, store.claimExpiredWatchdog().size)
@@ -848,6 +853,175 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                             }
                         }
                         commands.del(*cleanup.toTypedArray()).awaitRedisCancellable()
+                    }
+                }
+            }
+        }
+    }
+
+    test("appendTurnStreamBatch pre-validates full batch in 1 Lua RTT with 64-bit clocks beyond 2^53 and fences stale leases/flows") {
+        val keys = uniqueKeys()
+        val now = AtomicLong(1_000_000L)
+        val leaseTtlMs = 5_000L
+        val agent = AgentId(250)
+        val bigRevert = RevertClock(9_007_199_254_740_993L)
+        val bigTurn = TurnClock(9_007_199_254_740_994L)
+        val stream1 = TurnStream(bigRevert, bigTurn, "flow-1", 42)
+        val stream2 = TurnStream(bigRevert, bigTurn, "flow-2", 43)
+        val streamKey = "${keys.prefix}:stream:${agent.value}:${bigRevert.value}:${bigTurn.value}:${stream1.flowId}"
+        val wakeupChannel = "$streamKey:wakeup"
+        val lease1 = TurnLeaseId("lease-stream-1")
+        val lease2 = TurnLeaseId("lease-stream-2")
+
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                suspend fun scriptCalls(section: String): Long =
+                    Regex("""(?m)^cmdstat_${Regex.escape(section)}:calls=(\d+)""")
+                        .find(commands.info("commandstats").awaitRedisCancellable())?.groupValues?.get(1)?.toLong() ?: 0L
+
+                RedisTurnStore(
+                    client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get,
+                ).use { store ->
+                    try {
+                        val started = store.startTurn(agent, lease1)
+                        assertEquals(leaseTtlMs, started.ttlMs)
+                        val active1 = TurnState.Active(lease1, bigTurn, TurnPhase.RequestLlm(stream1))
+                        assertTrue(store.transitionTurnState(agent, TurnState.Active(lease1), active1))
+                        // Existing Redis TurnState JSON encoding preserved untouched.
+                        assertEquals(active1, store.getTurnState(agent))
+
+                        // Missing stream log returns GapOrConflict before any write.
+                        val missing = assertIs<RedisTurnStreamAppendResult.GapOrConflict>(
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                0uL, listOf("""{"type":"part_started","partIndex":0}"""), 60_000L,
+                            ),
+                        )
+                        assertEquals("stream_not_retained", missing.reason)
+
+                        // Initialize header entry 1-0.
+                        commands.xadd(streamKey, XAddArgs().id("1-0"), mapOf("header" to "1")).awaitRedisCancellable()
+                        commands.pexpire(streamKey, 60_000L).awaitRedisCancellable()
+
+                        // Warm script cache on first batch of 3 frames.
+                        val batch1 = listOf("frame-0", "frame-1", "frame-2")
+                        assertEquals(
+                            RedisTurnStreamAppendResult.Appended(3uL),
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                0uL, batch1, 60_000L,
+                            ),
+                        )
+                        assertEquals(4L, commands.xlen(streamKey).awaitRedisCancellable())
+
+                        // Second multi-frame batch executes in exactly 1 warm EVALSHA RTT (0 EVAL).
+                        val batch2 = listOf("frame-3", "frame-4")
+                        val evalBefore = scriptCalls("eval")
+                        val evalshaBefore = scriptCalls("evalsha")
+                        assertEquals(
+                            RedisTurnStreamAppendResult.Appended(5uL),
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                3uL, batch2, 60_000L,
+                            ),
+                        )
+                        assertEquals(0L, scriptCalls("eval") - evalBefore)
+                        assertEquals(1L, scriptCalls("evalsha") - evalshaBefore)
+                        assertEquals(6L, commands.xlen(streamKey).awaitRedisCancellable())
+
+                        // Exact duplicate batch is idempotent without adding entries.
+                        assertEquals(
+                            RedisTurnStreamAppendResult.DuplicateIdempotent(5uL),
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                3uL, batch2, 60_000L,
+                            ),
+                        )
+                        assertEquals(6L, commands.xlen(streamKey).awaitRedisCancellable())
+
+                        // Pre-validation rejects partial overlap, payload mismatch, offset gap, and overflow with 0 partial writes.
+                        val partial = assertIs<RedisTurnStreamAppendResult.GapOrConflict>(
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                4uL, listOf("frame-4", "frame-5"), 60_000L,
+                            ),
+                        )
+                        assertEquals("partial_overlap", partial.reason)
+                        val mismatch = assertIs<RedisTurnStreamAppendResult.GapOrConflict>(
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                3uL, listOf("frame-3", "DIFFERENT"), 60_000L,
+                            ),
+                        )
+                        assertEquals("payload_mismatch", mismatch.reason)
+                        val gap = assertIs<RedisTurnStreamAppendResult.GapOrConflict>(
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                6uL, listOf("frame-6"), 60_000L,
+                            ),
+                        )
+                        assertEquals("offset_gap", gap.reason)
+                        val overflow = assertIs<RedisTurnStreamAppendResult.GapOrConflict>(
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                ULong.MAX_VALUE, listOf("overflow"), 60_000L,
+                            ),
+                        )
+                        assertEquals("offset_overflow", overflow.reason)
+                        assertEquals(6L, commands.xlen(streamKey).awaitRedisCancellable())
+
+                        // renewTurnStream extends TTL in 1 Lua RTT and rejects wrong flowId / wrong lease.
+                        commands.pexpire(streamKey, 200L).awaitRedisCancellable()
+                        assertTrue(store.renewTurnStream(agent, lease1, stream1.flowId, streamKey, 60_000L))
+                        assertTrue(commands.pttl(streamKey).awaitRedisCancellable() > 1_000L)
+                        assertFalse(store.renewTurnStream(agent, lease1, "wrong-flow", streamKey, 60_000L))
+                        assertFalse(store.renewTurnStream(agent, lease2, stream1.flowId, streamKey, 60_000L))
+
+                        // Flow switch fences old flowId immediately.
+                        val active2 = active1.copy(phase = TurnPhase.RequestLlm(stream2))
+                        assertTrue(store.transitionTurnState(agent, active1, active2))
+                        assertEquals(
+                            RedisTurnStreamAppendResult.FencedRejected,
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                5uL, listOf("stale-flow"), 60_000L,
+                            ),
+                        )
+                        assertFalse(store.renewTurnStream(agent, lease1, stream1.flowId, streamKey, 60_000L))
+
+                        // Switch back to stream1, then verify signalCancel and expiry both return FencedRejected.
+                        assertTrue(store.transitionTurnState(agent, active2, active1))
+                        assertEquals(StopResult.Requested, store.signalCancel(agent, lease1))
+                        assertEquals(
+                            RedisTurnStreamAppendResult.FencedRejected,
+                            store.appendTurnStreamBatch(
+                                agent, lease1, stream1.flowId, streamKey, wakeupChannel,
+                                5uL, listOf("after-cancel"), 60_000L,
+                            ),
+                        )
+                        assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease1))
+
+                        // Replacement lease fences zombie closeTurnStream and appendTurnStreamBatch.
+                        store.startTurn(agent, lease2)
+                        assertFalse(store.closeTurnStream(agent, lease1, stream1.flowId, streamKey, wakeupChannel))
+                        assertTrue(store.closeTurnStream(agent, lease2, stream1.flowId, streamKey, wakeupChannel))
+                        now.addAndGet(leaseTtlMs)
+                        assertEquals(
+                            RedisTurnStreamAppendResult.FencedRejected,
+                            store.appendTurnStreamBatch(
+                                agent, lease2, stream1.flowId, streamKey, wakeupChannel,
+                                5uL, listOf("after-expiry"), 60_000L,
+                            ),
+                        )
+                    } finally {
+                        commands.del(
+                            streamKey,
+                            keys.turnKey(agent),
+                            keys.watchdogKey,
+                            keys.watchdogStatesKey,
+                            keys.watchdogClaimsKey,
+                        ).awaitRedisCancellable()
                     }
                 }
             }

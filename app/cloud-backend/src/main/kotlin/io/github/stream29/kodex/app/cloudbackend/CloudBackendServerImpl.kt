@@ -60,9 +60,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -102,6 +99,50 @@ public suspend fun <R> withCloudBackendServer(
     sharedRedis: SharedRedisClient? = null,
     drainSessionsOnShutdown: suspend () -> Unit = {},
     acpBridges: AcpBridgeRegistry? = null,
+    block: suspend CoroutineScope.(CloudBackendHandle) -> R,
+): R = withCloudBackendServerInternal(
+    protocolVersion = protocolVersion,
+    config = config,
+    database = database,
+    tokenStore = tokenStore,
+    services = services,
+    oauthCallbackHub = oauthCallbackHub,
+    checkRedisReady = checkRedisReady,
+    checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,
+    environmentHub = environmentHub,
+    environmentBridge = environmentBridge,
+    agentCliRegistry = agentCliRegistry,
+    turnStore = turnStore,
+    turnWakeupSource = turnWakeupSource,
+    enableTurnWakeupWorker = enableTurnWakeupWorker,
+    enableTurnWatchdog = enableTurnWatchdog,
+    sharedRedis = sharedRedis,
+    drainSessionsOnShutdown = drainSessionsOnShutdown,
+    acpBridges = acpBridges,
+    turnStreaming = null,
+    block = block,
+)
+
+internal suspend fun <R> withCloudBackendServerInternal(
+    protocolVersion: String,
+    config: CloudBackendServerConfig,
+    database: PostgresDatabase,
+    tokenStore: PostgresDeviceTokenStore,
+    services: BackendServices,
+    oauthCallbackHub: CloudOAuthCallbackHub,
+    checkRedisReady: suspend () -> Boolean,
+    checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
+    environmentHub: EnvironmentConnectionHub? = null,
+    environmentBridge: CloudEnvironmentRuntimeBridge? = null,
+    agentCliRegistry: AgentCliCredentialRegistry? = null,
+    turnStore: TurnStore? = null,
+    turnWakeupSource: TurnWakeupSource? = null,
+    enableTurnWakeupWorker: Boolean = true,
+    enableTurnWatchdog: Boolean = true,
+    sharedRedis: SharedRedisClient? = null,
+    drainSessionsOnShutdown: suspend () -> Unit = {},
+    acpBridges: AcpBridgeRegistry? = null,
+    turnStreaming: CloudTurnStreaming? = null,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     require(protocolVersion.isNotBlank()) { "Business protocol version is required." }
@@ -345,14 +386,12 @@ public suspend fun <R> withCloudBackendServer(
     var outboxWorker: WakeupOutboxWorker? = null
     val notificationHookDispatcher = CloudNotificationHookDispatcher(
         parentScope = this,
-        events = merge(
-            (activeTurnStore as? CloudTurnStreaming)?.hookEvents ?: emptyFlow(),
-            services.notifications.mapNotNull { notice -> notice.toCloudAskHookEvent(services.sessionRepository) },
-        ),
         hooksProvider = { services.settings.unified.current.backend.hooks },
         agents = services.sessionRepository,
         hub = activeHub,
+        notifications = services.notifications,
     )
+    turnStreaming?.setHookSink { notificationHookDispatcher.submit(it) }
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
@@ -448,6 +487,7 @@ public suspend fun <R> withCloudBackendServer(
                     } finally {
                         effectiveRegistry.setRevocationListener(null)
                         effectiveRegistry.revokeAll()
+                        runCatching { turnStreaming?.setHookSink(null) }
                         runCatching { notificationHookDispatcher.closeAndJoin() }
                         environmentBridge?.attachTerminalStore(null)
                         activeHub.attachTerminalStore(null)
