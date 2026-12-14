@@ -24,11 +24,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import kotlinx.serialization.json.JsonPrimitive
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
+import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
+import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.SpawnTerminalHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
@@ -44,9 +47,6 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewMod
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
-import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -221,25 +221,40 @@ val agentHistoryEntryInteractionTest by testSuite {
         val letter = FakeMessage(7, MessageHistoryItemState.Ready(
             StableUserMessage(listOf(ContentItem.InputText("Review sent")), child, "Reviewer"), Duration.ZERO,
         ))
-        val owner = object : HistoryIndexViewModel {
-            override val window = MutableStateFlow(HistoryIndexWindow(11, listOf(
-                HistoryIndexEntry(4, HistoryIndexEntryKind.AgentMessage, "Reviewer (spawned)", createdChildAgentId = child),
-                HistoryIndexEntry(6, HistoryIndexEntryKind.AgentMessage, "Subagent #38 created", createdChildAgentId = AgentId(38)),
-            ), revision = 2))
-            override var isActive = true
-            override fun contains(generation: Long, index: Int) =
-                isActive && generation == window.value.generation && window.value.entryAtOrNull(index) != null
-            override fun checkOut(generation: Long, index: Int): Boolean = error("Enter must not scroll the parent")
-            override fun close() { isActive = false }
-        }
-        val opened = Channel<Pair<HistoryIndexTarget, AgentId>>(Channel.UNLIMITED)
-        val navigation = HistoryIndexNavigation(owner, { target, agent -> check(opened.trySend(target to agent).isSuccess) })
         val title = "Subagent Reviewer (#37) created"
         val items = listOf(spawn, completion, legacy, letter, FakeTool(index = 8))
+        val window = object : HistoryItemWindow {
+            override val generation = 11L
+            override val size = items.size
+            override val hasOlder = false
+            override val hasNewer = false
+            override fun peek(index: Int): HistoryItemViewModel = items[index]
+            override fun get(index: Int): HistoryItemViewModel = items[index]
+        }
+        val historyModel = object : AgentHistoryViewModel {
+            override val historyItems = MutableStateFlow<HistoryItemWindow>(window)
+            override val loadState = MutableStateFlow<AgentHistoryLoadState>(AgentHistoryLoadState.Ready)
+            override val pendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
+            override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(null)
+            override val activeTurnDuration = MutableStateFlow<Duration?>(null)
+            override val followsLatest = MutableStateFlow(true)
+            override val pendingScrollEffect = MutableStateFlow<HistoryScrollEffect?>(null)
+            override fun reportViewport(window: HistoryItemWindow, visibleItems: List<HistoryItemViewModel>) = Unit
+            override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) = Unit
+            override fun acknowledgeScrollEffect(effect: HistoryScrollEffect) = Unit
+            override fun contains(generation: Long, storageIndex: Int) = generation == 11L
+            override fun requestScrollToLatest() = Unit
+            override fun requestScrollToStorageIndex(storageIndex: Int) = error("Enter must not scroll the parent")
+            override fun close() = Unit
+        }
+        val opened = Channel<Triple<Long, HistoryRowKey, AgentId>>(Channel.UNLIMITED)
+        val navigation = HistorySubagentNavigation(historyModel) { generation, rowKey, agent ->
+            check(opened.trySend(Triple(generation, rowKey, agent)).isSuccess)
+        }
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    CompositionLocalProvider(LocalHistoryIndexNavigation provides navigation) {
+                    CompositionLocalProvider(LocalHistorySubagentNavigation provides navigation) {
                         Column(Modifier.width(56)) {
                             for (item in items) {
                                 HistoryItemContent(item, MosaicHistoryItemRenderer(item, 1, null, null))
@@ -283,13 +298,11 @@ val agentHistoryEntryInteractionTest by testSuite {
                 }
                 target
             }
-            val (target, enteredChild) = checkNotNull(navigationTarget) {
+            val (generation, rowKey, enteredChild) = checkNotNull(navigationTarget) {
                 "Enter did not submit a navigation target:\n${draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)}"
             }
-            assertSame(owner, target.viewModel)
-            assertEquals(4, target.index)
-            assertEquals(11L, target.generation)
-            assertEquals(2L, target.revision)
+            assertEquals(11L, generation)
+            assertEquals(HistoryRowKey(4, 0), rowKey)
             assertEquals(child, enteredChild)
             assertFalse("prompt line" in draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false))
 
@@ -304,7 +317,7 @@ val agentHistoryEntryInteractionTest by testSuite {
             assertEquals(initial, closed)
             assertTrue(opened.tryReceive().isFailure)
         }
-        owner.close()
+        historyModel.close()
     }
 
     for (grouped in listOf(false, true)) {

@@ -27,7 +27,6 @@ import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
-import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
@@ -110,7 +109,7 @@ public actual fun httpFrontendServices(
                     initialHasError = hasError,
                 )
             },
-            rename = { id, name -> renameHttpRootSession(global, agent, id, name) },
+            rename = { id, name -> agent.renameSession(id, name) },
         )
         FrontendApplicationBinding(
             sessions = views,
@@ -179,16 +178,6 @@ private class RpcSchedulesCatalog(
     override suspend fun deleteSchedule(scheduleId: Long) {
         global.deleteSchedule(scheduleId)
     }
-}
-
-private suspend fun renameHttpRootSession(
-    global: GlobalBusiness,
-    agent: AgentBusiness,
-    rootAgentId: AgentId,
-    name: String,
-) {
-    check(global.isRootAgent(rootAgentId)) { "The original Session no longer exists." }
-    agent.renameSession(rootAgentId, name)
 }
 
 private fun frontendSettingsFactory(

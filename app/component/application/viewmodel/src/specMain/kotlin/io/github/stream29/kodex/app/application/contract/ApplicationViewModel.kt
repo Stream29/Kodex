@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -96,6 +97,14 @@ public interface ApplicationViewModel : AutoCloseable {
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
         ordinal: Int?,
     ): Unit = enterChild(source, index, generation, revision, childAgentId)
+
+    /** Validates a main-history subagent row (created or completed) both before and after opening its child. */
+    public suspend fun enterChildFromHistory(
+        source: AgentPageActionTarget,
+        generation: Long,
+        rowKey: HistoryRowKey,
+        childAgentId: AgentId,
+    ): Unit = Unit
 
     /** Selects the direct parent without closing the child, then attempts the requested anchor. */
     public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit

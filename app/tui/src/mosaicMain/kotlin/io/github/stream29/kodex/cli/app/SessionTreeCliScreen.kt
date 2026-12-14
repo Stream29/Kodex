@@ -7,6 +7,7 @@ import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import io.github.stream29.kodex.cli.history.LocalHistorySubagentNavigation
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -298,7 +299,11 @@ public actual fun SessionTreeCliScreen(
     }
 
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
-    CompositionLocalProvider(LocalHistoryIndexNavigation provides indexNavigation) {
+    val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
+    CompositionLocalProvider(
+        LocalHistoryIndexNavigation provides indexNavigation,
+        LocalHistorySubagentNavigation provides historySubagentNavigation,
+    ) {
     TuiTheme(colorScheme = tuiColorSchemeFor(terminal.theme)) {
         TuiPopupHost {
             val menuRenderer = remember(this) { MosaicApplicationMenuRenderer(this) }

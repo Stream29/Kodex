@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -174,7 +175,6 @@ internal class ApplicationViewModelImpl(
             commandMutex.withLock {
                 ensureOpen()
                 val rootAgentId = row.rootAgentId
-                check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
                 val tab = navigation.value.builtInTabs.filterIsInstance<PersistedSessionViewModel>()
                     .firstOrNull { it.agentId == rootAgentId }
                 lateinit var popup: ApplicationPopupState.RenameSession
@@ -195,7 +195,6 @@ internal class ApplicationViewModelImpl(
         override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
             commandMutex.withLock {
                 ensureOpen()
-                check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
                 if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
             }
         }
@@ -205,7 +204,7 @@ internal class ApplicationViewModelImpl(
                 ensureOpen()
                 if (!canDeleteSession(row.running) || !canDeleteOpenRoot(row.rootAgentId)) return@withLock
                 installDeleteSessionPopup(row.rootAgentId, row.name) { id ->
-                    sessionGroups?.isCurrentRoot(id) != false && deleteSessionLocked(id)
+                    deleteSessionLocked(id)
                 }
             }
         }
@@ -366,6 +365,20 @@ internal class ApplicationViewModelImpl(
         }
     }
 
+    private fun isValidChildAncestry(parentId: AgentId, childAgentId: AgentId): Boolean {
+        if (parentId == childAgentId) return false
+        val parents = navigation.value.parentAgentIds
+        val knownParent = parents[childAgentId]
+        if (knownParent != null && knownParent != parentId) return false
+        var ancestor = parents[parentId]
+        val visited = mutableSetOf<AgentId>()
+        while (ancestor != null && visited.add(ancestor)) {
+            if (ancestor == childAgentId) return false
+            ancestor = parents[ancestor]
+        }
+        return true
+    }
+
     override suspend fun enterChild(
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ): Unit = enterChild(source, index, generation, revision, childAgentId, ordinal = null)
@@ -376,15 +389,7 @@ internal class ApplicationViewModelImpl(
     ) {
         if (source.tab.agentId == childAgentId) return
         fun matchesRow(): Boolean {
-            val parents = navigation.value.parentAgentIds
-            val knownParent = parents[childAgentId]
-            if (knownParent != null && knownParent != source.tab.agentId) return false
-            var ancestor = parents[source.tab.agentId]
-            val visited = mutableSetOf<AgentId>()
-            while (ancestor != null && visited.add(ancestor)) {
-                if (ancestor == childAgentId) return false
-                ancestor = parents[ancestor]
-            }
+            if (!isValidChildAncestry(source.tab.agentId, childAgentId)) return false
             val history = source.agent.historyIndex
             val window = history.window.value
             val matched = if (ordinal != null) {
@@ -395,6 +400,21 @@ internal class ApplicationViewModelImpl(
             return window.revision == revision && history.contains(generation, index) && matched
         }
         navigateFromAgent(childAgentId, childAgentId to source.tab.agentId) { isCurrentPage(source) && matchesRow() }
+    }
+
+    override suspend fun enterChildFromHistory(
+        source: AgentPageActionTarget,
+        generation: Long,
+        rowKey: HistoryRowKey,
+        childAgentId: AgentId,
+    ) {
+        if (source.tab.agentId == childAgentId) return
+        fun matchesHistoryRow(): Boolean =
+            isValidChildAncestry(source.tab.agentId, childAgentId) &&
+                source.agent.history.containsSubagent(generation, rowKey, childAgentId)
+        navigateFromAgent(childAgentId, childAgentId to source.tab.agentId) {
+            isCurrentPage(source) && matchesHistoryRow()
+        }
     }
 
     private suspend fun selectParent(source: AgentPageActionTarget): ApplicationNavigationState? {

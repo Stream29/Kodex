@@ -41,10 +41,18 @@ val unifiedCatalogViewModelTest by testSuite {
                 assertEquals(listOf(SessionRunnerKind.Responses, SessionRunnerKind.Acp), visible.map { it.runnerKind })
                 assertEquals(listOf(null, "client-1"), visible.map { it.clientConfigId })
                 for (limit in listOf(30, 55, 5)) {
+                    val headsBefore = reads.groupHeadQueries
+                    val pagesBefore = reads.groupQueries.size
                     if (limit > 5) vm.showMore(key) else vm.showLess(key)
                     assertEquals(visible, vm.state.value.visibleEntries(key))
                     runCurrent()
-                    assertEquals(limit, reads.groupQueries.last { it.cwd == key.cwd }.limit)
+                    if (limit > 5) {
+                        assertEquals(limit, reads.groupQueries.last { it.cwd == key.cwd }.limit)
+                    } else {
+                        assertEquals(headsBefore, reads.groupHeadQueries, "showLess must not re-query session groups")
+                        assertEquals(pagesBefore, reads.groupQueries.size, "showLess must not re-query group pages")
+                        assertEquals(5, vm.state.value.pageLimit(key))
+                    }
                 }
                 assertTrue(reads.groupQueries.all { it.limit != null })
                 vm.open(BuiltIn)
@@ -387,6 +395,83 @@ val unifiedCatalogViewModelTest by testSuite {
                     assertEquals(t2, sessionRow(BuiltIn).visibleUpdatedAt)
                     assertEquals(t2, taskRow(BuiltIn).visibleUpdatedAt)
                 }
+            }
+        }
+    }
+
+    test("collapse, showLess, and focus changes within expanded groups perform zero network reads while G87 still refreshes") {
+        runTest {
+            val reads = CatalogReads()
+            reads.entries = (1..8).map { index ->
+                entry(AgentId(index), "/alpha", TaskSessionStatus.Idle)
+            } + listOf(
+                entry(AgentId(20), "/beta", TaskSessionStatus.Idle),
+                entry(AgentId(30), "/gamma", TaskSessionStatus.Idle),
+            )
+            val alpha = SessionGroupKey("env", "/alpha")
+            val beta = SessionGroupKey("env", "/beta")
+            val focus = MutableStateFlow<SessionGroupFocus?>(SessionGroupFocus(alpha, AgentId(1)))
+            createSessionGroupsViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
+                backgroundScope.launch { vm.observeGroups(focus) { throw it } }
+                runCurrent()
+                assertEquals(5, vm.state.value.visibleEntries(alpha).size)
+                assertEquals(1, vm.state.value.visibleEntries(beta).size)
+
+                // Expand alpha page limit so showLess has real rows to cap locally.
+                vm.showMore(alpha)
+                runCurrent()
+                assertEquals(8, vm.state.value.visibleEntries(alpha).size)
+
+                val headsAfterExpand = reads.groupHeadQueries
+                val pagesAfterExpand = reads.groupQueries.size
+
+                // 1. showLess caps locally to 5 rows with 0 network requests.
+                vm.showLess(alpha)
+                runCurrent()
+                assertEquals(5, vm.state.value.visibleEntries(alpha).size)
+                assertEquals(5, vm.state.value.pageLimit(alpha))
+                assertEquals(headsAfterExpand, reads.groupHeadQueries)
+                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+
+                // 2. Switching focus.rootAgentId within the same expanded group triggers 0 network requests.
+                focus.value = SessionGroupFocus(alpha, AgentId(2))
+                runCurrent()
+                focus.value = SessionGroupFocus(alpha, AgentId(3))
+                runCurrent()
+                assertEquals(headsAfterExpand, reads.groupHeadQueries)
+                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+
+                // 3. Switching focus between two already-expanded groups triggers 0 network requests.
+                focus.value = SessionGroupFocus(beta, AgentId(20))
+                runCurrent()
+                assertEquals(headsAfterExpand, reads.groupHeadQueries)
+                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+
+                // 4. Collapsing a directory and collapsing an environment trigger 0 network requests.
+                vm.toggleGroup(alpha, focus.value)
+                runCurrent()
+                assertTrue(vm.state.value.visibleEntries(alpha).isEmpty())
+                assertEquals(headsAfterExpand, reads.groupHeadQueries)
+                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+
+                vm.toggleEnvironment("env", focus.value)
+                runCurrent()
+                assertTrue(vm.state.value.pages.isEmpty())
+                assertEquals(headsAfterExpand, reads.groupHeadQueries)
+                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+
+                // 5. External G87 invalidation still refreshes normally.
+                vm.toggleEnvironment("env", focus.value)
+                runCurrent()
+                reads.entries = reads.entries.filterNot { it.rootAgentId == AgentId(20) } +
+                    entry(AgentId(21), "/beta", TaskSessionStatus.Idle)
+                val headsBeforeSignal = reads.groupHeadQueries
+                val pagesBeforeSignal = reads.groupQueries.size
+                reads.signal.value++
+                runCurrent()
+                assertEquals(headsBeforeSignal + 1, reads.groupHeadQueries)
+                assertTrue(reads.groupQueries.size > pagesBeforeSignal)
+                assertEquals(listOf(AgentId(21)), vm.state.value.visibleEntries(beta).map { it.rootAgentId })
             }
         }
     }

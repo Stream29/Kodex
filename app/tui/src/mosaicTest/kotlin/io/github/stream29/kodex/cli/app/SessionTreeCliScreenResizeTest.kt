@@ -158,7 +158,15 @@ val sessionTreeCliScreenResizeTest by testSuite(compartment = { TestCompartment.
             val fixedCatalog = object : SessionGroupsViewModel by catalog {
                 override val state = MutableStateFlow(catalog.state.value.copy(groups = listOf(
                     UnifiedSessionGroupSummary(
-                        "", cwd, mapOf(SessionLifecycleKind.Active to UnifiedSessionGroupPartition()),
+                        "",
+                        cwd,
+                        mapOf(
+                            SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                                hasRunning = false,
+                                hasError = false,
+                                latestUpdatedAt = null,
+                            ),
+                        ),
                     ),
                 )))
             }

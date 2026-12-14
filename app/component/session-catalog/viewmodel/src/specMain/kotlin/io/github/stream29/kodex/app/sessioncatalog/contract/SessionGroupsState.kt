@@ -125,13 +125,22 @@ public data class SessionGroupsState(
     )
 
     private val visibleKeys = visibleGroups.orEmpty().mapTo(hashSetOf()) { it.key }
+    private val defaultExpandedEnvironments: Set<String> = buildSet(2) {
+        for (group in visibleGroups.orEmpty()) {
+            add(group.environmentId)
+            if (size >= 2) break
+        }
+    }
+    private val defaultExpandedDirectories: Set<SessionGroupKey> = visibleGroups.orEmpty()
+        .take(2)
+        .mapTo(hashSetOf()) { it.key }
 
     public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
         manualEnvironmentExpansion[environmentId] ?: (focus?.key?.environmentId == environmentId ||
-            visibleGroups.orEmpty().map { it.environmentId }.distinct().take(2).contains(environmentId))
+            environmentId in defaultExpandedEnvironments)
 
     public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
-        manualExpansion[key] ?: (focus?.key == key || visibleGroups.orEmpty().take(2).any { it.key == key })
+        manualExpansion[key] ?: (focus?.key == key || key in defaultExpandedDirectories)
 
     public fun pageLimit(key: SessionGroupKey): Int = pageLimits[key] ?: 5
 

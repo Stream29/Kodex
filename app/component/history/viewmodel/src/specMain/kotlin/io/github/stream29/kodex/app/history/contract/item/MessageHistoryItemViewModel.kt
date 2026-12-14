@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.history.contract.item
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -10,6 +11,8 @@ import kotlin.time.Instant
 /** A stored user, assistant, developer, or inter-Agent message. */
 public interface MessageHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
     public override val index: Int
+    /** Stable committed row identity within the owning history generation. */
+    public val rowKey: HistoryRowKey get() = HistoryRowKey(index, 0)
     public val state: StateFlow<MessageHistoryItemState>
     /** Returns null when there is no matching creation; read failures propagate to the row. */
     public suspend fun readSubagentCreation(): IndexedAgentCommit? = null

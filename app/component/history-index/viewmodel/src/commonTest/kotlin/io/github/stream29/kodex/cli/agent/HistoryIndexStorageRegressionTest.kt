@@ -46,13 +46,16 @@ import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
@@ -478,6 +481,65 @@ val historyIndexViewModelTest by testSuite {
             } finally {
                 childScope.cancelAndJoin()
             }
+        }
+    }
+
+    test("hidden HistoryIndex performs zero reads until observed and preserves active menu reference syncing") {
+        val backing = HistoryTestStorage(testIndexSettings("hidden-index"))
+        val first = backing.commit(StableUserMessage(listOf(ContentItem.InputText("first"))))
+        var reads = 0
+        val countingStorage = object : KodexAgentStorage by backing {
+            override suspend fun getLastCommitsIn(
+                range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> {
+                reads++
+                return backing.getLastCommitsIn(range, types, limit, expectedRevertClock)
+            }
+        }
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
+            override val storage = countingStorage
+            override val head = backing.head
+            override val latestIndex = backing.latestIndexFlow
+            override val cacheNonce = null
+            override val externalWrite = MutableStateFlow(false)
+            override fun requestScrollToStorageIndex(index: Int) = Unit
+        }, scope)
+        try {
+            // While sidebar is hidden and no menu observes window/loadFailure, head updates trigger 0 storage reads.
+            val second = backing.commit(StableUserMessage(listOf(ContentItem.InputText("second"))))
+            withContext(Dispatchers.Default) { delay(100) }
+            assertEquals(0, reads, "Hidden HistoryIndex must perform zero reads without active consumers")
+
+            // Sidebar mounts -> catches up immediately.
+            coroutineScope {
+                val sidebar = launch(Dispatchers.Default) { model.window.collect {} }
+                val synced = withContext(Dispatchers.Default) {
+                    withTimeout(5.seconds) { model.window.first { it.indexes == listOf(first, second) } }
+                }
+                assertTrue(reads > 0)
+
+                // Active menu references window while sidebar hides -> stays synced on commits & reverts.
+                val menu = launch(Dispatchers.Default) { model.window.collect {} }
+                sidebar.cancelAndJoin()
+                val third = backing.commit(StableUserMessage(listOf(ContentItem.InputText("third"))))
+                val withMenu = withContext(Dispatchers.Default) {
+                    withTimeout(5.seconds) { model.window.first { it.indexes == listOf(first, second, third) } }
+                }
+                assertEquals(synced.generation, withMenu.generation)
+
+                // Menu dismisses too -> returns to 0 consumers, further head changes perform 0 reads.
+                menu.cancelAndJoin()
+                withContext(Dispatchers.Default) { delay(50) }
+                val readsWhileHidden = reads
+                backing.commit(StableUserMessage(listOf(ContentItem.InputText("fourth"))))
+                backing.revert(third)
+                withContext(Dispatchers.Default) { delay(100) }
+                assertEquals(readsWhileHidden, reads, "Unobserved HistoryIndex must stop syncing after sidebar and menu close")
+            }
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
         }
     }
 }

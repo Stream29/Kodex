@@ -40,12 +40,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -61,6 +68,7 @@ public actual fun createHistoryIndexViewModel(
 internal const val HistoryIndexPageSize = 64
 internal const val HistoryIndexPrefetchDistance = 16
 
+@OptIn(ExperimentalCoroutinesApi::class)
 internal class HistoryIndexViewModelImpl(
     private val dependencies: HistoryIndexDependencies,
     ownerScope: CoroutineScope,
@@ -72,6 +80,7 @@ internal class HistoryIndexViewModelImpl(
     private var oldestScannedFrom = 0
     private var pendingSyncForceInvalidate = false
     private var failedOlderLoad = false
+    private var lastSyncedNonce: Long? = null
     private val olderScanDemand = MutableStateFlow<OlderPageDemand?>(null)
     // Local invalidation guard, never sent as or substituted for a backend cache nonce.
     private val readRevision = MutableStateFlow(0L)
@@ -80,6 +89,14 @@ internal class HistoryIndexViewModelImpl(
         HistoryIndexWindow(generation ?: 0, emptyList()),
     )
     private val mutableLoadFailure = MutableStateFlow<HistoryIndexLoadFailure?>(null)
+    // Separate internal signal so observeReadRecovery does not count as an active UI consumer.
+    private val recoveryLoadFailure = MutableStateFlow<HistoryIndexLoadFailure?>(null)
+    private val hasConsumers: Flow<Boolean> = combine(
+        mutableWindow.subscriptionCount,
+        mutableLoadFailure.subscriptionCount,
+    ) { windowSubscribers, failureSubscribers ->
+        windowSubscribers > 0 || failureSubscribers > 0
+    }.distinctUntilChanged()
 
     override val window: StateFlow<HistoryIndexWindow> = mutableWindow.asStateFlow()
     override val loadFailure: StateFlow<HistoryIndexLoadFailure?> = mutableLoadFailure.asStateFlow()
@@ -89,24 +106,18 @@ internal class HistoryIndexViewModelImpl(
     init {
         scope.launch {
             observeReadRecovery(
-                loadFailure, dependencies.recoverySignal, dependencies.coreReady,
+                recoveryLoadFailure, dependencies.recoverySignal, dependencies.coreReady,
                 { it.cause?.let(dependencies.isRetryableFailure) == true },
-            ) { failed -> retry(failed) }
+            ) { failed ->
+                hasConsumers.first { it }
+                retry(failed)
+            }
         }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { advanceRevision() }
         }
         val head = dependencies.head
-        if (head != null) scope.launch {
-            head.collect { sync(it.headIndex, forceInvalidate = false) }
-        } else {
-            dependencies.cacheNonce?.let { nonce ->
-                scope.launch { nonce.collect { sync(dependencies.latestIndex.value, forceInvalidate = true) } }
-            }
-            scope.launch {
-                dependencies.latestIndex.collect { latest -> sync(latest, forceInvalidate = false) }
-            }
-        }
+        val pendingExternalSync = MutableStateFlow(0L)
         if (head == null) scope.launch {
             var externalWriteStart: Int? = null
             dependencies.externalWrite.collect { writing ->
@@ -115,9 +126,43 @@ internal class HistoryIndexViewModelImpl(
                 } else {
                     externalWriteStart?.let { start ->
                         val end = dependencies.latestIndex.value
-                        sync(end, forceInvalidate = end <= start)
+                        if (end <= start) {
+                            scanMutex.withLock { pendingSyncForceInvalidate = true }
+                        }
+                        pendingExternalSync.update { it + 1 }
                     }
                     externalWriteStart = null
+                }
+            }
+        }
+        scope.launch {
+            hasConsumers.collectLatest { active ->
+                if (!active) return@collectLatest
+                coroutineScope {
+                    if (head != null) {
+                        launch {
+                            head.collect { sync(it.headIndex, forceInvalidate = false) }
+                        }
+                    } else {
+                        dependencies.cacheNonce?.let { nonce ->
+                            launch {
+                                nonce.collect { value ->
+                                    val changed = lastSyncedNonce != value
+                                    sync(dependencies.latestIndex.value, forceInvalidate = changed)
+                                    if (nonce.value == value) lastSyncedNonce = value
+                                }
+                            }
+                        }
+                        launch {
+                            dependencies.latestIndex.collect { latest -> sync(latest, forceInvalidate = false) }
+                        }
+                        launch {
+                            pendingExternalSync.collect {
+                                val force = scanMutex.withLock { pendingSyncForceInvalidate }
+                                if (force) sync(dependencies.latestIndex.value, forceInvalidate = true)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -188,13 +233,18 @@ internal class HistoryIndexViewModelImpl(
         readRevision.update { it + 1 }
     }
 
+    private fun setLoadFailure(value: HistoryIndexLoadFailure?) {
+        mutableLoadFailure.value = value
+        recoveryLoadFailure.value = value
+    }
+
     private suspend fun sync(latest: Int, forceInvalidate: Boolean) {
         scanMutex.withLock {
             val current = mutableWindow.value
             val head = dependencies.head?.value
             val nonce = head?.revertClock?.value ?: generation
             val target = head?.headIndex ?: if (dependencies.cacheNonce != null) dependencies.latestIndex.value else latest
-            val destructive = forceInvalidate || (head == null && target < scannedThrough) ||
+            val destructive = forceInvalidate || pendingSyncForceInvalidate || (head == null && target < scannedThrough) ||
                 (nonce != null && nonce != current.generation)
             try {
                 when {
@@ -232,37 +282,37 @@ internal class HistoryIndexViewModelImpl(
                 if (head == null || nonce != current.generation || target >= scannedThrough) scannedThrough = target
                 pendingSyncForceInvalidate = false
                 if (destructive || mutableLoadFailure.value?.isOlderPage != true) {
-                    mutableLoadFailure.value = null
+                    setLoadFailure(null)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: RevertClockMismatchException) {
                 if (dependencies.head == null) {
                     pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
-                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    setLoadFailure(HistoryIndexLoadFailure(
                         message = formatIndexReadFailure(failure),
                         cause = failure,
                         isOlderPage = false,
-                    )
+                    ))
                 }
                 // Otherwise the next Head carries the new clock and index together.
             } catch (failure: CacheNonceMismatch) {
                 if (dependencies.cacheNonce == null) {
                     pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
-                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    setLoadFailure(HistoryIndexLoadFailure(
                         message = formatIndexReadFailure(failure),
                         cause = failure,
                         isOlderPage = false,
-                    )
+                    ))
                 }
                 // Otherwise wait for subscribed nonce metadata; do not replay the stale query.
             } catch (failure: Throwable) {
                 pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
-                mutableLoadFailure.value = HistoryIndexLoadFailure(
+                setLoadFailure(HistoryIndexLoadFailure(
                     message = formatIndexReadFailure(failure),
                     cause = failure,
                     isOlderPage = false,
-                )
+                ))
             }
         }
     }
@@ -306,7 +356,7 @@ internal class HistoryIndexViewModelImpl(
                 if (!isCurrentOlderRead()) return
                 oldestScannedFrom = page.oldestScannedFrom
                 failedOlderLoad = false
-                if (mutableLoadFailure.value?.isOlderPage == true) mutableLoadFailure.value = null
+                if (mutableLoadFailure.value?.isOlderPage == true) setLoadFailure(null)
                 if (page.entries.isNotEmpty()) {
                     val latestWindow = mutableWindow.value
                     mutableWindow.value = latestWindow.copy(
@@ -318,30 +368,30 @@ internal class HistoryIndexViewModelImpl(
             } catch (failure: RevertClockMismatchException) {
                 if (dependencies.head == null && isCurrentOlderRead()) {
                     failedOlderLoad = true
-                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    setLoadFailure(HistoryIndexLoadFailure(
                         message = formatIndexReadFailure(failure),
                         cause = failure,
                         isOlderPage = true,
-                    )
+                    ))
                 }
                 // Otherwise superseded by a newer Head.
             } catch (failure: CacheNonceMismatch) {
                 if (dependencies.cacheNonce == null && isCurrentOlderRead()) {
                     failedOlderLoad = true
-                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    setLoadFailure(HistoryIndexLoadFailure(
                         message = formatIndexReadFailure(failure),
                         cause = failure,
                         isOlderPage = true,
-                    )
+                    ))
                 }
             } catch (failure: Throwable) {
                 if (isCurrentOlderRead()) {
                     failedOlderLoad = true
-                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    setLoadFailure(HistoryIndexLoadFailure(
                         message = formatIndexReadFailure(failure),
                         cause = failure,
                         isOlderPage = true,
-                    )
+                    ))
                 }
             }
         }

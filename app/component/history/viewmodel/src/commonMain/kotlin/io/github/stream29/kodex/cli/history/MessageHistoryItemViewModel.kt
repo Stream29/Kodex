@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import kotlinx.coroutines.CancellationException
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +31,7 @@ internal class MessageHistoryItemViewModelImpl(
         },
     )
 
+    override val rowKey: HistoryRowKey get() = descriptor.key
     override val state: StateFlow<MessageHistoryItemState> = mutableState.asStateFlow()
 
     override suspend fun readSubagentCreation(): IndexedAgentCommit? {

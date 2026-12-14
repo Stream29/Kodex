@@ -10,9 +10,8 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.Row as MosaicRow
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.cli.components.*
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
-import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.patch.PendingPatchToolEventView
 import io.github.stream29.kodex.cli.patch.StablePatchToolEventView
 import io.github.stream29.kodex.openai.StepStatus
@@ -66,11 +65,11 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
             content()
         }
     }
-    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? {
-        val navigation = LocalHistoryIndexNavigation.current ?: return null
-        return rememberSubagentHistoryRowNavigation(navigation.owner, child, creationIndex) { index, ordinal, generation, revision ->
-            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision, ordinal), child)
-        }
+    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? =
+        creationIndex?.let { subagentNavigation(child, HistoryRowKey(it, 0)) }
+    @Composable override fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? {
+        val navigation = LocalHistorySubagentNavigation.current ?: return null
+        return rememberMainHistorySubagentNavigation(navigation.history, child, rowKey, navigation.enterChild)
     }
     @Composable override fun SubagentCard(
         title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,

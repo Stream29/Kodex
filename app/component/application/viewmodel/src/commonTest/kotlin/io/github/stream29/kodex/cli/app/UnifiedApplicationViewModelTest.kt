@@ -11,12 +11,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
+import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.FakeWorkspaceFilesPort
@@ -35,7 +41,22 @@ import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalState
 import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
@@ -65,11 +86,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.test.*
+import kotlin.time.Duration
 import kotlin.time.Instant
 
 class UnifiedApplicationViewModelTest {
@@ -652,6 +675,211 @@ class UnifiedApplicationViewModelTest {
             vm.shutdown()
         }
     }
+
+    @Test
+    fun enterChildFromHistoryAuthorizesDirectlyWithoutHistoryIndexAndRejectsStaleGeneration() = runTest {
+        val parentId = AgentId(1)
+        val childId = AgentId(2)
+        val otherChildId = AgentId(3)
+        val createdKey = HistoryRowKey(commitIndex = 4, ordinal = 1)
+        val completedKey = HistoryRowKey(commitIndex = 9, ordinal = 0)
+        val history = FakeMainHistory(
+            generation = 5L,
+            items = listOf(
+                FakeHistoryMessage(createdKey, StableSubagentCreatedEvent(childId, "Worker", "inspect")),
+                FakeHistoryMessage(completedKey, StableSubagentCompletedEvent(childId)),
+            ),
+        )
+        val parent = FakePersistedSession(parentId, subagentSettings(), historyOverride = history)
+        val child = FakeAgentTab(childId, subagentSettings())
+        val openGate = CompletableDeferred<Unit>()
+        var openChildGate: CompletableDeferred<Unit>? = null
+        val released = mutableListOf<AgentId>()
+        val registry = object : PersistedSessionViewModelRegistry {
+            override suspend fun open(rootAgentId: AgentId) = parent
+            override suspend fun openAgent(agentId: AgentId): AgentTabViewModel {
+                check(agentId == childId) { "Unexpected openAgent($agentId)" }
+                openChildGate?.let { gate ->
+                    openGate.complete(Unit)
+                    gate.await()
+                }
+                return child
+            }
+            override suspend fun releaseAgent(target: AgentTabViewModel) { released += target.agentId }
+            override suspend fun release(rootAgentId: AgentId) = Unit
+            override suspend fun archiveSession(rootAgentId: AgentId) = Unit
+            override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
+            override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
+            override suspend fun reopenAgent(agentId: AgentId) = Unit
+            override suspend fun delete(rootAgentId: AgentId) = true
+            override suspend fun shutdown() = Unit
+        }
+        val vm = createApplicationViewModel(
+            sessions = registry,
+            newSessionFactory = DefaultNewSessionViewModelFactory(
+                { _, _ -> FakeDraftPort(testEnvironment()) }, MutableStateFlow(emptyList()), registry, backgroundScope,
+            ),
+            settingsFactory = SettingsViewModelFactory { error("Unused") },
+            loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+            createDirectoryPicker = { path, envId -> FakeDirectoryPicker(path, envId) },
+            newSessionArguments = NewSessionViewModelArguments(),
+            ownerScope = backgroundScope,
+        )
+        try {
+            val openedParent = vm.openSession(parentId)
+            val parentAgent = assertNotNull(openedParent.rootAgent.value)
+            fun source() = AgentPageActionTarget(openedParent, parentAgent) { vm.navigation.value.selectedTab === openedParent }
+
+            // Wrong child ID, wrong rowKey, or wrong generation are rejected without touching HistoryIndex.
+            vm.enterChildFromHistory(source(), 5L, createdKey, otherChildId)
+            vm.enterChildFromHistory(source(), 5L, HistoryRowKey(4, 0), childId)
+            vm.enterChildFromHistory(source(), 4L, createdKey, childId)
+            assertSame(openedParent, vm.navigation.value.selectedTab)
+
+            // Valid creation row opens child without touching HistoryIndex (FakeAgent.historyIndex throws if accessed).
+            vm.enterChildFromHistory(source(), 5L, createdKey, childId)
+            assertSame(child, vm.navigation.value.selectedTab)
+            assertEquals(parentId, vm.navigation.value.parentAgentIds[childId])
+
+            // Valid completion row also authorizes directly from main history.
+            assertTrue(vm.closeTab(child))
+            assertSame(openedParent, vm.navigation.value.selectedTab)
+            vm.enterChildFromHistory(source(), 5L, completedKey, childId)
+            assertSame(child, vm.navigation.value.selectedTab)
+
+            // Generation replacement during openAgent discards and releases the late child.
+            assertTrue(vm.closeTab(child))
+            released.clear()
+            val proceed = CompletableDeferred<Unit>()
+            openChildGate = proceed
+            val opening = async { vm.enterChildFromHistory(source(), 5L, createdKey, childId) }
+            runCurrent()
+            openGate.await()
+            history.replaceGeneration(6L)
+            proceed.complete(Unit)
+            opening.await()
+            assertSame(openedParent, vm.navigation.value.selectedTab)
+            assertEquals(listOf(childId), released)
+        } finally {
+            vm.shutdown()
+        }
+    }
+
+    @Test
+    fun catalogRenameArchiveUnarchiveAndDeleteIssueZeroIsCurrentRootProbes() = runTest {
+        val rootId = AgentId(1)
+        val root = FakePersistedSession(rootId, subagentSettings().copy(name = "Alpha"))
+        var isCurrentRootCalls = 0
+        val renamed = mutableListOf<Pair<AgentId, String>>()
+        val archived = mutableListOf<AgentId>()
+        val unarchived = mutableListOf<AgentId>()
+        val deleted = mutableListOf<AgentId>()
+        val registry = object : PersistedSessionViewModelRegistry {
+            override suspend fun open(rootAgentId: AgentId) = root
+            override suspend fun openAgent(agentId: AgentId) = root
+            override suspend fun releaseAgent(target: AgentTabViewModel) = Unit
+            override suspend fun release(rootAgentId: AgentId) = Unit
+            override suspend fun archiveSession(rootAgentId: AgentId) { archived += rootAgentId }
+            override suspend fun unarchiveSession(rootAgentId: AgentId) { unarchived += rootAgentId }
+            override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
+            override suspend fun reopenAgent(agentId: AgentId) = Unit
+            override suspend fun delete(rootAgentId: AgentId): Boolean {
+                deleted += rootAgentId
+                return true
+            }
+            override suspend fun shutdown() = Unit
+        }
+        val catalogNonce = MutableStateFlow(1L)
+        var lifecycle: SessionLifecycle = SessionLifecycle.Active
+        val catalogPort = object : ApplicationSessionCatalog {
+            override val environments = testEnvironment()
+            override fun unifiedSessionCatalogNonce(): Flow<Long> = catalogNonce
+            override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> = listOf(
+                UnifiedSessionGroupSummary(
+                    environmentId = "env-1",
+                    cwd = "/repo",
+                    partitions = mapOf(
+                        lifecycle.kind to UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = null),
+                    ),
+                ),
+            )
+            override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage =
+                UnifiedSessionGroupPage(
+                    environmentId = query.environmentId,
+                    entries = listOf(
+                        UnifiedSessionEntry(
+                            rootAgentId = rootId,
+                            name = "Alpha",
+                            cwd = "/repo",
+                            environmentId = "env-1",
+                            lifecycle = lifecycle,
+                            running = false,
+                            hasPendingAsk = false,
+                            awaitingEvent = false,
+                            hasError = false,
+                            environmentOnline = true,
+                            createdAt = null,
+                            updatedAt = null,
+                        ),
+                    ),
+                    hiddenCount = 0,
+                )
+            override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(emptyList())
+            override suspend fun isCurrentRoot(id: AgentId): Boolean {
+                isCurrentRootCalls++
+                return true
+            }
+            override suspend fun open(id: AgentId, name: String?, environmentId: String) = root
+            override suspend fun rename(id: AgentId, name: String) {
+                renamed += id to name
+            }
+        }
+        val vm = createApplicationViewModel(
+            sessions = registry,
+            newSessionFactory = DefaultNewSessionViewModelFactory(
+                { _, _ -> FakeDraftPort(testEnvironment()) }, MutableStateFlow(emptyList()), registry, backgroundScope,
+            ),
+            settingsFactory = SettingsViewModelFactory { error("Unused") },
+            loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+            createDirectoryPicker = { path, envId -> FakeDirectoryPicker(path, envId) },
+            newSessionArguments = NewSessionViewModelArguments(),
+            ownerScope = backgroundScope,
+            sessionGroups = catalogPort,
+        )
+        try {
+            val catalog = assertNotNull(vm.sessionCatalog)
+            val observer = backgroundScope.launch { catalog.observeGroups(flowOf(null)) { throw it } }
+            try {
+                runCurrent()
+                catalog.rename(rootId)
+                val renamePopup = assertIs<ApplicationPopupState.RenameSession>(vm.popup.value)
+                renamePopup.viewModel.updateDraftName("Renamed")
+                renamePopup.viewModel.rename()
+                assertEquals(listOf(rootId to "Renamed"), renamed)
+                assertEquals(0, isCurrentRootCalls, "Rename popup open and save must not probe G43 isCurrentRoot")
+
+                catalog.setArchived(rootId, true)
+                assertEquals(listOf(rootId), archived)
+                lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST)
+                catalog.setShowArchived(true)
+                catalogNonce.value++
+                runCurrent()
+                catalog.setArchived(rootId, false)
+                assertEquals(listOf(rootId), unarchived)
+                assertEquals(0, isCurrentRootCalls, "Archive and unarchive must not probe G43 isCurrentRoot")
+
+                catalog.requestDelete(rootId)
+                val deletePopup = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
+                assertTrue(deletePopup.viewModel.delete())
+                assertEquals(listOf(rootId), deleted)
+                assertEquals(0, isCurrentRootCalls, "Delete popup and confirmation must not probe G43 isCurrentRoot")
+            } finally {
+                observer.cancel()
+            }
+        } finally {
+            vm.shutdown()
+        }
+    }
 }
 
 private fun subagentSettings() = KodexAgentSettings(
@@ -847,13 +1075,16 @@ private class FakeDraftPort(
     override fun close() = composer.close()
 }
 
-private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
+private class FakeAgent(
+    initialSettings: KodexAgentSettings,
+    private val historyOverride: AgentHistoryViewModel? = null,
+) : AgentViewModel {
     private val mutableSettings = MutableStateFlow(initialSettings)
     override val settings = mutableSettings.asStateFlow()
     override val pendingWorkspace = MutableStateFlow<AgentCwd?>(null)
     override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
     override val composer = FakeComposer()
-    override val history: AgentHistoryViewModel get() = error("Unused")
+    override val history: AgentHistoryViewModel get() = historyOverride ?: error("Unused")
     override val historyIndex: HistoryIndexViewModel get() = error("Unused")
     override val runtimeConfiguration = FakeRuntimeConfiguration()
     override val requestUserInput: RequestUserInputViewModel get() = error("Unused")
@@ -936,8 +1167,9 @@ private class FakeAgentTab(
 private class FakePersistedSession(
     override val agentId: AgentId,
     initialSettings: KodexAgentSettings,
+    historyOverride: AgentHistoryViewModel? = null,
 ) : PersistedSessionViewModel {
-    private val backing = FakeAgent(initialSettings)
+    private val backing = FakeAgent(initialSettings, historyOverride)
     override val name = MutableStateFlow(initialSettings.name.ifBlank { "Session $agentId" })
     override val settings = backing.settings
     override val models = backing.models
@@ -972,4 +1204,42 @@ private class FakeSessionRegistry(
     override suspend fun reopenAgent(agentId: AgentId) = Unit
     override suspend fun delete(rootAgentId: AgentId) = true
     override suspend fun shutdown() = Unit
+}
+
+private class FakeHistoryMessage(
+    override val rowKey: HistoryRowKey,
+    event: AgentCommit.ConversationMessage,
+) : MessageHistoryItemViewModel {
+    override val index: Int = rowKey.commitIndex
+    override val state = MutableStateFlow<MessageHistoryItemState>(MessageHistoryItemState.Ready(event, Duration.ZERO))
+    override suspend fun readTimestamp(): Instant? = null
+}
+
+private class FakeMainHistory(
+    generation: Long,
+    private val items: List<HistoryItemViewModel>,
+) : AgentHistoryViewModel {
+    private fun windowFor(gen: Long) = object : HistoryItemWindow {
+        override val generation = gen
+        override val size = items.size
+        override val hasOlder = false
+        override val hasNewer = false
+        override fun peek(index: Int) = items[index]
+        override fun get(index: Int) = items[index]
+    }
+    override val historyItems = MutableStateFlow<HistoryItemWindow>(windowFor(generation))
+    override val loadState = MutableStateFlow<AgentHistoryLoadState>(AgentHistoryLoadState.Ready)
+    override val pendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
+    override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(null)
+    override val activeTurnDuration = MutableStateFlow<Duration?>(null)
+    override val followsLatest = MutableStateFlow(true)
+    override val pendingScrollEffect = MutableStateFlow<HistoryScrollEffect?>(null)
+    fun replaceGeneration(next: Long) { historyItems.value = windowFor(next) }
+    override fun reportViewport(window: HistoryItemWindow, visibleItems: List<HistoryItemViewModel>) = Unit
+    override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) = Unit
+    override fun acknowledgeScrollEffect(effect: HistoryScrollEffect) = Unit
+    override fun contains(generation: Long, storageIndex: Int) = historyItems.value.generation == generation
+    override fun requestScrollToLatest() = Unit
+    override fun requestScrollToStorageIndex(storageIndex: Int) = Unit
+    override fun close() = Unit
 }

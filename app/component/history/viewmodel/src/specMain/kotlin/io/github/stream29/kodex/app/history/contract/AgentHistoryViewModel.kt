@@ -1,11 +1,16 @@
 package io.github.stream29.kodex.app.history.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -291,6 +296,24 @@ public interface AgentHistoryViewModel : AutoCloseable {
 
     /** Validates a generation-scoped stable storage target; false after close; no throws. */
     public fun contains(generation: Long, storageIndex: Int): Boolean
+
+    /** Validates a generation-scoped main-history subagent row (created or completed) for [childAgentId]. */
+    public fun containsSubagent(generation: Long, rowKey: HistoryRowKey, childAgentId: AgentId): Boolean {
+        val window = historyItems.value
+        if (window.generation != generation) return false
+        for (position in 0 until window.size) {
+            val item = window.peek(position) as? MessageHistoryItemViewModel ?: continue
+            if (item.rowKey != rowKey) continue
+            val event = (item.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
+            val matches = when (event) {
+                is StableSubagentCreatedEvent -> event.childAgentId == childAgentId
+                is StableSubagentCompletedEvent -> event.childAgentId == childAgentId
+                else -> false
+            }
+            if (matches) return true
+        }
+        return false
+    }
 
     /**
      * Reads the applied (succeeded) patches in the turn containing this materialized patch row,

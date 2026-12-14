@@ -38,6 +38,7 @@ import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
+import io.github.stream29.kodex.cli.history.LocalHistorySubagentNavigation
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -174,6 +175,7 @@ private fun GraphicalApplication(
     )
 
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
+    val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
     val overlayBack = remember { InSceneOverlayBack() }
     var workspaceHasFocus by remember { mutableStateOf(false) }
     Surface(Modifier.fillMaxSize()) {
@@ -182,6 +184,7 @@ private fun GraphicalApplication(
                 overlays.menu == null && viewModel.popup.value == ApplicationPopupState.Closed
             },
             LocalHistoryIndexNavigation provides indexNavigation,
+            LocalHistorySubagentNavigation provides historySubagentNavigation,
             LocalSettingsEntryFocus provides settingsFocus,
         ) {
         Box(Modifier.fillMaxSize()) {

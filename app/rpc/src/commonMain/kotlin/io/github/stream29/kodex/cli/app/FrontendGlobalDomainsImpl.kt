@@ -26,15 +26,32 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
     startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
     val notifications = rpcReconnectNotifications()
-    val settings = RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications)
-    val reads = RpcCatalogReads(scope, global, settings.environments, notifications)
-    onClose { settings.close() }
+    val (settings, initialGroupHeads) = coroutineScope {
+        val settingsDeferred = async {
+            RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications)
+        }
+        val groupHeadsDeferred = async {
+            try {
+                global.listSessionGroupHeads()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val opened = settingsDeferred.await()
+        onClose { opened.close() }
+        opened to groupHeadsDeferred.await()
+    }
+    val reads = RpcCatalogReads(scope, global, settings.environments, notifications, initialGroupHeads)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
             validateRemoteBackendUrl(url, allowInsecureLoopback = true)
@@ -45,17 +62,12 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     }
     val onlineIds = settings.environments.value.filter { it.status == EnvironmentStatus.Online }
         .mapTo(mutableSetOf()) { it.environmentId.value }
-    val recent = if (onlineIds.isEmpty()) null else try {
-        global.listSessionGroupHeads().filter { it.environmentId in onlineIds }
-            .maxByOrNull { group ->
-                group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()?.toEpochMilliseconds()
-                    ?: Long.MIN_VALUE
-            }?.environmentId
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
-    }
+    val recent = if (onlineIds.isEmpty()) null else initialGroupHeads
+        ?.filter { it.environmentId in onlineIds }
+        ?.maxByOrNull { group ->
+            group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()?.toEpochMilliseconds()
+                ?: Long.MIN_VALUE
+        }?.environmentId
     return FrontendGlobalDomains(
         global = global,
         settings = settings,

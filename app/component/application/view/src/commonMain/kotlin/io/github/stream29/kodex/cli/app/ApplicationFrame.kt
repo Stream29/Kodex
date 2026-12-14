@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.cli.history.HistorySubagentNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexParentAnchor
 import kotlinx.coroutines.CancellationException
@@ -133,6 +134,30 @@ public actual fun rememberApplicationIndexNavigation(
                     selection.builtInTabs.any { it === parent.target }
             },
         )
+    }
+}
+
+@Composable
+public actual fun rememberApplicationHistorySubagentNavigation(
+    viewModel: ApplicationViewModel, frame: ApplicationFrame, onOperationFailure: (Throwable) -> Unit,
+): HistorySubagentNavigation? {
+    val scope = rememberCoroutineScope()
+    val tab = frame.navigation.selectedTab ?: return null
+    val agent = frame.selectedAgent ?: return null
+    val report = rememberUpdatedState(onOperationFailure)
+    return remember(viewModel, ApplicationChildKey(tab), ApplicationChildKey(agent)) {
+        HistorySubagentNavigation(agent.history) { generation, rowKey, child ->
+            val selection = viewModel.navigation.value
+            val source = AgentPageActionTarget(tab, agent) { viewModel.navigation.value === selection }
+            if (selection.selectedTab !== tab || tab.agent.value !== agent || !source.isCurrent()) {
+                return@HistorySubagentNavigation
+            }
+            scope.launch {
+                try { viewModel.enterChildFromHistory(source, generation, rowKey, child) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Throwable) { if (source.isCurrent()) report.value(failure) }
+            }
+        }
     }
 }
 

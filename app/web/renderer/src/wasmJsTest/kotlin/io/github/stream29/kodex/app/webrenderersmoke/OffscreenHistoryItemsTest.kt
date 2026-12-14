@@ -31,9 +31,15 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
+import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.CompactTextButton
@@ -42,9 +48,6 @@ import io.github.stream29.kodex.app.ui.compose.LocalHistoryNestingDepth
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.*
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
-import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -153,15 +156,6 @@ val offscreenHistoryItemsTest by testSuite {
             val spawn = StableSubagentCreatedEvent(child, "Workspace Integration Reviewer", "**Read the report**")
             val completion = StableSubagentCompletedEvent(child)
             val legacy = StableSubagentCreatedEvent(legacyChild)
-            val owner = IndexRenderFixture(listOf(4, 6))
-            owner.window.value = owner.window.value.copy(
-                revision = 2L,
-                entries = owner.window.value.entries.map {
-                    it.copy(createdChildAgentId = if (it.index == 4) child else legacyChild)
-                },
-            )
-            val entered = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
-            val navigation = if (withNavigation) HistoryIndexNavigation(owner, { target, id -> entered += target to id }) else null
             val items = listOf(spawn, completion, legacy).mapIndexed { i, event ->
                 testMessageHistoryItem(
                     index = i + 4,
@@ -170,9 +164,39 @@ val offscreenHistoryItemsTest by testSuite {
                     subagentCreation = if (event == completion) IndexedAgentCommit(4, spawn) else null,
                 )
             }
+            val window = object : HistoryItemWindow {
+                override val generation = 7L
+                override val size = items.size
+                override val hasOlder = false
+                override val hasNewer = false
+                override fun peek(index: Int): HistoryItemViewModel = items[index]
+                override fun get(index: Int): HistoryItemViewModel = items[index]
+            }
+            val historyModel = object : AgentHistoryViewModel {
+                override val historyItems = MutableStateFlow<HistoryItemWindow>(window)
+                override val loadState = MutableStateFlow<AgentHistoryLoadState>(AgentHistoryLoadState.Ready)
+                override val pendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
+                override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(null)
+                override val activeTurnDuration = MutableStateFlow<Duration?>(null)
+                override val followsLatest = MutableStateFlow(true)
+                override val pendingScrollEffect = MutableStateFlow<HistoryScrollEffect?>(null)
+                override fun reportViewport(window: HistoryItemWindow, visibleItems: List<HistoryItemViewModel>) = Unit
+                override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) = Unit
+                override fun acknowledgeScrollEffect(effect: HistoryScrollEffect) = Unit
+                override fun contains(generation: Long, storageIndex: Int) = generation == 7L
+                override fun requestScrollToLatest() = Unit
+                override fun requestScrollToStorageIndex(storageIndex: Int) = error("Enter must not scroll the parent")
+                override fun close() = Unit
+            }
+            val entered = mutableListOf<Triple<Long, HistoryRowKey, AgentId>>()
+            val navigation = if (withNavigation) {
+                HistorySubagentNavigation(historyModel) { generation, rowKey, id ->
+                    entered += Triple(generation, rowKey, id)
+                }
+            } else null
             val scene = OffscreenScene.create(width = width) {
                 UiTheme {
-                    CompositionLocalProvider(LocalHistoryIndexNavigation provides navigation) {
+                    CompositionLocalProvider(LocalHistorySubagentNavigation provides navigation) {
                         Column {
                             val renderer = rememberComposeHistoryItemRenderer()
                             renderer.Heading("Plain heading", HistoryTextStyle.Normal)
@@ -219,13 +243,10 @@ val offscreenHistoryItemsTest by testSuite {
                     assertTrue(button.left >= titleBounds.right && button.right <= scene.text(" +2s").boundsInRoot.left)
                     scene.click("Enter")
                     scene.settle { entered.size == 1 }
-                    val (target, id) = entered.single()
-                    assertSame(owner, target.viewModel)
-                    assertEquals(4, target.index)
-                    assertEquals(7L, target.generation)
-                    assertEquals(2L, target.revision)
+                    val (generation, rowKey, id) = entered.single()
+                    assertEquals(7L, generation)
+                    assertEquals(HistoryRowKey(4, 0), rowKey)
                     assertEquals(child, id)
-                    assertTrue(owner.scrolled.isEmpty())
                     assertFalse(scene.hasText("Read the report"))
                 }
                 scene.clickDescription(disclosure)
@@ -245,7 +266,7 @@ val offscreenHistoryItemsTest by testSuite {
                 scene.clickDescription(disclosure)
                 scene.settle { !scene.hasText("Read the report") }
                 assertEquals(if (withNavigation) 1 else 0, entered.size)
-            } finally { scene.close(); owner.close() }
+            } finally { scene.close() }
         } }
     }
 

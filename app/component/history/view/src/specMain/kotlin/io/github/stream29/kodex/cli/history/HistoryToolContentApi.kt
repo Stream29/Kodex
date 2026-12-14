@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.Patch
@@ -87,6 +88,8 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
         content()
     }
     @Composable public fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? = null
+    @Composable public fun subagentNavigation(child: AgentId, rowKey: HistoryRowKey): (() -> Unit)? =
+        subagentNavigation(child, rowKey.commitIndex)
     /** Reports the observed role of the current transient message to its frontend owner. */
     @Composable public fun AssistantStreamEligibility(isAssistant: Boolean?) {}
     /** A recorded error; fallback preserves the host's existing ordinary detail style. */

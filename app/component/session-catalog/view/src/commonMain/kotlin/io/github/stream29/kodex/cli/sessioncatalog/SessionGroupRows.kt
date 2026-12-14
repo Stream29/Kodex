@@ -98,14 +98,12 @@ internal fun SessionGroupsState.rows(
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): List<SessionGroupRow> {
     val groups = visibleGroups ?: return failure?.rows() ?: listOf(SessionGroupRow.Loading)
+    if (groups.isEmpty()) return failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
-    val environmentIds = groups.map { it.environmentId }.distinct()
-    if (environmentIds.isEmpty()) return failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val groupsByEnv = groups.groupBy { it.environmentId }
     return buildList {
         failure?.let { addAll(it.rows()) }
-        environmentIds.forEach { envId ->
-            val envGroups = groupsByEnv[envId].orEmpty()
+        groupsByEnv.forEach { (envId, envGroups) ->
             val descriptor = envById[envId]
             val envLabel = environmentLabel(descriptor)
             val envExpanded = isEnvironmentExpanded(envId, focus)

@@ -41,7 +41,7 @@ private class AccessSettingsPageOwner(
         val previous = pageScope
         pageScope = null
         previous?.cancel()
-        snapshot.value = AccessSettingsState()
+        snapshot.update { it.copy(busy = false, refreshing = false, error = null) }
     }
 
     override fun dismissTokenReveal() {
@@ -50,8 +50,15 @@ private class AccessSettingsPageOwner(
     }
 
     override fun refresh() = runOperation("Could not load access metadata.", refreshing = true) {
-        val tokenFailure = metadataFailure("Could not load device tokens.", ::refreshTokens)
-        val passkeyFailure = metadataFailure("Could not load passkeys.", ::refreshPasskeys)
+        val (tokenFailure, passkeyFailure) = coroutineScope {
+            val tokens = async(start = CoroutineStart.UNDISPATCHED) {
+                metadataFailure("Could not load device tokens.", ::refreshTokens)
+            }
+            val passkeys = async(start = CoroutineStart.UNDISPATCHED) {
+                metadataFailure("Could not load passkeys.", ::refreshPasskeys)
+            }
+            tokens.await() to passkeys.await()
+        }
         val failures = listOfNotNull(tokenFailure, passkeyFailure)
         if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
@@ -79,9 +86,13 @@ private class AccessSettingsPageOwner(
 
     override fun deletePasskey(id: String) = runOperation("Could not confirm passkey deletion. Refresh before retrying.") {
         val deleted = source.deletePasskey(id)
-        val refreshFailure = metadataFailure("Could not refresh passkeys.", ::refreshPasskeys)
-        val message = if (deleted) null else "The passkey was not deleted. Check the current passkey list."
-        if (message != null || refreshFailure != null) fail(listOfNotNull(message, refreshFailure).joinToString("\n"))
+        currentCoroutineContext().ensureActive()
+        if (deleted) {
+            snapshot.update { current -> current.copy(passkeys = current.passkeys?.filterNot { it.id == id }) }
+        } else {
+            val refreshFailure = metadataFailure("Could not refresh passkeys.", ::refreshPasskeys)
+            fail(listOfNotNull("The passkey was not deleted. Check the current passkey list.", refreshFailure).joinToString("\n"))
+        }
     }
 
     override fun registerPasskey(label: String, register: suspend (String) -> Unit) {
@@ -132,6 +143,7 @@ private class AccessSettingsPageOwner(
     override fun close() {
         closed = true
         hidePage()
+        snapshot.value = AccessSettingsState()
     }
 
     private suspend fun refreshTokens() {

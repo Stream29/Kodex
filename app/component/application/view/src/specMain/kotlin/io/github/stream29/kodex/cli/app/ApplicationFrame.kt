@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleSt
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
+import io.github.stream29.kodex.cli.history.HistorySubagentNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 
 /** Read-only observations frozen for one root composition; no registry, execution or writable state. */
@@ -62,6 +63,12 @@ public expect fun rememberAgentPageActionTarget(tab: AgentTabViewModel, agent: A
 public expect fun rememberApplicationIndexNavigation(
     viewModel: ApplicationViewModel, frame: ApplicationFrame, onOperationFailure: (Throwable) -> Unit,
 ): HistoryIndexNavigation?
+
+/** Connects main-history subagent Enter directly to an exact Agent's History, decoupled from History Index. */
+@Composable
+public expect fun rememberApplicationHistorySubagentNavigation(
+    viewModel: ApplicationViewModel, frame: ApplicationFrame, onOperationFailure: (Throwable) -> Unit,
+): HistorySubagentNavigation?
 
 /** Waits belong to the root mount. Ordinary failures use its existing outlet; no cancellation report or retry. */
 @Composable

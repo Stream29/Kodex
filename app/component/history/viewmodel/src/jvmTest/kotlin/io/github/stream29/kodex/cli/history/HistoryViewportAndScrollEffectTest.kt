@@ -677,6 +677,108 @@ val historyViewportAndScrollEffectTest by testSuite {
             }
         }
     }
+
+    test("active turn duration performs zero storage reads while idle and zero polling reads across 1 Hz timer ticks") {
+        coroutineScope {
+            val runtime = HistoryTestBinding()
+            runtime.modify { storage ->
+                storage.initialize(KodexAgentSettings(
+                    cwd = AgentCwd("env-test", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+                ))
+                storage.commit(navigationMessage("turn 1"), Clock.System.now())
+            }
+            var turnStartReads = 0
+            var totalStorageReads = 0
+            val original = runtime.storage
+            val countingStorage = object : KodexAgentStorage by original {
+                override suspend fun getLastCommitsIn(
+                    range: IntRange,
+                    types: Set<AgentCommitType>,
+                    limit: Int,
+                    expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    totalStorageReads++
+                    if (types == AgentCommitType.TurnTerminalTypes) turnStartReads++
+                    return original.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                }
+
+                override suspend fun getFirstCommitsIn(
+                    range: IntRange,
+                    types: Set<AgentCommitType>,
+                    limit: Int,
+                    expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    totalStorageReads++
+                    return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+                }
+            }
+            val latest = MutableStateFlow(1)
+            val state = MutableStateFlow(false)
+            val nonce = MutableStateFlow(10L)
+            val running = MutableStateFlow(false)
+            val scheduler = TestCoroutineScheduler()
+            val owner = Job(coroutineContext[Job])
+            val ownerScope = CoroutineScope(
+                coroutineContext + owner + StandardTestDispatcher(scheduler) + scheduler,
+            )
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(countingStorage, latest, state, nonce), ownerScope, running,
+            )
+            suspend fun settleUntil(condition: () -> Boolean) = withContext(Dispatchers.Default) {
+                withTimeout(5.seconds) {
+                    do { scheduler.runCurrent(); yield() } while (!condition())
+                    scheduler.runCurrent()
+                }
+            }
+            try {
+                // 1. Idle load & seek: 0 TurnTerminalTypes reads for activeTurnStart.
+                settleUntil { model.loadState.value == AgentHistoryLoadState.Ready }
+                assertNull(model.activeTurnDuration.value)
+                assertEquals(0, turnStartReads, "Idle history must not query active turn start")
+
+                // 2. Starting an active turn evaluates turn start once; 10 seconds of 1 Hz ticks issue 0 storage reads.
+                running.value = true
+                settleUntil { model.activeTurnDuration.value != null }
+                assertEquals(1, turnStartReads, "Active turn start must be evaluated once on turn activation")
+                val readsAfterActivation = totalStorageReads
+                repeat(10) {
+                    scheduler.advanceTimeBy(1_000)
+                    scheduler.runCurrent()
+                }
+                assertEquals(
+                    readsAfterActivation,
+                    totalStorageReads,
+                    "1 Hz active turn timer ticks must be local-only with zero storage reads",
+                )
+                assertEquals(1, turnStartReads)
+                assertTrue(model.activeTurnDuration.value != null)
+
+                // 3. Real head advance re-evaluates once; subsequent ticks stay at 0 reads.
+                runtime.modify { it.commit(navigationMessage("turn 1 follow-up"), Clock.System.now()) }
+                latest.value = 2
+                settleUntil { model.historyItems.value.size == 2 && turnStartReads == 2 }
+                assertEquals(2, turnStartReads)
+                val readsAfterHeadAdvance = totalStorageReads
+                repeat(5) {
+                    scheduler.advanceTimeBy(1_000)
+                    scheduler.runCurrent()
+                }
+                assertEquals(readsAfterHeadAdvance, totalStorageReads)
+
+                // 4. Stopping the turn clears activeTurnDuration with 0 additional storage reads.
+                val readsBeforeStop = totalStorageReads
+                running.value = false
+                settleUntil { model.activeTurnDuration.value == null }
+                assertEquals(readsBeforeStop, totalStorageReads, "Stopping active turn must issue zero storage reads")
+            } finally {
+                model.close()
+                owner.cancel()
+                settleUntil { owner.isCompleted }
+                owner.join()
+            }
+        }
+    }
 }
 
 private fun navigationMessage(text: String): StableUserMessage =

@@ -106,9 +106,11 @@ val accessSettingsViewModelTest by testSuite {
                     source.passkeys += AccessPasskey("key-1", label, AccessSettingsSource.now, null)
                 }
                 assertEquals("Browser", vm.state.value.passkeys?.single()?.label)
+                val passkeyListsBeforeDelete = source.passkeyLists
                 vm.deletePasskey("key-1")
                 assertEquals(listOf("key-1"), source.deleted)
                 assertTrue(vm.state.value.passkeys.orEmpty().isEmpty())
+                assertEquals(passkeyListsBeforeDelete, source.passkeyLists, "Successful passkey delete must remove locally with 0 refresh reads")
                 vm.registerPasskey("Browser") { error("authenticator diagnostic with a sensitive value") }
                 assertEquals("Could not confirm passkey registration. Refresh before retrying.", vm.state.value.error)
 
@@ -175,10 +177,91 @@ val accessSettingsViewModelTest by testSuite {
             } finally { vm.close() }
         }
     }
+
+    test("refresh loads tokens and passkeys concurrently with independent errors, delete removes locally, and hidePage retains loaded data") {
+        runTest {
+            val tokensEntered = CompletableDeferred<Unit>()
+            val passkeysEntered = CompletableDeferred<Unit>()
+            val tokensRelease = CompletableDeferred<Unit>()
+            val passkeysRelease = CompletableDeferred<Unit>()
+            val source = AccessSettingsSource().apply {
+                passkeys += AccessPasskey("pk-1", "Laptop", AccessSettingsSource.now, null)
+                passkeys += AccessPasskey("pk-2", "Backup", AccessSettingsSource.now, null)
+                beforeListTokens = {
+                    tokensEntered.complete(Unit)
+                    tokensRelease.await()
+                    error("tokens temporarily unreachable")
+                }
+                beforeListPasskeys = {
+                    passkeysEntered.complete(Unit)
+                    passkeysRelease.await()
+                }
+            }
+            val vm = createAccessSettingsViewModel(source, backgroundScope, "https://kodex.example")
+            try {
+                vm.showPage()
+                // Both reads must be in flight concurrently (1 RTT instead of 2 serial RTTs).
+                assertTrue(tokensEntered.isCompleted, "Tokens read must start immediately")
+                assertTrue(passkeysEntered.isCompleted, "Passkeys read must start concurrently without waiting for tokens")
+                assertTrue(vm.state.value.refreshing)
+
+                // Independent failure isolation: passkeys succeed even though tokens fail.
+                passkeysRelease.complete(Unit)
+                tokensRelease.complete(Unit)
+                runCurrent()
+                assertFalse(vm.state.value.refreshing)
+                assertNull(vm.state.value.tokens)
+                assertEquals(listOf("pk-1", "pk-2"), vm.state.value.passkeys?.map { it.id })
+                val error = assertNotNull(vm.state.value.error)
+                assertContains(error, "tokens temporarily unreachable")
+                assertFalse(error.contains("passkeys", ignoreCase = true))
+
+                // Successful second refresh loads both lists.
+                source.beforeListTokens = {}
+                source.beforeListPasskeys = {}
+                vm.refresh()
+                runCurrent()
+                assertNull(vm.state.value.error)
+                assertNotNull(vm.state.value.tokens)
+                assertEquals(listOf("pk-1", "pk-2"), vm.state.value.passkeys?.map { it.id })
+
+                // Successful passkey deletion updates locally with 0 listPasskeys reads.
+                val listsBeforeDelete = source.passkeyLists
+                vm.deletePasskey("pk-1")
+                assertEquals(listOf("pk-2"), vm.state.value.passkeys?.map { it.id })
+                assertEquals(listsBeforeDelete, source.passkeyLists)
+
+                // Failed deletion (returns false) reconciles via listPasskeys and surfaces the error.
+                vm.deletePasskey("missing-pk")
+                assertEquals(listsBeforeDelete + 1, source.passkeyLists)
+                assertContains(assertNotNull(vm.state.value.error), "not deleted")
+
+                // Switching away (hidePage) retains loaded tokens/passkeys and clears transient state without reverting to null Loading.
+                val reopenGate = CompletableDeferred<Unit>()
+                source.beforeListTokens = { reopenGate.await() }
+                source.beforeListPasskeys = { reopenGate.await() }
+                vm.hidePage()
+                assertFalse(vm.state.value.busy)
+                assertFalse(vm.state.value.refreshing)
+                assertNull(vm.state.value.error)
+                assertNotNull(vm.state.value.tokens)
+                assertEquals(listOf("pk-2"), vm.state.value.passkeys?.map { it.id })
+
+                vm.showPage()
+                assertTrue(vm.state.value.refreshing)
+                assertNotNull(vm.state.value.tokens)
+                assertEquals(listOf("pk-2"), vm.state.value.passkeys?.map { it.id })
+                reopenGate.complete(Unit)
+                runCurrent()
+                assertFalse(vm.state.value.refreshing)
+            } finally { vm.close() }
+        }
+    }
 }
 
 private class AccessSettingsSource : AccessSettingsDataSource {
     var tokenLists = 0
+    var passkeyLists = 0
     var logoutCalls = 0
     val created = mutableListOf<CreateAccessDeviceToken>()
     val revoked = mutableListOf<String>()
@@ -213,6 +296,7 @@ private class AccessSettingsSource : AccessSettingsDataSource {
     }
 
     override suspend fun listPasskeys(): List<AccessPasskey> {
+        passkeyLists++
         beforeListPasskeys()
         return passkeys.toList()
     }

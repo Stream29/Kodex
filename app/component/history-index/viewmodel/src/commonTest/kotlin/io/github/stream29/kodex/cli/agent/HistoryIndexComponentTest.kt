@@ -50,6 +50,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 import kotlin.time.Instant
@@ -152,26 +153,33 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
         deps.timeline.values[2] = message("base")
         deps.latestIndex.value = 2
         withIndex(deps) { vm ->
-            vm.awaitInitial(true)
-            val started = CompletableDeferred<Unit>()
-            val finish = CompletableDeferred<Unit>()
-            deps.timeline.rangeRead = { range ->
-                if (range.first == 3) {
-                    started.complete(Unit)
-                    finish.await()
-                    throw CacheNonceMismatch()
+            coroutineScope {
+                val observing = launch(Dispatchers.Unconfined) { vm.window.collect {} }
+                try {
+                    vm.awaitInitial(true)
+                    val started = CompletableDeferred<Unit>()
+                    val finish = CompletableDeferred<Unit>()
+                    deps.timeline.rangeRead = { range ->
+                        if (range.first == 3) {
+                            started.complete(Unit)
+                            finish.await()
+                            throw CacheNonceMismatch()
+                        }
+                        deps.timeline.values.keys.filter { it in range }.sorted()
+                    }
+                    deps.latestIndex.value = 5
+                    withTimeout(5_000) { started.await() }
+                    deps.timeline.values.clear()
+                    deps.timeline.values[4] = message("replacement")
+                    deps.cacheNonce!!.value = 99
+                    finish.complete(Unit)
+                    val replaced = vm.awaitWindow { it.generation == 99L }
+                    assertEquals(listOf(4), replaced.indexes)
+                    assertFalse(vm.contains(11, 2))
+                } finally {
+                    observing.cancel()
                 }
-                deps.timeline.values.keys.filter { it in range }.sorted()
             }
-            deps.latestIndex.value = 5
-            withTimeout(5_000) { started.await() }
-            deps.timeline.values.clear()
-            deps.timeline.values[4] = message("replacement")
-            deps.cacheNonce!!.value = 99
-            finish.complete(Unit)
-            val replaced = vm.awaitWindow { it.generation == 99L }
-            assertEquals(listOf(4), replaced.indexes)
-            assertFalse(vm.contains(11, 2))
         }
     }
 

@@ -1,15 +1,17 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -25,6 +27,7 @@ import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHisto
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
@@ -251,19 +254,15 @@ internal class AgentHistoryViewModelImpl(
                     ticker?.cancel()
                     ticker = if (active) {
                         scope.launch {
-                            try {
-                                commands.send(HistoryCommand.UpdateLatestTurn(active = true))
-                                while (true) {
-                                    delay(1_000)
-                                    commands.send(HistoryCommand.UpdateLatestTurn(active = true))
-                                }
-                            } finally {
-                                commands.trySend(HistoryCommand.UpdateLatestTurn(active = false))
+                            commands.send(HistoryCommand.UpdateLatestTurn(active = true))
+                            while (true) {
+                                delay(1_000)
+                                commands.trySend(HistoryCommand.TickActiveTurnDuration)
                             }
                         }
-                    } else null
-                    if (!active) {
+                    } else {
                         commands.send(HistoryCommand.UpdateLatestTurn(active = false))
+                        null
                     }
                 }
             } finally {
@@ -355,6 +354,13 @@ internal class AgentHistoryViewModelImpl(
         return !closed && generation == window.generation &&
             sourceGeneration == generation &&
             window.containsStableIndex(storageIndex)
+    }
+
+    override fun containsSubagent(generation: Long, rowKey: HistoryRowKey, childAgentId: AgentId): Boolean {
+        val window = mutableHistoryItems.value
+        return !closed && generation == window.generation &&
+            sourceGeneration == generation &&
+            window.containsSubagent(rowKey, childAgentId)
     }
 
     override suspend fun readTurnPatches(generation: Long, patchIndex: Int): List<StablePatch> {
@@ -774,7 +780,8 @@ internal class AgentHistoryViewModelImpl(
     private suspend fun runHistoryLoop() {
         var initialized = false
         var observedLatestIndex = -1
-        var observedTurnIndexEntry: Int? = null
+        var activeTurnSession = 0L
+        var evaluatedTurnStartKey: ActiveTurnStartKey? = null
         var nextOlderIndex: Int? = null
         var hasNewer = false
         var lastInvalidation: Pair<Int, Int>? = null
@@ -881,22 +888,24 @@ internal class AgentHistoryViewModelImpl(
         }
 
         suspend fun refreshActiveTurnStart(force: Boolean = false) {
-            val currentIndexEntry = if (observedLatestIndex >= 0) {
-                agentState.storage.getCommitAtOrBefore(observedLatestIndex, AgentCommitType.IndexTypes)?.index
-            } else {
-                null
-            }
             if (!activeTurn) {
                 activeTurnStart = null
-                observedTurnIndexEntry = currentIndexEntry
+                evaluatedTurnStartKey = null
                 publishActiveTurnDuration()
                 return
             }
-            if (force || currentIndexEntry != observedTurnIndexEntry) {
+            if (observedLatestIndex < 0) {
+                activeTurnStart = null
+                evaluatedTurnStartKey = null
+                publishActiveTurnDuration()
+                return
+            }
+            val key = ActiveTurnStartKey(activeTurnSession, activeGeneration, observedLatestIndex)
+            if (force || evaluatedTurnStartKey != key) {
                 activeTurnStart = turnDurationResolver.activeTurnStartTimestamp(
                     observedLatestIndex,
                 )
-                observedTurnIndexEntry = currentIndexEntry
+                evaluatedTurnStartKey = key
             }
             publishActiveTurnDuration()
         }
@@ -1261,6 +1270,10 @@ internal class AgentHistoryViewModelImpl(
 
         for (command in commands) {
             try {
+                if (command is HistoryCommand.TickActiveTurnDuration) {
+                    publishActiveTurnDuration()
+                    continue
+                }
                 // Invalidation wins over retained navigation, but only withdraws the old nonce.
                 // A late queued Invalidate must not release the already-current destination.
                 synchronizeGeneration()
@@ -1382,8 +1395,10 @@ internal class AgentHistoryViewModelImpl(
                     is HistoryCommand.UpdateLatestTurn -> {
                         val changed = activeTurn != command.active
                         activeTurn = command.active
+                        if (changed && activeTurn) activeTurnSession++
                         refreshActiveTurnStart(force = changed && activeTurn)
                     }
+                    HistoryCommand.TickActiveTurnDuration -> publishActiveTurnDuration()
 
                     is HistoryCommand.ExternalWriteFinished -> {
                         if (command.generation != null) {
@@ -1590,6 +1605,7 @@ private sealed interface HistoryCommand {
     data object TurnChanged : HistoryCommand
     data class StreamOutput(val output: HistoryStreamingOutput) : HistoryCommand
     data class UpdateLatestTurn(val active: Boolean) : HistoryCommand
+    data object TickActiveTurnDuration : HistoryCommand
     data class ExternalWriteFinished(
         val startIndex: Int,
         val endIndex: Int,
@@ -1648,7 +1664,26 @@ private class HistoryItemWindowImpl(
                 else -> item.storageIndex == index
             }
         }
+
+    fun containsSubagent(rowKey: HistoryRowKey, childAgentId: AgentId): Boolean =
+        items.indices.any { position ->
+            val keyMatches = if (position < keys.size) keys[position] == rowKey else false
+            val item = items[position] as? MessageHistoryItemViewModel ?: return@any false
+            if (!keyMatches && item.rowKey != rowKey) return@any false
+            val event = (item.state.value as? MessageHistoryItemState.Ready)?.event ?: return@any false
+            when (event) {
+                is StableSubagentCreatedEvent -> event.childAgentId == childAgentId
+                is StableSubagentCompletedEvent -> event.childAgentId == childAgentId
+                else -> false
+            }
+        }
 }
+
+private data class ActiveTurnStartKey(
+    val turnSession: Long,
+    val generation: Long,
+    val latestIndex: Int,
+)
 
 private data class HistoryWindowChunk(
     val fromInclusive: Int,
