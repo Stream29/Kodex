@@ -122,7 +122,9 @@ jobs:
       - name: Build native CLI fixture
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libcurl4-openssl-dev
+          sudo apt-get install -y clang libcurl4-openssl-dev redis-server
+          sudo systemctl stop redis-server || true
+          sudo systemctl disable redis-server || true
           bash scripts/gradlew-retry-429.sh --no-configuration-cache :app-cli:linkDebugExecutableLinuxX64
           cli="$GITHUB_WORKSPACE/app/cli/build/bin/linuxX64/debugExecutable/kodex-cli.kexe"
           test -x "$cli"
