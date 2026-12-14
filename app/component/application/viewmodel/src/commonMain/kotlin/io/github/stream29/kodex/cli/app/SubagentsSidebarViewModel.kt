@@ -174,7 +174,7 @@ internal class SubagentsSidebarViewModelImpl(
             scope = workerScope,
             window = refreshWindow,
             initialActive = true,
-            initialDirty = true,
+            initialDirty = false,
         ) {
             if (!isCurrentWorker(observation, worker)) return@createTrailingRefreshScheduler
             val result = try {
@@ -203,6 +203,7 @@ internal class SubagentsSidebarViewModelImpl(
             scheduler = scheduler,
         )
         observation.readWorker = worker
+        scheduler.requestRefresh()
     }
 
     override fun retry() {
