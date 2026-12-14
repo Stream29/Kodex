@@ -59,6 +59,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -95,7 +96,17 @@ internal class AgentHistoryViewModelImpl(
     private var activeGeneration: Long = observedGeneration ?: 0
     private val sourceGeneration: Long get() = observedGeneration ?: activeGeneration
     private fun expectedClock(generation: Long): RevertClock? = agentState.head?.let { RevertClock(generation) }
-    private var closed = false
+    private val closedState = MutableStateFlow(false)
+    private val closed: Boolean get() = closedState.value
+
+    private suspend fun sendCommand(command: HistoryCommand) {
+        if (closed) return
+        try {
+            commands.send(command)
+        } catch (closedChannel: ClosedSendChannelException) {
+            if (!closed) throw closedChannel
+        }
+    }
 
     private val itemCache = mutableMapOf<HistoryRowKey, HistoryItemViewModel>()
     private val groupCache = mutableMapOf<GroupKey, WorkGroupHistoryItemViewModelImpl>()
@@ -170,7 +181,7 @@ internal class AgentHistoryViewModelImpl(
                 loadState.map { it as? AgentHistoryLoadState.Failed }, agentState.recoverySignal, agentState.coreReady,
                 { it.cause?.let(agentState.isRetryableFailure) == true },
             ) { failed ->
-                if (!closed && loadState.value === failed) commands.send(HistoryCommand.Retry)
+                if (!closed && loadState.value === failed) sendCommand(HistoryCommand.Retry)
             }
         }
         scope.launch {
@@ -183,16 +194,16 @@ internal class AgentHistoryViewModelImpl(
         }
         val atomicHead = agentState.head
         if (atomicHead != null) scope.launch {
-            atomicHead.collect { head -> commands.send(HistoryCommand.Refresh(head.headIndex)) }
+            atomicHead.collect { head -> sendCommand(HistoryCommand.Refresh(head.headIndex)) }
         } else scope.launch {
             agentState.latestIndex.collect { latestIndex ->
-                commands.send(HistoryCommand.Refresh(latestIndex))
+                sendCommand(HistoryCommand.Refresh(latestIndex))
             }
         }
         agentState.readEpoch?.let { epochs ->
             scope.launch {
                 epochs.drop(1).filterNotNull().collect {
-                    commands.send(HistoryCommand.Refresh(latestIndex))
+                    sendCommand(HistoryCommand.Refresh(latestIndex))
                 }
             }
         }
@@ -200,7 +211,7 @@ internal class AgentHistoryViewModelImpl(
             scope.launch {
                 nonce.collect { generation ->
                     withdrawNavigation(preserveGeneration = generation)
-                    commands.send(HistoryCommand.Invalidate(generation))
+                    sendCommand(HistoryCommand.Invalidate(generation))
                 }
             }
         }
@@ -217,7 +228,7 @@ internal class AgentHistoryViewModelImpl(
                 val (latestIndex, nonce) = position
                 if (pendingGeneration != nonce) {
                     pendingGeneration = nonce
-                    commands.send(HistoryCommand.PendingToolsChanged(emptyList(), latestIndex, nonce, epoch))
+                    sendCommand(HistoryCommand.PendingToolsChanged(emptyList(), latestIndex, nonce, epoch))
                     mutablePendingToolsFailure.value = null
                 }
                 if (agentState.readEpoch != null && epoch == null) return@collectLatest
@@ -228,7 +239,7 @@ internal class AgentHistoryViewModelImpl(
                 try {
                     val pending = loadPendingTools(latestIndex, nonce, epoch)
                     if (isCurrentRead()) {
-                        commands.send(HistoryCommand.PendingToolsChanged(pending, latestIndex, nonce, epoch))
+                        sendCommand(HistoryCommand.PendingToolsChanged(pending, latestIndex, nonce, epoch))
                         mutablePendingToolsFailure.value = null
                     }
                 } catch (cancelled: CancellationException) {
@@ -241,10 +252,10 @@ internal class AgentHistoryViewModelImpl(
         val typedSource = agentState.streaming
         if (typedSource != null) {
             scope.launch {
-                typedSource.turnState.collect { commands.send(HistoryCommand.TurnChanged) }
+                typedSource.turnState.collect { sendCommand(HistoryCommand.TurnChanged) }
             }
             scope.launch {
-                typedSource.collectOutput { output -> commands.send(HistoryCommand.StreamOutput(output)) }
+                typedSource.collectOutput { output -> sendCommand(HistoryCommand.StreamOutput(output)) }
             }
         }
         scope.launch {
@@ -254,14 +265,14 @@ internal class AgentHistoryViewModelImpl(
                     ticker?.cancel()
                     ticker = if (active) {
                         scope.launch {
-                            commands.send(HistoryCommand.UpdateLatestTurn(active = true))
+                            sendCommand(HistoryCommand.UpdateLatestTurn(active = true))
                             while (true) {
                                 delay(1_000)
                                 commands.trySend(HistoryCommand.TickActiveTurnDuration)
                             }
                         }
                     } else {
-                        commands.send(HistoryCommand.UpdateLatestTurn(active = false))
+                        sendCommand(HistoryCommand.UpdateLatestTurn(active = false))
                         null
                     }
                 }
@@ -279,7 +290,7 @@ internal class AgentHistoryViewModelImpl(
                     }
                 } else {
                     externalWriteStart?.let { startIndex ->
-                        commands.send(
+                        sendCommand(
                             HistoryCommand.ExternalWriteFinished(
                                 startIndex = startIndex,
                                 endIndex = agentState.latestIndex.value,
@@ -477,13 +488,13 @@ internal class AgentHistoryViewModelImpl(
     }
 
     override fun close() {
-        closed = true
+        closedState.value = true
         withdrawNavigation()
         mutableVisibleItems.value = emptyList()
         accessedItem.value = null
+        scope.cancel()
         commands.close()
         releaseAllCachedItems()
-        scope.cancel()
     }
 
     private fun itemContext(generation: Long): HistoryItemLoadContext =
