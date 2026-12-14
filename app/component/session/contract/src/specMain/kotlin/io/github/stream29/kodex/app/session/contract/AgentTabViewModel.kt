@@ -30,6 +30,9 @@ public interface AgentTabViewModel : AutoCloseable {
     /** Starts a new open attempt for a retryable failure; otherwise does nothing. */
     public fun retry(): Unit = Unit
 
+    /** Marks whether this tab is currently foreground-active for background metadata throttling. */
+    public fun setActive(active: Boolean): Unit = Unit
+
     /** Daemon binding of this tab's root Session, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()

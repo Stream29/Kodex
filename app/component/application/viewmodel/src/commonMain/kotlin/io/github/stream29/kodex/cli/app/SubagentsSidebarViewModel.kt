@@ -15,14 +15,16 @@ import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 internal class SubagentsSidebarViewModelImpl(
     private val scope: CoroutineScope,
@@ -30,6 +32,7 @@ internal class SubagentsSidebarViewModelImpl(
     private val selectedTab: () -> AgentTabViewModel?,
     private val changeCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
     private val navigate: suspend (AgentTabViewModel, AgentId, Pair<AgentId, AgentId>, () -> Boolean) -> Boolean,
+    private val refreshWindow: Duration = DefaultSubagentsRefreshWindow,
 ) : SubagentsSidebarViewModel {
     private val mutableState = MutableStateFlow<SubagentsSidebarState>(SubagentsSidebarState.Closed)
     override val state = mutableState.asStateFlow()
@@ -38,14 +41,28 @@ internal class SubagentsSidebarViewModelImpl(
     private var observed: Observation? = null
     private val queryState = MutableStateFlow(SubagentsQuery(idleLimit = 20))
     private val query: SubagentsQuery get() = queryState.value
+    private var queryGeneration = 0L
     override val includeCompleted = queryState.map { it.includeCompleted }.distinctUntilChanged()
     private var collapsedEnvironments = emptySet<TaskEnvironmentKey>()
 
     private class Observation(val tab: AgentTabViewModel) {
         var subscription: Job? = null
-        var read: Job? = null
+        var readWorker: ReadWorker? = null
         var connection = 0L
         var hasFrame = false
+    }
+
+    private class ReadWorker(
+        val query: SubagentsQuery,
+        val queryGeneration: Long,
+        val connection: Long,
+        val job: Job,
+        val scheduler: TrailingRefreshScheduler,
+    ) {
+        fun close() {
+            scheduler.close()
+            job.cancel()
+        }
     }
 
     override fun setVisible(visible: Boolean) {
@@ -60,7 +77,7 @@ internal class SubagentsSidebarViewModelImpl(
         val old = observed
         observed = null
         old?.subscription?.cancel()
-        old?.read?.cancel()
+        old?.let(::discardReadWorker)
         if (tab == null) {
             mutableState.value = if (visible) SubagentsSidebarState.Draft else SubagentsSidebarState.Closed
             return
@@ -77,10 +94,7 @@ internal class SubagentsSidebarViewModelImpl(
                 catalog.changes().collect { event ->
                     if (!isCurrent(observation)) return@collect
                     when (event) {
-                        SubagentsCatalogEvent.Refresh -> {
-                            observation.hasFrame = true
-                            refresh(observation)
-                        }
+                        SubagentsCatalogEvent.Refresh -> onRefreshSignal(observation)
                         SubagentsCatalogEvent.Disconnected -> disconnect(observation)
                         is SubagentsCatalogEvent.Interrupted -> disconnect(observation, event.cause)
                     }
@@ -94,17 +108,36 @@ internal class SubagentsSidebarViewModelImpl(
         }
     }
 
+    private fun onRefreshSignal(observation: Observation) {
+        if (!observation.hasFrame) {
+            observation.hasFrame = true
+            startReadWorker(observation)
+            return
+        }
+        val worker = observation.readWorker
+        if (worker != null && isCurrentWorker(observation, worker)) {
+            worker.scheduler.requestRefresh()
+        } else {
+            startReadWorker(observation)
+        }
+    }
+
     private fun disconnect(observation: Observation, cause: Throwable? = null) {
         if (!isCurrent(observation)) return
         observation.connection++
         observation.hasFrame = false
-        observation.read?.cancel()
+        discardReadWorker(observation)
         // A clean end must not overwrite an interruption already reported by this subscription.
         if (cause == null && failure()?.cause != null) return
         publishFailure(SubagentsSidebarState.Failed(
             if (cause == null) "Subagent updates disconnected." else "Subagent updates interrupted: ${describeFrontendFailure(cause)}",
             cause,
         ))
+    }
+
+    private fun discardReadWorker(observation: Observation) {
+        observation.readWorker?.close()
+        observation.readWorker = null
     }
 
     private fun failure() = when (val shown = state.value) {
@@ -121,36 +154,70 @@ internal class SubagentsSidebarViewModelImpl(
     private fun isCurrent(observation: Observation): Boolean =
         observed === observation && selectedTab() === observation.tab
 
-    private fun refresh(observation: Observation) {
-        observation.read?.cancel()
+    private fun isCurrentWorker(observation: Observation, worker: ReadWorker): Boolean =
+        isCurrent(observation) &&
+            observation.readWorker === worker &&
+            observation.connection == worker.connection &&
+            queryGeneration == worker.queryGeneration &&
+            query == worker.query
+
+    private fun startReadWorker(observation: Observation) {
+        discardReadWorker(observation)
         if (state.value !is SubagentsSidebarState.Ready) mutableState.value = SubagentsSidebarState.Loading
         val requested = query
-        // Cancel without waiting: a superseded transport read must not delay the next one.
-        observation.read = scope.launch(start = CoroutineStart.LAZY) {
+        val generation = queryGeneration
+        val connection = observation.connection
+        val workerJob = Job(scope.coroutineContext[Job])
+        val workerScope = CoroutineScope(scope.coroutineContext + workerJob)
+        lateinit var worker: ReadWorker
+        val scheduler = createTrailingRefreshScheduler(
+            scope = workerScope,
+            window = refreshWindow,
+            initialActive = true,
+            initialDirty = true,
+        ) {
+            if (!isCurrentWorker(observation, worker)) return@createTrailingRefreshScheduler
             val result = try {
                 catalog.listSubagents(observation.tab.agentId, requested).sidebarState(observation.tab.agentId, requested)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                ensureActive()
-                if (isCurrent(observation) && query == requested) publishFailure(
-                    SubagentsSidebarState.Failed("Could not load subagents: ${describeFrontendFailure(failure)}", failure),
-                )
-                return@launch
+                currentCoroutineContext().ensureActive()
+                if (isCurrentWorker(observation, worker)) {
+                    publishFailure(
+                        SubagentsSidebarState.Failed("Could not load subagents: ${describeFrontendFailure(failure)}", failure),
+                    )
+                }
+                return@createTrailingRefreshScheduler
             }
-            ensureActive()
-            if (isCurrent(observation) && query == requested) {
+            currentCoroutineContext().ensureActive()
+            if (isCurrentWorker(observation, worker)) {
                 mutableState.value = result.copy(collapsedEnvironments = collapsedEnvironments)
             }
         }
-        observation.read?.start()
+        worker = ReadWorker(
+            query = requested,
+            queryGeneration = generation,
+            connection = connection,
+            job = workerJob,
+            scheduler = scheduler,
+        )
+        observation.readWorker = worker
     }
 
     override fun retry() {
         val current = observed ?: return
         if (!isCurrent(current) || failure() == null) return
         if (current.subscription?.isActive == true) {
-            if (current.hasFrame) refresh(current)
+            if (current.hasFrame) {
+                val worker = current.readWorker
+                if (worker != null && isCurrentWorker(current, worker)) {
+                    if (state.value !is SubagentsSidebarState.Ready) mutableState.value = SubagentsSidebarState.Loading
+                    worker.scheduler.requestImmediateRefresh()
+                } else {
+                    startReadWorker(current)
+                }
+            }
         } else {
             if (state.value !is SubagentsSidebarState.Ready) mutableState.value = SubagentsSidebarState.Loading
             observeCatalog(current)
@@ -163,9 +230,12 @@ internal class SubagentsSidebarViewModelImpl(
 
     private fun updateQuery(next: SubagentsQuery) {
         if (query == next) return
+        queryGeneration++
         queryState.value = next
         updateReady { it.copy(includeCompleted = next.includeCompleted, idleLimit = next.idleLimit ?: 20) }
-        observed?.takeIf { it.hasFrame && isCurrent(it) }?.let(::refresh)
+        val current = observed?.takeIf(::isCurrent) ?: return
+        discardReadWorker(current)
+        if (current.hasFrame) startReadWorker(current)
     }
 
     override fun toggleEnvironment(key: TaskEnvironmentKey) {
@@ -203,6 +273,8 @@ internal class SubagentsSidebarViewModelImpl(
         changeCompletion(target, outcome)
     }
 }
+
+private val DefaultSubagentsRefreshWindow: Duration = 250.milliseconds
 
 private fun SubagentsSidebarState.Ready.visibleRow(target: AgentId): SessionCatalogRow? =
     groups.asSequence().flatMap { group ->

@@ -246,11 +246,11 @@ internal class ApplicationViewModelImpl(
                 ensureOpen()
                 if (outcome == null) sessions.reopenAgent(target) else sessions.completeAgent(target, outcome)
             }
-        }) { source, target, relation, valid ->
+        }, navigate = { source, target, relation, valid ->
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
             } != null
-        }
+        })
     }
 
     init {
@@ -341,9 +341,29 @@ internal class ApplicationViewModelImpl(
         observer.second.cancel()
     }
 
-    private fun publishNavigation(next: ApplicationNavigationState) {
+    internal fun publishNavigation(next: ApplicationNavigationState) {
+        val previous = mutableNavigation.value
         mutableNavigation.value = next
+        syncTabActivation(previous, next)
         subagentsSidebar?.selectionChanged()
+    }
+
+    private fun syncTabActivation(previous: ApplicationNavigationState, next: ApplicationNavigationState) {
+        val previousSelected = previous.selectedTab
+        val nextSelected = next.selectedTab
+        val previousTabs = previous.builtInTabs
+        val nextTabs = next.builtInTabs
+        if (previousSelected != null && previousSelected !== nextSelected) {
+            previousSelected.setActive(false)
+        }
+        for (tab in nextTabs) {
+            if (tab !== nextSelected && tab !== previousSelected && previousTabs.none { it === tab }) {
+                tab.setActive(false)
+            }
+        }
+        if (nextSelected != null && (nextSelected !== previousSelected || previousTabs.none { it === nextSelected })) {
+            nextSelected.setActive(true)
+        }
     }
 
     override suspend fun enterChild(

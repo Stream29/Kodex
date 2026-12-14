@@ -718,7 +718,6 @@ private class GatedSessionHttp(
         failures[key]?.let { throw it }
 
         if (key == "A10:settings" && mismatchFirstSettingsRead && (body as BusinessRequests.HistoryPage).cacheNonce == 100L) {
-            mismatchFirstSettingsRead = false
             mismatchTriggered.complete(Unit)
             throw BusinessCallException(
                 BusinessCallFailure.Reported(

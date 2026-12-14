@@ -468,20 +468,43 @@ internal data class BusinessObservationEvent(
 
 private val businessLogger = KotlinLogging.logger {}
 
+private fun formatBusinessObservation(event: BusinessObservationEvent, slow: Boolean): String =
+    "business operation=${event.operation} route=${event.route} requestId=${event.requestId} " +
+        "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
+        (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
+        if (event.stage == BusinessStage.End && event.proto != null &&
+            (event.outcome != BusinessOutcome.Ok || slow)
+        ) {
+            " proto=${event.proto} enc=${event.enc ?: "identity"} " +
+                "responseBytes=${event.responseBytes ?: 0} writeToMs=${event.writeToMs ?: 0} " +
+                "respondMs=${event.respondMs ?: 0} writeFailure=${event.writeFailure ?: "none"}"
+        } else {
+            ""
+        }
+
 internal fun logBusinessObservation(event: BusinessObservationEvent) {
-    businessLogger.info {
-        "business operation=${event.operation} route=${event.route} requestId=${event.requestId} " +
-            "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
-            (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
-            if (event.stage == BusinessStage.End && event.proto != null &&
-                (event.outcome != BusinessOutcome.Ok || (event.respondMs ?: 0L) >= 1_000L)
-            ) {
-                " proto=${event.proto} enc=${event.enc ?: "identity"} " +
-                    "responseBytes=${event.responseBytes ?: 0} writeToMs=${event.writeToMs ?: 0} " +
-                    "respondMs=${event.respondMs ?: 0} writeFailure=${event.writeFailure ?: "none"}"
+    val slow = event.elapsedMs >= 1_000L || (event.respondMs ?: 0L) >= 1_000L
+    when (event.stage) {
+        BusinessStage.SseTerminalWrite -> {
+            if (event.sseLimit != null || event.outcome == BusinessOutcome.SlowWriter || event.code == BusinessErrorCode.BUSY) {
+                businessLogger.warn { formatBusinessObservation(event, slow) }
             } else {
-                ""
+                businessLogger.debug { formatBusinessObservation(event, slow) }
             }
+        }
+        BusinessStage.Auth,
+        BusinessStage.Admission,
+        BusinessStage.Handler,
+        BusinessStage.Daemon,
+        BusinessStage.FirstSse -> businessLogger.debug { formatBusinessObservation(event, slow) }
+        BusinessStage.End -> when {
+            event.outcome != BusinessOutcome.Ok &&
+                event.outcome != BusinessOutcome.Eof &&
+                event.outcome != BusinessOutcome.Cancelled ->
+                businessLogger.warn { formatBusinessObservation(event, slow) }
+            slow -> businessLogger.info { formatBusinessObservation(event, slow) }
+            else -> businessLogger.debug { formatBusinessObservation(event, slow) }
+        }
     }
 }
 

@@ -65,6 +65,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -304,6 +305,8 @@ class UnifiedApplicationViewModelTest {
             }
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
+            advanceTimeBy(250)
+            runCurrent()
             val completion = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
             assertEquals(waiting.map { it.agentId }, completion.groups.flatMap { it.rows }.map { it.rootAgentId })
             assertTrue(completion.groups.flatMap { it.rows }.all { !it.running && it.completionStatus == AgentCompletionOutcome.Success })
@@ -376,6 +379,7 @@ class UnifiedApplicationViewModelTest {
             assertTrue(empty.groups.all { it.rows.isEmpty() })
             reconnecting = true
             port.frames.emit(SubagentsCatalogEvent.Refresh)
+            advanceTimeBy(250)
             runCurrent()
             val interrupted = IllegalStateException("subscription down", IllegalArgumentException("catalog nonce unavailable"))
             port.frames.emit(SubagentsCatalogEvent.Interrupted(interrupted))

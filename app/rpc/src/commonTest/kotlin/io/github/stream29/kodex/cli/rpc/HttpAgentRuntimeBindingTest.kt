@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -53,6 +54,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -70,11 +72,13 @@ class HttpAgentRuntimeBindingTest {
                 createdAt = Instant.fromEpochMilliseconds(1000),
             )
             http.publishAsk(request)
+            advanceTimeBy(120.milliseconds)
             runCurrent()
             assertEquals(request, core.pendingAskUser.value, reason.name)
 
             val cancellation = request.copy(cancelled = AskUserCancellation(reason, Instant.fromEpochMilliseconds(2000)))
             http.publishAsk(cancellation)
+            advanceTimeBy(120.milliseconds)
             runCurrent()
             assertEquals(listOf(cancellation), core.askUserUpdates.value?.entries)
             assertNull(core.pendingAskUser.value, reason.name)

@@ -391,7 +391,12 @@ internal open class ServeCommand(
             sseMaxPerInstance = sseMaxPerInstance,
         )
         validateTransportConfig(serverConfig)
-        serve(serverConfig)
+        val logging = CloudBackendLogging.install(env = { name -> currentContext.readEnvvar(name) })
+        try {
+            serve(serverConfig)
+        } finally {
+            logging.close()
+        }
     }
 
     protected open fun serve(serverConfig: CloudBackendServerConfig) {

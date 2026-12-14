@@ -17,6 +17,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.app.application.contract.TrailingRefreshScheduler
+import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -53,7 +55,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -64,11 +65,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlin.random.Random
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 internal class BuiltInSessionCore(
@@ -80,11 +83,18 @@ internal class BuiltInSessionCore(
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     val runtime: StatelessAgentBusiness = httpStatelessAgentBusiness(client),
+    private val storageFactory: (() -> ObservableKodexAgentStorage)? = null,
+    private val derivedRefreshWindow: Duration = DefaultDerivedRefreshWindow,
 ) {
     private data class Derived(
         val state: AgentStateSnapshot,
         val settings: KodexAgentSettings,
         val ask: AskUserSnapshot?,
+    )
+
+    private data class HeadObservation(
+        val seq: Long = 0L,
+        val head: TimelineHead? = null,
     )
 
     private val head = MutableStateFlow<TimelineHead?>(null)
@@ -113,7 +123,9 @@ internal class BuiltInSessionCore(
     }
 
     // The cache survives transport rounds. Only the durable RevertClock invalidates history.
-    val storage by lazy { page.httpCachedAgentStorage(agentId, client, subscriptions.head) { Unit } }
+    val storage by lazy {
+        storageFactory?.invoke() ?: page.httpCachedAgentStorage(agentId, client, subscriptions.head) { Unit }
+    }
     @OptIn(ExperimentalCoroutinesApi::class)
     val acpConfigOptions = derived.map { observed ->
         val settings = observed?.settings ?: return@map null
@@ -260,10 +272,79 @@ internal class BuiltInSessionCore(
 
     private suspend fun runRound(outage: RpcOutage, recovering: Boolean): Pair<RoundFailure, Boolean> = coroutineScope {
         val round = Round()
-        val localHead = MutableStateFlow<TimelineHead?>(null)
+        val localHead = MutableStateFlow(HeadObservation())
         val haveTurn = CompletableDeferred<Unit>()
         val haveQueue = CompletableDeferred<Unit>()
         val haveErrors = CompletableDeferred<Unit>()
+        var lastLoadedKey: TimelineHead? = null
+        var lastExhaustedMismatch: HeadObservation? = null
+        lateinit var derivedScheduler: TrailingRefreshScheduler
+        derivedScheduler = createTrailingRefreshScheduler(
+            scope = this,
+            window = derivedRefreshWindow,
+            initialActive = true,
+            initialDirty = false,
+        ) {
+            try {
+                var mismatchRetried = false
+                while (true) {
+                    if (round.failure.isCompleted) return@createTrailingRefreshScheduler
+                    val observed = localHead.value
+                    val key = observed.head ?: return@createTrailingRefreshScheduler
+                    if (key == lastLoadedKey) return@createTrailingRefreshScheduler
+                    if (observed == lastExhaustedMismatch) return@createTrailingRefreshScheduler
+                    val values = try {
+                        loadDerived(storage, key)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (failure.isHeadMismatch()) {
+                            if (!mismatchRetried) {
+                                mismatchRetried = true
+                                continue
+                            }
+                            lastExhaustedMismatch = observed
+                            val latest = localHead.value
+                            if (latest.head != null && latest.head != key && latest.head != lastLoadedKey) {
+                                derivedScheduler.requestRefresh()
+                            }
+                            return@createTrailingRefreshScheduler
+                        }
+                        throw failure
+                    }
+                    haveErrors.await()
+                    haveQueue.await()
+                    haveTurn.await()
+                    if (round.failure.isCompleted) return@createTrailingRefreshScheduler
+                    val current = localHead.value
+                    if (current.head != key) {
+                        if (current.head != null && current.head != lastLoadedKey) {
+                            derivedScheduler.requestRefresh()
+                        }
+                        return@createTrailingRefreshScheduler
+                    }
+                    derived.value = values
+                    lastLoadedKey = key
+                    lastExhaustedMismatch = null
+                    if (available.value == null) {
+                        available.value = round
+                        mutableSync.value = AgentCoreSyncState.Ready
+                        if (recovering) mutableRecoveryEpoch.value++
+                        initialized.complete(Unit)
+                        outage.recovered()
+                        launch {
+                            delay(BusinessSseKeepaliveInterval)
+                            round.healthy = true
+                        }
+                    }
+                    return@createTrailingRefreshScheduler
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                round.failure.complete(RoundFailure("state snapshot", failure))
+            }
+        }
         fun <T> observe(
             route: io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute<*, *, *>,
             stream: () -> Flow<T>, receive: suspend (T) -> Unit,
@@ -293,45 +374,11 @@ internal class BuiltInSessionCore(
         }
         observe(StatelessAgentRoutes.headChanges, { runtime.observeHead(agentId) }) {
             head.value = it
-            localHead.value = it
-        }
-        launch {
-            try {
-                localHead.filterNotNull().collectLatest { key ->
-                    val values = try {
-                        loadDerived(storage, key)
-                    } catch (_: RevertClockMismatchException) {
-                        return@collectLatest
-                    } catch (_: CacheNonceMismatch) {
-                        return@collectLatest
-                    } catch (failure: BusinessCallException) {
-                        if (failure.businessErrorCode == BusinessErrorCode.REVERT_CLOCK_MISMATCH) return@collectLatest
-                        throw failure
-                    }
-                    haveErrors.await()
-                    haveQueue.await()
-                    haveTurn.await()
-                    if (round.failure.isCompleted || localHead.value != key) return@collectLatest
-                    derived.value = values
-                    if (available.value == null) {
-                        available.value = round
-                        mutableSync.value = AgentCoreSyncState.Ready
-                        if (recovering) mutableRecoveryEpoch.value++
-                        initialized.complete(Unit)
-                        outage.recovered()
-                        launch {
-                            delay(BusinessSseKeepaliveInterval)
-                            round.healthy = true
-                        }
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                round.failure.complete(RoundFailure("state snapshot", failure))
-            }
+            localHead.update { previous -> HeadObservation(previous.seq + 1L, it) }
+            derivedScheduler.requestRefresh()
         }
         val failure = round.failure.await()
+        derivedScheduler.close()
         available.value = null
         mutableSync.value = failure.cause.recoveryState() ?: AgentCoreSyncState.Reconnecting
         coroutineContext.cancelChildren()
@@ -371,6 +418,14 @@ internal class SessionRecoveryBackoff(
         }
 
     fun reset() { base = initial }
+}
+
+private val DefaultDerivedRefreshWindow: Duration = 120.milliseconds
+
+private fun Throwable.isHeadMismatch(): Boolean = when (this) {
+    is RevertClockMismatchException, is CacheNonceMismatch -> true
+    is BusinessCallException -> businessErrorCode == BusinessErrorCode.REVERT_CLOCK_MISMATCH
+    else -> false
 }
 
 private val coreSyncLogger = KotlinLogging.logger {}

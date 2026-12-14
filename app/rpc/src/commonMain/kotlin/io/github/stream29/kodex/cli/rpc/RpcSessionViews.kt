@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
+import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -59,18 +60,18 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlin.random.Random
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 internal interface SessionViewsBackend {
@@ -189,6 +190,28 @@ public actual class RpcSessionViews private constructor(
                 "Session catalog", global::unifiedSessionCatalogNonce, reconnectNotifications,
                 route = GlobalBusinessRoutes.unifiedSessionCatalogNonce,
             ),
+        )
+
+        internal fun createForTest(
+            scope: CoroutineScope,
+            backend: SessionViewsBackend,
+            catalogChanges: Flow<Long>,
+            models: StateFlow<List<ModelInfo>> = MutableStateFlow(emptyList()),
+            reportUnhandledError: (Throwable) -> Unit = {},
+            reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+            environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
+            providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
+            acpClients: StateFlow<List<AcpClientConfig>?> = defaultUnloadedAcpClients,
+        ): RpcSessionViews = RpcSessionViews(
+            scope = scope,
+            backend = backend,
+            models = models,
+            reportUnhandledError = reportUnhandledError,
+            reconnectNotifications = reconnectNotifications,
+            environments = environments,
+            providerCatalogs = providerCatalogs,
+            acpClients = acpClients,
+            catalogChanges = catalogChanges,
         )
     }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
@@ -407,7 +430,9 @@ internal class RpcAgentTab(
     initialHasError: Boolean = false,
     private val catalogChanges: Flow<Long>,
     metadata: SubagentsSnapshot? = null,
+    private val metadataRefreshWindow: Duration = DefaultTabMetadataRefreshWindow,
 ) : AgentTabViewModel, io.github.stream29.kodex.app.application.contract.SubagentTabAncestry {
+    private val activeState = MutableStateFlow(true)
     override val parentAgentId = metadata?.parent?.agentId
     override val rootAgentId = metadata?.parent?.rootAgentId
     private val mutableParentName = MutableStateFlow(metadata?.parent?.name)
@@ -480,6 +505,10 @@ internal class RpcAgentTab(
 
     suspend fun awaitReady() { initial.value.await(); owner.ensureActive() }
 
+    override fun setActive(active: Boolean) {
+        activeState.value = active
+    }
+
     override fun retry() {
         if (status.value is SessionViewStatus.Failed && owner.isActive) retrySignal.trySend(Unit)
     }
@@ -493,42 +522,49 @@ internal class RpcAgentTab(
             val bindingJob = Job(owner)
             val handler = CoroutineExceptionHandler { _, error -> failed.complete(error) }
             val bindingScope = CoroutineScope(localScope.coroutineContext + bindingJob + handler)
-            val metadataRefresh = MutableStateFlow(0L)
+            val metadataScheduler = createTrailingRefreshScheduler(
+                scope = bindingScope,
+                window = metadataRefreshWindow,
+                initialActive = activeState.value,
+                initialDirty = true,
+            ) {
+                try {
+                    if (!bindingJob.isActive || !owner.isActive || failed.isCompleted) return@createTrailingRefreshScheduler
+                    val loaded = backend.readMetadata(agentId)
+                    currentCoroutineContext().ensureActive()
+                    if (!bindingJob.isActive || !owner.isActive || failed.isCompleted) return@createTrailingRefreshScheduler
+                    if (isRoot && loaded.selected?.parentAgentId != null) throw SessionNotFound()
+                    if (isRoot) mutableSessionName.value = loaded.selected?.name
+                    mutableSessionLifecycle.value = if (isRoot) loaded.selectedSessionLifecycle else null
+                    mutableCompletionStatus.value = if (isRoot) null else loaded.selected?.completionStatus
+                    mutableHasError.value = loaded.selected?.hasError == true
+                    mutableParentName.value = loaded.parent?.name
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    val reason = error.remoteReason()
+                    if (reason is AgentNotFound || reason is SessionNotFound) {
+                        failed.complete(reason)
+                        bindingJob.cancel()
+                    }
+                    // A metadata read failure retains the last observation until the next signal.
+                }
+            }
             bindingJob.invokeOnCompletion { cause ->
                 if (cause != null) failed.complete(cause)
             }
             var failure: Throwable? = null
             try {
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    catalogChanges.collect { metadataRefresh.update { it + 1 } }
+                    activeState.collect { metadataScheduler.setActive(it) }
                 }
-                bindingScope.launch {
-                    metadataRefresh.collectLatest {
-                        try {
-                            val loaded = backend.readMetadata(agentId)
-                            currentCoroutineContext().ensureActive()
-                            if (isRoot && loaded.selected?.parentAgentId != null) throw SessionNotFound()
-                            if (isRoot) mutableSessionName.value = loaded.selected?.name
-                            mutableSessionLifecycle.value = if (isRoot) loaded.selectedSessionLifecycle else null
-                            mutableCompletionStatus.value = if (isRoot) null else loaded.selected?.completionStatus
-                            mutableHasError.value = loaded.selected?.hasError == true
-                            mutableParentName.value = loaded.parent?.name
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            val reason = error.remoteReason()
-                            if (reason is AgentNotFound || reason is SessionNotFound) {
-                                failed.complete(reason)
-                                bindingJob.cancel()
-                            }
-                            // A metadata read failure retains the last observation until the next signal.
-                        }
-                    }
+                bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    catalogChanges.collect { metadataScheduler.requestRefresh() }
                 }
                 val next = withContext(bindingScope.coroutineContext) {
                     backend.openBinding(
                         agentId, bindingScope,
-                        onSessionRenamed = { metadataRefresh.update { it + 1 } },
+                        onSessionRenamed = { metadataScheduler.requestImmediateRefresh() },
                         invalidate = { failed.complete(it) },
                     )
                 }
@@ -565,6 +601,7 @@ internal class RpcAgentTab(
                 failure = if (failed.isCompleted) failed.await() else error
             } finally {
                 withContext(NonCancellable) {
+                    metadataScheduler.close()
                     mutableBinding.value = null
                     mutableAgent.value?.close()
                     mutableAgent.value = null
@@ -716,6 +753,8 @@ public actual class RpcSessionView internal constructor(
 
     public actual suspend fun join(): Unit = tab.join()
 }
+
+private val DefaultTabMetadataRefreshWindow: Duration = 300.milliseconds
 
 private fun lifecycleStatus(
     status: SessionViewStatus, isRoot: Boolean, agentId: AgentId, missingReason: Throwable?,

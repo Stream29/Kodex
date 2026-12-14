@@ -5,14 +5,19 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
+import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
 import io.github.stream29.kodex.app.settings.contract.toSettingsOperationFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
@@ -21,6 +26,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -33,13 +39,15 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.random.Random
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -153,7 +161,7 @@ public actual class RpcGlobalSettings private constructor(
     internal suspend fun listAcpClientConfigs(rpc: GlobalBusiness): List<AcpClientConfig> {
         val epoch = beginAcpClientsRefresh()
         val clients = rpc.listAcpClientConfigs()
-        publishAcpClientsList(epoch, clients)
+        if (owner.isActive) publishAcpClientsList(epoch, clients)
         return clients
     }
 
@@ -163,12 +171,62 @@ public actual class RpcGlobalSettings private constructor(
         localScope.launch {
             try {
                 val clients = rpc.listAcpClientConfigs()
-                publishAcpClientsList(epoch, clients)
+                if (owner.isActive) publishAcpClientsList(epoch, clients)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 reportOperationFailure("Could not refresh ACP clients", failure, visible = false)
             }
+        }
+    }
+
+    private fun startAcpClientAutoRefresh(
+        rpc: GlobalBusiness,
+        notifications: RpcReconnectNotifications,
+        backoffJitter: () -> Double,
+    ) {
+        if (notifications.authenticationExpired.value != null || !owner.isActive) return
+        val autoRefreshJob = Job(owner)
+        val autoRefreshScope = CoroutineScope(localScope.coroutineContext + autoRefreshJob)
+        val scheduler = createTrailingRefreshScheduler(
+            scope = autoRefreshScope,
+            window = Duration.ZERO,
+            initialActive = true,
+            initialDirty = false,
+        ) {
+            val backoff = SessionRecoveryBackoff(1.seconds, jitter = backoffJitter)
+            while (notifications.authenticationExpired.value == null && owner.isActive) {
+                try {
+                    val epoch = beginAcpClientsRefresh()
+                    val clients = rpc.listAcpClientConfigs()
+                    currentCoroutineContext().ensureActive()
+                    if (owner.isActive && notifications.authenticationExpired.value == null) {
+                        publishAcpClientsList(epoch, clients)
+                    }
+                    break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+                        notifications.onAuthExpired(failure)
+                        break
+                    }
+                    reportOperationFailure("Could not load ACP clients", failure, visible = false)
+                    if (!failure.isRetryableRpcRead()) break
+                    notifications.waitForRetry(backoff.next())
+                }
+            }
+        }
+        autoRefreshScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            environments
+                .map(::projectAcpRefreshTopology)
+                .distinctUntilChanged()
+                .collect { scheduler.requestRefresh() }
+        }
+        localScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            notifications.authenticationExpired.filterNotNull().first()
+            scheduler.close()
+            autoRefreshJob.cancel()
         }
     }
 
@@ -228,6 +286,7 @@ public actual class RpcGlobalSettings private constructor(
             scope: CoroutineScope,
             applicationWidth: Int,
             notifications: RpcReconnectNotifications,
+            acpRefreshJitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
         ): RpcGlobalSettings = coroutineScope {
             require(applicationWidth >= 0)
             val owner = SupervisorJob(scope.coroutineContext[Job])
@@ -261,23 +320,7 @@ public actual class RpcGlobalSettings private constructor(
                     localScope = local,
                     owner = owner,
                 ).also { instance ->
-                    local.launch {
-                        environments.collectLatest {
-                            val backoff = SessionRecoveryBackoff(1.seconds) { Random.nextDouble(0.8, 1.2) }
-                            while (notifications.authenticationExpired.value == null) {
-                                try {
-                                    instance.listAcpClientConfigs(rpc)
-                                    break
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (failure: Exception) {
-                                    instance.reportOperationFailure("Could not load ACP clients", failure, visible = false)
-                                    if (!failure.isRetryableRpcRead()) break
-                                    notifications.waitForRetry(backoff.next())
-                                }
-                            }
-                        }
-                    }
+                    instance.startAcpClientAutoRefresh(rpc, notifications, acpRefreshJitter)
                 }
             } catch (error: Throwable) {
                 owner.cancel()
@@ -299,5 +342,10 @@ private class WholeColumnWidths(private val source: StateFlow<SidebarWidthReques
         error("Sidebar width state cannot complete")
     }
 }
+
+internal fun projectAcpRefreshTopology(
+    environments: List<EnvironmentDescriptor>,
+): Map<EnvironmentId, Pair<EnvironmentStatus, ConnectionGeneration?>> =
+    environments.associate { it.environmentId to (it.status to it.connectionGeneration) }
 
 private val SettingsOperationLogger = KotlinLogging.logger {}

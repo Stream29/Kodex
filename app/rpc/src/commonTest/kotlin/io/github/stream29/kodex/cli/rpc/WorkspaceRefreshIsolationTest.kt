@@ -388,6 +388,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
 
             http.executionHandler = null
             assertTrue(picker.select(picker.picker, "/confirmed"))
+            withTimeout(5.seconds) { agent.settings.first { it.cwd == AgentCwd("local", "/confirmed") } }
             assertEquals(AgentCwd("local", "/confirmed"), agent.settings.value.cwd)
             assertEquals(ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("local", "/confirmed")), http.lastExecutionControl?.intent)
             assertEquals(4, http.count(S.switchLlm.id))
@@ -411,6 +412,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
             val runner = agent.settings.value.runner
             withTimeout(5.seconds) { agent.updateWorkingDirectory("../project") }
+            withTimeout(5.seconds) { agent.settings.first { it.cwd == canonical } }
             assertEquals(canonical, agent.settings.value.cwd)
             assertEquals(runner, agent.settings.value.runner)
             assertEquals(ExecutionConfigurationIntent.Patch.WorkingDirectory("../project"), http.lastExecutionControl?.intent)
@@ -442,7 +444,8 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     throw BusinessCallException(BusinessCallFailure.Transient)
                 }
                 http.catalogChanges.emit(1L)
-                withTimeout(5.seconds) { failedReads.first { it >= 3 } }
+                // Only the selected tab (child) triggers a live G106 read; background tabs stay dirty without fanning out.
+                withTimeout(5.seconds) { failedReads.first { it >= 1 } }
                 assertEquals("Persisted title", first.name.value)
                 assertSame(agent, first.rootAgent.value)
                 assertEquals(PersistedSessionLifecycleState.Open, first.lifecycle.value)
@@ -462,14 +465,20 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 http.errors.value = mapOf(WorkspaceTestSessionId to true, WorkspaceTestChildId to true)
                 http.catalogChanges.emit(2L)
                 withTimeout(5.seconds) {
-                    first.name.first { it == "Generated title" }
-                    second.name.first { it == "Generated title" }
                     child.parentNameFlow.first { it == "Generated title" }
                     child.completionStatus.first { it == failure }
+                    child.hasError.first { it }
+                }
+                assertTrue(app.viewModel.selectTab(first))
+                withTimeout(5.seconds) {
+                    first.name.first { it == "Generated title" }
                     first.sessionLifecycle.first { it == archivedLifecycle }
                     first.hasError.first { it }
-                    child.hasError.first { it }
                     settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.sessionName == "Generated title" }
+                }
+                assertTrue(app.viewModel.selectTab(second))
+                withTimeout(5.seconds) {
+                    second.name.first { it == "Generated title" }
                 }
                 assertNull(first.completionStatus.value)
                 assertNull(child.sessionLifecycle.value)
