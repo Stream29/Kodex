@@ -333,7 +333,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--delay-seconds", "--at", "--cron")
     },
     CliLeaf(ScheduleDelete, "Delete an active schedule by its schedule-id.", operands = operand("SCHEDULE-ID")),
-    CliLeaf(Search, "Execute web search or page inspection via the backend; no Agent required.", listOf(
+    CliLeaf(Search, "Search the web or inspect pages; no Agent required. " +
+        "SearchCommands (--json or --stdin) accepts only search_query, open, find, and response_length.", listOf(
         agent,
         opt("query", "QUERY", "Web search query (repeatable).", "q", repeat = true),
         opt("domain", "DOMAIN", "Domain filter for -q/--query (repeatable).", repeat = true),

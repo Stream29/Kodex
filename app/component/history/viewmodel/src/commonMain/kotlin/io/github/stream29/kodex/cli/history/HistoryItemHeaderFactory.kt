@@ -256,19 +256,8 @@ private fun SearchCommands.historySummary(failed: Boolean): String = when {
         ?.let { query -> if (failed) "Failed to search the web: $query" else "Search the web: $query" }
         ?: if (failed) "Failed to search the web" else "Search the web"
 
-    !imageQuery.isNullOrEmpty() -> imageQuery.orEmpty().first().q.historyPreview()
-        .takeIf(String::isNotBlank)
-        ?.let { query -> if (failed) "Failed to search images: $query" else "Search images: $query" }
-        ?: if (failed) "Failed to search images" else "Search images"
-
     !open.isNullOrEmpty() -> if (failed) "Failed to open a web page" else "Open a web page"
-    !click.isNullOrEmpty() -> if (failed) "Failed to follow a web link" else "Follow a web link"
     !find.isNullOrEmpty() -> if (failed) "Failed to search a web page for text" else "Search a web page for text"
-    !screenshot.isNullOrEmpty() -> if (failed) "Failed to capture a web page" else "Capture a web page"
-    !finance.isNullOrEmpty() -> if (failed) "Failed to look up market data" else "Look up market data"
-    !weather.isNullOrEmpty() -> if (failed) "Failed to check the weather" else "Check the weather"
-    !sports.isNullOrEmpty() -> if (failed) "Failed to check sports information" else "Check sports information"
-    !time.isNullOrEmpty() -> if (failed) "Failed to check the time" else "Check the time"
     else -> if (failed) "Failed to use web search" else "Use web search"
 }
 

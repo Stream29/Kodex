@@ -17,6 +17,36 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val builtInHistoryFormattingTest by testSuite {
+    test("web.run history ignores retired commands and distinguishes empty from malformed input") {
+        fun checkSummaries(input: String, completed: String, failed: String, ongoing: String) {
+            assertEquals(completed, customToolSummary("web.run", null, input, failed = false), input)
+            assertEquals(failed, customToolSummary("web.run", null, input, failed = true), input)
+            assertEquals(ongoing, customToolOngoingSummary("web.run", null, input), input)
+        }
+
+        val legacy = """"image_query":[{"q":"old"}]"""
+        val find = """"find":[{"ref_id":"p","pattern":"x"}]"""
+        val open = """"open":[{"ref_id":"p"}]"""
+        for (input in listOf("""{$legacy}""", """{"search_query":[],"response_length":"short"}""")) {
+            checkSummaries(input, "Use web search", "Failed to use web search", "Using web search")
+        }
+        checkSummaries(
+            """{$legacy,$find,$open,"search_query":[{"q":"new"}]}""",
+            "Search the web: new", "Failed to search the web: new", "Searching the web: new",
+        )
+        checkSummaries(
+            """{$legacy,$find,$open,"search_query":[]}""",
+            "Open a web page", "Failed to open a web page", "Opening a web page",
+        )
+        checkSummaries(
+            """{$legacy,$find,"open":[]}""",
+            "Search a web page for text", "Failed to search a web page for text", "Searching a web page for text",
+        )
+        for (input in listOf("{", """{$legacy,"open":false}""")) {
+            checkSummaries(input, "Search the web", "Failed to search the web", "Searching the web")
+        }
+    }
+
     test("terminal history distinguishes an opaque disconnected terminal from a legacy exited session") {
         val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val disconnected = StableTerminalExitedEvent(
