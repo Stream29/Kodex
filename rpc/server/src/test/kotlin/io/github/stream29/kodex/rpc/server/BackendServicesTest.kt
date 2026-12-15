@@ -362,7 +362,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val defaults = KodexNewSessionSettings(
                 providerConfig = AgentProviderSelection.Responses(
                     providerId = original.runner.providerConfig.let { assertIs<AgentProviderConfig.Responses>(it).providerId },
-                    model = OpenAiModelId("backend-only-model"),
+                    model = OpenAiModelId("gpt-6.2-astra"),
                     reasoningEffort = ReasoningEffort.High,
                     serviceTier = ServiceTier.Ultrafast,
                 ),
@@ -497,11 +497,12 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val fs = SystemCoroutineFileSystem
             val global = services.global
             val agent = services.agent
+            val search = services.registerDeepSeekSearchProvider()
             val before = global.getSettings()
-            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-updated"))
+            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = search.id))
             assertTrue(global.compareAndSetSettings(before, updatedSettings))
             val settingsFile = Path(home, "settings.yml")
-            assertTrue(fs.readString(settingsFile).contains("cred-updated"))
+            assertTrue(fs.readString(settingsFile).contains(search.id))
             val agentId = global.spawnTestSession()
             agent.submit(agentId, TurnControlRequests.Submit("cmd-1", listOf(ContentItem.InputText("Persistence mutation"))))
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
@@ -517,8 +518,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(global.deleteSession(agentId))
             assertTrue(global.getSessionCatalog(true).isEmpty())
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
-            assertEquals("cred-updated", global.getSettings().toolRouting.webSearchProviderId)
-            assertTrue(fs.readString(settingsFile).contains("cred-updated"))
+            assertEquals(search.id, global.getSettings().toolRouting.webSearchProviderId)
+            assertTrue(fs.readString(settingsFile).contains(search.id))
         }
     }
 
@@ -736,9 +737,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val edited = global.upsertAcpClientConfig("acp-1", "Codex v2", "env-1", "codex-acp", listOf("--v2"), mapOf("model" to "m2"))
                 assertEquals(listOf("--v2"), edited.args)
 
-                fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
-                    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
-
                 // Cross-environment move (known or unknown target) maps to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
                 for (targetEnv in listOf("env-2", "unknown-env")) {
                     val failure = assertFailsWith<IllegalArgumentException> {
@@ -796,6 +794,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
     }
 }
 
+internal fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
+    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
+
 internal suspend fun withServices(
     titleGenerator: SessionTitleGenerator? = null,
     checkAdmission: () -> Unit = {},
@@ -821,7 +822,7 @@ internal suspend fun withServices(
         listModels {
             OpenAiResult.Success(
                 ModelsResponse(
-                    listOf(
+                    BuiltInModelCatalog + listOf(
                         ModelInfo(
                             OpenAiModelId("test-model"),
                             "Test Model",

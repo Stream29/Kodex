@@ -83,8 +83,12 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         val request = SwitchLlmRequest(settings.cwd, settings.runner.providerConfig)
         mockOpenAiClient {}.use { client ->
             val codec = testResponsesProvider(client, providerResolver = { target }, storeResponses = true).switchCodec
-            suspend fun rejection(commit: AgentCommit) =
-                codec.validateReplay(SwitchReplayInput(listOf(commit)), request, settings, "ds")?.reason
+            suspend fun rejection(commit: AgentCommit) = when (
+                val decision = codec.validateReplay(SwitchReplayInput(listOf(commit)), request, settings, "ds")
+            ) {
+                is SwitchReplayRejection -> decision.reason
+                is SwitchReplaySelection -> null
+            }
             assertEquals(SwitchReplayFailure.UnreadableNativeCheckpoint, rejection(StableContextCompaction(encryptedContent = "native")))
             assertEquals(SwitchReplayFailure.IncompatibleHistory, rejection(StableServerToolSearch(testSearchCall(), testSearchOutput())))
             val developer = StableDeveloperMessage(listOf(ContentItem.InputText("history")))

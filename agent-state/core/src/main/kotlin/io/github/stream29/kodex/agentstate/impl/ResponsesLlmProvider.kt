@@ -453,10 +453,10 @@ public class ResponsesLlmProvider(
                         if (failure.emittedVisibleOutput || failure.diagnostic == null ||
                             failure.exception is OpenAiWebSocketUnknownOutcomeException ||
                             failure.exception is OpenAiResponseStreamIncompleteException ||
-                            failure.diagnostic?.termination == OpenAiFailureTermination.TransportError ||
-                            failure.diagnostic?.termination == OpenAiFailureTermination.MissingTerminal
+                            failure.diagnostic.termination == OpenAiFailureTermination.TransportError ||
+                            failure.diagnostic.termination == OpenAiFailureTermination.MissingTerminal
                         ) throw failure.exception ?: failure
-                        if (failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded) {
+                        if (failure.diagnostic.reason == OpenAiFailureReason.ContextLengthExceeded) {
                             recover(failure)
                             continue
                         }
