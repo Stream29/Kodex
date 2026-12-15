@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -150,11 +151,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     assertEquals(0, head.headIndex)
                     assertTrue(head.revertClock.value >= 0L)
 
-                    val search = services.providerStore.upsertApiKeyProvider(UpsertApiKeyProviderRequest(
-                        label = "search", protocol = ProviderProtocol.DeepSeekResponses,
-                        baseUrl = "https://gateway.invalid/relay", apiKey = "synthetic",
-                        capabilities = setOf(ProviderCapability.WebSearch),
-                    ))
+                    val search = services.registerDeepSeekSearchProvider()
                     val before = global.getSettings()
                     val routed = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = search.id))
                     assertTrue(global.compareAndSetSettings(before, routed))
@@ -173,7 +170,9 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     }
                     assertTrue(global.compareAndSetSettings(routed, before))
                     val denied = assertFailsWith<IllegalArgumentException> { global.runGlobalWebSearch(commands) }
-                    assertEquals(BusinessErrorCode.UNAVAILABLE, assertIs<GlobalOperationRejected>(denied.cause).code)
+                    val marker = denied.unwrapGlobalMarker()
+                    assertEquals(BusinessErrorCode.UNAVAILABLE, marker.code)
+                    assertEquals(BusinessEffect.NotApplied, marker.effect)
                     assertFailsWith<AgentProviderUnavailable> { agent.runWebSearch(sessionId, commands) }
                     assertEquals(2, requests.size)
                     assertTrue(global.deleteSession(sessionId))
@@ -262,6 +261,15 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
         }
     }
 }
+
+internal suspend fun BackendServices.registerDeepSeekSearchProvider() =
+    providerStore.upsertApiKeyProvider(
+        UpsertApiKeyProviderRequest(
+            label = "search", protocol = ProviderProtocol.DeepSeekResponses,
+            baseUrl = "https://gateway.invalid/relay", apiKey = "synthetic",
+            capabilities = setOf(ProviderCapability.WebSearch),
+        ),
+    )
 
 private object JvmTestLoginClient : OpenAiLoginClient {
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("No login in fixture")

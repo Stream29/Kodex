@@ -854,10 +854,7 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 ctx.sendOutputItemDone(0, msg)
                 ctx.sendCompleted("resp_cmp_${ctx.requestIndex}", listOf(msg), endTurn = true)
             },
-            httpPostHandler = { _ ->
-                """data: {"type":"response.output_text.done","item_id":"sum_1","output_index":0,"content_index":0,"text":"Compacted summary"}""" + "\n\n" +
-                    """data: {"type":"response.completed","response":{"id":"resp_sum_1"}}""" + "\n\n"
-            },
+            httpResponseText = "Compacted summary",
         )
         try {
             val baseUrl = "${server.baseUrl}/backend-api/codex"
@@ -895,6 +892,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     )
                     waitForStateCondition { server.activeSockets.get() == 0 }
                     assertEquals(1, server.httpPosts.size)
+                    val summary = storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>().single()
+                    assertEquals("Compacted summary", summary.summary)
 
                     baseHost.appendCommits(testUserMessage("after-compact"))
                     assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
@@ -927,12 +926,7 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     )
                 }
             },
-            httpPostHandler = { req ->
-                val text = req.body.decodeToString()
-                // Local summary request returns summary text
-                """data: {"type":"response.output_text.done","item_id":"sum_1","output_index":0,"content_index":0,"text":"Plaintext summary of window"}""" + "\n\n" +
-                    """data: {"type":"response.completed","response":{"id":"resp_sum_${text.length}"}}""" + "\n\n"
-            },
+            httpResponseText = "Plaintext summary of window",
         )
         try {
             val baseUrl = "${server.baseUrl}/backend-api/codex"
@@ -964,7 +958,9 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     assertEquals(RequestFinish.Continue, p1.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
                     assertEquals(2, server.wsHandshakes.size, "Self-heal must close old socket and re-handshake")
                     assertEquals(1, server.httpPosts.size, "Self-heal runs 1 local summary HTTP call")
-                    assertEquals(1, storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>().size)
+                    val summaries = storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>()
+                    assertEquals(1, summaries.size)
+                    assertEquals("Plaintext summary of window", summaries.single().summary)
 
                     // Inject another encrypted compaction and construct a BRAND NEW ResponsesLlmProvider in the SAME Turn:
                     // Per-Turn self-heal latch must prevent a 2nd self-heal!
@@ -1111,18 +1107,20 @@ private class StateLoopbackServer(
         ctx.sendOutputItemDone(0, msg)
         ctx.sendCompleted("resp_ws_${ctx.requestIndex}", listOf(msg), endTurn = true)
     },
-    private val httpPostHandler: (StateCapturedHttpRequest) -> String = { _ ->
+    private val httpResponseText: String = "sse-ok",
+) : AutoCloseable {
+    private fun httpResponseBody(): String {
         val msg = ResponseItem.Message(
             id = ResponseItemId("msg_sse"),
             role = MessageRole.Assistant,
-            content = listOf(ContentItem.OutputText("sse-ok")),
+            content = listOf(ContentItem.OutputText(httpResponseText)),
             phase = MessagePhase.FinalAnswer,
         )
         val itemJson = OpenAiJsonCodec.encodeToString(ResponseItem.serializer(), msg)
-        """data: {"type":"response.output_item.done","output_index":0,"item":$itemJson}""" + "\n\n" +
+        return """data: {"type":"response.output_item.done","output_index":0,"item":$itemJson}""" + "\n\n" +
             """data: {"type":"response.completed","response":{"id":"resp_sse","end_turn":true,"output":[$itemJson]}}""" + "\n\n"
-    },
-) : AutoCloseable {
+    }
+
     private val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val closed = AtomicBoolean(false)
@@ -1163,7 +1161,7 @@ private class StateLoopbackServer(
                 handleWsUpgrade(socket, req, input, output)
             } else {
                 httpPosts += req
-                val bodyBytes = httpPostHandler(req).encodeToByteArray()
+                val bodyBytes = httpResponseBody().encodeToByteArray()
                 val header = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: text/event-stream\r\n")

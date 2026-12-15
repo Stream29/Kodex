@@ -127,30 +127,80 @@ val responseTpsRecordingTest by testSuite(compartment = { TestCompartment.Concur
         assertNull(noStart.latestActiveContinuation(noStart.currentHead().revertClock.value, noStart.latestIndex())?.cursor)
     }
 
-    test("a trailing failure or cancellation before settlement emits no response measurement") {
-        val completion = timedCompletion(Response(id = "not-settled", outputText = "output"), null, null)
-        val failedStorage = responseTpsStorage()
-        val failedStream = flowOf(completion, ObservedResponseEvent(ResponsesStreamEvent.Failed(FailedResponse(id = "not-settled", error = ResponseError(code = "invalid_request_error")))))
-        withTestExecution(failedStorage, mock = { createResponse { failedStream.asObservedWireFlow() } }) {
-            state.appendUserMessage(listOf(ContentItem.InputText("input")))
-            assertFailsWith<IllegalStateException> { request() }
-        }
-        assertNull(failedStorage.responseMeasurement())
-        assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
+    val completion = timedCompletion(Response(id = "response", outputText = "output"), 7L, 17L)
+    val failure = ObservedResponseEvent(
+        ResponsesStreamEvent.Failed(FailedResponse(id = "response", error = ResponseError(code = "invalid_request_error"))),
+    )
 
+    test("HTTP settles the first completion without reading a trailing failure") {
+        val storage = responseTpsStorage()
+        var readTail = false
+        val stream = flow {
+            emit(completion)
+            readTail = true
+            emit(failure)
+        }
+        withTestExecution(storage, mock = { createResponse { stream.asObservedWireFlow() } }) {
+            state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            assertEquals(RequestFinish.Finish, request())
+        }
+        assertFalse(readTail)
+        val saved = assertNotNull(storage.responseMeasurement())
+        assertEquals(500_000L, saved.elapsedNanoseconds)
+        assertEquals(7L, saved.outputTokens)
+        assertEquals(17L, saved.totalTokens)
+    }
+
+    test("HTTP propagates the first failure without reading or recording a trailing completion") {
+        val storage = responseTpsStorage()
+        var readTail = false
+        val stream = flow {
+            emit(failure)
+            readTail = true
+            emit(completion)
+        }
+        withTestExecution(storage, mock = { createResponse { stream.asObservedWireFlow() } }) {
+            state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            val thrown = assertFailsWith<IllegalStateException> { request() }
+            val diagnostic = assertNotNull(assertIs<OpenAiFailureDiagnosticCarrier>(thrown).failureDiagnostic)
+            assertEquals("invalid_request_error", diagnostic.errorCode)
+            assertEquals("response", diagnostic.responseId)
+        }
+        assertFalse(readTail)
+        assertNull(storage.responseMeasurement())
+        assertNull(storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex()))
+    }
+
+    test("WebSocket collection preserves duplicate and conflicting terminals for settlement checks") {
+        for (tail in listOf(completion, failure)) {
+            val delivered = mutableListOf<ObservedResponseEvent>()
+            flowOf(completion, tail).asObservedWireFlow().collectResponseEvents(isWebSocket = { true }) {
+                delivered += it
+            }
+            assertEquals(listOf(completion, tail), delivered)
+        }
+    }
+
+    test("cancelling HTTP after partial output but before a terminal records no measurement or continuation") {
+        val storage = responseTpsStorage()
+        val delivered = CompletableDeferred<Unit>()
+        val stream = flow {
+            emit(ObservedResponseEvent(ResponsesStreamEvent.OutputTextDelta("msg", 0, 0, "partial")))
+            delivered.complete(Unit)
+            awaitCancellation()
+        }
         withTimeout(5_000) {
-            coroutineScope {
-                val cancelledStorage = responseTpsStorage()
-                val delivered = CompletableDeferred<Unit>()
-                val cancelledStream = flow { emit(completion); delivered.complete(Unit); awaitCancellation() }
-                withTestExecution(cancelledStorage, mock = { createResponse { cancelledStream.asObservedWireFlow() } }) {
-                    state.appendUserMessage(listOf(ContentItem.InputText("input")))
-                    val req = async { request() }
-                    try { delivered.await() } finally { req.cancelAndJoin() }
+            withTestExecution(storage, mock = { createResponse { stream.asObservedWireFlow() } }) {
+                state.appendUserMessage(listOf(ContentItem.InputText("input")))
+                val req = async {
+                    assertFailsWith<CancellationException> { request() }
                 }
-                assertNull(cancelledStorage.responseMeasurement())
+                delivered.await()
+                req.cancelAndJoin()
             }
         }
+        assertNull(storage.responseMeasurement())
+        assertNull(storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex()))
     }
 }
 

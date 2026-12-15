@@ -246,7 +246,7 @@ internal class OpenAiModelCatalogStoreImpl(
         val previousConfig = currentProviderConfig
         val nextTarget = nextConfig.target
         val accountChanged = !authInitialized || previousConfig?.sameConnection(nextConfig) != true
-        val tokenChanged = !accountChanged && nextTarget != previousConfig?.target
+        val tokenChanged = !accountChanged && nextTarget != previousConfig.target
         val projectionChanged = previousConfig == null ||
             nextConfig.extraModelIds != previousConfig.extraModelIds ||
             nextConfig.enrichWithBuiltIn != previousConfig.enrichWithBuiltIn ||
