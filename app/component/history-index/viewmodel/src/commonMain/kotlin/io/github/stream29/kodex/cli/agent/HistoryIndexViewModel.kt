@@ -247,6 +247,7 @@ internal class HistoryIndexViewModelImpl(
             val destructive = forceInvalidate || pendingSyncForceInvalidate || (head == null && target < scannedThrough) ||
                 (nonce != null && nonce != current.generation)
             try {
+                var nextWindow = current
                 when {
                     destructive -> {
                         advanceRevision()
@@ -254,7 +255,7 @@ internal class HistoryIndexViewModelImpl(
                         if (nonce != generation) return
                         oldestScannedFrom = page.oldestScannedFrom
                         failedOlderLoad = false
-                        mutableWindow.value = HistoryIndexWindow(
+                        nextWindow = HistoryIndexWindow(
                             generation = nonce ?: (current.generation + 1),
                             entries = page.entries,
                             revision = readRevision.value,
@@ -267,14 +268,13 @@ internal class HistoryIndexViewModelImpl(
                             oldestScannedFrom = page.oldestScannedFrom
                             failedOlderLoad = false
                             if (page.entries.isNotEmpty()) {
-                                mutableWindow.value = current.copy(entries = page.entries)
+                                nextWindow = current.copy(entries = page.entries)
                             }
                         } else {
                             val appended = loadAppendedEntries(scannedThrough + 1, target, head?.revertClock)
                             if (nonce != generation) return
                             if (appended.isNotEmpty()) {
-                                val latestWindow = mutableWindow.value
-                                mutableWindow.value = latestWindow.copy(entries = latestWindow.entries + appended)
+                                nextWindow = current.copy(entries = current.entries + appended)
                             }
                         }
                     }
@@ -284,6 +284,8 @@ internal class HistoryIndexViewModelImpl(
                 if (destructive || mutableLoadFailure.value?.isOlderPage != true) {
                     setLoadFailure(null)
                 }
+                // Window collectors can resume inline and immediately inspect the scan failure.
+                if (nextWindow !== current) mutableWindow.value = nextWindow
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: RevertClockMismatchException) {
