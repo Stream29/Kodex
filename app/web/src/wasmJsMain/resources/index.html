@@ -24,6 +24,18 @@
     </section>
     <main id="kodex-gate" hidden></main>
     <div id="kodex-app" hidden data-module="./kodex-web.js"></div>
+    <section id="kodex-renderer-recovery" class="renderer-recovery" hidden aria-labelledby="renderer-recovery-title">
+        <div class="auth-card">
+            <h1 id="renderer-recovery-title" tabindex="-1">Display unavailable</h1>
+            <p id="renderer-recovery-detail">The browser graphics surface could not be restored. Reload this page to continue.</p>
+            <p id="renderer-recovery-status" role="status"></p>
+            <div class="recovery-actions">
+                <button id="renderer-recovery-reload" type="button" class="primary-action">Reload</button>
+                <button id="renderer-recovery-retry-save" type="button" hidden>Retry save</button>
+                <button id="renderer-recovery-reload-anyway" type="button" hidden>Reload anyway</button>
+            </div>
+        </div>
+    </section>
     <div id="kodex-bfcache-veil" class="bfcache-veil" hidden aria-live="polite">
         <div class="auth-card">
             <h1>Kodex Web</h1>

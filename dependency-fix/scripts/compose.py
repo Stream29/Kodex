@@ -22,6 +22,7 @@ SOURCE = "dependency-fix/compose-ui"
 REPOSITORY = "Stream29/compose-multiplatform-core"
 GROUP = "org.jetbrains.compose.ui"
 PINNED_UI_WASM_VERSION = "1.11.1-kodex.f055e1ea6835"
+PINNED_UI_TEXT_WASM_VERSION = "1.11.1-kodex.6e550fd2196e"
 
 AX_REGRESSIONS = {
     "clickableControlsKeepTheirExplicitRoleAndExportCurrentCheckedOrSelectedState",
@@ -35,6 +36,15 @@ TEXT_REGRESSIONS = {
     "preparedTypefaceValidatesAllAliasesBeforeRegisteringAnyFaceAndRejectsEmptyOrBlank",
     "preparedTypefaceHandlesDuplicateRegistrationAcrossWeightsFamiliesAndResolvers",
     "preparedTypefaceSurvivesDataCloseAndFollowsSafeSceneDisposalAndOwnerIsolationOrder",
+}
+WEBGL_REGRESSIONS = {
+    "lossIsCancelledAndCollectorSurvives",
+    "sameSizeRestoreRebinds",
+    "fiveRecoveriesKeepPixels",
+    "lostResizeUsesLatestBox",
+    "visibleAndPageShowRedraw",
+    "zeroBoxDefersAttachment",
+    "queuedFrameCannotRetargetScene",
 }
 # Legacy alias preserved for callers referencing the original 4 AX regressions.
 REGRESSIONS = AX_REGRESSIONS
@@ -54,7 +64,7 @@ LEAVES = {
             "-kotlin_resources.kotlin_resources.zip",
         ),
         "allowedUsages": ("kotlin-api", "kotlin-runtime", "kotlin-multiplatformresourcesjs"),
-        "requiredTests": AX_REGRESSIONS,
+        "requiredTests": AX_REGRESSIONS | TEXT_REGRESSIONS | WEBGL_REGRESSIONS,
     },
     "ui-text": {
         "leaf": "ui-text",
@@ -69,30 +79,39 @@ LEAVES = {
 }
 
 # Committed deterministic target leaf recipe consumed by CI and local seal/publish.
-# Never republish the pinned ui-wasm-js:1.11.1-kodex.f055e1ea6835 coordinate.
+# Never republish already pinned ui-wasm-js or ui-text-wasm-js coordinates.
 # Before any main gitlink push that authorizes remote publication, populate
-# authorizedCommit, authorizedFiles (sorted repo-relative path -> sha256) and
-# authorizedPayloadSha256 with the locally verified candidate digests.
-# Leaving them None fails closed in `seal` and `publish` before any remote write.
+# authorizedCommit, authorizedFiles (sorted repo-relative path -> {"size": int, "sha256": hex})
+# and authorizedPayloadSha256 with the independently authorized candidate digests.
+# Leaving them None fails closed in BOTH `seal` and `publish` before any remote write.
 ACTIVE_RECIPE = {
-    "leaf": "ui-text",
+    "leaf": "ui",
     "pinnedUiWasmVersion": PINNED_UI_WASM_VERSION,
-    "authorizedCommit": "6e550fd2196e03e66eef40d6a1687bb266b415cd",
+    "pinnedUiTextWasmVersion": PINNED_UI_TEXT_WASM_VERSION,
+    "authorizedCommit": "349392cfc1fe99e82b2859b51292bb03ec43ae1f",
     "authorizedFiles": {
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e-sources.jar": (
-            "474ad327d83f02a9ec51921e978b8cb6e8d0ead58781f5f4efd1e39e48b3aca7"
-        ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.klib": (
-            "3acef54bd37a4151de58e4715ace774775fafdf8984dcf36058858873b7a5d56"
-        ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.module": (
-            "bd9a804407547d5b7e514f695e407d2373cda896d0f62c4beaa15b88b0a64f87"
-        ),
-        "org/jetbrains/compose/ui/ui-text-wasm-js/1.11.1-kodex.6e550fd2196e/ui-text-wasm-js-1.11.1-kodex.6e550fd2196e.pom": (
-            "1e305f47899247f9d05dca26bbc3906ed09559431d8527c224e08175cd5d3d17"
-        ),
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe-kotlin_resources.kotlin_resources.zip": {
+            "size": 342,
+            "sha256": "ed05e3212875af365fb5ad391fd3ec04864c3d79e868d038f683ff58551dcbaa",
+        },
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe-sources.jar": {
+            "size": 854788,
+            "sha256": "ec0b7a746f0baf3d8ebc83aabaf0f864bfda9ba49c6e4d0ddf1b3f541eb1dde1",
+        },
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.klib": {
+            "size": 2466194,
+            "sha256": "d16a2e09cc8ef2a42477c6df1b25e0b340a72d08487ac2e503f5488577c24121",
+        },
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.module": {
+            "size": 15189,
+            "sha256": "5ee6f418649548194c9e9377217a918895b2571934825b3cd793ba5fdf39579d",
+        },
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.pom": {
+            "size": 6124,
+            "sha256": "8c4036cce3e5e13d1fb651766cf1e4b9bb07e826f8270d0f9f524c5a6f1654ef",
+        },
     },
-    "authorizedPayloadSha256": "75142c04f3c7a91c28eca3ca873834d58a72ae3bce99f9d55b06c9a1f4e637f4",
+    "authorizedPayloadSha256": "44d62b0b9973add3b5e4fd822f3c9767d6dc518688845dcb02b9805b31ba46c3",
 }
 
 
@@ -109,6 +128,10 @@ def resolve_recipe(recipe=None):
         selected.get("pinnedUiWasmVersion") == PINNED_UI_WASM_VERSION,
         "Recipe must retain the pinned ui-wasm-js coordinate",
     )
+    require(
+        selected.get("pinnedUiTextWasmVersion") == PINNED_UI_TEXT_WASM_VERSION,
+        "Recipe must retain the pinned ui-text-wasm-js coordinate",
+    )
     return selected, LEAVES[leaf]
 
 
@@ -116,6 +139,13 @@ def expected_payload_paths(spec, version):
     base = f"{spec['groupPath']}/{version}"
     stem = f"{spec['module']}-{version}"
     return {f"{base}/{stem}{suffix}" for suffix in spec["payloadSuffixes"]}
+
+
+def sorted_payload_entries(files_metadata):
+    return {
+        path: {"size": int(files_metadata[path]["size"]), "sha256": files_metadata[path]["sha256"]}
+        for path in sorted(files_metadata)
+    }
 
 
 def sorted_payload_digests(files_metadata):
@@ -139,6 +169,11 @@ def verify_authorized_digests(wanted_identity, files_metadata, recipe=None):
         require(
             version != PINNED_UI_WASM_VERSION,
             "Refusing to republish already pinned ui-wasm-js coordinate",
+        )
+    elif spec["leaf"] == "ui-text":
+        require(
+            version != PINNED_UI_TEXT_WASM_VERSION,
+            "Refusing to republish already pinned ui-text-wasm-js coordinate",
         )
     authorized_commit = selected.get("authorizedCommit")
     authorized_files = selected.get("authorizedFiles")
@@ -167,21 +202,35 @@ def verify_authorized_digests(wanted_identity, files_metadata, recipe=None):
     )
     authorized_sorted = {}
     for path in sorted(expected_paths):
-        expected_hash = authorized_files[path]
+        entry = authorized_files[path]
         require(
-            isinstance(expected_hash, str) and re.fullmatch(r"[0-9a-f]{64}", expected_hash) is not None,
-            f"Invalid authorized SHA-256 digest for {path}",
+            isinstance(entry, dict)
+            and set(entry) == {"size", "sha256"}
+            and isinstance(entry["size"], int)
+            and not isinstance(entry["size"], bool)
+            and entry["size"] > 0
+            and isinstance(entry["sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]) is not None,
+            f"Invalid authorized size/SHA-256 entry for {path}",
         )
-        authorized_sorted[path] = {"sha256": expected_hash}
+        authorized_sorted[path] = {"size": entry["size"], "sha256": entry["sha256"]}
     expected_aggregate = canonical_payload_sha256(authorized_sorted)
     require(
         hmac.compare_digest(authorized_aggregate, expected_aggregate),
         "Committed authorizedPayloadSha256 is inconsistent with authorizedFiles",
     )
+    size_mismatched = [
+        path for path in sorted(expected_paths)
+        if files_metadata[path].get("size") != authorized_sorted[path]["size"]
+    ]
+    require(
+        not size_mismatched,
+        "Rebuilt payload size mismatch against authorized entries: " + ", ".join(size_mismatched),
+    )
     actual_digests = sorted_payload_digests(files_metadata)
     mismatched = [
         path for path in sorted(expected_paths)
-        if not hmac.compare_digest(actual_digests[path], authorized_files[path])
+        if not hmac.compare_digest(actual_digests[path], authorized_sorted[path]["sha256"])
     ]
     require(
         not mismatched,
@@ -221,6 +270,11 @@ def identity(root, recipe=None):
         require(
             version != PINNED_UI_WASM_VERSION,
             "Refusing to republish already pinned ui-wasm-js coordinate",
+        )
+    elif spec["leaf"] == "ui-text":
+        require(
+            version != PINNED_UI_TEXT_WASM_VERSION,
+            "Refusing to republish already pinned ui-text-wasm-js coordinate",
         )
     return {
         "sourcePath": SOURCE,
@@ -312,6 +366,8 @@ def verify_module_metadata(module_bytes, spec, version, raw_files):
         category = attrs.get("org.gradle.category")
         if category == "library" and usage in ("kotlin-api", "kotlin-runtime"):
             roles.add(usage)
+        elif category == "library" and usage == "kotlin-multiplatformresourcesjs":
+            roles.add(usage)
         elif category == "documentation":
             require(
                 attrs.get("org.gradle.docstype") == "sources" and usage == "kotlin-runtime",
@@ -334,7 +390,10 @@ def verify_module_metadata(module_bytes, spec, version, raw_files):
                 "-kodex." not in dependency.get("version", {}).get("requires", ""),
                 "Module dependency closure must remain official",
             )
-    require(roles == {"kotlin-api", "kotlin-runtime", "sources"}, "Missing API/runtime/sources variant")
+    expected_roles = {"kotlin-api", "kotlin-runtime", "sources"}
+    if spec["leaf"] == "ui":
+        expected_roles.add("kotlin-multiplatformresourcesjs")
+    require(roles == expected_roles, f"Missing required variant roles: expected {sorted(expected_roles)}, got {sorted(roles)}")
 
 
 def payload(bundle, wanted_identity, recipe=None):
@@ -357,19 +416,23 @@ def payload(bundle, wanted_identity, recipe=None):
         "Publication cannot contain symlinks",
     )
     raw = {}
-    for path, metadata in manifest["files"].items():
+    recomputed_files = {}
+    for path in sorted(expected_names):
         data = (bundle / "repo" / path).read_bytes()
-        require(metadata == {"size": len(data), "sha256": digest(data)}, "Bundle digest mismatch")
+        meta = {"size": len(data), "sha256": digest(data)}
+        require(manifest["files"][path] == meta, "Bundle digest mismatch")
         raw[path] = data
+        recomputed_files[path] = meta
     verify_pom(raw[f"{base}/{stem}.pom"], spec, version)
     verify_module_metadata(raw[f"{base}/{stem}.module"], spec, version, raw)
     verify_klib_manifest(raw[f"{base}/{stem}.klib"], spec)
-    actual_aggregate = canonical_payload_sha256(manifest["files"])
+    actual_aggregate = canonical_payload_sha256(recomputed_files)
     require(
         manifest.get("payloadSha256") == actual_aggregate,
         "Bundle canonical payloadSha256 mismatch",
     )
-    verify_authorized_digests(wanted_identity, manifest["files"], selected)
+    # Independently verify against committed recipe (never trusting bundle.json self-attestation).
+    verify_authorized_digests(wanted_identity, recomputed_files, selected)
     require(
         manifest["regressions"] and set(manifest["testMethods"]) == spec["requiredTests"],
         "Missing binary regression gate",
@@ -413,7 +476,7 @@ def seal(root, output, recipe=None):
     payload_sha = canonical_payload_sha256(actual_files)
     require(receipt.get("payloadSha256") == payload_sha, "Candidate payloadSha256 mismatch")
 
-    # Enforce byte-for-byte comparison against committed authorized digests BEFORE writing any bundle.
+    # Enforce byte-for-byte size & SHA-256 comparison against committed authorized recipe BEFORE writing bundle.
     verify_authorized_digests(wanted, actual_files, selected)
 
     regression_reports = source / "binary-probe/build/test-results/wasmJsBrowserTest"
@@ -454,6 +517,7 @@ def render_recipe(recipe=None, fmt="json"):
         "gradleTask": spec["gradleTask"],
         "klibUniqueName": spec["klibUniqueName"],
         "pinnedUiWasmVersion": selected["pinnedUiWasmVersion"],
+        "pinnedUiTextWasmVersion": selected["pinnedUiTextWasmVersion"],
         "payloadCount": len(spec["payloadSuffixes"]),
         "authorizedCommit": selected.get("authorizedCommit"),
         "authorizedPayloadSha256": selected.get("authorizedPayloadSha256"),
@@ -466,6 +530,7 @@ def render_recipe(recipe=None, fmt="json"):
             ("COMPOSE_MODULE", spec["module"]),
             ("COMPOSE_GRADLE_TASK", spec["gradleTask"]),
             ("COMPOSE_PINNED_UI_VERSION", selected["pinnedUiWasmVersion"]),
+            ("COMPOSE_PINNED_UI_TEXT_VERSION", selected["pinnedUiTextWasmVersion"]),
         ]
         return "\n".join(f"{key}={shlex.quote(value)}" for key, value in assignments)
     raise ValueError(f"Unsupported recipe format: {fmt}")

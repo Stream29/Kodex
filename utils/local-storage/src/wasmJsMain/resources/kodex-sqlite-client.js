@@ -43,7 +43,12 @@ function openWorker(schema, memory, partition) {
     ready.catch(() => stop());
     return {
         ready,
-        query: (operation, args) => ready.then(() => send({type: 'query', operation, args})),
+        query: (operation, args) => ready.then((persistent) =>
+            send({type: 'query', operation, args}).then((rows) => ({
+                rows,
+                persistent: typeof persistent === 'boolean' ? persistent : null,
+            })),
+        ),
         async close(immediate = false) {
             if (!immediate) await send({type: 'close'}, 500).catch(() => {});
             stop();
@@ -134,7 +139,7 @@ function openSession(schema, memory, partition, coordinate) {
             else channel.postMessage({type: 'rpc-res', id, targetId: senderId, ...payload});
         };
         worker.query(operation, args).then(
-            (result) => respond({ok: true, result}),
+            ({rows, persistent}) => respond({ok: true, result: rows, persistent}),
             () => respond({ok: false}),
         );
     }
@@ -165,11 +170,17 @@ function openSession(schema, memory, partition, coordinate) {
                 let timer;
                 let remaining = retryBudget;
                 const request = {epoch: undefined, finish, retry};
-                function finish({ok, result}) {
+                function finish({ok, result, persistent}) {
                     clearTimeout(timer);
                     pending.delete(id);
-                    if (ok) resolve(result);
-                    else reject(quietFailure());
+                    if (ok) {
+                        resolve({
+                            rows: result,
+                            persistent: typeof persistent === 'boolean' ? persistent : null,
+                        });
+                    } else {
+                        reject(quietFailure());
+                    }
                 }
                 function retry() {
                     if (!remaining) return;

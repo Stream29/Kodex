@@ -24,9 +24,37 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
         update(scope, namespace) { (it + (key to value)).also(::validateCapacity) }
     }
 
+    override suspend fun putWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+        value: String,
+    ): ClientLocalStoreDurability {
+        put(scope, namespace, key, value)
+        return ClientLocalStoreDurability.InMemory
+    }
+
     override suspend fun delete(scope: LocalStorageScope, namespace: String, key: String) {
         validateKey(key)
         update(scope, namespace) { it - key }
+    }
+
+    override suspend fun deleteWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability {
+        delete(scope, namespace, key)
+        return ClientLocalStoreDurability.InMemory
+    }
+
+    override suspend fun probeDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability {
+        get(scope, namespace, key)
+        return ClientLocalStoreDurability.InMemory
     }
 
     override fun close() {

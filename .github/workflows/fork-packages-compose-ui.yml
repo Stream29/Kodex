@@ -92,7 +92,7 @@ jobs:
           if [ "$COMPOSE_LEAF" = "ui-text" ]; then
             PROBE_ARGS=("-PuiForkVersion=$COMPOSE_PINNED_UI_VERSION" "-PforkTextVersion=$VERSION")
           else
-            PROBE_ARGS=("-PuiForkVersion=$VERSION")
+            PROBE_ARGS=("-PuiForkVersion=$VERSION" "-PpinnedUiTextVersion=$COMPOSE_PINNED_UI_TEXT_VERSION")
           fi
           ./gradlew -p binary-probe "${COMMON_ARGS[@]}" "${PROBE_ARGS[@]}" wasmJsBrowserTest
           cd ../..

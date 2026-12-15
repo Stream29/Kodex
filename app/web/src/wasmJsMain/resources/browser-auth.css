@@ -5,7 +5,7 @@ html, body, #kodex-app {
     overflow: hidden;
 }
 
-#kodex-gate, .boot-fallback, .bfcache-veil {
+#kodex-gate, .boot-fallback, .bfcache-veil, .renderer-recovery {
     color-scheme: light dark;
     box-sizing: border-box;
     height: 100%;
@@ -16,6 +16,12 @@ html, body, #kodex-app {
     background: light-dark(#F9F9FF, #111318);
     color: light-dark(#191C20, #E1E2E9);
     font: 1rem/1.5 system-ui, -apple-system, "Noto Sans SC", sans-serif;
+}
+
+.renderer-recovery {
+    position: fixed;
+    inset: 0;
+    z-index: 850;
 }
 
 .bfcache-veil {
@@ -57,6 +63,7 @@ html, body, #kodex-app {
 
 #kodex-gate[hidden], #kodex-gate [hidden],
 #kodex-boot-fallback[hidden], #kodex-boot-fallback [hidden],
+#kodex-renderer-recovery[hidden], #kodex-renderer-recovery [hidden],
 #kodex-bfcache-veil[hidden], #kodex-bfcache-veil [hidden],
 #kodex-update-banner[hidden] {
     display: none;
@@ -87,7 +94,7 @@ html, body, #kodex-app {
     font-weight: 500;
 }
 .auth-card p:empty { display: none; }
-#auth-message, #boot-fallback-message, #bfcache-veil-message {
+#auth-message, #boot-fallback-message, #bfcache-veil-message, #renderer-recovery-detail, #renderer-recovery-status {
     margin: 0 0 .85rem;
     color: light-dark(#44474E, #C4C6D0);
     font-size: .875rem;
@@ -96,11 +103,18 @@ html, body, #kodex-app {
 }
 #auth-message[role="alert"],
 #boot-fallback-message[role="alert"],
-#bfcache-veil-message[role="alert"] {
+#bfcache-veil-message[role="alert"],
+#renderer-recovery-status[role="alert"] {
     padding: .5rem .75rem;
     border-radius: 6px;
     background: light-dark(#FFDAD6, #410002);
     color: light-dark(#410002, #FFDAD6);
+}
+.recovery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .65rem;
+    margin-top: 1rem;
 }
 .boot-fallback-actions {
     margin-top: .5rem;
@@ -136,14 +150,15 @@ html, body, #kodex-app {
     color: inherit;
 }
 
-.auth-card button[type="submit"] {
+.auth-card button[type="submit"],
+.auth-card button.primary-action {
     background: light-dark(#2E5DA8, #AEC6FF);
     color: light-dark(#FFFFFF, #002E69);
     border-color: transparent;
     font-weight: 600;
 }
 
-.auth-card button:not([type="submit"]) {
+.auth-card button:not([type="submit"]):not(.primary-action) {
     background: light-dark(#E7E8EE, #282A31);
     border-color: light-dark(#C4C6D0, #44474F);
     font-weight: 500;

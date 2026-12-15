@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.LocalStorageCapacityException
 import io.github.stream29.kodex.utils.localstorage.LocalStorageIOException
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
@@ -24,9 +25,11 @@ import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -75,6 +78,24 @@ internal data class PersistedTabsSnapshot(
     val selected: AgentId?,
 )
 
+internal data class BrowserPersistenceFlushResult(
+    val confirmed: Boolean,
+    val reason: String,
+)
+
+private data class PersistedDraftReceipt(
+    val composer: ComposerViewModel,
+    val key: String,
+    val revision: Long,
+    val text: String,
+    val durability: ClientLocalStoreDurability,
+)
+
+private data class PersistedTabsReceipt(
+    val snapshot: PersistedTabsSnapshot,
+    val durability: ClientLocalStoreDurability,
+)
+
 private sealed interface DecodedTabsSnapshot {
     data class Valid(val snapshot: PersistedTabsSnapshot) : DecodedTabsSnapshot
     data object Corrupted : DecodedTabsSnapshot
@@ -95,14 +116,27 @@ private data class DraftEvictionCandidate(
 private class PendingDraftWrite(
     val composer: ComposerViewModel,
     val generation: Long,
+    val revision: Long,
+    val text: String,
+    val isDelete: Boolean,
     val cancelDebounce: () -> Unit,
-    val flush: suspend () -> Unit,
+    val flush: suspend (forceRetry: Boolean) -> Unit,
 )
 
 private class PendingTabsWrite(
     val generation: Long,
+    val snapshot: PersistedTabsSnapshot,
     val cancelDebounce: () -> Unit,
-    val flush: suspend () -> Unit,
+    val flush: suspend (forceRetry: Boolean) -> Unit,
+)
+
+private class TrackedComposerRecord(
+    val key: String,
+    val composer: ComposerViewModel,
+    var restoring: Boolean = true,
+    var restoredFromStorage: Boolean = false,
+    var dirtiedSinceAttach: Boolean = false,
+    var forceWriteCurrent: (suspend () -> Unit)? = null,
 )
 
 internal fun encodeDraftEnvelope(text: String, timestampMs: Long): String = buildJsonObject {
@@ -205,6 +239,18 @@ internal class BrowserLocalPersistenceBarrier(
         controller?.start()
     }
 
+    fun launchFlushForRecovery(forceVerify: Boolean): Deferred<BrowserPersistenceFlushResult>? =
+        controller?.launchFlushPendingWithReceipt(forceVerify)
+
+    suspend fun flushWithReceipt(forceVerify: Boolean = false): BrowserPersistenceFlushResult {
+        val activeController = controller
+            ?: return BrowserPersistenceFlushResult(confirmed = false, reason = "persistence-unregistered")
+        if (storeClosed) {
+            return BrowserPersistenceFlushResult(confirmed = false, reason = "store-closed")
+        }
+        return activeController.flushPendingWithReceipt(forceVerify)
+    }
+
     fun beginAsyncClose() {
         asyncCloseActive = true
         controller?.close()
@@ -263,6 +309,7 @@ internal class BrowserLocalPersistenceController(
     private val draftDebounceMs: Long = DefaultDraftDebounceMs,
     private val tabsDebounceMs: Long = DefaultTabsDebounceMs,
     private val registerPageFlush: ((() -> Unit) -> AutoCloseable)? = null,
+    private val registerPageHide: ((() -> Unit) -> AutoCloseable)? = null,
     private val logWarning: (String) -> Unit = ::logBrowserPersistenceWarning,
 ) : AutoCloseable {
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -274,10 +321,18 @@ internal class BrowserLocalPersistenceController(
     private val controllerScope = CoroutineScope(scope.coroutineContext + controllerJob + exceptionHandler)
     private val draftIoMutex = Mutex()
     private val tabsIoMutex = Mutex()
+    private val flushMutex = Mutex()
     private val pendingDrafts = mutableMapOf<String, PendingDraftWrite>()
+    private val trackedComposers = mutableMapOf<String, TrackedComposerRecord>()
+    private val persistentDraftReceipts = mutableMapOf<String, PersistedDraftReceipt>()
     private var pendingTabsFlush: PendingTabsWrite? = null
+    private var persistentTabsReceipt: PersistedTabsReceipt? = null
+    private var tabsDirtiedOrNonEmpty: Boolean = false
     private var tabsRestoreCompleted = false
+    private var tabsForceWriteCurrent: (suspend () -> Unit)? = null
+    private var sessionDurabilityInvalidatedByPageHide = false
     private var pageFlushRegistration: AutoCloseable? = null
+    private var pageHideRegistration: AutoCloseable? = null
     private var started = false
     private var closed = false
 
@@ -292,6 +347,16 @@ internal class BrowserLocalPersistenceController(
             logWarning("Failed to register browser page flush listeners: ${failure.diagnosticSummary()}")
             null
         }
+        val effectivePageHideRegistrar = registerPageHide
+            ?: if (registerPageFlush == ::registerBrowserPageFlush) ::registerBrowserPageHide else null
+        pageHideRegistration = try {
+            effectivePageHideRegistrar?.invoke(::onPageHide)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            logWarning("Failed to register browser pagehide durability listener: ${failure.diagnosticSummary()}")
+            null
+        }
         controllerJob.invokeOnCompletion { releasePageFlush() }
         controllerScope.launch {
             observeComposer(NewSessionDraftKey, viewModel.newSession.composer)
@@ -304,19 +369,195 @@ internal class BrowserLocalPersistenceController(
         }
     }
 
+    internal fun onPageHide() {
+        if (closed) return
+        sessionDurabilityInvalidatedByPageHide = true
+    }
+
     internal suspend fun flushPending() {
         if (closed) return
         val draftsToFlush = pendingDrafts.values.toList()
         draftsToFlush.forEach { it.cancelDebounce() }
         for (draft in draftsToFlush) {
             if (closed) return
-            draft.flush()
+            draft.flush(false)
         }
         val tabsFlush = pendingTabsFlush
         if (tabsRestoreCompleted && tabsFlush != null) {
             tabsFlush.cancelDebounce()
-            tabsFlush.flush()
+            tabsFlush.flush(false)
         }
+    }
+
+    internal fun launchFlushPendingWithReceipt(forceVerify: Boolean = false): Deferred<BrowserPersistenceFlushResult> =
+        controllerScope.async {
+            flushPendingWithReceipt(forceVerify)
+        }
+
+    internal suspend fun flushPendingWithReceipt(forceVerify: Boolean = false): BrowserPersistenceFlushResult {
+        if (closed || !started) {
+            return BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+        }
+        return flushMutex.withLock {
+            if (closed || !started) {
+                return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+            }
+            // Wait for any in-flight draft/tabs I/O and drain pending debounced writes & failed deletes.
+            val draftsToFlush = pendingDrafts.values.toList()
+            draftsToFlush.forEach { it.cancelDebounce() }
+            for (draft in draftsToFlush) {
+                if (closed) return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+                draft.flush(forceVerify)
+            }
+            val tabsFlush = pendingTabsFlush
+            if (tabsRestoreCompleted && tabsFlush != null) {
+                tabsFlush.cancelDebounce()
+                tabsFlush.flush(forceVerify)
+            }
+
+            // Serialize behind any concurrent in-flight I/O launched before flushPendingWithReceipt entered.
+            draftIoMutex.withLock { Unit }
+            tabsIoMutex.withLock { Unit }
+
+            if (closed) {
+                return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+            }
+            if (!tabsRestoreCompleted) {
+                return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "tabs-restoring")
+            }
+
+            var performedRealPersistentOp = false
+
+            if (forceVerify) {
+                // Retry any active composer whose latest (composer, key, revision, text) lacks a Persistent receipt.
+                val liveComposers = collectLiveActiveComposers()
+                for ((key, composer) in liveComposers) {
+                    if (closed) return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+                    val tracked = trackedComposers[key]
+                    if (tracked == null || tracked.composer !== composer) {
+                        return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "composer-unobserved")
+                    }
+                    if (tracked.restoring) {
+                        return@withLock BrowserPersistenceFlushResult(confirmed = false, reason = "draft-restoring")
+                    }
+                    if (!isComposerConfirmedPersistent(tracked)) {
+                        tracked.forceWriteCurrent?.invoke()
+                        if (isComposerConfirmedPersistent(tracked)) {
+                            performedRealPersistentOp = true
+                        }
+                    }
+                }
+                if (!isTabsConfirmedPersistent()) {
+                    tabsForceWriteCurrent?.invoke()
+                    if (isTabsConfirmedPersistent()) {
+                        performedRealPersistentOp = true
+                    }
+                }
+            }
+
+            // Re-probe real session durability when pagehide invalidated session state or forceVerify performed zero writes.
+            if (sessionDurabilityInvalidatedByPageHide || (forceVerify && !performedRealPersistentOp)) {
+                val probeDurability = draftIoMutex.withLock {
+                    if (closed) {
+                        ClientLocalStoreDurability.Unknown
+                    } else {
+                        probeDurabilityLocked()
+                    }
+                }
+                if (probeDurability != ClientLocalStoreDurability.Persistent) {
+                    return@withLock BrowserPersistenceFlushResult(
+                        confirmed = false,
+                        reason = if (sessionDurabilityInvalidatedByPageHide) "pagehide-durability-unverified" else "durability-not-persistent",
+                    )
+                }
+                sessionDurabilityInvalidatedByPageHide = false
+            }
+
+            verifyAllLiveStateConfirmedLocked()
+        }
+    }
+
+    private fun collectLiveActiveComposers(): List<Pair<String, ComposerViewModel>> {
+        val out = mutableListOf<Pair<String, ComposerViewModel>>()
+        out += NewSessionDraftKey to viewModel.newSession.composer
+        for (tab in viewModel.navigation.value.builtInTabs) {
+            val agent = tab.agent.value ?: continue
+            out += agentDraftStorageKey(tab.agentId) to agent.composer
+        }
+        return out
+    }
+
+    private fun isComposerConfirmedPersistent(tracked: TrackedComposerRecord): Boolean {
+        if (tracked.restoring) return false
+        val state = tracked.composer.state.value
+        if (state.lifecycle != ComposerLifecycle.Open) return true
+        if (tracked.key in pendingDrafts) return false
+        val receipt = persistentDraftReceipts[tracked.key]
+        if (receipt != null &&
+            receipt.composer === tracked.composer &&
+            receipt.key == tracked.key &&
+            receipt.revision == state.revision &&
+            receipt.text == state.text &&
+            receipt.durability == ClientLocalStoreDurability.Persistent
+        ) {
+            return true
+        }
+        // An untouched initial empty composer (never restored, never dirtied, rev 0, empty text) has nothing to persist.
+        if (!tracked.dirtiedSinceAttach &&
+            !tracked.restoredFromStorage &&
+            state.revision == 0L &&
+            state.text.isEmpty()
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isTabsConfirmedPersistent(): Boolean {
+        if (!tabsRestoreCompleted) return false
+        if (pendingTabsFlush != null) return false
+        val liveSnapshot = currentNavigationSnapshot()
+        val receipt = persistentTabsReceipt
+        if (receipt != null &&
+            receipt.snapshot == liveSnapshot &&
+            receipt.durability == ClientLocalStoreDurability.Persistent
+        ) {
+            return true
+        }
+        if (!tabsDirtiedOrNonEmpty && liveSnapshot.tabs.isEmpty() && liveSnapshot.selected == null) {
+            return true
+        }
+        return false
+    }
+
+    private fun verifyAllLiveStateConfirmedLocked(): BrowserPersistenceFlushResult {
+        if (closed) return BrowserPersistenceFlushResult(confirmed = false, reason = "controller-closed")
+        if (!tabsRestoreCompleted) return BrowserPersistenceFlushResult(confirmed = false, reason = "tabs-restoring")
+        if (sessionDurabilityInvalidatedByPageHide) {
+            return BrowserPersistenceFlushResult(confirmed = false, reason = "pagehide-durability-unverified")
+        }
+        // Check tabs loading state (any built-in tab whose agent has not attached yet cannot be confirmed).
+        for (tab in viewModel.navigation.value.builtInTabs) {
+            if (tab.agent.value == null) {
+                return BrowserPersistenceFlushResult(confirmed = false, reason = "tab-agent-loading")
+            }
+        }
+        for ((key, composer) in collectLiveActiveComposers()) {
+            val tracked = trackedComposers[key]
+            if (tracked == null || tracked.composer !== composer) {
+                return BrowserPersistenceFlushResult(confirmed = false, reason = "composer-unobserved")
+            }
+            if (tracked.restoring) {
+                return BrowserPersistenceFlushResult(confirmed = false, reason = "draft-restoring")
+            }
+            if (!isComposerConfirmedPersistent(tracked)) {
+                return BrowserPersistenceFlushResult(confirmed = false, reason = "unconfirmed-draft:$key")
+            }
+        }
+        if (!isTabsConfirmedPersistent()) {
+            return BrowserPersistenceFlushResult(confirmed = false, reason = "unconfirmed-tabs")
+        }
+        return BrowserPersistenceFlushResult(confirmed = true, reason = "confirmed")
     }
 
     override fun close() {
@@ -324,7 +565,11 @@ internal class BrowserLocalPersistenceController(
         closed = true
         releasePageFlush()
         pendingDrafts.clear()
+        trackedComposers.clear()
+        persistentDraftReceipts.clear()
         pendingTabsFlush = null
+        persistentTabsReceipt = null
+        tabsForceWriteCurrent = null
         controllerJob.cancel()
     }
 
@@ -334,13 +579,25 @@ internal class BrowserLocalPersistenceController(
     }
 
     private fun releasePageFlush() {
-        val registration = pageFlushRegistration ?: return
+        val registration = pageFlushRegistration
         pageFlushRegistration = null
-        try {
-            registration.close()
-        } catch (failure: Throwable) {
-            if (failure is CancellationException) throw failure
-            logWarning("Failed to remove browser page flush listeners: ${failure.diagnosticSummary()}")
+        if (registration != null) {
+            try {
+                registration.close()
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+                logWarning("Failed to remove browser page flush listeners: ${failure.diagnosticSummary()}")
+            }
+        }
+        val hideReg = pageHideRegistration
+        pageHideRegistration = null
+        if (hideReg != null) {
+            try {
+                hideReg.close()
+            } catch (failure: Throwable) {
+                if (failure is CancellationException) throw failure
+                logWarning("Failed to remove browser pagehide durability listener: ${failure.diagnosticSummary()}")
+            }
         }
     }
 
@@ -400,16 +657,12 @@ internal class BrowserLocalPersistenceController(
     }
 
     private suspend fun observeComposer(key: String, composer: ComposerViewModel) {
-        val restoredText = restoreDraftIfUntouched(key, composer)
-        var lastHandledText: String? = when {
-            restoredText != null -> restoredText
-            composer.state.value.revision == 0L && composer.state.value.text.isEmpty() -> ""
-            else -> null
-        }
+        val tracked = TrackedComposerRecord(key = key, composer = composer, restoring = true)
+        trackedComposers[key] = tracked
         var latestGeneration = 0L
-        var lastFlushedGeneration = 0L
+        var lastAttemptedGeneration = 0L
         var observerActive = true
-        var debounceJob: Job? = null
+        var debounceTimerJob: Job? = null
 
         fun clearPendingIfMatches(generation: Long? = null) {
             val current = pendingDrafts[key]
@@ -418,54 +671,156 @@ internal class BrowserLocalPersistenceController(
             }
         }
 
-        suspend fun commitDraftIfCurrent(expectedGeneration: Long, text: String) {
+        suspend fun commitDraftIfCurrent(
+            expectedGeneration: Long,
+            revision: Long,
+            text: String,
+            isDelete: Boolean,
+            forceRetry: Boolean,
+        ) {
             draftIoMutex.withLock {
-                if (closed || !observerActive || expectedGeneration != latestGeneration || expectedGeneration <= lastFlushedGeneration) {
+                if (closed || !observerActive || expectedGeneration != latestGeneration) {
                     return
                 }
-                persistDraftLocked(key, text)
-                lastFlushedGeneration = expectedGeneration
-                clearPendingIfMatches(expectedGeneration)
+                if (!forceRetry && expectedGeneration <= lastAttemptedGeneration) {
+                    return
+                }
+                val durability = if (isDelete) {
+                    deleteDraftLocked(key)
+                } else {
+                    persistDraftLocked(key, text)
+                }
+                if (durability != null) {
+                    lastAttemptedGeneration = expectedGeneration
+                    if (durability == ClientLocalStoreDurability.Persistent) {
+                        persistentDraftReceipts[key] = PersistedDraftReceipt(
+                            composer = composer,
+                            key = key,
+                            revision = revision,
+                            text = text,
+                            durability = durability,
+                        )
+                        sessionDurabilityInvalidatedByPageHide = false
+                        clearPendingIfMatches(expectedGeneration)
+                    } else {
+                        // Do NOT advance persistent receipt on InMemory/Unknown.
+                        val existing = persistentDraftReceipts[key]
+                        if (existing != null && existing.composer === composer) {
+                            persistentDraftReceipts.remove(key)
+                        }
+                        if (!isDelete) {
+                            // Clear non-failed pending write after normal attempt so back-to-back pagehide/visibility
+                            // flushPending() won't double-write in memory mode; lack of persistentReceipt still blocks Reload.
+                            clearPendingIfMatches(expectedGeneration)
+                        } else {
+                            clearPendingIfMatches(expectedGeneration)
+                        }
+                    }
+                }
+                // On I/O / capacity / validation failure (durability == null):
+                // leave pendingDrafts[key] in place as retryable and revoke any stale persistent receipt!
+                if (durability == null) {
+                    val existing = persistentDraftReceipts[key]
+                    if (existing != null && existing.composer === composer) {
+                        persistentDraftReceipts.remove(key)
+                    }
+                }
+            }
+        }
+
+        tracked.forceWriteCurrent = {
+            val live = composer.state.value
+            if (live.lifecycle == ComposerLifecycle.Open) {
+                val generation = ++latestGeneration
+                debounceTimerJob?.cancel()
+                debounceTimerJob = null
+                clearPendingIfMatches()
+                commitDraftIfCurrent(
+                    expectedGeneration = generation,
+                    revision = live.revision,
+                    text = live.text,
+                    isDelete = live.text.isBlank(),
+                    forceRetry = true,
+                )
             }
         }
 
         try {
+            val restoredText = restoreDraftIfUntouched(key, composer)
+            tracked.restoring = false
+            tracked.restoredFromStorage = restoredText != null
+            var lastHandledText: String? = when {
+                restoredText != null -> restoredText
+                composer.state.value.revision == 0L && composer.state.value.text.isEmpty() -> ""
+                else -> null
+            }
+            var lastHandledRevision: Long = composer.state.value.revision
+
             composer.state.collect { state ->
                 if (state.lifecycle != ComposerLifecycle.Open) return@collect
-                if (state.text == lastHandledText) return@collect
+                if (state.text == lastHandledText && state.revision == lastHandledRevision) return@collect
+                // Ignore the immediate initial emission if untouched empty initial state.
+                if (lastHandledText == "" && state.text.isEmpty() && state.revision == 0L) return@collect
                 lastHandledText = state.text
+                lastHandledRevision = state.revision
+                tracked.dirtiedSinceAttach = true
 
                 val generation = ++latestGeneration
-                debounceJob?.cancel()
-                debounceJob = null
+                debounceTimerJob?.cancel()
+                debounceTimerJob = null
                 clearPendingIfMatches()
+                // New edit invalidates any prior receipt for this composer until newly persisted.
+                val existingReceipt = persistentDraftReceipts[key]
+                if (existingReceipt != null && existingReceipt.composer === composer) {
+                    persistentDraftReceipts.remove(key)
+                }
 
-                if (state.text.isBlank()) {
-                    draftIoMutex.withLock {
-                        if (!closed && observerActive && generation == latestGeneration) {
-                            deleteDraftLocked(key)
-                            lastFlushedGeneration = generation
-                        }
-                    }
-                } else {
-                    val textToPersist = state.text
-                    val job = controllerScope.launch {
-                        delay(draftDebounceMs)
-                        commitDraftIfCurrent(generation, textToPersist)
-                    }
-                    debounceJob = job
+                val isDelete = state.text.isBlank()
+                val textToPersist = state.text
+                val revisionToPersist = state.revision
+
+                if (isDelete) {
                     pendingDrafts[key] = PendingDraftWrite(
                         composer = composer,
                         generation = generation,
-                        cancelDebounce = { job.cancel() },
-                        flush = { commitDraftIfCurrent(generation, textToPersist) },
+                        revision = revisionToPersist,
+                        text = textToPersist,
+                        isDelete = true,
+                        cancelDebounce = {},
+                        flush = { forceRetry ->
+                            commitDraftIfCurrent(generation, revisionToPersist, textToPersist, isDelete = true, forceRetry = forceRetry)
+                        },
+                    )
+                    commitDraftIfCurrent(generation, revisionToPersist, textToPersist, isDelete = true, forceRetry = false)
+                } else {
+                    val timerJob = controllerScope.launch {
+                        delay(draftDebounceMs)
+                        // Launch I/O as a sibling child of controllerScope so cancelDebounce never cancels in-flight I/O.
+                        controllerScope.launch {
+                            commitDraftIfCurrent(generation, revisionToPersist, textToPersist, isDelete = false, forceRetry = false)
+                        }
+                    }
+                    debounceTimerJob = timerJob
+                    pendingDrafts[key] = PendingDraftWrite(
+                        composer = composer,
+                        generation = generation,
+                        revision = revisionToPersist,
+                        text = textToPersist,
+                        isDelete = false,
+                        cancelDebounce = { timerJob.cancel() },
+                        flush = { forceRetry ->
+                            commitDraftIfCurrent(generation, revisionToPersist, textToPersist, isDelete = false, forceRetry = forceRetry)
+                        },
                     )
                 }
             }
         } finally {
             observerActive = false
-            debounceJob?.cancel()
+            debounceTimerJob?.cancel()
             clearPendingIfMatches()
+            if (trackedComposers[key] === tracked) {
+                trackedComposers.remove(key)
+            }
         }
     }
 
@@ -503,33 +858,50 @@ internal class BrowserLocalPersistenceController(
         null
     }
 
-    private suspend fun persistDraftLocked(key: String, text: String) {
+    private suspend fun probeDurabilityLocked(): ClientLocalStoreDurability = try {
+        store.probeDurability(LocalStorageScope.Device, DraftsStorageNamespace, NewSessionDraftKey)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Throwable) {
+        currentCoroutineContext().ensureActive()
+        logWarning("Local storage durability probe failed: ${failure.diagnosticSummary()}")
+        ClientLocalStoreDurability.Unknown
+    }
+
+    private suspend fun persistDraftLocked(key: String, text: String): ClientLocalStoreDurability? {
         val payload = encodeDraftEnvelope(text, nowMs())
         val payloadBytes = payload.encodeToByteArray().size
         if (payloadBytes > MaxDraftPayloadBytes) {
             logWarning(
                 "Skipping local draft persistence for '$key': encoded payload ($payloadBytes bytes) exceeds $MaxDraftPayloadBytes bytes.",
             )
-            return
+            return null
         }
-        try {
-            store.put(LocalStorageScope.Device, DraftsStorageNamespace, key, payload)
+        return try {
+            store.putWithDurability(LocalStorageScope.Device, DraftsStorageNamespace, key, payload)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: LocalStorageCapacityException) {
             evictOldestDraftsAndRetryLocked(key, payload, payloadBytes)
         } catch (failure: LocalStorageValidationException) {
             logWarning("Skipping local draft persistence for '$key': ${failure.diagnosticSummary()}")
+            null
         } catch (failure: LocalStorageIOException) {
             logWarning("Local draft persistence unavailable for '$key': ${failure.diagnosticSummary()}")
+            null
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             logWarning("Unexpected local draft persistence failure for '$key': ${failure.diagnosticSummary()}")
+            null
         }
     }
 
-    private suspend fun evictOldestDraftsAndRetryLocked(key: String, payload: String, payloadBytes: Int) {
-        try {
+    private suspend fun evictOldestDraftsAndRetryLocked(
+        key: String,
+        payload: String,
+        payloadBytes: Int,
+    ): ClientLocalStoreDurability? {
+        return try {
             val entries = store.getNamespace(LocalStorageScope.Device, DraftsStorageNamespace)
             val candidates = entries
                 .asSequence()
@@ -552,7 +924,7 @@ internal class BrowserLocalPersistenceController(
 
             if (candidates.isEmpty()) {
                 logWarning("Local draft namespace capacity exceeded for '$key' with no older drafts to evict.")
-                return
+                return null
             }
 
             var remainingKeys = candidates.size
@@ -568,29 +940,35 @@ internal class BrowserLocalPersistenceController(
             }
 
             for (evictedKey in keysToEvict) {
-                store.delete(LocalStorageScope.Device, DraftsStorageNamespace, evictedKey)
+                store.deleteWithDurability(LocalStorageScope.Device, DraftsStorageNamespace, evictedKey)
+                // Quota eviction MUST revoke the evicted key's prior Persistent receipt!
+                persistentDraftReceipts.remove(evictedKey)
             }
-            store.put(LocalStorageScope.Device, DraftsStorageNamespace, key, payload)
+            store.putWithDurability(LocalStorageScope.Device, DraftsStorageNamespace, key, payload)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             logWarning("Local draft persistence degraded after capacity eviction for '$key': ${failure.diagnosticSummary()}")
+            null
         }
     }
 
-    private suspend fun deleteDraftLocked(key: String) {
-        try {
-            store.delete(LocalStorageScope.Device, DraftsStorageNamespace, key)
+    private suspend fun deleteDraftLocked(key: String): ClientLocalStoreDurability? {
+        return try {
+            store.deleteWithDurability(LocalStorageScope.Device, DraftsStorageNamespace, key)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: LocalStorageValidationException) {
             logWarning("Skipping local draft deletion for '$key': ${failure.diagnosticSummary()}")
+            null
         } catch (failure: LocalStorageIOException) {
             logWarning("Local draft deletion unavailable for '$key': ${failure.diagnosticSummary()}")
+            null
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             logWarning("Unexpected local draft deletion failure for '$key': ${failure.diagnosticSummary()}")
+            null
         }
     }
 
@@ -602,6 +980,7 @@ internal class BrowserLocalPersistenceController(
 
     private suspend fun restoreOpenTabs(): PersistedTabsSnapshot? {
         if (viewModel.navigation.value.tabs.isNotEmpty()) {
+            tabsDirtiedOrNonEmpty = true
             return null
         }
         return when (val read = readTabsRaw()) {
@@ -612,7 +991,12 @@ internal class BrowserLocalPersistenceController(
                     logWarning("Ignoring corrupted persisted workspace tabs snapshot and repairing storage.")
                     val repaired = currentNavigationSnapshot()
                     tabsIoMutex.withLock {
-                        if (!closed) persistTabsLocked(repaired)
+                        if (!closed) {
+                            val durability = persistTabsLocked(repaired)
+                            if (durability == ClientLocalStoreDurability.Persistent) {
+                                persistentTabsReceipt = PersistedTabsReceipt(repaired, durability)
+                            }
+                        }
                     }
                     repaired
                 }
@@ -621,6 +1005,7 @@ internal class BrowserLocalPersistenceController(
                     if (snapshot.tabs.isEmpty()) {
                         snapshot
                     } else {
+                        tabsDirtiedOrNonEmpty = true
                         applyRestoredTabs(snapshot)
                         snapshot
                     }
@@ -684,21 +1069,47 @@ internal class BrowserLocalPersistenceController(
     private suspend fun observeNavigationForTabsPersistence(initialPersisted: PersistedTabsSnapshot?) {
         var lastHandledSnapshot: PersistedTabsSnapshot? = initialPersisted
         var latestGeneration = 0L
-        var lastFlushedGeneration = 0L
+        var lastAttemptedGeneration = 0L
         var observerActive = true
-        var debounceJob: Job? = null
+        var debounceTimerJob: Job? = null
 
-        suspend fun commitTabsIfCurrent(expectedGeneration: Long, snapshot: PersistedTabsSnapshot) {
+        suspend fun commitTabsIfCurrent(
+            expectedGeneration: Long,
+            snapshot: PersistedTabsSnapshot,
+            forceRetry: Boolean,
+        ) {
             tabsIoMutex.withLock {
-                if (closed || !observerActive || expectedGeneration != latestGeneration || expectedGeneration <= lastFlushedGeneration) {
+                if (closed || !observerActive || expectedGeneration != latestGeneration) {
                     return
                 }
-                persistTabsLocked(snapshot)
-                lastFlushedGeneration = expectedGeneration
-                if (pendingTabsFlush?.generation == expectedGeneration) {
-                    pendingTabsFlush = null
+                if (!forceRetry && expectedGeneration <= lastAttemptedGeneration) {
+                    return
+                }
+                val durability = persistTabsLocked(snapshot)
+                if (durability != null) {
+                    lastAttemptedGeneration = expectedGeneration
+                    if (durability == ClientLocalStoreDurability.Persistent) {
+                        persistentTabsReceipt = PersistedTabsReceipt(snapshot, durability)
+                        sessionDurabilityInvalidatedByPageHide = false
+                    } else {
+                        persistentTabsReceipt = null
+                    }
+                    if (pendingTabsFlush?.generation == expectedGeneration) {
+                        pendingTabsFlush = null
+                    }
+                } else {
+                    persistentTabsReceipt = null
                 }
             }
+        }
+
+        tabsForceWriteCurrent = {
+            val liveSnapshot = currentNavigationSnapshot()
+            val generation = ++latestGeneration
+            debounceTimerJob?.cancel()
+            debounceTimerJob = null
+            pendingTabsFlush = null
+            commitTabsIfCurrent(generation, liveSnapshot, forceRetry = true)
         }
 
         try {
@@ -708,23 +1119,30 @@ internal class BrowserLocalPersistenceController(
                 .collect { snapshot ->
                     if (snapshot == lastHandledSnapshot) return@collect
                     lastHandledSnapshot = snapshot
+                    tabsDirtiedOrNonEmpty = true
+                    persistentTabsReceipt = null
                     val generation = ++latestGeneration
-                    debounceJob?.cancel()
-                    val job = controllerScope.launch {
+                    debounceTimerJob?.cancel()
+                    val timerJob = controllerScope.launch {
                         delay(tabsDebounceMs)
-                        commitTabsIfCurrent(generation, snapshot)
+                        // Launch I/O as a sibling child of controllerScope so cancelDebounce never cancels in-flight I/O.
+                        controllerScope.launch {
+                            commitTabsIfCurrent(generation, snapshot, forceRetry = false)
+                        }
                     }
-                    debounceJob = job
+                    debounceTimerJob = timerJob
                     pendingTabsFlush = PendingTabsWrite(
                         generation = generation,
-                        cancelDebounce = { job.cancel() },
-                        flush = { commitTabsIfCurrent(generation, snapshot) },
+                        snapshot = snapshot,
+                        cancelDebounce = { timerJob.cancel() },
+                        flush = { forceRetry -> commitTabsIfCurrent(generation, snapshot, forceRetry) },
                     )
                 }
         } finally {
             observerActive = false
-            debounceJob?.cancel()
+            debounceTimerJob?.cancel()
             pendingTabsFlush = null
+            tabsForceWriteCurrent = null
         }
     }
 
@@ -745,21 +1163,25 @@ internal class BrowserLocalPersistenceController(
         TabsReadResult.IoFailure
     }
 
-    private suspend fun persistTabsLocked(snapshot: PersistedTabsSnapshot) {
+    private suspend fun persistTabsLocked(snapshot: PersistedTabsSnapshot): ClientLocalStoreDurability? {
         val payload = encodeTabsSnapshot(snapshot)
-        try {
-            store.put(LocalStorageScope.Device, TabsStorageNamespace, OpenTabsStorageKey, payload)
+        return try {
+            store.putWithDurability(LocalStorageScope.Device, TabsStorageNamespace, OpenTabsStorageKey, payload)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: LocalStorageCapacityException) {
             logWarning("Workspace tabs persistence exceeded local storage capacity: ${failure.diagnosticSummary()}")
+            null
         } catch (failure: LocalStorageValidationException) {
             logWarning("Skipping workspace tabs persistence: ${failure.diagnosticSummary()}")
+            null
         } catch (failure: LocalStorageIOException) {
             logWarning("Workspace tabs persistence unavailable: ${failure.diagnosticSummary()}")
+            null
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             logWarning("Unexpected workspace tabs persistence failure: ${failure.diagnosticSummary()}")
+            null
         }
     }
 
@@ -797,6 +1219,16 @@ internal fun registerBrowserPageFlush(onFlush: () -> Unit): AutoCloseable {
     return AutoCloseable {
         document.removeEventListener("visibilitychange", visibilityListener)
         window.removeEventListener("pagehide", pageHideListener)
+    }
+}
+
+internal fun registerBrowserPageHide(onPageHide: () -> Unit): AutoCloseable {
+    val listener: (Event) -> Unit = {
+        onPageHide()
+    }
+    window.addEventListener("pagehide", listener)
+    return AutoCloseable {
+        window.removeEventListener("pagehide", listener)
     }
 }
 

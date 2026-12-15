@@ -1,4 +1,8 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, kotlin.js.ExperimentalWasmJsInterop::class)
+@file:OptIn(
+    androidx.compose.ui.ExperimentalComposeUiApi::class,
+    kotlin.js.ExperimentalWasmJsInterop::class,
+    kotlinx.coroutines.ExperimentalCoroutinesApi::class,
+)
 
 package io.github.stream29.kodex.app.web
 
@@ -54,6 +58,9 @@ import org.w3c.dom.events.Event
 import kotlin.js.JsAny
 import kotlin.js.JsString
 import kotlin.js.Promise
+import kotlin.js.toJsString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 private enum class CloudAuthPhase {
     CheckingSession,
@@ -87,9 +94,10 @@ public actual fun main(args: Array<String>) {
         onReady = {
             var mounted = false
             val mount: () -> Unit = {
-                if (!mounted && isBrowserAuthAdmitted()) {
+                if (!mounted && isBrowserAuthAdmitted() && !isBrowserRendererUnrecoverable()) {
                     mounted = true
                     val app = document.getElementById("kodex-app") as HTMLElement
+                    ensureBrowserRendererFailureListener()
                     markBootAppMounted()
                     ComposeViewport(app) {
                         val host = remember { BrowserCloudHost(GeneratedKodexApplicationVersion) }
@@ -117,7 +125,12 @@ internal interface CloudBrowserHost {
     fun isSessionGenerationCurrent(generation: Int): Boolean = true
     fun onSignOutStarted() {}
     fun onSessionRevoked() {}
-    fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)? = null) {}
+    fun onWorkspaceActive(
+        active: Boolean,
+        onBfCacheExpire: ((String) -> Unit)? = null,
+        onFlushPersistence: ((Boolean) -> Promise<JsString>)? = null,
+    ) {}
+    fun isRendererUnrecoverable(): Boolean = false
     fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
 }
 
@@ -177,13 +190,19 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         revokeBrowserSessionUi()
     }
 
-    override fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)?) {
+    override fun onWorkspaceActive(
+        active: Boolean,
+        onBfCacheExpire: ((String) -> Unit)?,
+        onFlushPersistence: ((Boolean) -> Promise<JsString>)?,
+    ) {
         if (active && onBfCacheExpire != null) {
-            activateBrowserWorkspaceLifecycle(onBfCacheExpire)
+            activateBrowserWorkspaceLifecycle(onBfCacheExpire, onFlushPersistence)
         } else {
             deactivateBrowserWorkspaceLifecycle()
         }
     }
+
+    override fun isRendererUnrecoverable(): Boolean = isBrowserRendererUnrecoverable()
 
     override fun setKotlinResumeHook(onResume: (() -> Unit)?) {
         if (onResume != null) {
@@ -292,6 +311,7 @@ internal fun CloudBrowserApplication(
                     phase = CloudAuthPhase.BrowserSignIn
                     host.waitForSignIn(workspaceFailure)
                     workspaceFailure = null
+                    if (host.isRendererUnrecoverable()) break
                     phase = CloudAuthPhase.CheckingSession
                     status = host.fetchSession()
                     sessionGeneration = host.currentSessionGeneration()
@@ -311,6 +331,11 @@ internal fun CloudBrowserApplication(
                     sessionGeneration = host.currentSessionGeneration()
                     continue
                 }
+                if (host.isRendererUnrecoverable()) {
+                    tokenLabel = null
+                    host.onWorkspaceActive(false, null, null)
+                    break
+                }
 
                 signingOut = false
                 signOutFailure = null
@@ -319,6 +344,9 @@ internal fun CloudBrowserApplication(
                 var exitReason: WorkspaceExitReason? = null
                 workspaceFailure = try {
                     host.withWorkspace { app ->
+                        if (host.isRendererUnrecoverable()) {
+                            return@withWorkspace
+                        }
                         val exitSignal = CompletableDeferred<WorkspaceExitReason>()
                         val localStore = openLocalStore()
                         val persistenceController = app.viewModel?.let { viewModel ->
@@ -330,6 +358,8 @@ internal fun CloudBrowserApplication(
                             )
                         }
                         val barrier = BrowserLocalPersistenceBarrier(localStore, persistenceController)
+                        // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
+                        barrier.start()
                         val session = ActiveWorkspaceSession(
                             workspace = app,
                             barrier = barrier,
@@ -337,9 +367,41 @@ internal fun CloudBrowserApplication(
                         )
                         retryDelay = 1_000L
                         activeWorkspace = session
-                        host.onWorkspaceActive(true) { diagnostic ->
-                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                        val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
+                            createFlushReceiptPromise { resolveJson ->
+                                val deferred = barrier.launchFlushForRecovery(forceVerify)
+                                if (deferred == null) {
+                                    resolveJson(
+                                        encodeFlushReceiptJson(
+                                            BrowserPersistenceFlushResult(
+                                                confirmed = false,
+                                                reason = "persistence-unregistered",
+                                            ),
+                                        ).toJsString(),
+                                    )
+                                } else {
+                                    deferred.invokeOnCompletion { error ->
+                                        val result = if (error != null || deferred.isCancelled) {
+                                            BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
+                                        } else {
+                                            try {
+                                                deferred.getCompleted()
+                                            } catch (_: Throwable) {
+                                                BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
+                                            }
+                                        }
+                                        resolveJson(encodeFlushReceiptJson(result).toJsString())
+                                    }
+                                }
+                            }
                         }
+                        host.onWorkspaceActive(
+                            active = true,
+                            onBfCacheExpire = { diagnostic ->
+                                exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                            },
+                            onFlushPersistence = flushBridge,
+                        )
                         try {
                             exitReason = coroutineScope {
                                 val expiryWatcher = launch {
@@ -355,9 +417,10 @@ internal fun CloudBrowserApplication(
                                 }
                             }
                         } finally {
+                            // Imperative frameless close barrier: unregister flush hook, await controllerJob, then close store.
+                            host.onWorkspaceActive(false, null, null)
                             barrier.beginAsyncClose()
                             activeWorkspace = null
-                            host.onWorkspaceActive(false, null)
                             tokenLabel = null
                             barrier.closeAndAwait()
                         }
@@ -371,8 +434,12 @@ internal fun CloudBrowserApplication(
                     failure.browserDiagnostic()
                 } finally {
                     activeWorkspace = null
-                    host.onWorkspaceActive(false, null)
+                    host.onWorkspaceActive(false, null, null)
                     tokenLabel = null
+                }
+
+                if (host.isRendererUnrecoverable() && exitReason == null) {
+                    break
                 }
 
                 when (val reason = exitReason) {
@@ -382,6 +449,7 @@ internal fun CloudBrowserApplication(
                         signOutFailure = null
                         phase = CloudAuthPhase.BrowserSignIn
                         host.waitForSignIn(null)
+                        if (host.isRendererUnrecoverable()) break
                         phase = CloudAuthPhase.CheckingSession
                         status = host.fetchSession()
                         sessionGeneration = host.currentSessionGeneration()
@@ -399,6 +467,7 @@ internal fun CloudBrowserApplication(
                         phase = CloudAuthPhase.BrowserSignIn
                         host.waitForSignIn(message)
                         message = null
+                        if (host.isRendererUnrecoverable()) break
                         phase = CloudAuthPhase.CheckingSession
                         status = host.fetchSession()
                         sessionGeneration = host.currentSessionGeneration()
@@ -604,15 +673,41 @@ private external fun notifyBrowserSignOutStarted()
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
 private external fun revokeBrowserSessionUi()
 
-@JsFun("""(onBfCacheExpire) => {
+@JsFun("""(onBfCacheExpire, onFlushPersistence) => {
     globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
         onBfCacheExpire: (diagnostic) => onBfCacheExpire(String(diagnostic ?? "Session expired.")),
+        flushPersistence: typeof onFlushPersistence === "function"
+            ? (forceVerify) => Promise.resolve(onFlushPersistence(Boolean(forceVerify))).then((raw) => {
+                try {
+                    return JSON.parse(String(raw ?? "{}"));
+                } catch {
+                    return { confirmed: false, reason: "invalid-flush-receipt" };
+                }
+            })
+            : null,
     });
 }""")
-private external fun activateBrowserWorkspaceLifecycle(onBfCacheExpire: (String) -> Unit)
+private external fun activateBrowserWorkspaceLifecycle(
+    onBfCacheExpire: (String) -> Unit,
+    onFlushPersistence: ((Boolean) -> Promise<JsString>)?,
+)
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")
 private external fun deactivateBrowserWorkspaceLifecycle()
+
+@JsFun("() => Boolean(globalThis.kodexBrowserAuth?.isRendererUnrecoverable?.())")
+private external fun isBrowserRendererUnrecoverable(): Boolean
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.ensureRendererFailureListener?.(); }")
+private external fun ensureBrowserRendererFailureListener()
+
+@JsFun("(executor) => new Promise((resolve) => { executor(resolve); })")
+private external fun createFlushReceiptPromise(executor: ((JsString) -> Unit) -> Unit): Promise<JsString>
+
+private fun encodeFlushReceiptJson(result: BrowserPersistenceFlushResult): String = buildJsonObject {
+    put("confirmed", result.confirmed)
+    put("reason", result.reason)
+}.toString()
 
 @JsFun("(onResume) => { globalThis.kodexBrowserAuth?.setKotlinResumeHook?.(onResume); }")
 private external fun setBrowserKotlinResumeHook(onResume: () -> Unit)

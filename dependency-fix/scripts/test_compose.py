@@ -31,8 +31,18 @@ def make_pom(module, version, extra_dep=""):
     ).encode("utf-8")
 
 
-def make_module(spec, version, file_map, component_url=None, extra_variant=None, dep_version="1.11.1"):
+def make_module(
+    spec,
+    version,
+    file_map,
+    component_url=None,
+    extra_variant=None,
+    dep_version="1.11.1",
+    include_resources=True,
+    resources_filename=None,
+):
     stem = f"{spec['module']}-{version}"
+
     def file_entry(filename, logical_name=None):
         data = file_map[filename]
         return {
@@ -89,7 +99,8 @@ def make_module(spec, version, file_map, component_url=None, extra_variant=None,
             "files": [file_entry(f"{stem}-sources.jar")],
         },
     ]
-    if spec["leaf"] == "ui":
+    if spec["leaf"] == "ui" and include_resources:
+        res_file = resources_filename or f"{stem}-kotlin_resources.kotlin_resources.zip"
         variants.append(
             {
                 "name": "wasmJsResourcesElements-published",
@@ -101,7 +112,7 @@ def make_module(spec, version, file_map, component_url=None, extra_variant=None,
                 },
                 "files": [
                     file_entry(
-                        f"{stem}-kotlin_resources.kotlin_resources.zip",
+                        res_file,
                         logical_name=f"ui-{version}.kotlin_resources.zip",
                     )
                 ],
@@ -113,89 +124,105 @@ def make_module(spec, version, file_map, component_url=None, extra_variant=None,
 
 
 class ComposePublicationTest(unittest.TestCase):
-    def test_committed_recipe_targets_ui_text_only_and_binds_authorized_digests(self):
-        self.assertEqual(compose.ACTIVE_RECIPE["leaf"], "ui-text")
+    def test_committed_recipe_targets_ui_and_fails_closed_until_step_f_authorization(self):
+        self.assertEqual(compose.ACTIVE_RECIPE["leaf"], "ui")
         self.assertEqual(compose.ACTIVE_RECIPE["pinnedUiWasmVersion"], "1.11.1-kodex.f055e1ea6835")
-        self.assertEqual(
-            compose.ACTIVE_RECIPE["authorizedCommit"],
-            "6e550fd2196e03e66eef40d6a1687bb266b415cd",
-        )
-        expected_version = "1.11.1-kodex.6e550fd2196e"
-        authorized_files = compose.ACTIVE_RECIPE["authorizedFiles"]
-        self.assertEqual(
-            set(authorized_files),
-            compose.expected_payload_paths(compose.LEAVES["ui-text"], expected_version),
-        )
-        self.assertEqual(
-            compose.ACTIVE_RECIPE["authorizedPayloadSha256"],
-            compose.canonical_payload_sha256(
-                {path: {"sha256": digest} for path, digest in authorized_files.items()}
-            ),
-        )
+        self.assertEqual(compose.ACTIVE_RECIPE["pinnedUiTextWasmVersion"], "1.11.1-kodex.6e550fd2196e")
+        # Before Step F authorization, committed recipe MUST fail closed.
+        if compose.ACTIVE_RECIPE["authorizedCommit"] is None:
+            self.assertIsNone(compose.ACTIVE_RECIPE["authorizedFiles"])
+            self.assertIsNone(compose.ACTIVE_RECIPE["authorizedPayloadSha256"])
+            with tempfile.TemporaryDirectory() as temporary:
+                root, identity, _, _ = self.build_bundle(Path(temporary), leaf="ui")
+                with self.assertRaisesRegex(ValueError, "Missing authorized payload SHA-256"):
+                    compose.payload(root, identity, recipe=compose.ACTIVE_RECIPE)
+        else:
+            commit = compose.ACTIVE_RECIPE["authorizedCommit"]
+            expected_version = f"1.11.1-kodex.{commit[:12]}"
+            authorized_files = compose.ACTIVE_RECIPE["authorizedFiles"]
+            self.assertEqual(
+                set(authorized_files),
+                compose.expected_payload_paths(compose.LEAVES["ui"], expected_version),
+            )
+            self.assertEqual(
+                compose.ACTIVE_RECIPE["authorizedPayloadSha256"],
+                compose.canonical_payload_sha256(authorized_files),
+            )
 
         rendered_sh = compose.render_recipe(compose.ACTIVE_RECIPE, fmt="sh")
-        self.assertIn("COMPOSE_LEAF=ui-text", rendered_sh)
-        self.assertIn("COMPOSE_MODULE=ui-text-wasm-js", rendered_sh)
-        self.assertIn(
-            "COMPOSE_GRADLE_TASK=:ui-text:publishWasmJsPublicationToForkStagingRepository",
-            rendered_sh,
-        )
+        self.assertIn("COMPOSE_LEAF=ui", rendered_sh)
+        self.assertIn("COMPOSE_MODULE=ui-wasm-js", rendered_sh)
+        self.assertIn("COMPOSE_GRADLE_TASK=:publishWasmJsPublicationToForkStagingRepository", rendered_sh)
         self.assertIn("COMPOSE_PINNED_UI_VERSION=1.11.1-kodex.f055e1ea6835", rendered_sh)
+        self.assertIn("COMPOSE_PINNED_UI_TEXT_VERSION=1.11.1-kodex.6e550fd2196e", rendered_sh)
 
-        unauth_recipe = {
-            "leaf": "ui-text",
-            "pinnedUiWasmVersion": compose.PINNED_UI_WASM_VERSION,
-            "authorizedCommit": None,
-            "authorizedFiles": None,
-            "authorizedPayloadSha256": None,
-        }
-        with tempfile.TemporaryDirectory() as temporary:
-            root, identity, _, _ = self.build_bundle(Path(temporary), leaf="ui-text")
-            with self.assertRaisesRegex(ValueError, "Missing authorized payload SHA-256"):
-                compose.payload(root, identity, recipe=unauth_recipe)
-
-    def test_refuses_republishing_pinned_ui_wasm_coordinate(self):
-        pinned_commit = "f055e1ea6835" + "0" * 28
-        recipe = {
+    def test_refuses_republishing_pinned_ui_and_ui_text_coordinates(self):
+        pinned_ui_commit = "f055e1ea6835" + "0" * 28
+        recipe_ui = {
             "leaf": "ui",
             "pinnedUiWasmVersion": compose.PINNED_UI_WASM_VERSION,
-            "authorizedCommit": pinned_commit,
+            "pinnedUiTextWasmVersion": compose.PINNED_UI_TEXT_WASM_VERSION,
+            "authorizedCommit": pinned_ui_commit,
             "authorizedFiles": {},
             "authorizedPayloadSha256": "0" * 64,
         }
-        wanted = {
+        wanted_ui = {
             "sourcePath": compose.SOURCE,
             "repository": compose.REPOSITORY,
             "leaf": "ui",
             "module": "ui-wasm-js",
-            "commit": pinned_commit,
+            "commit": pinned_ui_commit,
             "tree": "b" * 40,
             "version": compose.PINNED_UI_WASM_VERSION,
         }
         with self.assertRaisesRegex(ValueError, "Refusing to republish"):
-            compose.verify_authorized_digests(wanted, {}, recipe=recipe)
+            compose.verify_authorized_digests(wanted_ui, {}, recipe=recipe_ui)
 
-    def test_requires_all_ax_and_text_regressions_for_ui_text(self):
-        required = compose.LEAVES["ui-text"]["requiredTests"]
+        pinned_text_commit = "6e550fd2196e" + "0" * 28
+        recipe_text = {
+            "leaf": "ui-text",
+            "pinnedUiWasmVersion": compose.PINNED_UI_WASM_VERSION,
+            "pinnedUiTextWasmVersion": compose.PINNED_UI_TEXT_WASM_VERSION,
+            "authorizedCommit": pinned_text_commit,
+            "authorizedFiles": {},
+            "authorizedPayloadSha256": "0" * 64,
+        }
+        wanted_text = {
+            "sourcePath": compose.SOURCE,
+            "repository": compose.REPOSITORY,
+            "leaf": "ui-text",
+            "module": "ui-text-wasm-js",
+            "commit": pinned_text_commit,
+            "tree": "b" * 40,
+            "version": compose.PINNED_UI_TEXT_WASM_VERSION,
+        }
+        with self.assertRaisesRegex(ValueError, "Refusing to republish"):
+            compose.verify_authorized_digests(wanted_text, {}, recipe=recipe_text)
+
+    def test_requires_all_16_ax_text_and_webgl_regressions_for_ui(self):
+        required = compose.LEAVES["ui"]["requiredTests"]
         self.assertEqual(len(compose.AX_REGRESSIONS), 4)
         self.assertEqual(len(compose.TEXT_REGRESSIONS), 5)
-        self.assertEqual(len(required), 9)
+        self.assertEqual(len(compose.WEBGL_REGRESSIONS), 7)
+        self.assertEqual(len(required), 16)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.write_report(root, required)
             self.assertEqual({"tests.xml"}, set(compose.verify_regressions(root, required)))
-            # Missing even one PreparedTypefaceTest probe must fail.
-            self.write_report(root, compose.AX_REGRESSIONS)
-            with self.assertRaisesRegex(ValueError, "required binary regressions"):
-                compose.verify_regressions(root, required)
-            # Missing one AX regression must fail.
-            missing_one_ax = required - {next(iter(compose.AX_REGRESSIONS))}
-            self.write_report(root, missing_one_ax)
-            with self.assertRaisesRegex(ValueError, "required binary regressions"):
-                compose.verify_regressions(root, required)
+
+            # Missing any single WebGL, Text, or AX regression must fail.
+            for probe_name in (
+                next(iter(compose.WEBGL_REGRESSIONS)),
+                next(iter(compose.TEXT_REGRESSIONS)),
+                next(iter(compose.AX_REGRESSIONS)),
+            ):
+                with self.subTest(missing=probe_name):
+                    self.write_report(root, required - {probe_name})
+                    with self.assertRaisesRegex(ValueError, "required binary regressions"):
+                        compose.verify_regressions(root, required)
 
     def test_rejects_failures_skips_and_duplicates(self):
-        required = compose.LEAVES["ui-text"]["requiredTests"]
+        required = compose.LEAVES["ui"]["requiredTests"]
         for failure in ("failure", "error", "skipped"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -204,39 +231,30 @@ class ComposePublicationTest(unittest.TestCase):
                     compose.verify_regressions(root, required)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            self.write_report(root, [*required, next(iter(compose.TEXT_REGRESSIONS))])
+            self.write_report(root, [*required, next(iter(compose.WEBGL_REGRESSIONS))])
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 compose.verify_regressions(root, required)
 
-    def test_ui_text_bundle_enforces_exact_four_file_closure_and_unique_name(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui-text")
-            expected, marker = compose.payload(root, identity, recipe=recipe)
-            # 4 payloads + 1 marker = 5 files, each with 4 checksum sidecars => 25 entries.
-            self.assertEqual(25, len(expected))
-            self.assertIn(marker, expected)
-            self.assertEqual(compose.digest(expected[marker]).encode(), expected[marker + ".sha256"])
-
-        # Legacy 5-file ui leaf remains supported for explicit multi-leaf recipes.
+    def test_ui_bundle_enforces_exact_five_file_closure_and_exact_unique_name(self):
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui")
             expected, marker = compose.payload(root, identity, recipe=recipe)
+            # 5 payloads + 1 marker = 6 files, each with 4 checksum sidecars => 30 entries.
             self.assertEqual(30, len(expected))
             self.assertIn(marker, expected)
+            self.assertEqual(compose.digest(expected[marker]).encode(), expected[marker + ".sha256"])
 
-    def test_ui_text_rejects_kotlin_resources_fifth_file_and_wrong_klib_unique_name(self):
+        # Wrong-leaf KLIB unique_name (ui-text prefix match trap!) MUST be rejected when validating ui leaf.
         with tempfile.TemporaryDirectory() as temporary:
-            root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui-text")
-            version = identity["version"]
-            extra = (
-                root / "repo" / "org/jetbrains/compose/ui/ui-text-wasm-js"
-                / version / f"ui-text-wasm-js-{version}-kotlin_resources.kotlin_resources.zip"
+            root, identity, recipe, _ = self.build_bundle(
+                Path(temporary),
+                leaf="ui",
+                klib_unique_name=r"org.jetbrains.compose.ui\:ui-text",
             )
-            extra.write_bytes(b"unexpected-5th-file")
-            with self.assertRaisesRegex(ValueError, "Unexpected bundle files"):
+            with self.assertRaisesRegex(ValueError, "KLIB unique_name mismatch"):
                 compose.payload(root, identity, recipe=recipe)
 
-        # Wrong KLIB unique_name (ui instead of ui-text) must be rejected.
+        # Wrong-leaf KLIB unique_name (ui instead of ui-text) MUST be rejected when validating ui-text leaf.
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(
                 Path(temporary),
@@ -250,23 +268,55 @@ class ComposePublicationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(
                 Path(temporary),
-                leaf="ui-text",
+                leaf="ui",
                 builtins_platform="JVM",
             )
             with self.assertRaisesRegex(ValueError, "Not a Wasm KLIB"):
                 compose.payload(root, identity, recipe=recipe)
 
-    def test_rejects_source_mismatch_root_redirect_and_fork_dependency(self):
+    def test_ui_rejects_missing_or_wrong_resources_zip_and_extra_files(self):
+        # Missing resources variant in .module must be rejected for ui leaf.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, identity, recipe, _ = self.build_bundle(
+                Path(temporary),
+                leaf="ui",
+                include_resources=False,
+            )
+            with self.assertRaisesRegex(ValueError, "Missing required variant roles"):
+                compose.payload(root, identity, recipe=recipe)
+
+        # Extra unexpected file in bundle repo must be rejected.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui")
+            version = identity["version"]
+            extra = root / "repo" / "org/jetbrains/compose/ui/ui-wasm-js" / version / "unexpected.zip"
+            extra.write_bytes(b"rogue")
+            with self.assertRaisesRegex(ValueError, "Unexpected bundle files"):
+                compose.payload(root, identity, recipe=recipe)
+
+        # ui-text rejects a 5th kotlin_resources file.
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui-text")
+            version = identity["version"]
+            extra = (
+                root / "repo" / "org/jetbrains/compose/ui/ui-text-wasm-js"
+                / version / f"ui-text-wasm-js-{version}-kotlin_resources.kotlin_resources.zip"
+            )
+            extra.write_bytes(b"unexpected-5th-file")
+            with self.assertRaisesRegex(ValueError, "Unexpected bundle files"):
+                compose.payload(root, identity, recipe=recipe)
+
+    def test_rejects_source_mismatch_root_redirect_and_fork_dependency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, identity, recipe, _ = self.build_bundle(Path(temporary), leaf="ui")
             with self.assertRaisesRegex(ValueError, "identity mismatch"):
                 compose.payload(root, {**identity, "commit": "b" * 40}, recipe=recipe)
 
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(
                 Path(temporary),
-                leaf="ui-text",
-                component_url="../../ui-text/unpublished.module",
+                leaf="ui",
+                component_url="../../ui/unpublished.module",
             )
             with self.assertRaisesRegex(ValueError, "self-contained"):
                 compose.payload(root, identity, recipe=recipe)
@@ -274,18 +324,18 @@ class ComposePublicationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root, identity, recipe, _ = self.build_bundle(
                 Path(temporary),
-                leaf="ui-text",
-                dep_version="1.11.1-kodex.f055e1ea6835",
+                leaf="ui",
+                dep_version="1.11.1-kodex.6e550fd2196e",
             )
             with self.assertRaisesRegex(ValueError, "dependency closure must remain official"):
                 compose.payload(root, identity, recipe=recipe)
 
-    def test_seal_verifies_authorized_four_file_digests_and_blocks_any_byte_drift(self):
+    def test_seal_and_payload_block_tampering_any_of_five_files_even_if_receipt_rewritten(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary) / "workspace"
             commit = "1234567890ab" + "c" * 28
             tree = "d" * 40
-            recipe, wanted, files_meta = self.prepare_producer_workspace(workspace, commit, tree)
+            recipe, wanted, files_meta = self.prepare_producer_workspace(workspace, commit, tree, leaf="ui")
 
             def fake_git(root, *args):
                 if args == ("rev-parse", "HEAD"):
@@ -301,16 +351,16 @@ class ComposePublicationTest(unittest.TestCase):
                 raise AssertionError(f"Unexpected git call: {args}")
 
             with patch("compose.git", side_effect=fake_git):
-                # 1. Exact matching authorized 4-file digests => seal succeeds.
+                # 1. Exact matching authorized 5-file sizes + SHA-256 digests => seal succeeds.
                 bundle_ok = Path(temporary) / "bundle-ok"
                 compose.seal(workspace, bundle_ok, recipe=recipe)
                 expected, marker = compose.payload(bundle_ok, wanted, recipe=recipe)
-                self.assertEqual(25, len(expected))
+                self.assertEqual(30, len(expected))
                 self.assertIn(marker, expected)
 
                 # 2. Missing authorization => seal aborts without creating bundle.
                 unauth_recipe = {
-                    **compose.ACTIVE_RECIPE,
+                    **recipe,
                     "authorizedCommit": None,
                     "authorizedFiles": None,
                     "authorizedPayloadSha256": None,
@@ -320,10 +370,35 @@ class ComposePublicationTest(unittest.TestCase):
                     compose.seal(workspace, bundle_unauth, recipe=unauth_recipe)
                 self.assertFalse(bundle_unauth.exists())
 
-                # 3. Single-byte drift in rebuilt klib (even with matching publication.json) => blocked!
+                # 3. Tamper kotlin_resources.zip in bundle AND rewrite bundle.json self-receipt => payload() MUST reject!
+                res_rel = next(p for p in sorted(files_meta) if p.endswith("-kotlin_resources.kotlin_resources.zip"))
+                tampered_res = b"fixture-resources-tampered"
+                (bundle_ok / "repo" / res_rel).write_bytes(tampered_res)
+                # Also update .module inside bundle to stay internally consistent, then rewrite bundle.json!
+                bundle_manifest = json.loads((bundle_ok / "bundle.json").read_text())
+                mod_rel = next(p for p in sorted(files_meta) if p.endswith(".module"))
+                mod_doc = json.loads((bundle_ok / "repo" / mod_rel).read_text())
+                for variant in mod_doc["variants"]:
+                    for item in variant["files"]:
+                        if item["url"] == res_rel.rsplit("/", 1)[-1]:
+                            item["size"] = len(tampered_res)
+                            for alg in ("md5", "sha1", "sha256", "sha512"):
+                                item[alg] = hashlib.new(alg, tampered_res).hexdigest()
+                new_mod_bytes = json.dumps(mod_doc, indent=2).encode("utf-8")
+                (bundle_ok / "repo" / mod_rel).write_bytes(new_mod_bytes)
+                bundle_manifest["files"][res_rel] = {"size": len(tampered_res), "sha256": compose.digest(tampered_res)}
+                bundle_manifest["files"][mod_rel] = {"size": len(new_mod_bytes), "sha256": compose.digest(new_mod_bytes)}
+                bundle_manifest["payloadSha256"] = compose.canonical_payload_sha256(bundle_manifest["files"])
+                (bundle_ok / "bundle.json").write_text(json.dumps(bundle_manifest, indent=2))
+                with self.assertRaisesRegex(ValueError, "size mismatch|SHA-256 mismatch"):
+                    compose.payload(bundle_ok, wanted, recipe=recipe)
+
+                # 4. Tamper 1 of 5 files in producer verified-maven AND rewrite publication.json => seal() MUST reject!
                 klib_rel = next(p for p in sorted(files_meta) if p.endswith(".klib"))
                 klib_file = workspace / compose.SOURCE / "build/verified-maven" / klib_rel
-                drifted_klib = make_klib(r"org.jetbrains.compose.ui\:ui-text") + b"\x00"
+                orig_klib = klib_file.read_bytes()
+                # Same-size single-bit flip in trailing byte or append byte => blocked by SHA-256 / size check!
+                drifted_klib = orig_klib[:-1] + bytes([orig_klib[-1] ^ 0x01])
                 klib_file.write_bytes(drifted_klib)
                 receipt_path = workspace / compose.SOURCE / "build/publication.json"
                 receipt = json.loads(receipt_path.read_text())
@@ -339,7 +414,20 @@ class ComposePublicationTest(unittest.TestCase):
                     compose.seal(workspace, bundle_drift, recipe=recipe)
                 self.assertFalse(bundle_drift.exists())
 
-                # 4. Authorized commit mismatch => blocked!
+                # Restore klib and verify wrong authorized size is also rejected.
+                klib_file.write_bytes(orig_klib)
+                receipt["files"][klib_rel] = {"size": len(orig_klib), "sha256": compose.digest(orig_klib)}
+                receipt["payloadSha256"] = compose.canonical_payload_sha256(receipt["files"])
+                receipt_path.write_text(json.dumps(receipt, indent=2))
+                bad_size_files = {k: dict(v) for k, v in recipe["authorizedFiles"].items()}
+                bad_size_files[klib_rel]["size"] += 1
+                bad_size_recipe = {**recipe, "authorizedFiles": bad_size_files}
+                bundle_bad_size = Path(temporary) / "bundle-bad-size"
+                with self.assertRaisesRegex(ValueError, "Rebuilt payload size mismatch"):
+                    compose.seal(workspace, bundle_bad_size, recipe=bad_size_recipe)
+                self.assertFalse(bundle_bad_size.exists())
+
+                # 5. Authorized commit mismatch => blocked!
                 bundle_bad_commit = Path(temporary) / "bundle-bad-commit"
                 bad_commit_recipe = {**recipe, "authorizedCommit": "e" * 40}
                 with self.assertRaisesRegex(ValueError, "does not match authorized recipe commit"):
@@ -353,6 +441,7 @@ class ComposePublicationTest(unittest.TestCase):
         self.assertIn("compose.py seal --bundle", workflow)
         self.assertIn("compose.py publish --bundle", workflow)
         self.assertIn("publication.py prepare --leaf", workflow)
+        self.assertIn("COMPOSE_PINNED_UI_TEXT_VERSION", workflow)
         self.assertEqual(workflow.count("packages: write"), 1)
         build_job = workflow.split("\n  build:\n")[1].split("\n  publish:\n")[0]
         publish_job = workflow.split("\n  publish:\n")[1]
@@ -360,7 +449,6 @@ class ComposePublicationTest(unittest.TestCase):
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", build_job)
         self.assertNotIn("packages: write", build_job)
         self.assertIn("packages: write", publish_job)
-        # Workflow dispatch must not expose an ad-hoc leaf override parameter.
         on_section = workflow.split("\npermissions:\n")[0]
         self.assertNotIn("leaf:", on_section)
 
@@ -378,6 +466,7 @@ class ComposePublicationTest(unittest.TestCase):
         builtins_platform="WASM",
         component_url=None,
         dep_version="1.11.1",
+        include_resources=True,
     ):
         spec = compose.LEAVES[leaf]
         stem = f"{spec['module']}-{version}"
@@ -395,6 +484,7 @@ class ComposePublicationTest(unittest.TestCase):
             data,
             component_url=component_url,
             dep_version=dep_version,
+            include_resources=include_resources,
         )
         return data
 
@@ -402,11 +492,12 @@ class ComposePublicationTest(unittest.TestCase):
     def build_bundle(
         cls,
         root,
-        leaf="ui-text",
+        leaf="ui",
         klib_unique_name=None,
         builtins_platform="WASM",
         component_url=None,
         dep_version="1.11.1",
+        include_resources=True,
     ):
         spec = compose.LEAVES[leaf]
         commit = "a" * 40
@@ -429,6 +520,7 @@ class ComposePublicationTest(unittest.TestCase):
             builtins_platform=builtins_platform,
             component_url=component_url,
             dep_version=dep_version,
+            include_resources=include_resources,
         )
         files = {}
         for name, content in data.items():
@@ -453,14 +545,15 @@ class ComposePublicationTest(unittest.TestCase):
         recipe = {
             "leaf": leaf,
             "pinnedUiWasmVersion": compose.PINNED_UI_WASM_VERSION,
+            "pinnedUiTextWasmVersion": compose.PINNED_UI_TEXT_WASM_VERSION,
             "authorizedCommit": commit,
-            "authorizedFiles": compose.sorted_payload_digests(files),
+            "authorizedFiles": compose.sorted_payload_entries(files),
             "authorizedPayloadSha256": payload_sha,
         }
         return root, identity, recipe, files
 
     @classmethod
-    def prepare_producer_workspace(cls, workspace, commit, tree, leaf="ui-text"):
+    def prepare_producer_workspace(cls, workspace, commit, tree, leaf="ui"):
         spec = compose.LEAVES[leaf]
         version = "1.11.1-kodex." + commit[:12]
         source = workspace / compose.SOURCE
@@ -505,8 +598,9 @@ class ComposePublicationTest(unittest.TestCase):
         recipe = {
             "leaf": leaf,
             "pinnedUiWasmVersion": compose.PINNED_UI_WASM_VERSION,
+            "pinnedUiTextWasmVersion": compose.PINNED_UI_TEXT_WASM_VERSION,
             "authorizedCommit": commit,
-            "authorizedFiles": compose.sorted_payload_digests(files),
+            "authorizedFiles": compose.sorted_payload_entries(files),
             "authorizedPayloadSha256": payload_sha,
         }
         return recipe, wanted, files

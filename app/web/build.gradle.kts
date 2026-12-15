@@ -91,6 +91,7 @@ val webVersion = tasks.register("webVersion") {
 }
 kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webVersion) }
 
+val composeUiVersion = resolveComposeUiWasmVersion()
 val composeUiNotices = configurations.create("composeUiNotices") {
     isCanBeConsumed = false
     isCanBeResolved = true
@@ -103,7 +104,7 @@ val composeUiTextNotices = configurations.create("composeUiTextNotices") {
     isTransitive = false
 }
 dependencies {
-    composeUiNotices("org.jetbrains.compose.ui:ui-wasm-js:${libs.versions.compose.ui.wasm.get()}:sources@jar")
+    composeUiNotices("org.jetbrains.compose.ui:ui-wasm-js:$composeUiVersion:sources@jar")
     if (isKodexComposeUiTextForkVersion(composeUiTextVersion)) {
         composeUiTextNotices("org.jetbrains.compose.ui:ui-text-wasm-js:$composeUiTextVersion:sources@jar")
     }

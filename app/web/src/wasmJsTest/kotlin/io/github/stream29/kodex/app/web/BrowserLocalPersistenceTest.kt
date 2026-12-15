@@ -46,6 +46,7 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.LocalStorageIOException
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
 import io.github.stream29.kodex.utils.localstorage.inMemoryClientLocalStore
@@ -896,6 +897,233 @@ internal val browserLocalPersistenceTest by testSuite {
             }
         }
     }
+
+    test("mixed InMemory->OPFS switch intercepts Reload until Retry save, and pagehide forces real durability probe") {
+        withPersistenceTestScope { scope ->
+            inMemoryClientLocalStore().use { backing ->
+                var currentDurability = ClientLocalStoreDurability.InMemory
+                var probeCount = 0
+                val store = InterceptingClientLocalStore(backing).apply {
+                    durabilityProvider = { currentDurability }
+                    onProbe = { _, _, _ -> probeCount++ }
+                }
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(
+                    scope = scope,
+                    viewModel = app,
+                    store = store,
+                    draftDebounceMs = 20L,
+                    tabsDebounceMs = 20L,
+                )
+                controller.start()
+                delay(20)
+
+                val tabA = app.openAgent(AgentId(101))
+                val tabB = app.openAgent(AgentId(102))
+                delay(20)
+                val agentA = assertNotNull(tabA.agent.value)
+                val agentB = assertNotNull(tabB.agent.value)
+
+                // Draft A writes under :memory: leader (receipt must NOT advance to Persistent).
+                agentA.composer.update("draft A written in memory")
+                delay(60)
+
+                // Leader switches to OPFS; draft B and tabs persist with Persistent receipts, A is untouched.
+                currentDurability = ClientLocalStoreDurability.Persistent
+                agentB.composer.update("draft B written in OPFS")
+                app.selectTab(tabA)
+                delay(60)
+
+                // Direct Reload (forceVerify = false) WITHOUT editing A MUST intercept because A lacks a Persistent receipt!
+                val beforeRetry = controller.flushPendingWithReceipt(forceVerify = false)
+                assertFalse(beforeRetry.confirmed, "Mixed :memory:->OPFS switch must intercept Reload when draft A has no Persistent receipt.")
+                assertTrue(beforeRetry.reason.contains("agent:101"), "Unexpected reason: ${beforeRetry.reason}")
+
+                // Clicking Retry save (forceVerify = true) actively re-writes unconfirmed A to OPFS and confirms!
+                val afterRetry = controller.flushPendingWithReceipt(forceVerify = true)
+                assertTrue(afterRetry.confirmed, "Retry save should persist A to OPFS and confirm: $afterRetry")
+
+                // pagehide invalidates session durability; Retry save MUST execute a real durability query (never zero-query fast path).
+                controller.onPageHide()
+                val probesBefore = probeCount
+                currentDurability = ClientLocalStoreDurability.Unknown
+                val afterPageHideUnknown = controller.flushPendingWithReceipt(forceVerify = true)
+                assertFalse(afterPageHideUnknown.confirmed, "Unknown durability after pagehide must not confirm.")
+                assertTrue(probeCount > probesBefore, "Retry save after pagehide must execute a real probe query.")
+
+                val probesBeforeOpfs = probeCount
+                currentDurability = ClientLocalStoreDurability.Persistent
+                val afterPageHidePersistent = controller.flushPendingWithReceipt(forceVerify = true)
+                assertTrue(afterPageHidePersistent.confirmed, "Retry save with Persistent OPFS after pagehide should confirm.")
+                assertTrue(probeCount > probesBeforeOpfs, "Retry save must re-probe session durability after pagehide.")
+
+                controller.close()
+                app.close()
+            }
+        }
+    }
+
+    test("blank delete failure stays retryable, tab replacement invalidates old receipt, quota eviction revokes receipt, and unregistered controller reports unconfirmed") {
+        withPersistenceTestScope { scope ->
+            // 1. Unregistered controller (controller == null) MUST report unconfirmed.
+            inMemoryClientLocalStore().use { backing ->
+                val barrier = BrowserLocalPersistenceBarrier(backing, controller = null)
+                val result = barrier.flushWithReceipt(forceVerify = false)
+                assertFalse(result.confirmed)
+                assertEquals("persistence-unregistered", result.reason)
+            }
+
+            // 2. Blank draft delete failure stays retryable in pendingDrafts; same key replaced tab instance invalidates old receipt.
+            inMemoryClientLocalStore().use { backing ->
+                var failDeletes = true
+                val store = InterceptingClientLocalStore(backing).apply {
+                    durabilityProvider = { ClientLocalStoreDurability.Persistent }
+                    onDelete = { _, namespace, _ ->
+                        if (namespace == DraftsStorageNamespace && failDeletes) {
+                            throw LocalStorageIOException("Simulated blank draft delete failure")
+                        }
+                    }
+                }
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(
+                    scope = scope,
+                    viewModel = app,
+                    store = store,
+                    draftDebounceMs = 20L,
+                    tabsDebounceMs = 20L,
+                )
+                controller.start()
+                delay(20)
+
+                val tab7 = app.openAgent(AgentId(7)) as StubAgentTabViewModel
+                delay(20)
+                val composer1 = assertNotNull(tab7.agent.value).composer
+                val rev1 = composer1.update("initial text")
+                delay(60)
+                assertTrue(controller.flushPendingWithReceipt(forceVerify = false).confirmed)
+
+                // Clearing to blank while delete fails must NOT falsely confirm.
+                assertTrue(composer1.clear(rev1))
+                delay(30)
+                assertFalse(
+                    controller.flushPendingWithReceipt(forceVerify = false).confirmed,
+                    "Failed blank-draft delete must stay retryable and block Reload.",
+                )
+
+                // Once delete succeeds, flushPendingWithReceipt retries pending delete and confirms.
+                failDeletes = false
+                assertTrue(controller.flushPendingWithReceipt(forceVerify = false).confirmed)
+                assertNull(backing.get(deviceScope, DraftsStorageNamespace, agentDraftStorageKey(AgentId(7))))
+
+                // Replace composer instance on the SAME key (AgentId(7)): old receipt must NOT satisfy new composer!
+                composer1.update("persisted on instance 1")
+                delay(60)
+                assertTrue(controller.flushPendingWithReceipt(forceVerify = false).confirmed)
+                val agent2 = app.attachAgent(tab7)
+                delay(30)
+                // Restore filled agent2.composer, then user edits before write completes under failing store:
+                store.durabilityProvider = { ClientLocalStoreDurability.InMemory }
+                agent2.composer.update("persisted on instance 1") // same text, new instance + revision!
+                delay(60)
+                assertFalse(
+                    controller.flushPendingWithReceipt(forceVerify = false).confirmed,
+                    "Receipt bound to previous composer instance must never confirm replacement instance on same key.",
+                )
+
+                controller.close()
+                app.close()
+            }
+
+            // 3. Quota eviction of active draft A by draft B revokes A's earlier Persistent receipt.
+            inMemoryClientLocalStore().use { backing ->
+                val store = InterceptingClientLocalStore(backing).apply {
+                    durabilityProvider = { ClientLocalStoreDurability.Persistent }
+                }
+                val chunk = "z".repeat(51_970)
+                for (id in 2..10) {
+                    backing.put(deviceScope, DraftsStorageNamespace, agentDraftStorageKey(AgentId(id)), encodeDraftEnvelope(chunk, id * 1000L))
+                }
+                var clock = 500L // oldest timestamp so A gets evicted first!
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(
+                    scope = scope,
+                    viewModel = app,
+                    store = store,
+                    nowMs = { clock },
+                    draftDebounceMs = 20L,
+                    tabsDebounceMs = 20L,
+                )
+                controller.start()
+                delay(20)
+
+                val tabA = app.openAgent(AgentId(1))
+                delay(20)
+                assertNotNull(tabA.agent.value).composer.update(chunk)
+                delay(60)
+                assertTrue(controller.flushPendingWithReceipt(forceVerify = false).confirmed)
+
+                // Now write a 60 KiB draft in NewSession that exceeds 512 KiB budget and evicts active draft A (agent:1)!
+                clock = 99_000L
+                app.newSession.composer.update("w".repeat(60_000))
+                delay(60)
+                assertNull(backing.get(deviceScope, DraftsStorageNamespace, agentDraftStorageKey(AgentId(1))))
+                assertFalse(
+                    controller.flushPendingWithReceipt(forceVerify = false).confirmed,
+                    "Quota eviction of active draft A must revoke A's Persistent receipt.",
+                )
+
+                controller.close()
+                app.close()
+            }
+
+            // 4. cancelDebounce never cancels in-flight I/O, and closeAndJoin waits for flush before store.close().
+            inMemoryClientLocalStore().use { backing ->
+                val putStarted = CompletableDeferred<Unit>()
+                val putGate = CompletableDeferred<Unit>()
+                var putCompleted = false
+                val events = mutableListOf<String>()
+                val store = InterceptingClientLocalStore(backing).apply {
+                    durabilityProvider = { ClientLocalStoreDurability.Persistent }
+                    onPut = { _, namespace, _, _ ->
+                        if (namespace == DraftsStorageNamespace) {
+                            putStarted.complete(Unit)
+                            putGate.await()
+                            putCompleted = true
+                            events += "put-completed"
+                        }
+                    }
+                    onClose = { events += "store-closed" }
+                }
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(
+                    scope = scope,
+                    viewModel = app,
+                    store = store,
+                    draftDebounceMs = 15L,
+                    tabsDebounceMs = 15L,
+                )
+                val barrier = BrowserLocalPersistenceBarrier(store, controller)
+                barrier.start()
+                delay(20)
+
+                app.newSession.composer.update("in-flight write must survive cancelDebounce")
+                putStarted.await()
+                // Launching flushPendingWithReceipt calls cancelDebounce() while put is ALREADY in flight: must NOT cancel put!
+                val flushDeferred = barrier.launchFlushForRecovery(forceVerify = false)
+                assertNotNull(flushDeferred)
+                delay(30)
+                assertFalse(putCompleted)
+                putGate.complete(Unit)
+                val outcome = flushDeferred.await()
+                assertTrue(putCompleted, "cancelDebounce must never cancel an in-flight write.")
+                assertTrue(outcome.confirmed)
+
+                barrier.closeAndAwait()
+                assertEquals(listOf("put-completed", "store-closed"), events)
+                app.close()
+            }
+        }
+    }
 }
 
 private suspend fun withPersistenceTestScope(block: suspend (CoroutineScope) -> Unit) {
@@ -916,7 +1144,9 @@ internal class InterceptingClientLocalStore(
     var onGetNamespace: (suspend (LocalStorageScope, String) -> Unit)? = null
     var onPut: (suspend (LocalStorageScope, String, String, String) -> Unit)? = null
     var onDelete: (suspend (LocalStorageScope, String, String) -> Unit)? = null
+    var onProbe: (suspend (LocalStorageScope, String, String) -> Unit)? = null
     var onClose: (() -> Unit)? = null
+    var durabilityProvider: (() -> ClientLocalStoreDurability)? = null
     var draftPutCount: Int = 0
     var tabsPutCount: Int = 0
     var closeCount: Int = 0
@@ -932,15 +1162,44 @@ internal class InterceptingClientLocalStore(
     }
 
     override suspend fun put(scope: LocalStorageScope, namespace: String, key: String, value: String) {
+        putWithDurability(scope, namespace, key, value)
+    }
+
+    override suspend fun putWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+        value: String,
+    ): ClientLocalStoreDurability {
         onPut?.invoke(scope, namespace, key, value)
         if (namespace == DraftsStorageNamespace) draftPutCount++
         if (namespace == TabsStorageNamespace) tabsPutCount++
-        delegate.put(scope, namespace, key, value)
+        val delegated = delegate.putWithDurability(scope, namespace, key, value)
+        return durabilityProvider?.invoke() ?: delegated
     }
 
     override suspend fun delete(scope: LocalStorageScope, namespace: String, key: String) {
+        deleteWithDurability(scope, namespace, key)
+    }
+
+    override suspend fun deleteWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability {
         onDelete?.invoke(scope, namespace, key)
-        delegate.delete(scope, namespace, key)
+        val delegated = delegate.deleteWithDurability(scope, namespace, key)
+        return durabilityProvider?.invoke() ?: delegated
+    }
+
+    override suspend fun probeDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability {
+        onProbe?.invoke(scope, namespace, key)
+        val delegated = delegate.probeDurability(scope, namespace, key)
+        return durabilityProvider?.invoke() ?: delegated
     }
 
     override fun close() {

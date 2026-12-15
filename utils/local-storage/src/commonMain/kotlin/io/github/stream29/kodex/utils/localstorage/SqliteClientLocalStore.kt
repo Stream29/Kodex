@@ -1,7 +1,15 @@
 package io.github.stream29.kodex.utils.localstorage
 
+internal data class ClientSqliteQueryResult(
+    val rows: List<List<String>>,
+    val durability: ClientLocalStoreDurability,
+)
+
 internal interface ClientSqliteEngine : AutoCloseable {
     suspend fun query(sql: String, parameters: List<String>): List<List<String>>
+
+    suspend fun queryWithDurability(sql: String, parameters: List<String>): ClientSqliteQueryResult =
+        ClientSqliteQueryResult(query(sql, parameters), ClientLocalStoreDurability.Unknown)
 }
 
 internal const val ReadSchemaVersion = "PRAGMA user_version"
@@ -50,14 +58,39 @@ internal class SqliteClientLocalStore(private val engine: ClientSqliteEngine) : 
         engine.query(ReadNamespace, bindings(scope, namespace)).associate { (key, value) -> key to value }
 
     override suspend fun put(scope: LocalStorageScope, namespace: String, key: String, value: String) {
+        putWithDurability(scope, namespace, key, value)
+    }
+
+    override suspend fun putWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+        value: String,
+    ): ClientLocalStoreDurability {
         val parameters = bindings(scope, namespace, key)
         validateValue(value)
-        if (engine.query(PutValue, parameters + value).isEmpty()) throw LocalStorageCapacityException()
+        val result = engine.queryWithDurability(PutValue, parameters + value)
+        if (result.rows.isEmpty()) throw LocalStorageCapacityException()
+        return result.durability
     }
 
     override suspend fun delete(scope: LocalStorageScope, namespace: String, key: String) {
-        engine.query(DeleteValue, bindings(scope, namespace, key))
+        deleteWithDurability(scope, namespace, key)
     }
+
+    override suspend fun deleteWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability =
+        engine.queryWithDurability(DeleteValue, bindings(scope, namespace, key)).durability
+
+    override suspend fun probeDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreDurability =
+        engine.queryWithDurability(ReadValue, bindings(scope, namespace, key)).durability
 
     override fun close() = engine.close()
 

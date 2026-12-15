@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 
 const { chromium } = createRequire(import.meta.url)("playwright-core");
 const prefix = "/gateway/kodex/";
@@ -27,7 +28,14 @@ const rawSwJs = await readFile(new URL("sw.js", resourcesDir));
 let browser;
 
 before(async () => {
-    browser = await chromium.launch({ executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome" });
+    browser = await chromium.launch({
+        executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
+        args: [
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+        ],
+    });
 });
 after(async () => browser?.close());
 
@@ -1184,4 +1192,202 @@ test("Step F real optimized production bundle verifies single Skiko instance, du
         const appFetches = site.requests.filter((r) => r.path === appWasmPath);
         assert.equal(appFetches.length, 1, `Expected a single App Wasm fetch, got ${appFetches.length}`);
     }
+});
+
+function decodePngPixels(pngBuf) {
+    assert.equal(pngBuf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "Expected valid PNG signature");
+    let width = 0;
+    let height = 0;
+    let colorType = 0;
+    const idatChunks = [];
+    let offset = 8;
+    while (offset < pngBuf.length) {
+        const length = pngBuf.readUInt32BE(offset);
+        const type = pngBuf.subarray(offset + 4, offset + 8).toString("ascii");
+        const data = pngBuf.subarray(offset + 8, offset + 8 + length);
+        if (type === "IHDR") {
+            width = data.readUInt32BE(0);
+            height = data.readUInt32BE(4);
+            colorType = data[9];
+        } else if (type === "IDAT") {
+            idatChunks.push(data);
+        } else if (type === "IEND") {
+            break;
+        }
+        offset += 12 + length;
+    }
+    const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+    assert.ok(bpp === 3 || bpp === 4, `Unsupported PNG colorType=${colorType}`);
+    const raw = inflateSync(Buffer.concat(idatChunks));
+    const stride = width * bpp;
+    const pixels = Buffer.alloc(height * stride);
+    for (let y = 0; y < height; y++) {
+        const filter = raw[y * (stride + 1)];
+        const rowStart = y * (stride + 1) + 1;
+        const outStart = y * stride;
+        for (let x = 0; x < stride; x++) {
+            const val = raw[rowStart + x];
+            const a = x >= bpp ? pixels[outStart + x - bpp] : 0;
+            const b = y > 0 ? pixels[outStart - stride + x] : 0;
+            const c = y > 0 && x >= bpp ? pixels[outStart - stride + x - bpp] : 0;
+            let recon;
+            if (filter === 0) recon = val;
+            else if (filter === 1) recon = (val + a) & 0xff;
+            else if (filter === 2) recon = (val + b) & 0xff;
+            else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+            else {
+                const p = a + b - c;
+                const pa = Math.abs(p - a);
+                const pb = Math.abs(p - b);
+                const pc = Math.abs(p - c);
+                recon = (val + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xff;
+            }
+            pixels[outStart + x] = recon;
+        }
+    }
+    return { width, height, bpp, pixels };
+}
+
+function analyzeCompositorPixels(pngBuf) {
+    const { width, height, bpp, pixels } = decodePngPixels(pngBuf);
+    let total = 0;
+    let pureWhite = 0;
+    let nonWhite = 0;
+    const distinctColors = new Set();
+    for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+            const idx = (y * width + x) * bpp;
+            const r = pixels[idx];
+            const g = pixels[idx + 1];
+            const b = pixels[idx + 2];
+            total++;
+            if (r >= 252 && g >= 252 && b >= 252) pureWhite++;
+            else nonWhite++;
+            if (distinctColors.size < 512) {
+                distinctColors.add((r << 16) | (g << 8) | b);
+            }
+        }
+    }
+    return { width, height, total, pureWhite, nonWhite, whiteRatio: pureWhite / Math.max(1, total), distinctColors: distinctColors.size };
+}
+
+function comparePngPixels(bufA, bufB) {
+    const a = decodePngPixels(bufA);
+    const b = decodePngPixels(bufB);
+    assert.equal(a.width, b.width);
+    assert.equal(a.height, b.height);
+    let differing = 0;
+    const total = a.width * a.height;
+    for (let i = 0; i < total; i++) {
+        const ia = i * a.bpp;
+        const ib = i * b.bpp;
+        if (
+            Math.abs(a.pixels[ia] - b.pixels[ib]) > 4 ||
+            Math.abs(a.pixels[ia + 1] - b.pixels[ib + 1]) > 4 ||
+            Math.abs(a.pixels[ia + 2] - b.pixels[ib + 2]) > 4
+        ) {
+            differing++;
+        }
+    }
+    return { total, differing, diffRatio: differing / Math.max(1, total) };
+}
+
+test("Step D real optimized production bundle recovers WebGL2 compositor pixels in-place without resize and preserves intermediate frames during ResizeObserver drag", async (t) => {
+    const defaultDistDir = fileURLToPath(new URL("./build/dist/wasmJs/productionExecutable", import.meta.url));
+    const distDir = process.env.KODEX_WEB_DIST_DIR ? resolve(process.env.KODEX_WEB_DIST_DIR) : defaultDistDir;
+    const manifestPath = join(distDir, "asset-manifest.json");
+    if (!existsSync(manifestPath)) {
+        if (process.env.KODEX_REQUIRE_PROD_DIST === "1") {
+            assert.fail(`Expected production dist manifest at ${manifestPath}`);
+        }
+        t.skip(`Production distribution not built at ${distDir}; build :app-web:wasmJsBrowserDistribution first.`);
+        return;
+    }
+
+    const site = await createRealDistSite(t, distDir);
+    const pageErrors = [];
+    site.page.on("pageerror", (err) => pageErrors.push(String(err)));
+    await site.page.setViewportSize({ width: 960, height: 640 });
+    await site.page.emulateMedia({ colorScheme: "dark" });
+    await site.page.addInitScript(() => {
+        Object.defineProperty(navigator, "serviceWorker", { get: () => undefined, configurable: true });
+        globalThis.__capturedWebGl2 = null;
+        const origGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+            const ctx = origGetContext.call(this, type, attrs);
+            if (type === "webgl2" && ctx && !globalThis.__capturedWebGl2) {
+                globalThis.__capturedWebGl2 = ctx;
+            }
+            return ctx;
+        };
+    });
+    await site.page.goto(site.url);
+    await site.page.waitForFunction(
+        () => globalThis.__kodexBootGuard?.state?.().appMounted === true && Boolean(globalThis.__capturedWebGl2),
+        null,
+        { timeout: 25_000 },
+    );
+    // Let initial Compose frame settle onto the compositor.
+    await site.page.waitForTimeout(600);
+
+    const clip = { x: 40, y: 40, width: 420, height: 280 };
+    const baselinePng = await site.page.screenshot({ clip });
+    const baselineStats = analyzeCompositorPixels(baselinePng);
+    assert.ok(
+        baselineStats.whiteRatio < 0.5 && baselineStats.nonWhite > 10_000,
+        `Expected dark non-white baseline compositor frame, got ${JSON.stringify(baselineStats)}`,
+    );
+
+    // 1. Continuous ResizeObserver-only container drag (intermediate compositor frames must stay non-white, no flash-to-white!).
+    for (const width of [920, 880, 840, 880, 920, 960]) {
+        await site.page.evaluate((w) => {
+            const app = document.getElementById("kodex-app");
+            app.style.width = `${w}px`;
+        }, width);
+        await site.page.waitForTimeout(80);
+        const midPng = await site.page.screenshot({ clip });
+        const midStats = analyzeCompositorPixels(midPng);
+        assert.ok(
+            midStats.whiteRatio < 0.5 && midStats.nonWhite > 10_000,
+            `Intermediate ResizeObserver frame at width=${width} flashed white: ${JSON.stringify(midStats)}`,
+        );
+    }
+
+    // 2. Real WEBGL_lose_context -> restoreContext WITHOUT any input or resize: compositor pixels must recover to baseline!
+    const hadExtension = await site.page.evaluate(() => {
+        const gl = globalThis.__capturedWebGl2;
+        const ext = gl?.getExtension("WEBGL_lose_context");
+        if (!ext) return false;
+        globalThis.__loseExt = ext;
+        ext.loseContext();
+        return true;
+    });
+    assert.equal(hadExtension, true, "SwiftShader Chromium must expose WEBGL_lose_context.");
+    await site.page.waitForFunction(() => globalThis.__capturedWebGl2.isContextLost() === true, null, { timeout: 5_000 });
+    await site.page.evaluate(() => { globalThis.__loseExt.restoreContext(); });
+    await site.page.waitForFunction(() => globalThis.__capturedWebGl2.isContextLost() === false, null, { timeout: 5_000 });
+    await site.page.waitForTimeout(500);
+
+    const recoveredPng = await site.page.screenshot({ clip });
+    const recoveredStats = analyzeCompositorPixels(recoveredPng);
+    assert.ok(
+        recoveredStats.whiteRatio < 0.5 && recoveredStats.nonWhite > 10_000,
+        `Recovered compositor frame remained white after same-size restore: ${JSON.stringify(recoveredStats)}`,
+    );
+    const diff = comparePngPixels(baselinePng, recoveredPng);
+    assert.ok(
+        diff.diffRatio < 0.05,
+        `Recovered compositor pixels diverged from baseline (diffRatio=${diff.diffRatio.toFixed(4)}, ${diff.differing}/${diff.total})`,
+    );
+    assert.equal(
+        await site.page.evaluate(() => document.getElementById("kodex-renderer-recovery").hidden),
+        true,
+        "Recovery card must remain hidden after successful in-place WebGL recovery.",
+    );
+
+    // 3. Unrecovered context loss -> 5s watchdog -> opaque DOM recovery card projects over #kodex-app without page errors.
+    await site.page.evaluate(() => { globalThis.__loseExt.loseContext(); });
+    await site.page.locator("#kodex-renderer-recovery").waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(await site.page.evaluate(() => document.getElementById("kodex-app").hasAttribute("inert")), true);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors during WebGL recovery lifecycle: ${pageErrors}`);
 });

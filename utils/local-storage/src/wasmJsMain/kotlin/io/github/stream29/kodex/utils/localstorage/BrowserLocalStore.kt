@@ -29,28 +29,39 @@ internal class WasmSqliteClientLocalStore(
     private var bridge: JsAny? = null
     private var closed = false
 
-    override suspend fun query(sql: String, parameters: List<String>): List<List<String>> = mutex.withLock {
-        check(!closed) { "Client local store is closed." }
-        val operation = operations.entries.single { it.value == sql }.key
-        try {
-            val client = bridge ?: createBrowserSqlite(
-                resolveBrowserSqliteClientUrl(),
-                Json.encodeToString(BrowserSchema(ReadSchemaVersion, CreateSchema, WriteSchemaVersion, operations)),
-                memory, partition, coordinate,
-            ).await().also {
-                if (closed) {
-                    closeBrowserSqlite(it)
-                    throw LocalStorageIOException("Client local store is closed.")
+    override suspend fun query(sql: String, parameters: List<String>): List<List<String>> =
+        queryWithDurability(sql, parameters).rows
+
+    override suspend fun queryWithDurability(sql: String, parameters: List<String>): ClientSqliteQueryResult =
+        mutex.withLock {
+            check(!closed) { "Client local store is closed." }
+            val operation = operations.entries.single { it.value == sql }.key
+            try {
+                val client = bridge ?: createBrowserSqlite(
+                    resolveBrowserSqliteClientUrl(),
+                    Json.encodeToString(BrowserSchema(ReadSchemaVersion, CreateSchema, WriteSchemaVersion, operations)),
+                    memory, partition, coordinate,
+                ).await().also {
+                    if (closed) {
+                        closeBrowserSqlite(it)
+                        throw LocalStorageIOException("Client local store is closed.")
+                    }
+                    bridge = it
                 }
-                bridge = it
+                val raw = queryBrowserSqlite(client, operation, Json.encodeToString(parameters)).await().toString()
+                val envelope = Json.decodeFromString<BrowserSqliteQueryEnvelope>(raw)
+                val durability = when (envelope.persistent) {
+                    true -> ClientLocalStoreDurability.Persistent
+                    false -> ClientLocalStoreDurability.InMemory
+                    null -> ClientLocalStoreDurability.Unknown
+                }
+                ClientSqliteQueryResult(rows = envelope.rows, durability = durability)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                throw LocalStorageIOException("Browser client local SQLite operation failed.")
             }
-            Json.decodeFromString(queryBrowserSqlite(client, operation, Json.encodeToString(parameters)).await().toString())
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            throw LocalStorageIOException("Browser client local SQLite operation failed.")
         }
-    }
 
     override fun close() {
         closed = true
@@ -65,6 +76,12 @@ private data class BrowserSchema(
     val create: String,
     val setVersion: String,
     val operations: Map<String, String>,
+)
+
+@Serializable
+private data class BrowserSqliteQueryEnvelope(
+    val rows: List<List<String>>,
+    val persistent: Boolean? = null,
 )
 
 @JsFun("""() => {

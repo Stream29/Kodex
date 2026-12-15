@@ -59,6 +59,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.js.JsAny
+import kotlin.js.JsString
+import kotlin.js.Promise
 import kotlinx.browser.document
 import org.jetbrains.skiko.wasm.onWasmReady
 import org.w3c.dom.HTMLElement
@@ -512,6 +514,69 @@ internal val cloudBrowserApplicationTest by testSuite {
             backing.close()
         }
     }
+
+    test("frameless 401 expiration runs full persistence shutdown barrier without any subsequent Compose frame") {
+        val parentContext = currentCoroutineContext()
+        val vmJob = SupervisorJob(parentContext[Job])
+        val vmScope = CoroutineScope(parentContext + vmJob)
+        val backing = inMemoryClientLocalStore()
+        try {
+            val events = mutableListOf<String>()
+            val store = InterceptingClientLocalStore(backing).apply {
+                onClose = { events += "store-closed" }
+            }
+            val vm = FakeApplicationViewModel(vmScope)
+            val host = HostFixture().apply {
+                workspaceViewModel = vm
+                onLifecycleEvent = { events += it }
+                probe.complete(Unit)
+                connect.complete(Unit)
+            }
+            try {
+                hostScene(
+                    host = host,
+                    openLocalStore = { store },
+                    registerPageFlush = { AutoCloseable { events += "listeners-removed" } },
+                ) { scene ->
+                    scene.await { scene.has("Test workspace") && host.activeFlushPersistence != null }
+                    // STOP rendering any Compose frames completely (simulating dead Unrecoverable GPU surface!).
+                    host.authenticationExpired.value = "HTTP 401 UNAUTHENTICATED (frameless)"
+                    withTimeout(10_000) {
+                        while (events.lastOrNull() != "login gate") {
+                            delay(10) // Zero scene.render() calls!
+                        }
+                    }
+                    assertEquals(
+                        listOf("open", "listeners-removed", "store-closed", "close", "login gate"),
+                        events,
+                    )
+                    assertEquals(1, store.closeCount)
+                    assertNull(host.activeFlushPersistence)
+                }
+            } finally {
+                vm.close()
+            }
+        } finally {
+            backing.close()
+            vmJob.cancelAndJoin()
+        }
+    }
+
+    test("terminal Unrecoverable during session handoff blocks late session receipt from mounting a zombie workspace") {
+        val host = HostFixture()
+        hostScene(host) { scene ->
+            scene.await { scene.has("Checking cloud session…") }
+            // Renderer turns Unrecoverable while async fetchSession() is still suspended.
+            host.rendererUnrecoverable = true
+            host.probe.complete(Unit)
+            host.connect.complete(Unit)
+            repeat(5) {
+                scene.await { true }
+            }
+            assertTrue(host.lifecycle.isEmpty(), "Late session receipt after Unrecoverable must never open a zombie workspace.")
+            scene.assertNoWorkspace()
+        }
+    }
 }
 
 private class HostFixture : CloudBrowserHost {
@@ -521,6 +586,8 @@ private class HostFixture : CloudBrowserHost {
     var signOutStartedCalls = 0
     var sessionRevokedCalls = 0
     var activeBfCacheExpire: ((String) -> Unit)? = null
+    var activeFlushPersistence: ((Boolean) -> Promise<JsString>)? = null
+    var rendererUnrecoverable: Boolean = false
     var kotlinResumeHook: (() -> Unit)? = null
     var workspaceViewModel: ApplicationViewModel? = null
     var onLifecycleEvent: ((String) -> Unit)? = null
@@ -578,9 +645,15 @@ private class HostFixture : CloudBrowserHost {
     override fun onSessionRevoked() {
         sessionRevokedCalls++
     }
-    override fun onWorkspaceActive(active: Boolean, onBfCacheExpire: ((String) -> Unit)?) {
+    override fun onWorkspaceActive(
+        active: Boolean,
+        onBfCacheExpire: ((String) -> Unit)?,
+        onFlushPersistence: ((Boolean) -> Promise<JsString>)?,
+    ) {
         activeBfCacheExpire = if (active) onBfCacheExpire else null
+        activeFlushPersistence = if (active) onFlushPersistence else null
     }
+    override fun isRendererUnrecoverable(): Boolean = rendererUnrecoverable
     override fun setKotlinResumeHook(onResume: (() -> Unit)?) {
         kotlinResumeHook = onResume
     }

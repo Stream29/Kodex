@@ -78,29 +78,60 @@ function fixture(fetch, getCredential, {
     const replacedUrls = [];
     let nextTimer = 0;
 
-    const element = (initialHidden = true) => {
+    const element = (initialHidden = true, tagName = "DIV") => {
         const messages = [];
         const attributes = {};
-        const clickHandlers = [];
-        return {
+        const handlers = new Map();
+        const node = {
+            tagName,
             hidden: initialHidden,
+            disabled: false,
+            inert: false,
+            focusedCount: 0,
             dataset: { module: "./kodex-web.js" },
             append() {},
             replaceChildren() {},
+            contains() { return false; },
+            focus() { this.focusedCount++; },
             get textContent() { return messages.at(-1) ?? ""; },
             set textContent(text) { messages.push(text); },
             attributes,
+            hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attributes, name); },
+            getAttribute(name) { return attributes[name] ?? null; },
             setAttribute(name, value) { attributes[name] = value; },
-            addEventListener(type, fn) { if (type === "click") clickHandlers.push(fn); },
+            removeAttribute(name) { delete attributes[name]; },
+            addEventListener(type, fn) {
+                const list = handlers.get(type) ?? [];
+                list.push(fn);
+                handlers.set(type, list);
+            },
+            removeEventListener(type, fn) {
+                const list = handlers.get(type);
+                if (!list) return;
+                const idx = list.indexOf(fn);
+                if (idx >= 0) list.splice(idx, 1);
+            },
+            dispatchEvent(event) {
+                for (const fn of [...(handlers.get(event.type) ?? [])]) fn(event);
+            },
             click() {
+                if (this.disabled) return;
                 this.onclick?.();
-                for (const fn of clickHandlers) fn();
+                for (const fn of [...(handlers.get("click") ?? [])]) fn();
             },
         };
+        return node;
     };
 
     const shell = element(true);
     const app = element(true);
+    const recoveryCard = element(true, "SECTION");
+    const recoveryTitle = element(false, "H1");
+    const recoveryDetail = element(false, "P");
+    const recoveryStatus = element(false, "P");
+    const recoveryReloadBtn = element(false, "BUTTON");
+    const recoveryRetrySaveBtn = element(true, "BUTTON");
+    const recoveryReloadAnywayBtn = element(true, "BUTTON");
     const veil = element(true);
     const veilMessage = element(false);
     const veilRetry = element(true);
@@ -111,6 +142,13 @@ function fixture(fetch, getCredential, {
     const byId = new Map([
         ["kodex-gate", shell],
         ["kodex-app", app],
+        ["kodex-renderer-recovery", recoveryCard],
+        ["renderer-recovery-title", recoveryTitle],
+        ["renderer-recovery-detail", recoveryDetail],
+        ["renderer-recovery-status", recoveryStatus],
+        ["renderer-recovery-reload", recoveryReloadBtn],
+        ["renderer-recovery-retry-save", recoveryRetrySaveBtn],
+        ["renderer-recovery-reload-anyway", recoveryReloadAnywayBtn],
         ["kodex-bfcache-veil", veil],
         ["bfcache-veil-message", veilMessage],
         ["bfcache-veil-retry", veilRetry],
@@ -203,6 +241,13 @@ function fixture(fetch, getCredential, {
         swMessages,
         app,
         shell,
+        recoveryCard,
+        recoveryTitle,
+        recoveryDetail,
+        recoveryStatus,
+        recoveryReloadBtn,
+        recoveryRetrySaveBtn,
+        recoveryReloadAnywayBtn,
         veil,
         veilMessage,
         veilRetry,
@@ -625,5 +670,177 @@ test("BFCache dispatches by owner: Continue gate preserves intent, Kotlin pre-wo
         await new Promise((resolve) => setImmediate(resolve));
         assert.equal(expires, 1);
         assert.equal(browser.hasPasskeyHook(), false);
+    }
+});
+
+test("renderer failure projects opaque recovery card, respects gate/veil precedence, enforces terminal re-login hard rule, and guards single-navigation lock", async () => {
+    // 1. Rejects non-canvas or unrelated events; accepts open-shadow canvas event inside #kodex-app,
+    // keeps active workspace alive for flush, deduplicates double-clicks, never consumes bootGuard.recoverOnce.
+    {
+        const browser = fixture(async () => json(200, { authenticated: true, business_protocol: sampleProtocol }), undefined, {
+            manifestText: sampleManifestJson(),
+        });
+        let flushCalls = [];
+        let resolveFlush;
+        browser.activate();
+        browser.auth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => {},
+            flushPersistence: (forceVerify) => {
+                flushCalls.push(forceVerify);
+                return new Promise((r) => { resolveFlush = r; });
+            },
+        });
+
+        // Unrelated non-canvas event must be ignored.
+        browser.app.dispatchEvent({
+            type: "compose-web-renderer-failed",
+            detail: { generation: 1, reason: "context-timeout" },
+            composedPath: () => [{ tagName: "DIV" }, browser.app],
+        });
+        assert.equal(browser.auth.isRendererUnrecoverable(), false);
+        assert.equal(browser.recoveryCard.hidden, true);
+
+        // Open shadow root canvas hosted inside #kodex-app is accepted.
+        const fakeCanvas = { tagName: "CANVAS" };
+        const fakeShadow = { host: browser.app };
+        browser.app.dispatchEvent({
+            type: "compose-web-renderer-failed",
+            detail: { generation: 3, reason: "context-timeout" },
+            composedPath: () => [fakeCanvas, fakeShadow, browser.app],
+        });
+        assert.equal(browser.auth.isRendererUnrecoverable(), true);
+        assert.deepEqual({ ...browser.auth.rendererFailureState() }, { generation: 3, reason: "context-timeout" });
+        assert.equal(browser.recoveryCard.hidden, false);
+        assert.equal(browser.app.hasAttribute("inert"), true);
+        assert.equal(browser.recoveryTitle.focusedCount, 1);
+        assert.equal(browser.recoveryStatus.attributes.role, "status");
+        assert.match(browser.recoveryStatus.textContent, /Saving drafts/);
+        assert.deepEqual(flushCalls, [false]);
+        assert.equal(browser.guardEvents.some(([k]) => k === "recoverOnce"), false);
+        assert.equal(browser.swMessages.length, 0);
+
+        // Duplicate event with different generation/reason is ignored (terminal & idempotent).
+        browser.app.dispatchEvent({
+            type: "compose-web-renderer-failed",
+            detail: { generation: 4, reason: "attach-failed" },
+            composedPath: () => [fakeCanvas, fakeShadow, browser.app],
+        });
+        assert.deepEqual({ ...browser.auth.rendererFailureState() }, { generation: 3, reason: "context-timeout" });
+
+        // Clicking Reload twice while flush is in flight shares the single-navigation lock and reloads ONCE upon confirm.
+        browser.recoveryReloadBtn.click();
+        browser.recoveryReloadBtn.click();
+        assert.equal(browser.reloads.length, 0);
+        resolveFlush({ confirmed: true, reason: "confirmed" });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.reloads.length, 1);
+    }
+
+    // 2. 3s waiting-side timeout does NOT cancel underlying save; late success updates status WITHOUT auto-reloading;
+    // unregistered controller reports unconfirmed; pagehide invalidates pending nav lock.
+    {
+        const browser = fixture(async () => json(200, { authenticated: true, business_protocol: sampleProtocol }));
+        let resolveSlowFlush;
+        let retryCalls = 0;
+        browser.activate();
+        browser.auth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => {},
+            flushPersistence: (forceVerify) => {
+                if (forceVerify) {
+                    retryCalls++;
+                    return Promise.resolve({ confirmed: false, reason: "in-memory" });
+                }
+                return new Promise((r) => { resolveSlowFlush = r; });
+            },
+        });
+        browser.app.dispatchEvent({
+            type: "compose-web-renderer-failed",
+            detail: { generation: 1, reason: "frame-timeout" },
+            composedPath: () => [{ tagName: "CANVAS" }, browser.app],
+        });
+        browser.recoveryReloadBtn.click();
+        // Fire the 3000ms wait timer in VM timers map!
+        for (const [id, entry] of [...browser.timers.entries()]) {
+            browser.timers.delete(id);
+            entry.callback();
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.reloads.length, 0);
+        assert.equal(browser.recoveryStatus.attributes.role, "alert");
+        assert.match(browser.recoveryStatus.textContent, /Drafts may not be saved/);
+        assert.equal(browser.recoveryRetrySaveBtn.hidden, false);
+        assert.equal(browser.recoveryReloadAnywayBtn.hidden, false);
+
+        // Late save success after timeout updates status ONLY — MUST NOT auto-reload!
+        resolveSlowFlush({ confirmed: true, reason: "confirmed" });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.reloads.length, 0);
+        assert.equal(browser.recoveryStatus.attributes.role, "status");
+        assert.match(browser.recoveryStatus.textContent, /Drafts saved/);
+
+        // Trigger unconfirmed Retry save, then start Reload -> pagehide invalidates nav lock so Reload cannot fire.
+        browser.auth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => {},
+            flushPersistence: null, // unregistered controller
+        });
+        browser.recoveryReloadBtn.click();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.reloads.length, 0);
+        assert.equal(browser.recoveryStatus.attributes.role, "alert");
+        assert.equal(browser.recoveryRetrySaveBtn.hidden, false);
+
+        // BFCache veil precedence on pagehide hides recovery card and restores #kodex-app inert state.
+        browser.listeners.get("pagehide")();
+        assert.equal(browser.veil.hidden, false);
+        assert.equal(browser.recoveryCard.hidden, true);
+        assert.equal(browser.app.hasAttribute("inert"), false);
+
+        // Reload anyway shares navigation lock and works once recovery card is allowed again.
+        browser.auth.setWorkspaceLifecycle(false, null);
+        assert.equal(browser.veil.hidden, true);
+        assert.equal(browser.recoveryCard.hidden, false);
+        assert.equal(browser.recoveryReloadBtn.hidden, false);
+        browser.recoveryReloadBtn.click();
+        assert.equal(browser.reloads.length, 1);
+    }
+
+    // 3. Hard terminal re-login rule: after 401 close barrier -> #kodex-gate -> re-login,
+    // NEVER resolve signInWaiter, NEVER issue pendingHandoff, NEVER mount zombie workspace; project recovery card directly!
+    {
+        const browser = fixture(async () => json(200, { authenticated: true, business_protocol: sampleProtocol }));
+        let mounts = 0;
+        browser.auth.registerAppMount(() => { mounts++; });
+        await browser.probe(true);
+        assert.equal(mounts, 1);
+
+        browser.auth.setWorkspaceLifecycle(true, {
+            onBfCacheExpire: () => {},
+            flushPersistence: () => Promise.resolve({ confirmed: true, reason: "confirmed" }),
+        });
+        browser.app.dispatchEvent({
+            type: "compose-web-renderer-failed",
+            detail: { generation: 2, reason: "context-timeout" },
+            composedPath: () => [{ tagName: "CANVAS" }, browser.app],
+        });
+        assert.equal(browser.recoveryCard.hidden, false);
+
+        // 401 close barrier closes workspace and opens login gate (#kodex-gate takes precedence over recovery card).
+        browser.auth.setWorkspaceLifecycle(false, null);
+        browser.auth.onSessionRevoked();
+        let signInResolved = false;
+        void browser.auth.waitForSignIn("Session expired").then(() => { signInResolved = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(browser.shell.hidden, false);
+        assert.equal(browser.recoveryCard.hidden, true);
+
+        // User completes login on #kodex-gate: must NOT resolve signInWaiter, must NOT issue handoff, must NOT remount!
+        await browser.confirmedLogin({ authenticated: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(signInResolved, false, "Terminal Unrecoverable re-login must NEVER resolve signInWaiter.");
+        assert.equal(browser.auth.takeHandoffSession(), null, "Terminal Unrecoverable re-login must NEVER issue handoff slot.");
+        assert.equal(mounts, 1, "Terminal Unrecoverable re-login must NEVER mount a zombie workspace.");
+        assert.equal(browser.shell.hidden, true);
+        assert.equal(browser.recoveryCard.hidden, false);
+        assert.match(browser.recoveryStatus.textContent, /No unsaved workspace drafts/);
     }
 });

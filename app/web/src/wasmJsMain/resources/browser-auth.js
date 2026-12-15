@@ -3,6 +3,13 @@ const base = new URL("./", import.meta.url);
 const shell = document.querySelector("#kodex-gate");
 const template = document.querySelector("#kodex-gate-template");
 const app = document.querySelector("#kodex-app");
+const recoveryCard = document.getElementById?.("kodex-renderer-recovery") ?? null;
+const recoveryTitle = document.getElementById?.("renderer-recovery-title") ?? null;
+const recoveryDetail = document.getElementById?.("renderer-recovery-detail") ?? null;
+const recoveryStatus = document.getElementById?.("renderer-recovery-status") ?? null;
+const recoveryReloadBtn = document.getElementById?.("renderer-recovery-reload") ?? null;
+const recoveryRetrySaveBtn = document.getElementById?.("renderer-recovery-retry-save") ?? null;
+const recoveryReloadAnywayBtn = document.getElementById?.("renderer-recovery-reload-anyway") ?? null;
 const veil = document.getElementById?.("kodex-bfcache-veil") ?? null;
 const veilMessage = document.getElementById?.("bfcache-veil-message") ?? null;
 const veilRetry = document.getElementById?.("bfcache-veil-retry") ?? null;
@@ -168,6 +175,24 @@ let activeBfCacheRecheck = null;
 let cancelBfCacheRetry = null;
 let speculativeFontPreload = null;
 let speculativePreloadCancel = null;
+
+// Document-level terminal WebGL renderer failure projection (fourth plane G -> DOM projection only).
+const RECOVERY_SAVE_WAIT_MS = 3_000;
+const ALLOWED_RENDERER_FAILURE_REASONS = new Set([
+    "context-timeout",
+    "attach-failed",
+    "frame-timeout",
+    "context-unavailable",
+]);
+let rendererFailure = null; // { generation, reason } once terminal; never resurrected.
+let rendererFailureListenerInstalled = false;
+let appPreviousInert = null;
+let pageActivationGeneration = 0;
+let workspaceOwnerGeneration = 0;
+let navLockEpoch = 0;
+let activeReloadLock = null;
+let inFlightSave = null; // { ownerGen, promise }
+let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" | "no-workspace"
 
 class DisplayError extends Error {
     constructor(message, {
@@ -824,6 +849,7 @@ function revokeSessionUi() {
     revokePasskeyAndSlot();
     browserAuthenticated = false;
     authAdmitted = false;
+    invalidateNavigationLock();
 }
 
 function takeHandoffSession() {
@@ -1039,8 +1065,275 @@ if (updateBannerReload) {
     updateBannerReload.addEventListener("click", () => location.reload());
 }
 
+function invalidateNavigationLock() {
+    navLockEpoch++;
+    activeReloadLock = null;
+    updateRecoveryCardControls();
+}
+
+function isRecoveryCardAllowed() {
+    if (!rendererFailure || !recoveryCard) return false;
+    if (veil && !veil.hidden) return false;
+    if ((shell && !shell.hidden) || view) return false;
+    return true;
+}
+
+function isCanvasEventOwnedByApp(event) {
+    if (!app) return false;
+    const path = typeof event?.composedPath === "function" ? event.composedPath() : [event?.target].filter(Boolean);
+    if (!Array.isArray(path) || path.length === 0) return false;
+    const originTarget = path[0];
+    if (String(originTarget?.tagName ?? "").toUpperCase() !== "CANVAS") return false;
+    if (path.includes(app)) return true;
+    if (typeof app.contains === "function" && app.contains(originTarget)) return true;
+    for (const node of path) {
+        const host = node?.host;
+        if (host && (host === app || (typeof app.contains === "function" && app.contains(host)))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function setAppInertForRecovery(shouldBeInert) {
+    if (!app) return;
+    if (shouldBeInert) {
+        if (appPreviousInert === null) {
+            appPreviousInert = Boolean(app.hasAttribute?.("inert") || app.inert === true);
+        }
+        app.setAttribute?.("inert", "");
+        app.inert = true;
+    } else if (appPreviousInert !== null) {
+        const restore = appPreviousInert;
+        appPreviousInert = null;
+        if (restore) {
+            app.setAttribute?.("inert", "");
+            app.inert = true;
+        } else {
+            app.removeAttribute?.("inert");
+            app.inert = false;
+        }
+    }
+}
+
+function updateRecoveryCardControls() {
+    if (!recoveryCard) return;
+    const locked = activeReloadLock !== null;
+    const unconfirmed = recoverySaveState === "unconfirmed";
+    if (recoveryStatus) {
+        if (recoverySaveState === "saving") {
+            recoveryStatus.setAttribute?.("role", "status");
+            recoveryStatus.textContent = "Saving drafts…";
+        } else if (recoverySaveState === "saved") {
+            recoveryStatus.setAttribute?.("role", "status");
+            recoveryStatus.textContent = "Drafts saved. Reload to restore the display.";
+        } else if (recoverySaveState === "no-workspace") {
+            recoveryStatus.setAttribute?.("role", "status");
+            recoveryStatus.textContent = "No unsaved workspace drafts need to be saved.";
+        } else if (unconfirmed) {
+            recoveryStatus.setAttribute?.("role", "alert");
+            recoveryStatus.textContent = "Drafts may not be saved. You can retry saving or reload anyway.";
+        } else {
+            recoveryStatus.setAttribute?.("role", "status");
+            recoveryStatus.textContent = "";
+        }
+    }
+    if (recoveryDetail) {
+        recoveryDetail.textContent = rendererFailure?.reason === "context-unavailable"
+            ? "WebGL graphics are unavailable in this browser session. Reload to try again."
+            : "The browser graphics surface could not be restored. Reload this page to continue.";
+    }
+    if (recoveryReloadBtn) {
+        recoveryReloadBtn.hidden = unconfirmed;
+        recoveryReloadBtn.disabled = locked;
+    }
+    if (recoveryRetrySaveBtn) {
+        recoveryRetrySaveBtn.hidden = !unconfirmed;
+        recoveryRetrySaveBtn.disabled = locked;
+    }
+    if (recoveryReloadAnywayBtn) {
+        recoveryReloadAnywayBtn.hidden = !unconfirmed;
+        recoveryReloadAnywayBtn.disabled = locked;
+    }
+}
+
+function projectRendererRecovery() {
+    if (!recoveryCard) return;
+    const allowed = isRecoveryCardAllowed();
+    updateRecoveryCardControls();
+    if (allowed) {
+        const wasHidden = Boolean(recoveryCard.hidden);
+        setAppInertForRecovery(true);
+        recoveryCard.hidden = false;
+        if (wasHidden) {
+            recoveryTitle?.focus?.();
+        }
+    } else {
+        if (!recoveryCard.hidden) {
+            recoveryCard.hidden = true;
+        }
+        setAppInertForRecovery(false);
+    }
+}
+
+function startWorkspaceSave({ forceVerify = false } = {}) {
+    const ownerGen = workspaceOwnerGeneration;
+    if (!workspaceActive) {
+        recoverySaveState = "no-workspace";
+        projectRendererRecovery();
+        return Promise.resolve({ confirmed: true, reason: "no-workspace" });
+    }
+    if (typeof workspaceHooks?.flushPersistence !== "function") {
+        recoverySaveState = "unconfirmed";
+        projectRendererRecovery();
+        return Promise.resolve({ confirmed: false, reason: "persistence-unregistered" });
+    }
+    if (!forceVerify && inFlightSave && inFlightSave.ownerGen === ownerGen) {
+        return inFlightSave.promise;
+    }
+    recoverySaveState = "saving";
+    projectRendererRecovery();
+    let rawPromise;
+    try {
+        rawPromise = Promise.resolve(workspaceHooks.flushPersistence(Boolean(forceVerify)));
+    } catch {
+        rawPromise = Promise.resolve({ confirmed: false, reason: "flush-threw" });
+    }
+    const entry = { ownerGen, promise: null };
+    entry.promise = rawPromise.then(
+        (res) => {
+            const confirmed = Boolean(res && res.confirmed === true);
+            const reason = typeof res?.reason === "string" ? res.reason : (confirmed ? "confirmed" : "unconfirmed");
+            return { confirmed, reason };
+        },
+        () => ({ confirmed: false, reason: "flush-rejected" }),
+    ).then((outcome) => {
+        if (inFlightSave === entry) inFlightSave = null;
+        // Late success after a timeout updates status only; NEVER auto-navigates.
+        if (rendererFailure && ownerGen === workspaceOwnerGeneration && workspaceActive) {
+            recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
+            projectRendererRecovery();
+        }
+        return outcome;
+    });
+    inFlightSave = entry;
+    return entry.promise;
+}
+
+function waitForWorkspaceSaveWithCap({ forceVerify = false, timeoutMs = RECOVERY_SAVE_WAIT_MS } = {}) {
+    const savePromise = startWorkspaceSave({ forceVerify });
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+        };
+        const timer = setTimeout(() => finish({ confirmed: false, reason: "save-wait-timeout", timedOut: true }), timeoutMs);
+        savePromise.then(finish, () => finish({ confirmed: false, reason: "save-failed" }));
+    });
+}
+
+function handleRecoveryAction(mode) {
+    if (!rendererFailure || activeReloadLock !== null || !isRecoveryCardAllowed()) return;
+    const lockId = ++navLockEpoch;
+    activeReloadLock = lockId;
+    const snapshot = {
+        docId: documentId,
+        authGen: authGeneration,
+        ownerGen: workspaceOwnerGeneration,
+        activationGen: pageActivationGeneration,
+        lockId,
+    };
+    const isStillValid = () => (
+        snapshot.docId === documentId &&
+        snapshot.authGen === authGeneration &&
+        snapshot.ownerGen === workspaceOwnerGeneration &&
+        snapshot.activationGen === pageActivationGeneration &&
+        snapshot.lockId === navLockEpoch &&
+        activeReloadLock === lockId &&
+        isRecoveryCardAllowed()
+    );
+    updateRecoveryCardControls();
+
+    if (mode === "reload-anyway") {
+        if (isStillValid()) {
+            location.reload();
+        }
+        return;
+    }
+
+    if (mode === "retry-save") {
+        void waitForWorkspaceSaveWithCap({ forceVerify: true }).then((outcome) => {
+            if (!isStillValid()) return;
+            recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
+            activeReloadLock = null;
+            projectRendererRecovery();
+        });
+        return;
+    }
+
+    // mode === "reload"
+    if (!workspaceActive) {
+        if (isStillValid()) {
+            location.reload();
+        }
+        return;
+    }
+
+    void waitForWorkspaceSaveWithCap({ forceVerify: false }).then((outcome) => {
+        if (!isStillValid()) return;
+        if (outcome.confirmed) {
+            location.reload();
+            return;
+        }
+        recoverySaveState = "unconfirmed";
+        activeReloadLock = null;
+        projectRendererRecovery();
+    });
+}
+
+function recordRendererFailure(generation, rawReason) {
+    const normalizedGen = Number.isFinite(Number(generation)) ? Number(generation) : 0;
+    if (rendererFailure) return false;
+    const reason = typeof rawReason === "string" && ALLOWED_RENDERER_FAILURE_REASONS.has(rawReason)
+        ? rawReason
+        : "renderer-failed";
+    rendererFailure = Object.freeze({ generation: normalizedGen, reason });
+    // Revoke any unadmitted session handoff & speculative fonts so late async awaits never launch a zombie workspace.
+    invalidateHandoff();
+    cancelSpeculativeFonts();
+    if (workspaceActive) {
+        void startWorkspaceSave({ forceVerify: false });
+    } else {
+        recoverySaveState = "no-workspace";
+    }
+    projectRendererRecovery();
+    return true;
+}
+
+function onRendererFailedEvent(event) {
+    if (!isCanvasEventOwnedByApp(event)) return;
+    const detail = event?.detail ?? {};
+    recordRendererFailure(detail.generation, detail.reason);
+}
+
+function ensureRendererFailureListener() {
+    if (rendererFailureListenerInstalled || !app?.addEventListener) return;
+    rendererFailureListenerInstalled = true;
+    app.addEventListener("compose-web-renderer-failed", onRendererFailedEvent);
+}
+
+ensureRendererFailureListener();
+
+recoveryReloadBtn?.addEventListener?.("click", () => handleRecoveryAction("reload"));
+recoveryRetrySaveBtn?.addEventListener?.("click", () => handleRecoveryAction("retry-save"));
+recoveryReloadAnywayBtn?.addEventListener?.("click", () => handleRecoveryAction("reload-anyway"));
+
 function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry = null } = {}) {
     if (!veil) return;
+    invalidateNavigationLock();
     if (veilMessage) {
         veilMessage.setAttribute("role", isError ? "alert" : "status");
         veilMessage.textContent = message;
@@ -1050,6 +1343,7 @@ function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry 
         veilRetry.onclick = onRetry;
     }
     veil.hidden = false;
+    projectRendererRecovery();
 }
 
 function hideBfCacheVeil() {
@@ -1061,6 +1355,7 @@ function hideBfCacheVeil() {
         veilRetry.hidden = true;
         veilRetry.onclick = null;
     }
+    projectRendererRecovery();
 }
 
 function removeGate() {
@@ -1198,6 +1493,19 @@ function ensureAppLoaded() {
 
 function tryCompleteAdmission() {
     if (!authAdmitted) return;
+    if (rendererFailure) {
+        pendingHandoff = null;
+        cancelSpeculativeFonts();
+        signInWaiter = undefined;
+        workspaceActive = false;
+        workspaceHooks = null;
+        authAdmitted = false;
+        removeGate();
+        app.hidden = true;
+        recoverySaveState = "no-workspace";
+        projectRendererRecovery();
+        return;
+    }
     if (moduleFailure) {
         surfaceModuleFailure(moduleFailure);
         return;
@@ -1260,6 +1568,21 @@ function issueHandoffAndAdmit(gen, status) {
         const approval = new URL("auth/device", base);
         approval.searchParams.set("user_code", deviceCode);
         location.replace(approval);
+        return;
+    }
+    if (rendererFailure) {
+        // Hard rule on terminal Unrecoverable document re-login:
+        // NEVER issue handoff slot, NEVER resolve signInWaiter, NEVER mount a zombie workspace/SSE.
+        pendingHandoff = null;
+        cancelSpeculativeFonts();
+        signInWaiter = undefined;
+        workspaceActive = false;
+        workspaceHooks = null;
+        browserAuthenticated = true;
+        authAdmitted = false;
+        app.hidden = true;
+        recoverySaveState = "no-workspace";
+        projectRendererRecovery();
         return;
     }
     if (lastIssuedGeneration !== gen) {
@@ -1446,6 +1769,8 @@ function renderGate(status, message = "", {
     }
     shell.append(card);
     shell.hidden = false;
+    invalidateNavigationLock();
+    projectRendererRecovery();
     bootGuard?.markGateVisible?.();
     if (!find("passkey-login").hidden) void conditionalPasskey(gate);
     return gate;
@@ -1627,6 +1952,8 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
 }
 
 function handlePageHide() {
+    pageActivationGeneration++;
+    invalidateNavigationLock();
     pendingHandoff = null;
     authGeneration++;
     cancelSpeculativeFonts();
@@ -1641,9 +1968,14 @@ function handlePageHide() {
 }
 
 function handlePageShow(event) {
+    pageActivationGeneration++;
     if (!event?.persisted) return;
     if (workspaceActive) {
         void recheckActiveWorkspaceAfterBfCache(1_000);
+        return;
+    }
+    if (rendererFailure && !(shell && !shell.hidden)) {
+        projectRendererRecovery();
         return;
     }
     if (handedOffToKotlin) {
@@ -1679,6 +2011,9 @@ globalThis.kodexBrowserAuth = {
     repairAsset,
     workspaceSession,
     isAuthAdmitted: () => authAdmitted,
+    isRendererUnrecoverable: () => Boolean(rendererFailure),
+    rendererFailureState: () => rendererFailure,
+    ensureRendererFailureListener,
     currentGeneration: () => authGeneration,
     isCurrentGeneration: (generation) => generation === authGeneration,
     markAppAwaitingReady: () => {
@@ -1693,11 +2028,21 @@ globalThis.kodexBrowserAuth = {
         revokeSessionUi();
     },
     setWorkspaceLifecycle: (active, hooks = null) => {
-        workspaceActive = Boolean(active);
-        workspaceHooks = active ? hooks : null;
+        const nextActive = Boolean(active);
+        if (nextActive !== workspaceActive || hooks !== workspaceHooks) {
+            workspaceOwnerGeneration++;
+            inFlightSave = null;
+            invalidateNavigationLock();
+        }
+        workspaceActive = nextActive;
+        workspaceHooks = nextActive ? hooks : null;
         if (!workspaceActive) {
             hideBfCacheVeil();
+            if (rendererFailure) {
+                recoverySaveState = "no-workspace";
+            }
         }
+        projectRendererRecovery();
     },
     setKotlinResumeHook: (hook) => {
         kotlinResumeHook = typeof hook === "function" ? hook : null;

@@ -509,3 +509,99 @@ test("active workspace BFCache restore survives transient 503 via online recover
     assert.equal(await page.evaluate(() => globalThis.bfExpired), 0);
     assert.deepEqual(await page.evaluate(() => globalThis.bfResumed), ["ok"]);
 });
+
+test("renderer recovery card provides opaque fixed full-viewport coverage in light/dark schemes, restores inert, focuses heading, and scrolls on narrow viewports", async (t) => {
+    const recoveryAppScript = `
+globalThis.kodexBrowserAuth.registerAppMount(() => {
+    const app = document.getElementById("kodex-app");
+    const host = document.createElement("div");
+    const shadow = host.attachShadow({ mode: "open" });
+    const canvas = document.createElement("canvas");
+    canvas.width = 200;
+    canvas.height = 120;
+    shadow.appendChild(canvas);
+    app.appendChild(host);
+    globalThis.__testCanvas = canvas;
+    globalThis.__flushMode = "unconfirmed";
+    globalThis.kodexBrowserAuth.setWorkspaceLifecycle(true, {
+        onBfCacheExpire: () => {},
+        flushPersistence: async (forceVerify) => {
+            if (forceVerify && globalThis.__flushMode === "confirm-on-retry") {
+                return { confirmed: true, reason: "confirmed" };
+            }
+            return { confirmed: false, reason: "in-memory" };
+        },
+    });
+});
+`;
+    const site = await fixture(t, { appScript: recoveryAppScript });
+    for (const colorScheme of ["light", "dark"]) {
+        const context = await browser.newContext({
+            colorScheme,
+            viewport: { width: 320, height: 240 },
+        });
+        const page = await context.newPage();
+        try {
+            await page.goto(site.url);
+            await fillPassword(page);
+            await page.waitForFunction(() => Boolean(globalThis.__testCanvas));
+
+            await page.evaluate(() => {
+                globalThis.__testCanvas.dispatchEvent(new CustomEvent("compose-web-renderer-failed", {
+                    bubbles: true,
+                    composed: true,
+                    detail: { generation: 1, reason: "context-timeout" },
+                }));
+            });
+
+            const card = page.locator("#kodex-renderer-recovery");
+            await card.waitFor({ state: "visible" });
+
+            const metrics = await page.evaluate(() => {
+                const el = document.getElementById("kodex-renderer-recovery");
+                const style = getComputedStyle(el);
+                const appEl = document.getElementById("kodex-app");
+                return {
+                    position: style.position,
+                    overflowY: style.overflowY,
+                    bg: style.backgroundColor,
+                    rect: el.getBoundingClientRect().toJSON(),
+                    appInert: appEl.hasAttribute("inert"),
+                    activeId: document.activeElement?.id ?? null,
+                    statusRole: document.getElementById("renderer-recovery-status")?.getAttribute("role"),
+                    statusText: document.getElementById("renderer-recovery-status")?.textContent,
+                    retryVisible: !document.getElementById("renderer-recovery-retry-save").hidden,
+                    reloadAnywayVisible: !document.getElementById("renderer-recovery-reload-anyway").hidden,
+                };
+            });
+
+            assert.equal(metrics.position, "fixed");
+            assert.equal(metrics.overflowY, "auto");
+            assert.equal(metrics.rect.width, 320);
+            assert.equal(metrics.rect.height, 240);
+            assert.equal(metrics.appInert, true);
+            assert.equal(metrics.activeId, "renderer-recovery-title");
+            assert.equal(metrics.statusRole, "alert");
+            assert.match(metrics.statusText, /Drafts may not be saved/);
+            assert.equal(metrics.retryVisible, true);
+            assert.equal(metrics.reloadAnywayVisible, true);
+            // Verify exact opaque light vs dark surface color (alpha === 1, never transparent!).
+            if (colorScheme === "light") {
+                assert.equal(metrics.bg, "rgb(249, 249, 255)");
+            } else {
+                assert.equal(metrics.bg, "rgb(17, 19, 24)");
+            }
+
+            // Retry save succeeds -> switches to status role + Reload button without auto-reloading.
+            await page.evaluate(() => { globalThis.__flushMode = "confirm-on-retry"; });
+            await page.click("#renderer-recovery-retry-save");
+            await page.waitForFunction(() =>
+                document.getElementById("renderer-recovery-status")?.getAttribute("role") === "status" &&
+                document.getElementById("renderer-recovery-reload")?.hidden === false,
+            );
+            assert.match(await page.textContent("#renderer-recovery-status"), /Drafts saved/);
+        } finally {
+            await context.close();
+        }
+    }
+});
