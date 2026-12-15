@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -690,7 +691,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("an unreadable checkpoint publishes a live replay error for both Patch and Target") {
+    test("Patch and Target both replace unreadable native checkpoints with a host history boundary") {
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = ControlledAcpPeer()) { ctx ->
                 val provider = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId())
@@ -699,25 +700,32 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val settings = storage.getSettingsAt(0)
                 storage.seedCommits(initialInput)
-                val before = storage.seedCommits(StableContextCompaction(encryptedContent = ""))
                 val epoch = storage.currentHead().revertClock
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
                     val patch = TurnControlRequests.SwitchLlm(
                         UUID.randomUUID().toString(), epoch, ExecutionConfigurationIntent.Patch.Model(OpenAiModelId("changed")),
                     )
-                    val patchError = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, patch)
                     val target = TurnControlRequests.SwitchLlm(
                         UUID.randomUUID().toString(), epoch,
-                        switchTarget(settings.cwd, original.copy(model = OpenAiModelId("changed"))),
+                        switchTarget(settings.cwd, original),
                     )
-                    val targetError = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, target)
-                    for (error in listOf(patchError, targetError)) {
-                        assertEquals("DIRECT_REPLAY:UnreadableNativeCheckpoint", error.code)
-                        assertContains(error.message, "checkpoint")
+                    for ((request, model) in listOf(patch to OpenAiModelId("changed"), target to original.model)) {
+                        val before = storage.seedCommits(StableContextCompaction(encryptedContent = ""))
+                        assertEquals(request.commandId, api.turns.switchLlm(id, request).commandId)
+                        ctx.nodeA.turnStore.awaitQueueDrain(id)
+                        val index = storage.latestIndex()
+                        storage.assertSwitchIndex(before, index, expectCheckpoint = true)
+                        val runner = assertIs<AgentRunnerSettings.Responses>(storage.getSettingsAt(index).runner)
+                        assertEquals(model, runner.providerConfig.model)
+                        val boundary = assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction>(
+                            storage.activeMessageWindowAt(index, epoch).single(),
+                        )
+                        assertEquals(true, boundary.handoff?.readHistory)
+                        assertContains(boundary.summary, "kodex agent sql --stdin")
+                        assertContains(boundary.summary, "c.agent_id=${id.value}")
+                        assertIs<StableContextCompaction>(storage.activeMessageWindowAt(before, epoch).single())
                     }
-                    assertEquals(patchError.message, targetError.message)
                 }
-                assertEquals(before, storage.latestIndex())
             }
         }
     }

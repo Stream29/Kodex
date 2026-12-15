@@ -126,6 +126,8 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.AcpPlanUpdate to ("acp_plan_update" to AgentCommitFamily.Index),
             AgentCommitType.CompactionReplay to ("compaction_replay" to AgentCommitFamily.Index),
             AgentCommitType.SummaryCompaction to ("summary_compaction" to AgentCommitFamily.Index),
+            AgentCommitType.SwitchBoundary to ("switch_boundary" to AgentCommitFamily.Index),
+            AgentCommitType.SwitchHandoff to ("switch_handoff" to AgentCommitFamily.Settings),
             AgentCommitType.TurnAborted to ("turn_aborted" to AgentCommitFamily.Index),
             AgentCommitType.LlmRequestMetaUsage to ("llm_request_meta_usage" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.LlmRequestMetaInitialization to ("llm_request_meta_initialization" to AgentCommitFamily.LlmRequestMeta),
@@ -153,6 +155,20 @@ val agentCommitSerializationTest by testSuite {
         val unphasedAssistant = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null)
         assertEquals(AgentCommitType.AssistantMessageFinal, unphasedAssistant.commitType)
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
+    }
+
+    test("switch progress and logical coverage survive the durable codec without changing execution phase") {
+        val cutoff = HistoryPosition(17, 4)
+        val records = listOf(
+            StableSwitchHandoff(SwitchMode.Clip, 4, through = cutoff, clipped = listOf(HistoryPosition(2, 1))),
+            StableSummaryCompaction("read history", handoff = SwitchBoundary(cutoff, readHistory = true)),
+            StableContextCompaction(encryptedContent = "opaque", handoff = SwitchBoundary(cutoff)),
+        )
+        for (record in records) {
+            assertEquals(record, record.commitType.decodePayloadJson(record.encodePayloadJson()))
+            assertFalse(record.commitType in AgentCommitType.StateHistoryTypes)
+            assertTrue(record.commitType in AgentCommitType.MainTrackTypes)
+        }
     }
 
     test("message commits are observational work span boundaries, not replay or main-track records") {

@@ -514,7 +514,8 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 10
+// v11 readers understand switch_handoff and logical switch_boundary coverage.
+public const val PostgresSchemaVersion: Int = 11
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {

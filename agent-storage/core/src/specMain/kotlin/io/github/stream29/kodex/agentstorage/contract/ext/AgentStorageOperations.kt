@@ -5,6 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
@@ -20,10 +23,8 @@ public expect suspend fun MutableKodexAgentStorage.initialize(initialSettings: K
 /**
  * Reconstructs the model-visible message window at [index].
  *
- * When a compaction checkpoint exists at or before [index], projection starts directly
- * at that self-contained [StableContextCompaction] commit (which already carries its
- * bounded `retainedItems` and encrypted compaction summary) and appends commits after
- * the checkpoint through [index], without scanning commits before the checkpoint.
+ * The latest checkpoint replaces its logical prefix. A late switch recovery covers only
+ * the original switch group; input committed between selection and recovery stays visible.
  * Only semantic history is included. If [expectedRevertClock] is supplied, all reads
  * must observe that generation; otherwise the generation is captured at entry.
  */
@@ -31,6 +32,23 @@ public expect suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
     expectedRevertClock: RevertClock? = null,
 ): List<AgentCommit>
+
+/** Logical window with durable positions, before applying the current target's clipping. */
+public expect suspend fun KodexAgentStorage.unclippedWindowAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): List<IndexedAgentCommit>
+
+/** Resolves the original switch position, even after later settings snapshots and recovery. */
+public expect suspend fun KodexAgentStorage.switchHandoffAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): StableSwitchHandoff?
+
+public expect fun KodexAgentStorage.historyReadInstruction(
+    through: HistoryPosition,
+    expectedRevertClock: RevertClock,
+): String
 
 /** Active continuation cursor together with the commit [index] and [revertClock] at which it was recorded. */
 public data class IndexedContinuation<out C : ContinuationCursor>(

@@ -8,6 +8,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.clippedToolOrNull
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -25,24 +31,81 @@ private val ManagementInvalidationReasons: Set<String> = setOf(
 private val ContinuationAndCheckpointInvalidatingTypes: Set<AgentCommitType> =
     AgentCommitType.ContinuationInvalidatingTypes + AgentCommitType.CompactionCheckpointTypes
 
-/**
- * Reconstructs the model-visible message window at [index].
- *
- * When a compaction checkpoint exists at or before [index], projection starts directly
- * at that self-contained `StableContextCompaction` commit (which already carries its
- * bounded `retainedItems` and encrypted compaction summary) and appends commits after
- * the checkpoint through [index], without scanning commits before the checkpoint.
- */
 public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
     expectedRevertClock: RevertClock?,
 ): List<AgentCommit> {
     require(index >= 0) { "Index $index must be non-negative." }
     val revertClock = expectedRevertClock ?: currentHead().revertClock
-    val point = getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, 1, revertClock).lastOrNull()
-    return getCommitsIn((point?.index ?: 0)..index, AgentCommitType.CleanEventTypes, revertClock)
-        .mapNotNull { if (point == null || it.index > point.index || it.ordinal >= point.ordinal) it.commit else null }
+    val clips = switchHandoffAt(index, revertClock)?.clipped.orEmpty().toSet()
+    return unclippedWindowAt(index, revertClock).map {
+        if (it.position in clips) checkNotNull(it.clippedToolOrNull()) else it.commit
+    }
 }
+
+public actual suspend fun KodexAgentStorage.switchHandoffAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): StableSwitchHandoff? {
+    val row = getLastCommitsIn(
+        0..index, AgentCommitType.CompactionCheckpointTypes + AgentCommitType.SwitchHandoff, 1, expectedRevertClock,
+    ).lastOrNull() ?: return null
+    val marker = row.commit as? StableSwitchHandoff ?: return null
+    return if (marker.through == null) marker.copy(through = row.position) else marker
+}
+
+public actual suspend fun KodexAgentStorage.unclippedWindowAt(
+    index: Int,
+    expectedRevertClock: RevertClock,
+): List<IndexedAgentCommit> {
+    val point = getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, 1, expectedRevertClock).lastOrNull()
+    val checkpoint = point?.commit as? CompactionCheckpoint
+    val boundary = checkpoint?.handoff
+    val through = boundary?.through ?: point?.position
+    val rows = getCommitsIn((through?.index ?: 0)..index, AgentCommitType.CleanEventTypes, expectedRevertClock)
+    if (point == null || through == null) return rows
+    val first = if (checkpoint is StableSummaryCompaction && boundary?.readHistory == true) {
+        val upper = boundary.through ?: getLastCommitsIn(
+            point.index..point.index, setOf(AgentCommitType.SwitchHandoff), 1, expectedRevertClock,
+        ).single().position
+        point.copy(commit = checkpoint.copy(summary = historyReadInstruction(upper, expectedRevertClock)))
+    } else point
+    return buildList {
+        add(first)
+        for (row in rows) {
+            if (row.position <= through || row.position == point.position) continue
+            val replaced = row.commit as? CompactionCheckpoint
+            if (replaced != null) {
+                check(replaced.handoff?.through == through) { "Switch recovery crossed an independent window." }
+                continue
+            }
+            add(row)
+        }
+    }
+}
+
+public actual fun KodexAgentStorage.historyReadInstruction(
+    through: HistoryPosition,
+    expectedRevertClock: RevertClock,
+): String = """
+    Recover the current task, requirements and last results from Kodex history before continuing.
+    Previous tool results are facts; never rerun a tool just to reconstruct its output.
+    Use spawn_terminal to run:
+    kodex agent sql --stdin <<'SQL'
+    SELECT c.commit_index,c.ordinal,c.type,left(c.payload_json,240) AS preview
+    FROM agent_commits c JOIN agents a USING(agent_id)
+    WHERE c.agent_id=${checkNotNull(agentId).value} AND a.cache_nonce=${expectedRevertClock.value}
+      AND (c.commit_index,c.ordinal)<(${through.index},${through.ordinal})
+      AND (c.commit_index,c.ordinal)>(-1,-1)
+      AND c.type NOT IN ('settings_snapshot','unstable_snapshot','continuation','continuation_invalid',
+                         'switch_boundary','switch_handoff','reasoning','ask_user_snapshot')
+    ORDER BY c.commit_index,c.ordinal LIMIT 30;
+    SQL
+    Page from the last returned pair instead of (-1,-1); check truncated. For exact bodies use
+    substr(c.payload_json,1,8192) at a single pair, advancing the offset with the same agent and
+    generation filters. If history is missing, check cache_nonce; report changed or inaccessible
+    history instead of guessing. Preserve newer messages following this instruction.
+""".trimIndent()
 
 private suspend fun KodexAgentStorage.latestActiveContinuationWithIndexOrThrow(
     revertClock: Long,

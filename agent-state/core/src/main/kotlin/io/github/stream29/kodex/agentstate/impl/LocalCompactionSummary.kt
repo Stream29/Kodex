@@ -34,6 +34,14 @@ private const val LocalCompactionInstructions: String =
 private const val LocalCompactionUserPrompt: String =
     "Summarize the conversation above into a concise, accurate handoff brief so work can resume seamlessly in a fresh context window."
 
+private val summaryPrompt = ResponseItem.Message(
+    role = MessageRole.User,
+    content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
+)
+
+internal fun estimateLocalSummaryTokens(items: List<ResponseItem.HistoryItem>): Long =
+    estimateResponsesInputTokens(items + summaryPrompt, LocalCompactionInstructions, emptyList())
+
 /**
  * Reads plaintext commits suitable for cross-provider / cross-runner handoff summarization.
  *
@@ -137,12 +145,9 @@ public suspend fun requestLocalCompactionSummary(
     model: OpenAiModelId,
     historyInput: List<ResponseItem.HistoryItem>,
 ): String {
-    val summaryPrompt = ResponseItem.Message(
-        role = MessageRole.User,
-        content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
-    )
     val deltaBuf = StringBuilder()
     var finalText: String? = null
+    var completed = false
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
         client.createResponse(
@@ -171,11 +176,21 @@ public suspend fun requestLocalCompactionSummary(
                     val msg = event.response.error?.message ?: "Local compaction summary request failed."
                     throw IllegalStateException(msg)
                 }
+                is ResponsesStreamEvent.Completed -> {
+                    completed = true
+                    val text = event.response.output.filterIsInstance<ResponseItem.Message>()
+                        .flatMap { it.content }.filterIsInstance<ContentItem.OutputText>()
+                        .joinToString("\n") { it.text }.trim()
+                    if (text.isNotBlank()) finalText = text
+                }
+                is ResponsesStreamEvent.Error, is ResponsesStreamEvent.Incomplete ->
+                    error("Local compaction summary request failed or was interrupted.")
                 else -> Unit
             }
         }
     }
 
+    check(completed) { "Local compaction ended without a completed response." }
     val resolved = (finalText ?: deltaBuf.toString()).trim()
     require(resolved.isNotBlank()) { "Local compaction summary model returned an empty summary." }
     return resolved

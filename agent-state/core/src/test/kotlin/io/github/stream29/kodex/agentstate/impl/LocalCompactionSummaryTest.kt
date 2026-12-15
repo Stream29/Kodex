@@ -22,7 +22,10 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         mockOpenAiClient {
             createResponse { request ->
                 assertContains(request.instructions, "plaintext handoff summary in the conversation's language.")
-                flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, summary))
+                flowOf(
+                    ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, summary),
+                    ResponsesStreamEvent.Completed(Response("summary")),
+                )
             }
         }.use { client ->
             assertEquals(summary, requestLocalCompactionSummary(
