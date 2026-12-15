@@ -8,6 +8,9 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -17,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ownerEventCommandId
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -138,14 +142,16 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 assertEquals(StopResult.AlreadyRequested, submission.stop(agentId))
                 val parked = store.listControlsWithVersion(agentId)
                 assertEquals(listOf(first, second), parked.commands)
-                store.releaseAndWake(agentId, leaseId)
+                assertFailsWith<TurnCancellingException> { store.releaseAndWake(agentId, leaseId) }
+                assertTrue(wakeups.isEmpty())
+                store.releaseAndWake(agentId, leaseId, stopSettled = true)
                 assertEquals(parked, store.listControlsWithVersion(agentId))
                 assertEquals(listOf(agentId), wakeups)
             }
         }
     }
 
-    test("a completed subagent still receives subagent completion, schedule, and user steers") {
+    test("a completed subagent accepts an Owner completion and explicit input in FIFO order") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -159,55 +165,69 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
-                val childNotice = StableSubagentCompletedEvent(AgentId(3))
-                submission.submitSteer(childId, childNotice)
-                val schedule = StableScheduleEvent(7L, "scheduled trigger")
-                submission.submitSteer(childId, schedule)
+                val epoch = storage.currentHead().revertClock
+                val completion = completionControl(childId, AgentId(3), epoch)
+                assertEquals(ControlAdmission.Accepted, submission.submitControl(childId, completion, ControlDeduplicationScope.System))
                 val message = userMessage("explicit input")
                 submission.submitSteer(childId, message)
-                assertEquals(3, storageReads)
+                assertEquals(1, storageReads)
                 val steers = store.listControlsWithVersion(childId).commands.map { assertIs<TurnControl.Steer>(it) }
-                assertEquals(listOf(listOf(childNotice), listOf(schedule), listOf(message)), steers.map { it.events })
-                assertTrue(steers.all { it.targetEpoch == storage.currentHead().revertClock })
+                assertEquals(2, steers.size)
+                assertEquals(completion, steers.first())
+                assertEquals(listOf(message), steers.last().events)
+                assertTrue(steers.all { it.targetEpoch == epoch })
                 assertEquals(listOf(childId), wakeups)
             }
         }
     }
 
-    test("a child that completes during the epoch lookup still receives background steers, while deletion rejects them") {
+    test("completion during user steer epoch lookup allows admission, deletion rejects it") {
         runTest {
-            val parentId = AgentId(1)
-            val childId = AgentId(2)
-            val storage = InMemoryKodexAgentStorage.empty(childId)
-            val readingStorage = CompletableDeferred<Unit>()
-            val finishRead = CompletableDeferred<Unit>()
-            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = false)) { id ->
-                assertEquals(childId, id)
-                readingStorage.complete(Unit)
-                finishRead.await()
-                storage
-            }
-            val wakeups = mutableListOf<AgentId>()
-            InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
-                val submission = AgentControlSubmission(agents, store)
-                val notice = StableSubagentCompletedEvent(AgentId(3))
-                val dispatch = async(start = CoroutineStart.UNDISPATCHED) {
-                    submission.submitSteer(childId, notice)
+            for (deleted in listOf(false, true)) {
+                val parentId = AgentId(1)
+                val childId = AgentId(2)
+                val storage = InMemoryKodexAgentStorage.empty(childId)
+                val readingStorage = CompletableDeferred<Unit>()
+                val finishRead = CompletableDeferred<Unit>()
+                val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = false)) { id ->
+                    assertEquals(childId, id)
+                    readingStorage.complete(Unit)
+                    finishRead.await()
+                    storage
                 }
-                runCurrent()
-                assertTrue(readingStorage.isCompleted)
-                assertFalse(dispatch.isCompleted)
-                agents.completeChild(childId)
-                finishRead.complete(Unit)
-                dispatch.await()
-                val steer = assertIs<TurnControl.Steer>(store.listControlsWithVersion(childId).commands.single())
-                assertEquals(listOf(notice), steer.events)
-                assertEquals(listOf(childId), wakeups)
+                val wakeups = mutableListOf<AgentId>()
+                InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
+                    val submission = AgentControlSubmission(agents, store)
+                    val notice = userMessage("queued during lookup")
+                    val dispatch = async(start = CoroutineStart.UNDISPATCHED) {
+                        if (deleted) {
+                            assertFailsWith<IllegalArgumentException> { submission.submitSteer(childId, notice) }
+                        } else {
+                            submission.submitSteer(childId, notice)
+                        }
+                    }
+                    runCurrent()
+                    assertTrue(readingStorage.isCompleted)
+                    assertFalse(dispatch.isCompleted)
+                    if (deleted) agents.deleteChild(childId) else agents.completeChild(childId)
+                    finishRead.complete(Unit)
+                    dispatch.await()
+                    val commands = store.listControlsWithVersion(childId).commands
+                    if (deleted) {
+                        assertTrue(commands.isEmpty())
+                        assertTrue(wakeups.isEmpty())
+                    } else {
+                        val steer = assertIs<TurnControl.Steer>(commands.single())
+                        assertEquals(listOf(notice), steer.events)
+                        assertEquals(storage.currentHead().revertClock, steer.targetEpoch)
+                        assertEquals(listOf(childId), wakeups)
+                    }
+                }
             }
         }
     }
 
-    test("terminal exits and disconnects go directly to the owner's FIFO and outbox retries deduplicate") {
+    test("epochless terminal Owner controls preserve FIFO order and deduplicate System retries") {
         runTest {
             val rootId = AgentId(1)
             val ownerId = AgentId(2)
@@ -217,22 +237,21 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 val submission = AgentControlSubmission(agents, store)
                 val exited = terminalEvent(Status.Exited, exitCode = 0)
                 val disconnected = terminalEvent(Status.Disconnected)
-                val exitId = "terminal-exit:${exited.terminalId?.value}"
-                val disconnectId = "terminal-exit:${disconnected.terminalId?.value}"
-                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, exitId, exited))
-                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, disconnectId, disconnected))
+                val exit = terminalControl(ownerId, exited)
+                val disconnect = terminalControl(ownerId, disconnected)
+                val scope = ControlDeduplicationScope.System
+                assertEquals(ControlAdmission.Accepted, submission.submitControl(ownerId, exit, scope))
+                assertEquals(ControlAdmission.Accepted, submission.submitControl(ownerId, disconnect, scope))
                 val queued = store.listControlsWithVersion(ownerId)
-                assertEquals(
-                    listOf(TurnControl.Steer(exitId, events = listOf(exited)), TurnControl.Steer(disconnectId, events = listOf(disconnected))),
-                    queued.commands,
-                )
-                assertEquals(ControlAdmission.AlreadyAccepted, submission.submitTerminalExited(ownerId, exitId, exited))
-                assertEquals(ControlAdmission.PayloadConflict, submission.submitTerminalExited(ownerId, exitId, exited.copy(exitCode = 1)))
+                assertEquals(listOf(exit, disconnect), queued.commands)
+                assertEquals(ControlAdmission.AlreadyAccepted, submission.submitControl(ownerId, exit, scope))
+                val conflict = exit.copy(events = listOf(exited.copy(exitCode = 1)))
+                assertEquals(ControlAdmission.PayloadConflict, submission.submitControl(ownerId, conflict, scope))
                 assertEquals(queued, store.listControlsWithVersion(ownerId))
                 // Same commandId in Client scope does not collide with System-scoped terminal delivery.
                 assertEquals(
                     ControlAdmission.Accepted,
-                    submission.submitControl(ownerId, TurnControl.Resume(exitId), ControlDeduplicationScope.Client),
+                    submission.submitControl(ownerId, TurnControl.Resume(exit.commandId), ControlDeduplicationScope.Client),
                 )
                 assertTrue(store.listControlsWithVersion(rootId).commands.isEmpty())
                 assertEquals(listOf(ownerId), wakeups)
@@ -241,7 +260,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("terminal delivery reaches completed children and drops entries only for missing owners") {
+    test("System admission accepts a completed child and rejects a missing Owner") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -251,13 +270,12 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
                 val event = terminalEvent(Status.Disconnected)
-                val commandId = "terminal-exit:${event.terminalId?.value}"
-                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(childId, commandId, event))
-                assertNull(submission.submitTerminalExited(missingId, commandId, event))
-                assertEquals(
-                    listOf(TurnControl.Steer(commandId, events = listOf(event))),
-                    store.listControlsWithVersion(childId).commands,
-                )
+                val control = terminalControl(childId, event)
+                assertEquals(ControlAdmission.Accepted, submission.submitControl(childId, control, ControlDeduplicationScope.System))
+                assertFailsWith<IllegalArgumentException> {
+                    submission.submitControl(missingId, terminalControl(missingId, event), ControlDeduplicationScope.System)
+                }
+                assertEquals(listOf(control), store.listControlsWithVersion(childId).commands)
                 assertEquals(listOf(childId), wakeups)
                 assertTrue(store.listControlsWithVersion(missingId).commands.isEmpty())
             }
@@ -319,7 +337,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("user, schedule and child completion events route to epoch-fenced steers without writing history") {
+    test("user input and ledger Owner controls share the FIFO without writing history") {
         runTest {
             val agentId = AgentId(1)
             val childId = AgentId(2)
@@ -329,25 +347,27 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val agents = WakeupTestAgents(rootAgent(agentId)) { id -> storage.takeIf { id == agentId } }
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 1_000L }, onWakeup = { wakeups += it }).use { store ->
-                val bus = AgentEventBus(agents, store, answerTransaction = { _, _, _ ->
+                val bus = AgentEventBus(agents, store, answerTransaction = { _, _, _, _ ->
                     error("These events must not use the ask-answer transaction")
                 })
                 val content = listOf(ContentItem.InputText("queued"))
                 bus.submitUserMessage(missingId, emptyList())
                 assertFailsWith<IllegalArgumentException> { bus.submitUserMessage(missingId, content) }
                 bus.submitUserMessage(agentId, content)
-                bus.submitScheduleTrigger(agentId, 7L, "nightly")
-                bus.submitSubagentCompletion(agentId, childId)
+                val schedule = ownerControl(agentId, DynamicEventId.Fired(7L, 1L), head.revertClock, StableScheduleEvent(7L, "nightly"))
+                val completion = completionControl(agentId, childId, head.revertClock)
+                for (control in listOf(schedule, completion)) {
+                    assertEquals(
+                        ControlAdmission.Accepted,
+                        bus.controlSubmission.submitControl(agentId, control, ControlDeduplicationScope.System),
+                    )
+                }
 
                 val steers = store.listControlsWithVersion(agentId).commands.map { assertIs<TurnControl.Steer>(it) }
-                assertEquals(
-                    listOf(
-                        listOf(StableUserMessage(content)),
-                        listOf(StableScheduleEvent(7L, "nightly")),
-                        listOf(StableSubagentCompletedEvent(childId)),
-                    ),
-                    steers.map { it.events },
-                )
+                assertEquals(listOf(StableUserMessage(content)), steers.first().events)
+                assertNull(steers.first().sourceEventId)
+                assertNull(steers.first().ownerAgentId)
+                assertEquals(listOf(schedule, completion), steers.drop(1))
                 assertTrue(steers.all { it.targetEpoch == head.revertClock })
                 assertEquals(listOf(agentId), wakeups)
                 assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
@@ -370,6 +390,10 @@ private class WakeupTestAgents(
         )
     }
 
+    fun deleteChild(id: AgentId) {
+        records.remove(id)
+    }
+
     override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = records[agentId]
     override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = error("Unexpected CWD read for $agentId")
     override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? = readStorage(agentId)
@@ -378,6 +402,23 @@ private class WakeupTestAgents(
 private fun rootAgent(id: AgentId) = StoredAgent(id, id, parentAgentId = null, completed = false)
 
 private fun userMessage(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
+
+private fun ownerControl(owner: AgentId, source: DynamicEventId, epoch: RevertClock?, body: AgentCommit.Steerable) =
+    TurnControl.Steer(
+        commandId = ownerEventCommandId(source.encode(), owner),
+        targetEpoch = epoch,
+        events = listOf(body),
+        sourceEventId = source.encode(),
+        ownerAgentId = owner,
+    )
+
+private fun completionControl(owner: AgentId, child: AgentId, epoch: RevertClock): TurnControl.Steer {
+    val source = DynamicEventId.Completed(child, 0L)
+    return ownerControl(owner, source, epoch, StableSubagentCompletedEvent(child, completionEventId = source.encode()))
+}
+
+private fun terminalControl(owner: AgentId, body: StableTerminalExitedEvent) =
+    ownerControl(owner, DynamicEventId.Exited(requireNotNull(body.terminalId)), null, body)
 
 private fun terminalEvent(status: Status, exitCode: Int? = null) = StableTerminalExitedEvent(
     terminalId = EnvironmentTerminalRef.random(),
