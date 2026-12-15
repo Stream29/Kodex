@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agenteventbus
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -23,10 +25,18 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventJson
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -42,11 +52,13 @@ import kotlin.test.assertTrue
 
 val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompartment.RealTime }) {
     for (mode in AskUserDeliveryMode.entries) {
-        test("$mode publishes a committed answer head; only SteerTurn inserts and notifies the outbox") {
+        test("$mode commits Resolved with its answer head; only the Owner receives a wakeup") {
             withPostgresAgent { db, storage ->
                 val ask = storage.createAskUser(pgQuestions, deliveryMode = mode)
                 val before = storage.currentHead()
                 val expectedHead = before.copy(headIndex = before.headIndex + 1)
+                val eventId = DynamicEventId.Resolved(storage.agentId, before.revertClock, ask.askId).encode()
+                assertTrue(db.event(eventId).isPlainPending)
                 val channel = outboxReadyChannel(db.config.schema)
                 val published = mutableListOf<TimelineHead>()
                 db.jdbcDataSource.connection.use { listener ->
@@ -56,14 +68,30 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
                         assertEquals(expectedHead, head)
                         // Read from a fresh transaction, not the connection that wrote the answer.
                         val snapshot = storage.getCommitExact(head.headIndex).single().commit as AskUserSnapshot
-                        assertEquals(pgResponse, snapshot.entries.single().answer?.response)
+                        val answer = assertNotNull(snapshot.entries.single().answer)
+                        assertEquals(pgResponse, answer.response)
+                        assertEquals(head.revertClock, answer.resolvedEpoch)
+                        val event = db.event(eventId)
+                        assertEquals(answer.answeredAt, event.occurredAt)
+                        assertEquals(
+                            DynamicEventRecordPayload(
+                                ownerAgentId = agentId.takeIf { mode == AskUserDeliveryMode.SteerTurn },
+                                authScope = DynamicEventAuthScope(rootAgentId = agentId, agentId = agentId),
+                                body = DynamicEventBody.AskAnswered(
+                                    agentId, head.revertClock, ask.askId, pgQuestions, pgResponse, answer.answeredAt,
+                                ),
+                            ),
+                            DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), assertNotNull(event.payloadJson)),
+                        )
                         if (mode == AskUserDeliveryMode.SteerTurn) {
-                            val id = "ask-answer:${agentId.value}:${head.revertClock.value}:${ask.askId.value}"
+                            val id = "event:$eventId:${agentId.value}"
                             assertEquals(
-                                listOf(OutboxRow(agentId, id, TurnControl.Steer(
+                                listOf(OutboxRow(agentId, id, eventId, TurnControl.Steer(
                                     commandId = id,
                                     targetEpoch = head.revertClock,
                                     events = listOf(StableAskUserEvent(ask.askId, pgQuestions, pgResponse)),
+                                    sourceEventId = eventId,
+                                    ownerAgentId = agentId,
                                 ), deliverImmediately = true)),
                                 db.readOutbox(),
                             )
@@ -77,12 +105,31 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
                         published += head
                     })
 
-                    assertEquals(pgResponse, transaction.answer(storage, ask.askId, pgResponse).answer?.response)
+                    val answered = transaction.answer(storage, ask.askId, pgResponse, before.revertClock)
+                    assertEquals(pgResponse, answered.answer?.response)
                     assertEquals(listOf(expectedHead), published)
+                    val committed = db.event(eventId)
+                    val outbox = db.readOutbox()
                     assertFailsWith<AskUserAlreadyAnswered> { transaction.answer(storage, ask.askId, pgResponse) }
                     assertEquals(listOf(expectedHead), published)
                     assertEquals(expectedHead, storage.currentHead())
+                    assertEquals(committed, db.event(eventId))
+                    assertEquals(outbox, db.readOutbox())
                     listener.assertNoNotification(pg)
+                    if (mode == AskUserDeliveryMode.SteerTurn) {
+                        val wakeups = mutableListOf<AgentId>()
+                        InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
+                            val row = outbox.single()
+                            val scope = ControlDeduplicationScope.System
+                            assertEquals(ControlAdmission.Accepted, store.enqueueControl(row.agentId, row.control, scope))
+                            val queued = store.listControlsWithVersion(row.agentId)
+                            assertEquals(listOf(row.control), queued.commands)
+                            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(row.agentId, row.control, scope))
+                            assertEquals(queued, store.listControlsWithVersion(row.agentId))
+                            assertEquals(listOf(storage.agentId), wakeups)
+                            assertEquals(expectedHead, storage.currentHead())
+                        }
+                    }
                 }
             }
         }
@@ -92,6 +139,9 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
         withPostgresAgent { db, storage ->
             val ask = storage.createAskUser(pgQuestions, deliveryMode = AskUserDeliveryMode.SteerTurn)
             val before = storage.currentHead()
+            val eventId = DynamicEventId.Resolved(storage.agentId, before.revertClock, ask.askId).encode()
+            val pending = db.event(eventId)
+            assertTrue(pending.isPlainPending)
             db.transaction {
                 exec(
                     """
@@ -117,6 +167,7 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
                 assertEquals(0, publications)
                 assertEquals(before, storage.currentHead())
                 assertNull(storage.getAskUsersAt(before.headIndex).single().answer)
+                assertEquals(pending, db.event(eventId))
                 assertTrue(db.readOutbox().isEmpty())
                 listener.assertNoNotification(pg)
             }
@@ -192,9 +243,14 @@ private fun pgTestSettings(name: String): KodexAgentSettings = KodexAgentSetting
 private data class OutboxRow(
     val agentId: AgentId,
     val commandId: String,
+    val eventId: String,
     val control: TurnControl,
     val deliverImmediately: Boolean,
 )
+
+private suspend fun PostgresDatabase.event(id: String) = suspendTransaction {
+    lockDynamicEventsAscending(listOf(id)).getValue(id)
+}
 
 private suspend fun PostgresDatabase.readRootStatus(rootAgentId: AgentId): Pair<String?, String?> = suspendTransaction {
     checkNotNull(exec(
@@ -211,14 +267,15 @@ private suspend fun PostgresDatabase.readRootStatus(rootAgentId: AgentId): Pair<
 
 private suspend fun PostgresDatabase.readOutbox(): List<OutboxRow> = suspendTransaction {
     checkNotNull(exec(
-        "SELECT agent_id, command_id, payload_json, deliver_after = created_at FROM pg_wakeup_outbox",
+        "SELECT agent_id, command_id, event_id, payload_json, next_attempt_at <= statement_timestamp() FROM pg_wakeup_outbox",
     ) { rows ->
         buildList {
             while (rows.next()) add(OutboxRow(
                 AgentId(rows.getInt(1)),
                 rows.getString(2),
-                TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(3)),
-                rows.getBoolean(4),
+                rows.getString(3),
+                TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(4)),
+                rows.getBoolean(5),
             ))
         }
     })

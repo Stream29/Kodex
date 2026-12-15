@@ -5,7 +5,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 
 /** Standalone UTF-8 JSON request and text/SSE response contract for the thin CLI. */
 public object CliWireProtocol {
@@ -117,18 +116,18 @@ public sealed interface CliResumeCursor {
         public val offset: ULong,
     ) : CliResumeCursor
 
-    /** Event selection payload with the timeout, if any, reduced to the remaining wait budget. */
+    /** Identifies an existing event or Ask wait and the attachment version to claim or recover. */
     @Serializable
     @SerialName("event_await")
-    public data class EventAwait(public val request: JsonObject) : CliResumeCursor
-
-    @Serializable
-    @SerialName("ask_wait")
-    public data class AskWait(
-        @SerialName("agent_id") public val agentId: Int,
-        @SerialName("ask_id") public val askId: Int,
-        @SerialName("revert_clock") public val revertClock: Long,
-    ) : CliResumeCursor
+    public data class EventAwait(
+        @SerialName("await_id") public val awaitId: Long,
+        @SerialName("attach_version") public val attachVersion: Long,
+    ) : CliResumeCursor {
+        init {
+            require(awaitId > 0L) { "EventAwait cursor await_id must be positive." }
+            require(attachVersion >= 0L) { "EventAwait cursor attach_version must be non-negative." }
+        }
+    }
 
     @Serializable
     @SerialName("oauth_attempt")
@@ -164,11 +163,12 @@ public data class CliDynamicCommand(
 )
 
 /**
- * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, and OAuth
+ * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, `ask wait`, and OAuth
  * `provider login` / `mcp add` / `mcp login`.
  *
  * A segment ends with either [Reconnect] or [Exit]. EOF without either is an interruption,
  * not success; only [Exit] supplies a business exit code. Never replay the original argv on EOF.
+ * Event and Ask waits publish only the stdout of the segment ending with `Exit(0)`.
  */
 @Serializable
 public sealed interface CliStreamFrame {

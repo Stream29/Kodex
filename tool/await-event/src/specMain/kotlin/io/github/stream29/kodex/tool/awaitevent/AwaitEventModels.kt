@@ -11,15 +11,17 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
-/** Wait for the next mailbox event or a timeout. [events] is retained for historical records only. */
+/** Wait for a mailbox event, a selected event or a timeout. [events] is retained for historical records only. */
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 public data class AwaitEventArguments(
@@ -30,14 +32,24 @@ public data class AwaitEventArguments(
     public val timeoutSeconds: Long? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val events: List<AwaitEventInput> = emptyList(),
+    @SerialName("event_ids")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val eventIds: List<String>? = null,
 ) {
     /** Source compatibility for callers representing a historical event-list wait. */
     public constructor(events: List<AwaitEventInput>, name: String) : this(message = name, events = events)
 
     init {
         require(message.isValidIntentName()) { "`message` must be nonblank, single-line text." }
+        if (eventIds != null) {
+            require(events.isEmpty()) { "`events` and `event_ids` are mutually exclusive." }
+            require(eventIds.isNotEmpty() && eventIds.all { it.isNotBlank() }) {
+                "`event_ids` must be a nonempty array of nonblank strings."
+            }
+            require(eventIds.toSet().size == eventIds.size) { "Duplicate event ID in `event_ids`." }
+        }
         if (timeoutSeconds == null) {
-            require(events.isNotEmpty()) { "await_event requires a timeout." }
+            require(events.isNotEmpty() || !eventIds.isNullOrEmpty()) { "await_event requires `timeout` or `event_ids`." }
         } else {
             require(events.isEmpty()) { "Only historical await_event arguments may contain `events`." }
             require(timeoutSeconds > 0 && timeoutSeconds.seconds.isFinite()) {
@@ -116,17 +128,40 @@ public sealed interface AwaitEventInput {
 public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
     val fields = Json.parseToJsonElement(input) as? JsonObject
         ?: throw IllegalArgumentException("await_event requires an arguments object.")
-    require(fields.keys.all { it == "message" || it == "timeout" }) {
-        "await_event accepts only `message` and `timeout`."
+    require(fields.keys.all { it == "message" || it == "timeout" || it == "event_ids" }) {
+        "await_event accepts only `message`, `timeout`, and `event_ids`."
     }
     val message = fields["message"] as? JsonPrimitive
     require(message?.isString == true) { "`message` must be nonblank, single-line text." }
-    return AwaitEventArguments(message.content, parseTimeoutSeconds(fields["timeout"]))
+    val eventIds = fields["event_ids"]?.let { ids ->
+        require(ids is JsonArray) { "`event_ids` must be an array." }
+        ids.map { id ->
+            require(id is JsonPrimitive && id.isString) { "`event_ids` must contain only strings." }
+            id.content
+        }
+    }
+    return AwaitEventArguments(message.content, fields["timeout"]?.let(::parseTimeoutSeconds), eventIds = eventIds)
+}
+
+private fun checkedAwaitDuration(millis: Long): Duration {
+    val duration = millis.milliseconds
+    require(millis > 0 && duration.isFinite() && duration.inWholeMilliseconds == millis) {
+        "`duration_ms` must be a representable positive integer."
+    }
+    return duration
+}
+
+private fun awaitDeadline(timestamp: Instant, delay: Duration?): Instant? = delay?.let {
+    val deadline = timestamp + it
+    require(deadline > timestamp && deadline - timestamp == it && deadline - it == timestamp) {
+        "Wait timeout cannot be represented as a deadline."
+    }
+    deadline
 }
 
 private val positiveTimeoutInteger = Regex("[1-9][0-9]*")
 
-private fun parseTimeoutSeconds(element: JsonElement?): Long {
+private fun parseTimeoutSeconds(element: JsonElement): Long {
     val token = element as? JsonPrimitive
     val seconds = token?.takeIf { !it.isString && positiveTimeoutInteger.matches(it.content) }
         ?.content?.toLongOrNull()
@@ -158,6 +193,18 @@ public data class AwaitEventOutput(
     public val triggered: List<AwaitEventTrigger> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("timed_out") public val timedOut: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("event_id") public val eventId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("occurred_at") public val occurredAt: Instant? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("payload") public val payload: JsonElement? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("retired_reason") public val retiredReason: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("delivery_failed_reason") public val deliveryFailedReason: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("interrupted") public val interrupted: Boolean = false,
 )
 
 @Serializable

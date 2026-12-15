@@ -63,7 +63,8 @@ internal class ControlledAcpPeer(
     val bridgeOpens = Channel<EnvironmentControlFrame.AcpBridgeOpen>(Channel.UNLIMITED)
     val bridgeCloses = Channel<EnvironmentControlFrame.AcpBridgeClose>(Channel.UNLIMITED)
     private lateinit var socket: DefaultClientWebSocketSession
-    private var generation: ConnectionGeneration = ConnectionGeneration(1)
+    internal var generation: ConnectionGeneration = ConnectionGeneration(1)
+        private set
     private var rejectedConfigWrite = false
 
     suspend fun connected(handle: CloudBackendHandle, id: EnvironmentId, token: String, block: suspend () -> Unit) {

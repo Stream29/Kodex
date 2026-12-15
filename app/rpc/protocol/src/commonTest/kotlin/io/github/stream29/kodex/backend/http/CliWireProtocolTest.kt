@@ -2,8 +2,6 @@ package io.github.stream29.kodex.backend.http
 
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -33,9 +31,8 @@ class CliWireProtocolTest {
     fun resumesRoundTripWithOnlyTypedCursorData() {
         val cases = listOf(
             CliResumeCursor.TerminalFollow("ref", 25uL) to """{"type":"terminal_follow","terminal_id":"ref","offset":25}""",
-            CliResumeCursor.EventAwait(Json.parseToJsonElement("""{"events":[{"type":"timeout","duration_ms":500}]}""").jsonObject) to
-                """{"type":"event_await","request":{"events":[{"type":"timeout","duration_ms":500}]}}""",
-            CliResumeCursor.AskWait(1, 42, 3L) to """{"type":"ask_wait","agent_id":1,"ask_id":42,"revert_clock":3}""",
+            CliResumeCursor.EventAwait(9_007_199_254_740_993L, Long.MAX_VALUE) to
+                """{"type":"event_await","await_id":9007199254740993,"attach_version":9223372036854775807}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.ProviderLogin("provider")) to
                 """{"type":"oauth_attempt","attempt_ref":"ref","target":{"type":"provider_login","relogin_provider_id":"provider"}}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.McpLogin("docs")) to
@@ -48,9 +45,11 @@ class CliWireProtocolTest {
             val reconnect = CliStreamFrame.Reconnect(cursor, remainingMs = null)
             assertSse("reconnect", """{"cursor":$wire,"remaining_ms":null}""", reconnect)
         }
-        val cursor = CliResumeCursor.EventAwait(buildJsonObject {})
-        assertSse("reconnect", """{"cursor":{"type":"event_await","request":{}},"remaining_ms":30}""",
+        val cursor = CliResumeCursor.EventAwait(1, 0)
+        assertSse("reconnect", """{"cursor":{"type":"event_await","await_id":1,"attach_version":0},"remaining_ms":30}""",
             CliStreamFrame.Reconnect(cursor, remainingMs = 30))
+        assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(0, 0) }
+        assertFailsWith<IllegalArgumentException> { CliResumeCursor.EventAwait(1, -1) }
         assertFailsWith<IllegalArgumentException> { CliStreamFrame.Reconnect(cursor, remainingMs = -1) }
     }
 
@@ -63,7 +62,7 @@ class CliWireProtocolTest {
             """{"type":"command","args":[],"tty":false,"agent_id":1}""",
             """{"type":"discover_dynamic_commands","stdin":""}""",
             """{"type":"resume","resume_args":["agent","spawn"]}""",
-            """{"type":"resume","cursor":{"type":"ask_wait","agent_id":1,"ask_id":42}}""",
+            """{"type":"resume","cursor":{"type":"event_await","request":{}}}""",
         )
         for (body in bodies) {
             assertFailsWith<SerializationException> { CliWireProtocol.decodeRequest(body.encodeToByteArray()) }

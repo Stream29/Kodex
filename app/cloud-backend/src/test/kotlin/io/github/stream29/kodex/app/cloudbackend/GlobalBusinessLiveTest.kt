@@ -50,10 +50,8 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -902,24 +900,17 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(tombstoneRow["env_name"]?.jsonPrimitive?.isString != true)
                             assertEquals("name_unavailable", tombstoneRow["cwd_unusable_reason"]?.jsonPrimitive?.content)
 
-                            // The native CLI hits the production listener and reads the exited terminal from Redis.
+                            // The native CLI hits the production listener and reads the retained terminal event.
                             val terminal = g.spawnEnvironmentTerminal(
                                 EnvironmentTerminalSpawnRequest("host-a", "exit 7", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                             )
-                            val eventRequest = AwaitEventsRequest(
-                                listOf(CliAwaitEventInput.TerminalExited(terminal.ref), CliAwaitEventInput.Timeout(5_000)),
-                            )
-                            val (awaitExit, awaitOut, awaitErr) = execCli(
-                                listOf("event", "await", "--stdin"),
-                                stdinText = BusinessJson.encode(AwaitEventsRequest.serializer(), eventRequest),
-                            )
+                            val eventId = "terminal:${terminal.ref.value}:exited"
+                            val (awaitExit, awaitOut, awaitErr) = execCli(listOf("event", "await", "--event", eventId, "--timeout", "5"))
                             assertEquals(0, awaitExit, "stderr=$awaitErr stdout=$awaitOut")
-                            val awaited = BusinessJson.decode(AwaitEventsResult.serializer(), awaitOut)
-                            assertFalse(awaited.timedOut)
-                            assertEquals(
-                                listOf(AwaitTriggeredEvent.TerminalExited(terminal.ref, TerminalLifecycle.Exited(7))),
-                                awaited.triggered,
-                            )
+                            val awaited = Json.parseToJsonElement(awaitOut.lineSequence().single { it.isNotBlank() }).jsonObject
+                            assertEquals("occurred", awaited.getValue("type").jsonPrimitive.content)
+                            assertEquals(eventId, awaited.getValue("event_id").jsonPrimitive.content)
+                            assertEquals("7", awaited.getValue("payload").jsonObject.getValue("body").jsonObject.getValue("exit_code").jsonPrimitive.content)
 
                             // 2. Operator `kodex session spawn --cwd <env_name>:<path>` & negative validations.
                             val (badFlagExit, _, badFlagErr) = execCli(listOf("session", "spawn", "--env-id", A.value))

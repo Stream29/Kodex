@@ -2,6 +2,12 @@
 
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentstate.contract.AcpPreemptDecision
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
@@ -198,6 +204,7 @@ internal suspend fun TestScope.withProvider(
     onOpenTransport: (String, List<String>) -> Unit = { _, _ -> },
     beforeOpenTransport: suspend (String, List<String>) -> Unit = { _, _ -> },
     onServiceReady: (AcpClientConfigService) -> Unit = {},
+    nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
@@ -229,6 +236,7 @@ internal suspend fun TestScope.withProvider(
         backgroundScope, service, env, storageForAgent = { host.storage },
         injectKodexSystemPrompt = injectKodexSystemPrompt, loadAgentPath = loadAgentPath,
         idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
+        nextAttachmentGeneration = nextAttachmentGeneration,
     )
     try {
         registry.block(AcpLlmProvider(AgentId(1), registry, timeSource))
@@ -238,6 +246,41 @@ internal suspend fun TestScope.withProvider(
 }
 
 internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWaiterCleanup {
+    val opened = mutableListOf<AcpPromptScope>()
+    val seals = mutableListOf<Pair<AwaitId, String>?>()
+    var liveWait: Pair<AwaitId, String>? = null
+    var winnerRechecks = 0
+    var beforePreemption: () -> Unit = {}
+    var claims = 0
+
+    override suspend fun openAcpPromptScope(
+        invocationId: String, attachmentGeneration: Long, expectedEpoch: RevertClock,
+    ): AcpPromptScope = AcpPromptScope(
+        TurnLeaseId("test"), currentFrontier().turnClock, opened.size + 1L, invocationId, attachmentGeneration, expectedEpoch,
+    ).also { opened.add(it) }
+
+    override suspend fun evaluateAcpPreemption(
+        scope: AcpPromptScope, existingWinner: Pair<AwaitId, String>?,
+    ): AcpPreemptDecision {
+        requireActiveTurn()
+        check(scope == opened.last())
+        beforePreemption()
+        if (existingWinner != null) {
+            winnerRechecks++
+            return AcpPreemptDecision.AcpAwaitWon(existingWinner.first, existingWinner.second)
+        }
+        liveWait?.let {
+            claims++
+            liveWait = null
+            return AcpPreemptDecision.AcpAwaitWon(it.first, it.second)
+        }
+        return super<ProviderHost>.evaluateAcpPreemption(scope, null)
+    }
+
+    override suspend fun sealAcpPromptScope(scope: AcpPromptScope, winner: Pair<AwaitId, String>?) {
+        check(scope == opened.last() && seals.size + 1 == opened.size)
+        seals.add(winner)
+    }
     override val storage: MutableKodexAgentStorage = InMemoryKodexAgentStorage(initial, AgentId(1))
     val outputs = mutableListOf<List<AgentStreamEvent>>()
     val publishedAskCleanupHeads = mutableListOf<TimelineHead>()

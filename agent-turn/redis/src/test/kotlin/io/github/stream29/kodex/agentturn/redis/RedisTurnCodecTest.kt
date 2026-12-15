@@ -5,6 +5,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -19,6 +23,26 @@ import kotlin.time.Instant
 val redisTurnCodecTest by testSuite {
     val agent = AgentId(1)
     val key = RedisTurnKeys("test").controlsKey(agent)
+
+    test("ACP routing rejects mismatched proofs, preserves raw JSON and reads legacy turns") {
+        val big = 9_007_199_254_740_993L
+        val lease = TurnLeaseId("owner")
+        val legacy = """{"type":"active","leaseId":"owner","turnClock":"$big","phase":{"type":"running"}}"""
+        assertEquals(TurnState.Active(lease, TurnClock(big)), decodeTurn(legacy, agent, key))
+        val state = TurnState.Active(lease, TurnClock(big), promptSeq = Long.MAX_VALUE)
+        assertEquals(state, decodeTurn(encodeTurn(state), agent, key))
+        val p = AcpPromptScope(lease, TurnClock(big), Long.MAX_VALUE, "id", big, RevertClock(big))
+        val c = TurnControl.AcpAwaitEvent("winner", p.epoch, AwaitId(big), lease, p.turnClock, p.promptSeq,
+            EventOutcome.DeliveryFailed("reason"))
+        val inner = encodeControl(c)
+        val json = TurnControlJson.parseToJsonElement(inner).jsonObject
+        for (field in listOf("targetEpoch", "turn_clock", "await_id")) assertEquals(JsonPrimitive("$big"), json[field])
+        assertEquals(JsonPrimitive(Long.MAX_VALUE.toString()), json["prompt_seq"])
+        fun seal(scope: AcpPromptScope) =
+            """{"type":"sealed_winner","p":${encodeScope(scope)},"raw":${JsonPrimitive(inner)}}"""
+        assertEquals(QueuedControlEntry.Valid(seal(p), 2, c, p), decodeQueuedControlEntry(seal(p), 2, agent, key))
+        assertIs<QueuedControlEntry.Corrupted>(decodeQueuedControlEntry(seal(p.copy(promptSeq = big)), 2, agent, key))
+    }
 
     test("AwaitTimeout uses its wire type and preserves the exact epoch and call ID") {
         val timeout = TurnControl.AwaitTimeout(

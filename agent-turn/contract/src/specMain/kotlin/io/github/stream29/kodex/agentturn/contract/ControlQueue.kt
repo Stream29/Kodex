@@ -62,6 +62,8 @@ public sealed interface QueuedControlEntry {
         override val rawToken: String,
         override val index: Int,
         public val control: TurnControl,
+        /** Proof from the outer sealed_winner envelope, never from the control payload. */
+        public val sealedScope: AcpPromptScope? = null,
     ) : QueuedControlEntry
 
     public data class Corrupted(
@@ -114,6 +116,8 @@ public data class ControlClaim(
     public val version: Long,
     public val selection: ControlSelection,
     public val rawToken: String = "",
+    public val index: Int = 0,
+    public val sealedScope: AcpPromptScope? = null,
 )
 
 @Serializable

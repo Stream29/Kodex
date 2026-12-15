@@ -27,6 +27,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.bindDynamicEventJobs
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensureCollectEventsJobScheduled
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
@@ -217,7 +218,7 @@ public suspend fun createPostgresBackendPersistence(
         },
         externalWakeups = listenHub.schedulerWakeups,
     ) {
-        bindDynamicEventJobs(schema = database.config.schema)
+        bindDynamicEventJobs(schema = database.config.schema, acpControlEncoder = ::defaultAcpControlEncoder)
         bindScheduleJob(schema = database.config.schema)
     }
     return PostgresBackendPersistence(

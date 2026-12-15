@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
@@ -27,13 +26,12 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -61,7 +59,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
-    test("ToolPending --wait observes the answer without resuming or settling the pending tool") {
+    test("a synchronous answer publishes a head without resuming or settling the pending tool") {
         runTest {
             AskUserFixture().use { fixture ->
                 val pending = PendingInvalidToolCall(
@@ -86,25 +84,24 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 val ask = fixture.createCliAsk()
                 assertEquals(turn, fixture.observeTurn())
                 val beforeAnswer = fixture.storage.currentHead()
-                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.awaitAnswer(ask.askId) }
+                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.observePublishedAnswer(ask.askId) }
                 assertFalse(waiter.isCompleted)
 
                 fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
                 runCurrent()
-                assertTrue(waiter.isCompleted, "--wait must complete without a resumed turn or an outbox drain")
+                assertTrue(waiter.isCompleted, "The answer must be visible without resuming the turn")
                 assertEquals(answer, waiter.await())
 
                 val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
                 assertEquals(pendingState, fixture.storage.getStateAt(answeredAt.revertClock, answeredAt.headIndex))
                 assertEquals(turn, fixture.observeTurn())
                 assertEquals(listOf(answeredAt), fixture.publishedHeads)
-                assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
             }
         }
     }
 
-    test("active ACP --wait keeps the display stream and lease without steering or cancelling") {
+    test("a synchronous answer during ACP keeps the display stream and lease without steering or cancelling") {
         runTest {
             AskUserFixture(AgentProviderConfig.Acp("test-acp"), nowMs = { testScheduler.currentTime }).use { fixture ->
                 val lease = TurnLeaseId("acp-owner")
@@ -127,13 +124,13 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 )
                 val cliAsk = fixture.createCliAsk()
                 val beforeAnswer = fixture.storage.currentHead()
-                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.awaitAnswer(cliAsk.askId) }
+                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.observePublishedAnswer(cliAsk.askId) }
                 assertFalse(waiter.isCompleted)
                 assertEquals(turn, fixture.observeTurn())
 
                 fixture.bus.submitAskUserAnswer(fixture.agentId, cliAsk.askId, answer)
                 runCurrent()
-                assertTrue(waiter.isCompleted, "--wait must not wait for the ACP prompt to finish")
+                assertTrue(waiter.isCompleted, "Head publication must not wait for the ACP prompt to finish")
                 assertEquals(answer, waiter.await())
 
                 val answeredAt = fixture.assertAnswerWrite(beforeAnswer, cliAsk)
@@ -142,7 +139,6 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertNull(nativeAsk.answer)
                 assertEquals(turn, fixture.observeTurn())
                 assertEquals(listOf(answeredAt), fixture.publishedHeads)
-                assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
 
                 advanceTimeBy(acquired.deadlineEpochMs - testScheduler.currentTime)
@@ -151,16 +147,18 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
         }
     }
 
-    test("offline async answer persists before one epoch-fenced steer is delivered from the outbox") {
+    test("offline async answer is fenced by the caller's epoch and publishes only once without direct admission") {
         runTest {
             AskUserFixture(AgentProviderConfig.Acp("test-acp")).use { fixture ->
                 val frontier = fixture.storage.currentMainTrackFrontier()
+                val previous = fixture.bus.createAskUser(fixture.agentId, questions)
                 val beforeCreate = fixture.storage.revertTo(
                     frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                 )
                 val turn = fixture.observeTurn()
                 assertEquals(TurnState.NotActive, turn.state)
                 val ask = fixture.bus.createAskUser(fixture.agentId, questions)
+                assertEquals(previous.askId, ask.askId)
                 assertEquals(questions, ask.questions)
                 assertEquals(AskUserDeliveryMode.SteerTurn, ask.deliveryMode)
                 assertNull(ask.answer)
@@ -168,42 +166,31 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertEquals(turn, fixture.observeTurn())
                 assertTrue(fixture.publishedHeads.isEmpty())
 
-                fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
-                val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
-                val epoch = beforeAnswer.revertClock
-                val expected = TurnControl.Steer(
-                    commandId = "ask-answer:${fixture.agentId.value}:${epoch.value}:${ask.askId.value}",
-                    targetEpoch = epoch,
-                    events = listOf(StableAskUserEvent(ask.askId, questions, answer)),
-                )
-                assertEquals(listOf(answeredAt), fixture.publishedHeads)
-                assertEquals(listOf(expected), fixture.transaction.outbox.toList())
+                val mismatch = assertFailsWith<RevertClockMismatchException> {
+                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer, frontier.revertClock)
+                }
+                assertEquals(frontier.revertClock, mismatch.expected)
+                assertEquals(beforeAnswer.revertClock, mismatch.actual)
+                assertEquals(beforeAnswer, fixture.storage.currentHead())
+                assertTrue(fixture.publishedHeads.isEmpty())
                 assertEquals(turn, fixture.observeTurn())
                 assertTrue(fixture.wakeups.isEmpty())
 
-                assertFailsWith<AskUserAlreadyAnswered> {
-                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
-                }
-                assertEquals(answeredAt, fixture.storage.currentHead())
+                fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer, beforeAnswer.revertClock)
+                val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
                 assertEquals(listOf(answeredAt), fixture.publishedHeads)
-                assertEquals(listOf(expected), fixture.transaction.outbox.toList())
                 assertEquals(turn, fixture.observeTurn())
-
-                fixture.drainOutbox()
-                val queued = turn.copy(controls = ControlsSnapshot(turn.controls.version + 1, listOf(expected)))
-                assertEquals(answeredAt, fixture.storage.currentHead())
-                assertEquals(queued, fixture.observeTurn())
-                assertEquals(listOf(fixture.agentId), fixture.wakeups)
-
-                assertFailsWith<AskUserAlreadyAnswered> {
-                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, response("red"))
+                assertTrue(fixture.wakeups.isEmpty())
+                for (duplicate in listOf(answer, response("red"))) {
+                    assertFailsWith<AskUserAlreadyAnswered> {
+                        fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, duplicate)
+                    }
+                    assertEquals(answeredAt, fixture.storage.currentHead())
+                    assertEquals(answer, fixture.storage.getAskUsersAt(answeredAt.headIndex).single().answer?.response)
+                    assertEquals(listOf(answeredAt), fixture.publishedHeads)
+                    assertEquals(turn, fixture.observeTurn())
+                    assertTrue(fixture.wakeups.isEmpty())
                 }
-                assertEquals(answeredAt, fixture.storage.currentHead())
-                assertEquals(answer, fixture.storage.getAskUsersAt(answeredAt.headIndex).single().answer?.response)
-                assertEquals(listOf(answeredAt), fixture.publishedHeads)
-                assertTrue(fixture.transaction.outbox.isEmpty())
-                assertEquals(queued, fixture.observeTurn())
-                assertEquals(listOf(fixture.agentId), fixture.wakeups)
             }
         }
     }
@@ -227,7 +214,6 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertTrue(fixture.storage.getAskUsersAt(reverted.headIndex).isEmpty())
                 assertEquals(turn, fixture.observeTurn())
                 assertTrue(fixture.publishedHeads.isEmpty())
-                assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
             }
         }
@@ -256,10 +242,13 @@ private class AskUserFixture(
     val wakeups = mutableListOf<AgentId>()
     val turnStore = InMemoryTurnStore(nowMs = nowMs, onWakeup = { wakeups += it })
     val publishedHeads = mutableListOf<TimelineHead>()
-    val transaction = InMemoryAskUserAnswerTransaction { id, head ->
-        assertEquals(agentId, id)
+    private val transaction = AskUserAnswerTransaction { target, askId, response, expectedRevertClock ->
+        require(target === storage)
+        val answered = storage.answerAskUser(askId, response, expectedRevertClock = expectedRevertClock)
+        val head = storage.currentHead()
         publishedHeads += head
-        turnStore.publishHead(id, head)
+        turnStore.publishHead(agentId, head)
+        answered
     }
     private val agents = object : AgentReadService {
         override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
@@ -285,11 +274,10 @@ private class AskUserFixture(
         assertNull(ask.answer)
         assertNextAskSnapshot(before, storage.getAskUsersAt(before.headIndex) + ask)
         assertTrue(publishedHeads.isEmpty())
-        assertTrue(transaction.outbox.isEmpty())
         return ask
     }
 
-    suspend fun awaitAnswer(askId: AskId): RequestUserInputResponse =
+    suspend fun observePublishedAnswer(askId: AskId): RequestUserInputResponse =
         turnStore.subscribeHead(agentId).mapNotNull { head ->
             storage.getAskUsersAt(head.headIndex).single { it.askId == askId }.answer?.response
         }.first()
@@ -307,38 +295,11 @@ private class AskUserFixture(
         val updated = storage.getAskUsersAt(storage.latestIndex()).single { it.askId == ask.askId }
         val persistedAnswer = assertNotNull(updated.answer)
         assertEquals(answer, persistedAnswer.response)
+        assertEquals(before.revertClock, persistedAnswer.resolvedEpoch)
         return assertNextAskSnapshot(before, priorEntries.map {
             if (it.askId == ask.askId) ask.copy(answer = persistedAnswer) else it
         })
     }
 
-    suspend fun drainOutbox() {
-        while (transaction.outbox.isNotEmpty()) {
-            assertEquals(ControlAdmission.Accepted, turnStore.enqueueControl(agentId, transaction.outbox.first()))
-            transaction.outbox.removeFirst()
-        }
-    }
-
     override fun close() = turnStore.close()
-}
-
-// No worker sees the outbox until the test drains it.
-private class InMemoryAskUserAnswerTransaction(
-    private val onAfterCommit: suspend (AgentId, TimelineHead) -> Unit,
-) : AskUserAnswerTransaction {
-    val outbox = ArrayDeque<TurnControl.Steer>()
-
-    override suspend fun answer(
-        storage: KodexAgentStorage,
-        askId: AskId,
-        response: RequestUserInputResponse,
-    ): AskUserEntry {
-        require(storage is InMemoryKodexAgentStorage)
-        val agentId = requireNotNull(storage.agentId)
-        val epoch = storage.currentHead().revertClock
-        val answered = storage.answerAskUser(askId, response, expectedRevertClock = epoch)
-        askUserAnswerSteer(agentId, answered, epoch)?.let(outbox::addLast)
-        onAfterCommit(agentId, storage.currentHead())
-        return answered
-    }
 }

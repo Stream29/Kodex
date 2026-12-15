@@ -91,11 +91,42 @@ class CliContractTest {
     }
 
     @Test
+    fun eventAwaitPreservesTargetsAndDefersCallerPolicyToBackend() {
+        val targets = listOf("agent:1:stopped:2", "agent:3:stopped:4")
+        val call = parsed("event", "await", "--event", targets[0], "--event=${targets[1]}",
+            "--timeout", "60", "--message", "wait for a turn")
+        assertEquals(CliCommand.Static(CliCommandId.EventAwait), call.command)
+        assertEquals(targets, call.arguments.values("--event"))
+        assertEquals("60", call.arguments.option("--timeout"))
+        assertEquals("wait for a turn", call.arguments.option("--message"))
+        assertEquals(call.remoteArgs, parsed(*call.remoteArgs.toTypedArray()).remoteArgs)
+        assertNull(call.stdinSpec)
+        parsed("event", "await", "--timeout", "1")
+        parsed("event", "await", "--event", targets[0])
+        for (timeout in listOf("0", "-1", "+1", "01", "0.5", "60s", Long.MAX_VALUE.toString(), "9223372036854775808")) {
+            usage("event", "await", "--timeout=$timeout")
+        }
+        for (message in listOf(" ", "a\nb", "a\rb")) usage("event", "await", "--message=$message")
+        usage("event", "await", "--timeout", "1", "--timeout", "2")
+    }
+
+    @Test
+    fun eventAwaitHelpAndLegacyMigration() {
+        val help = assertIs<CliParseResult.Help>(CliContract.parse(listOf("event", "await", "--help"))).text
+        for (option in listOf("--event", "--timeout", "--message")) assertContains(help, option)
+        for (option in listOf("--stdin", "--json")) assertFalse(option in help)
+        for (option in listOf("--stdin", "--json={}")) {
+            val error = usage("event", "await", option).text
+            for (part in listOf("terminal:<ref>:exited", "agent:<id>:stopped:<turn>", "expected_cache_nonce",
+                "agent_stopped", "milliseconds", "seconds")) assertContains(error, part)
+        }
+    }
+
+    @Test
     fun stdinIsExposedOnlyForSyntacticallyValidRequestsThatSelectIt() {
         val ordinary = listOf(
             listOf("shell", "add", "my-shell", "--base", "sh", "--stdin"),
             listOf("shell", "update", "my-shell", "--base", "sh", "--stdin"),
-            listOf("event", "await", "--stdin"),
             listOf("terminal", "write", "ref", "--stdin", "--eof"),
             listOf("terminal", "spawn", "--stdin"),
             listOf("ask", "create", "--stdin", "--wait"),

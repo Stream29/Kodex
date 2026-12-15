@@ -16,6 +16,9 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCo
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitRetryCommandId
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventWaitMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import java.sql.Connection
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
@@ -34,7 +37,11 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAgentSqlBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAskWaitOwnership
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventWaits
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitAttachmentStore
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WaitAttachmentPolicy
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
+import kotlinx.coroutines.flow.first
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliTerminalFollowBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
@@ -237,21 +244,14 @@ internal suspend fun <R> withCloudBackendServerInternal(
     // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
     activeHub.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
     val activeTurnStore = turnStore ?: services.sessionRepository.turnStore
-    val awaitEventSources = CloudAwaitEventSources(
-        environmentTerminalStore,
-        services.sessionRepository,
-    )
-    val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
+    val attachmentPolicy = WaitAttachmentPolicy()
+    val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
     val persistence = lookupPostgresPersistence(services.sessionRepository)
     val sharedListenHub = listenHub ?: persistence?.listenHub
     val terminalOperations = environmentTerminalStore?.let {
         CloudTerminalOperations(activeHub, it, database, sharedListenHub?.dynamicEventWakeups)
     }
     val cliDraining = CompletableDeferred<Unit>()
-    val askWaitOwnership = CliAskWaitOwnership(sharedRedis ?: environmentBridge?.terminalRedis, config.commandAdmissionNamespace)
-    // Keep the already-published reconnect windows alive while this HTTP instance drains.
-    val askWaitJob = SupervisorJob()
-    val askWaitScope = CoroutineScope(coroutineContext + askWaitJob)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
         protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
@@ -264,7 +264,12 @@ internal suspend fun <R> withCloudBackendServerInternal(
     )
     val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
     val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
-        registerCliEventAwaitCommand(awaitEvents, cliDraining, activeHub.clock)
+        val waits = CliEventWaits(
+            attachmentStore, activeTurnStore, cliDraining, sharedListenHub?.dynamicEventWakeups,
+            attachmentPolicy.heartbeatLease, acpBridges = acpBridges,
+            isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
+        )
+        registerCliEventAwaitCommand(waits)
         registerCliTerminalFollowCommand(
             environmentTerminalStore?.asCliTerminalFollowBackend(draining = cliDraining) ?: object : CliTerminalFollowBackend {
                 override suspend fun validateFollow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
@@ -273,14 +278,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                     rejectBusiness(BusinessErrorCode.UNAVAILABLE)
             },
         )
-        registerCliAskWaitCommands(
-            cliBackend, services.agent::awaitAskUserAnswer, cliDraining,
-            ownership = askWaitOwnership,
-            cleanupScope = askWaitScope,
-            cancelAskUser = { agentId, askId, reason, revertClock ->
-                services.agent.cancelAskUser(agentId, askId, reason, revertClock)
-            },
-        )
+        registerCliAskWaitCommands(cliBackend, services.agent, waits)
         registerCliOAuthCommands(cliBackend)
         registerCliImageCommand(cliMedia) { agentId, arguments ->
             if (agentId == null) services.providerTools.generateGlobalImage(arguments)
@@ -434,6 +432,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     var primaryError: Throwable? = null
     var turnWorkerScope: CoroutineScope? = null
     var turnExecutionScope: CoroutineScope? = null
+    var attachmentSweepJob: Job? = null
     var waitConsumer: DynamicEventWaitConsumer? = null
     var outboxWorker: WakeupOutboxWorker? = null
     var terminalBridgeJob: Job? = null
@@ -449,7 +448,22 @@ internal suspend fun <R> withCloudBackendServerInternal(
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
+        attachmentSweepJob = backgroundScope.launch {
+            val wakeups = sharedListenHub?.dynamicEventWakeups
+            while (isActive) {
+                try {
+                    attachmentStore.sweepAttachmentsAndRetention(activeTurnStore, onAskCancelled = { agentId, head ->
+                        activeTurnStore.publishHead(agentId, head)
+                    })
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    serverLogger.warn(failure) { "Wait attachment sweep failed; retrying." }
+                }
+                if (wakeups == null) delay(1.seconds) else withTimeoutOrNull(1.seconds) { wakeups.first() }
+            }
+        }
         waitConsumer = DynamicEventWaitConsumer(
+            acpControlEncoder = ::defaultAcpControlEncoder,
             database = database,
             scope = backgroundScope,
             wakeups = sharedListenHub?.dynamicEventWakeups,
@@ -570,6 +584,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                         }
                         stopStep { turnWorkerScope?.cancelAndJoin() }
                         stopStep { turnExecutionScope?.cancelAndJoin() }
+                        stopStep { attachmentSweepJob?.cancelJobAndJoin() }
                         stopStep { waitConsumer?.closeAndJoin() }
                         stopStep { outboxWorker?.closeAndJoin() }
                         stopStep { terminalBridgeJob?.cancelJobAndJoin() }
@@ -595,13 +610,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
-                        try {
-                            askWaitJob.complete()
-                            withTimeoutOrNull(20_000L) { askWaitJob.join() }
-                        } finally {
-                            askWaitJob.cancel()
-                            askWaitOwnership.close()
-                        }
                         activeHub.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
@@ -635,14 +643,29 @@ internal suspend fun inspectUnconsumedWaitEvidence(
     var queued = false
     for (entry in snapshot.entries) {
         if (entry !is QueuedControlEntry.Valid) return OrphanWaitEvidence.Uncertain
-        val id = entry.control.commandId
-        if (id == initial || parseWaitRetryCommandIdOrNull(id)?.first == wait.awaitId) queued = true
+        // The queue codec unwraps sealed winners; a matching command string alone is not evidence.
+        val control = entry.control
+        val id = control.commandId
+        if (id != initial) {
+            val retry = parseWaitRetryCommandIdOrNull(id) ?: continue
+            if (retry.first != wait.awaitId) continue
+            val original = originalRowId()
+            if (original != null && retry.second != original || original == null && wait.hasRetryIssued) {
+                return OrphanWaitEvidence.Uncertain
+            }
+        }
+        val matches = when (control) {
+            is TurnControl.BuiltinAwaitEvent -> wait.mode == EventWaitMode.Builtin && control.awaitId == wait.awaitId
+            is TurnControl.AcpAwaitEvent -> wait.mode == EventWaitMode.Acp && control.awaitId == wait.awaitId
+            else -> false
+        }
+        if (!matches) return OrphanWaitEvidence.Uncertain
+        queued = true
     }
     if (!queued) {
         // Admission proves past enqueueing only. A missing key may simply have expired.
         val admitted = hasAdmissionRecord(initial) ||
-            (wait.hasRetryIssued && hasAdmissionRecord(waitRetryCommandId(wait.awaitId, 1L))) ||
-            originalRowId()?.let { it != 1L && hasAdmissionRecord(waitRetryCommandId(wait.awaitId, it)) } == true
+            originalRowId()?.let { hasAdmissionRecord(waitRetryCommandId(wait.awaitId, it)) } == true
         serverLogger.debug { "Wait absent from queue awaitId=${wait.awaitId.value} hasAdmissionRecord=$admitted" }
     }
     if (readQueue().version != snapshot.version) return OrphanWaitEvidence.Uncertain

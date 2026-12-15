@@ -84,6 +84,8 @@ public data class DynamicEventRow(
     public val isPlainPending: Boolean get() = occurredAt == null && deadline == null && payloadJson == null
 }
 
+internal const val WaitColumns = "await_id, mode, principal, host_binding::text, agent_id, epoch, ask_id, turn_clock, lease_id, prompt_seq, call_id, expires_at, attach_version, attach_seq, attach_claimed, attach_handle, active_until, attached_until, result_json, consumed_at, retain_until"
+
 public data class EventAwaitRecord(
     public val awaitId: AwaitId,
     public val mode: EventWaitMode,
@@ -133,8 +135,8 @@ public fun waitDeliveryCommandId(awaitId: AwaitId): String =
     "wait:${awaitId.value}"
 
 /** Command identity for the single derived retry of an expired initial managed wait delivery. */
-public fun waitRetryCommandId(awaitId: AwaitId, retryOrdinal: Long): String =
-    "wait-retry:${awaitId.value}:$retryOrdinal"
+public fun waitRetryCommandId(awaitId: AwaitId, originalRowId: Long): String =
+    "wait-retry:${awaitId.value}:$originalRowId"
 
 /** Parses `<awaitId>` from `wait:<awaitId>` (initial managed wait command only). */
 public fun parseInitialWaitCommandIdOrNull(commandId: String): AwaitId? {
@@ -346,10 +348,7 @@ public fun JdbcTransaction.lockEventAwaitsAscending(awaitIds: Collection<AwaitId
     return try {
         jdbc.prepareStatement(
             """
-            SELECT await_id, mode, principal, host_binding::text, agent_id, epoch, ask_id,
-                   turn_clock, lease_id, prompt_seq, call_id, expires_at,
-                   attach_version, attach_seq, attach_claimed, attach_handle,
-                   active_until, attached_until, result_json, consumed_at, retain_until
+            SELECT $WaitColumns
             FROM event_awaits
             WHERE await_id = ANY(?)
             ORDER BY await_id ASC
@@ -519,22 +518,38 @@ public fun JdbcTransaction.insertWakeupOutboxInTx(
 
 /**
  * Deletes any pending or dead-letter `pg_wakeup_outbox` obligations belonging to managed wait
- * `(agentId, awaitId)` (`wait:<awaitId>` and `wait-retry:<awaitId>:%`). Call ONLY when [awaitId]
+ * `(agentId, awaitId)` (the original and its exact derived retry). Call ONLY when [awaitId]
  * is durably consumed or terminated!
  */
 public fun JdbcTransaction.cleanupWaitOutboxObligationsInTx(agentId: AgentId, awaitId: AwaitId) {
+    cleanupWaitOutboxObligationsInTx(agentId, listOf(awaitId))
+}
+
+internal fun JdbcTransaction.cleanupWaitOutboxObligationsInTx(agentId: AgentId, awaitIds: Collection<AwaitId>) {
+    if (awaitIds.isEmpty()) return
     val jdbc = connection.connection as Connection
-    jdbc.prepareStatement(
-        """
-        DELETE FROM pg_wakeup_outbox
-        WHERE agent_id = ?
-          AND (command_id = ? OR command_id LIKE ?)
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.setString(2, waitDeliveryCommandId(awaitId))
-        stmt.setString(3, "wait-retry:${awaitId.value}:%")
-        stmt.executeUpdate()
+    val initial = jdbc.createArrayOf("text", awaitIds.map(::waitDeliveryCommandId).toTypedArray())
+    try {
+        // The original remains until consumption. Lock both generations globally in outbox id order.
+        jdbc.prepareStatement(
+            """
+            WITH originals AS (
+                SELECT id, command_id FROM pg_wakeup_outbox WHERE agent_id = ? AND command_id = ANY(?)
+            ), locked AS (
+                SELECT o.id FROM pg_wakeup_outbox o
+                JOIN originals i ON o.command_id IN (i.command_id, 'wait-retry:' || substr(i.command_id, 6) || ':' || i.id)
+                WHERE o.agent_id = ? ORDER BY o.id ASC FOR UPDATE OF o
+            )
+            DELETE FROM pg_wakeup_outbox WHERE id IN (SELECT id FROM locked)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, agentId.value)
+            stmt.setArray(2, initial)
+            stmt.setInt(3, agentId.value)
+            stmt.executeUpdate()
+        }
+    } finally {
+        initial.free()
     }
 }
 
@@ -592,13 +607,15 @@ public fun JdbcTransaction.closeWaitsBatchInTx(
         }
     }
 
-    if (cancelExpiryJob) {
-        val sortedRefs = distinctAwaitIds.map { ExpireAwaitJob.ref(it.value) }
-            .sortedBy { it.key.value }
-        withJobs {
-            for (ref in sortedRefs) {
-                cancelIfPresent(ref)
-            }
+    if (cancelExpiryJob) cancelWaitExpiryJobs(distinctAwaitIds)
+}
+
+internal fun JdbcTransaction.cancelWaitExpiryJobs(ids: Collection<AwaitId>) {
+    val sortedRefs = ids.map { ExpireAwaitJob.ref(it.value) }
+        .sortedBy { it.key.value }
+    withJobs {
+        for (ref in sortedRefs) {
+            cancelIfPresent(ref)
         }
     }
 }
@@ -625,7 +642,7 @@ public fun JdbcTransaction.resolveWaitInTx(
     directConsume: Boolean = false,
     cancelExpiryJob: Boolean = true,
     retiredPlainPendingEventIds: Set<String> = emptySet(),
-    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
     eventRetention: Duration = DefaultOccurredEventRetention,
     awaitRetention: Duration = DefaultAwaitResultRetention,
 ): WaitResolutionResult {
@@ -739,7 +756,7 @@ public fun JdbcTransaction.resolveWaitInTx(
             jdbc.prepareStatement(
                 """
                 UPDATE event_awaits
-                SET result_json = ?, retain_until = ?
+                SET result_json = ?, retain_until = ?, attach_handle = NULL, active_until = NULL, attached_until = NULL
                 WHERE await_id = ? AND result_json IS NULL
                 """.trimIndent(),
             ).use { stmt ->
@@ -810,6 +827,7 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
     targetEventIds: List<String>,
     expiresAt: Instant?,
     now: Instant,
+    validatedTargets: List<ValidatedEventRegistration>? = null,
 ): Pair<AwaitId, EventOutcome?> {
     val normalizedNow = now.normalizeToPostgresMicros()
     val normalizedExpiry = expiresAt?.normalizeToPostgresMicros()
@@ -817,9 +835,9 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
     val jdbc = connection.connection as Connection
 
     // Lock target dynamic_events in Level 6 ascending C order before inspecting.
-    val lockedTargets = lockDynamicEventsAscending(targetEventIds)
-    var immediateWinner: EventOutcome.Occurred? = null
-    for (eventId in targetEventIds) {
+    val lockedTargets = if (validatedTargets == null) lockDynamicEventsAscending(targetEventIds) else emptyMap()
+    var immediateWinner = validatedTargets?.firstReadyOrThrow()
+    for (eventId in if (validatedTargets == null) targetEventIds else emptyList()) {
         val row = lockedTargets[eventId]
         if (row != null && row.isOccurred && row.payloadJson != null && row.occurredAt != null) {
             val decoded = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), row.payloadJson)
@@ -874,7 +892,21 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
         return awaitId to immediateWinner
     }
 
+    installWaitInterests(awaitId, normalizedExpiry, targetEventIds, lockedTargets.keys)
+    return awaitId to null
+}
+
+internal fun JdbcTransaction.installWaitInterests(
+    awaitId: AwaitId,
+    normalizedExpiry: Instant?,
+    targetEventIds: List<String>,
+    existing: Set<String>,
+) {
+    val jdbc = connection.connection as Connection
     // All targets pending: register private timeout (position=0) + explicit targets (position=1..k).
+    for (target in targetEventIds.sorted()) {
+        if (target !in existing) ensurePendingDynamicEventInTx(target)
+    }
     if (normalizedExpiry != null) {
         val timeoutEventId = DynamicEventId.Timeout(awaitId).encode()
         ensurePendingDynamicEventInTx(timeoutEventId)
@@ -888,9 +920,6 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
     }
 
     for ((idx, eventId) in targetEventIds.withIndex()) {
-        if (eventId !in lockedTargets) {
-            ensurePendingDynamicEventInTx(eventId)
-        }
         jdbc.prepareStatement(
             "INSERT INTO event_interests (event_id, owner_agent_id, await_id, owner_epoch, position) VALUES (?, NULL, ?, NULL, ?)",
         ).use { stmt ->
@@ -903,13 +932,18 @@ public fun JdbcTransaction.registerBuiltinWaitLockedInTx(
 
     // Level 9: schedule L0 ExpireAwait job using ceilMicros (`normalizeJobInstant`).
     if (normalizedExpiry != null) {
-        val jobDue = normalizeJobInstant(expiresAt)
+        val jobDue = normalizeJobInstant(normalizedExpiry)
         withJobs {
             upsert(ExpireAwaitJob, awaitId.value, ScheduleSpec.OneShot(jobDue), Guard.Missing)
         }
     }
+}
 
-    return awaitId to null
+internal fun List<ValidatedEventRegistration>.firstReadyOrThrow(): EventOutcome.Occurred? {
+    firstOrNull { it is ValidatedEventRegistration.Failed }?.let {
+        throw DynamicEventException(DynamicEventErrorCode.ScheduleDeadLettered, (it as ValidatedEventRegistration.Failed).reason)
+    }
+    return firstNotNullOfOrNull { (it as? ValidatedEventRegistration.Ready)?.outcome }
 }
 
 /**
@@ -950,6 +984,12 @@ public fun JdbcTransaction.validateAndLockDynamicEventTargetsInTx(
     extraTreeLocks: Map<AgentId, TreeLockMode> = emptyMap(),
     extraAgentLocks: Map<AgentId, RowLockMode> = emptyMap(),
 ): Pair<Map<String, DynamicEventRow>, List<ValidatedEventRegistration>> {
+    val parsed = parseWaitTargets(rawEventIds)
+    val locks = lockWaitTargets(parsed, extraTreeLocks, extraAgentLocks)
+    return locks.events to validateWaitTargets(parsed, authorizer, locks)
+}
+
+internal fun parseWaitTargets(rawEventIds: List<String>): List<Pair<String, DynamicEventId>> {
     val parsed = ArrayList<Pair<String, DynamicEventId>>(rawEventIds.size)
     val seen = HashSet<String>(rawEventIds.size)
     for (raw in rawEventIds) {
@@ -964,6 +1004,21 @@ public fun JdbcTransaction.validateAndLockDynamicEventTargetsInTx(
         parsed += raw to id
     }
 
+    return parsed
+}
+
+internal class WaitTargetLocks(
+    val agents: Map<AgentId, LockedAgentMetadata>,
+    val schedules: Map<Long, AgentId>,
+    val events: Map<String, DynamicEventRow>,
+)
+
+internal fun JdbcTransaction.lockWaitTargets(
+    parsed: List<Pair<String, DynamicEventId>>,
+    extraTreeLocks: Map<AgentId, TreeLockMode>,
+    extraAgentLocks: Map<AgentId, RowLockMode>,
+    lockPriorWaits: (JdbcTransaction.() -> Collection<String>)? = null,
+): WaitTargetLocks {
     val jdbc = connection.connection as Connection
     // Unlocked pre-read of referenced entities and retained dynamic_events to plan Level 1-6 locks.
     val preReadEvents = readDynamicEventsUnlocked(jdbc, parsed.map { it.first })
@@ -1015,8 +1070,21 @@ public fun JdbcTransaction.validateAndLockDynamicEventTargetsInTx(
         }
     }
 
-    // Level 6: Dynamic events in COLLATE "C" order.
-    val lockedEvents = lockDynamicEventsAscending(parsed.map { it.first })
+    // Existing waits precede all competing events, including those of the replacement snapshot.
+    val priorTargets = lockPriorWaits?.invoke(this).orEmpty()
+    val lockedEvents = lockDynamicEventsAscending(parsed.map { it.first } + priorTargets)
+    return WaitTargetLocks(lockedAgents, lockedSchedules, lockedEvents)
+}
+
+internal fun JdbcTransaction.validateWaitTargets(
+    parsed: List<Pair<String, DynamicEventId>>,
+    authorizer: DynamicEventAuthorizer,
+    locks: WaitTargetLocks,
+): List<ValidatedEventRegistration> {
+    val jdbc = connection.connection as Connection
+    val lockedAgents = locks.agents
+    val lockedSchedules = locks.schedules
+    val lockedEvents = locks.events
 
     val results = ArrayList<ValidatedEventRegistration>(parsed.size)
     for ((raw, id) in parsed) {
@@ -1243,7 +1311,7 @@ public fun JdbcTransaction.validateAndLockDynamicEventTargetsInTx(
         results += outcome
     }
 
-    return lockedEvents to results
+    return results
 }
 
 /**
@@ -1277,7 +1345,7 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
     extraLevel9JobCancels: Collection<JobRef<*>> = emptyList(),
     allowDeleteTerminalPreparing: Boolean = false,
     verifyAfterLevel4: (JdbcTransaction.(lockedAgents: Map<AgentId, LockedAgentMetadata>, lockedScheduleRoots: Map<Long, AgentId>) -> Boolean)? = null,
-    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
 ): Boolean {
     val jdbc = connection.connection as Connection
 
@@ -1458,7 +1526,7 @@ internal fun EventAwaitRecord.deliveryControl(
         commandId, checkNotNull(epoch), awaitId, checkNotNull(callId), outcome,
     )
     EventWaitMode.Acp -> {
-        val control = checkNotNull(acpControlEncoder) { "Missing ACP wait encoder for $awaitId" }(this, outcome)
+        val control = (acpControlEncoder ?: ::defaultAcpControlEncoder)(this, outcome)
         if (control.commandId == commandId) control else {
             val codec = TurnControl.serializer()
             val fields = TurnControlJson.encodeToJsonElement(codec, control).jsonObject
@@ -1469,7 +1537,7 @@ internal fun EventAwaitRecord.deliveryControl(
     else -> error("External wait $awaitId has no managed delivery")
 }
 
-private fun java.sql.ResultSet.readEventAwaitRecord(): EventAwaitRecord = EventAwaitRecord(
+internal fun java.sql.ResultSet.readEventAwaitRecord(): EventAwaitRecord = EventAwaitRecord(
     awaitId = AwaitId(getLong(1)),
     mode = EventWaitMode.fromWireName(getString(2)),
     principal = getString(3),

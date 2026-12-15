@@ -374,6 +374,8 @@ val cloudStorageSuites = listOf(
     "*hubAcpEnvironmentUsagePortTest*",
     "*environmentTerminalStoreBufferTest*",
     "*environmentTerminalStoreUnitTest*",
+    "*eventAwaitDomainTest*",
+    "*acpAwaitRecoveryStorageTest*",
     "*frontendHttpFoundationTest*",
     "*globalBusinessLiveTest*",
     "*oauthDomainTest*",
