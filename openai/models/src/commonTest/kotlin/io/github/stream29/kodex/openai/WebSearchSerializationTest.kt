@@ -20,6 +20,8 @@ val webSearchSerializationTest by testSuite {
                     ),
                 ),
                 open = listOf(OpenOperation(refId = "https://openai.com", lineno = 12)),
+                find = listOf(FindOperation(refId = "turn1view0", pattern = "Codex")),
+                responseLength = SearchResponseLength.Short,
             ),
             settings = SearchSettings(
                 externalWebAccess = true,
@@ -42,7 +44,9 @@ val webSearchSerializationTest by testSuite {
                           "recency": 7,
                           "domains": ["openai.com"]
                         }],
-                        "open": [{"ref_id": "https://openai.com", "lineno": 12}]
+                        "open": [{"ref_id": "https://openai.com", "lineno": 12}],
+                        "find": [{"ref_id": "turn1view0", "pattern": "Codex"}],
+                        "response_length": "short"
                       },
                       "settings": {
                         "external_web_access": true

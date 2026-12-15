@@ -12,10 +12,26 @@ public data class AcpBridgeKey(
     public val clientConfigId: String,
 )
 
+public data class LiveAcpAttachment(
+    public val agentId: AgentId,
+    public val invocationId: String,
+    public val environmentId: String,
+    public val connectionGeneration: Long,
+    public val attachmentGeneration: Long,
+)
+
 /** Owns bridge lifetimes independently of resident Agent sessions. */
 public interface AcpBridgeRegistry {
     /** Check the exact process invocation and device generation without attaching a bridge. */
     public suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean
+
+    /** Return the current attachment only for the exact live invocation and connection generation. */
+    public suspend fun currentLiveAttachment(
+        agentId: AgentId,
+        invocationId: String,
+        envId: String,
+        generation: Long,
+    ): LiveAcpAttachment? = null
 
     /** Observe the last known options, then live updates, without requiring an active Turn. */
     public fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>>

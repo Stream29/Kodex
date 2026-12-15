@@ -52,31 +52,55 @@ private val LEASE_HELPERS = """
 
 // Active ownership expires in Redis, but Watchdog retains the last state until recovery resolves.
 // Keys and argument positions here match RedisTurnStoreImpl.runTurnScript.
-private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
+internal fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     """
     $CLOCK
     local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
     local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
+    local acpScope, waits = unpack(KEYS, 13, 14)
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
 
     $LEASE_HELPERS
+    $COMPARE_CLOCKS
+    local nowText = ARGV[1] ~= '' and ARGV[1] or string.format('%.0f', now)
+
+    local function positiveId(s)
+      return type(s) == 'string' and s:match('^[1-9]%d*$') and compareDecimal(s, '9223372036854775807') <= 0
+    end
+
+    local function matchesPrompt(c, p)
+      return c and c.type == 'acp_await_event' and c.lease_id == p.leaseId and c.turn_clock == p.turnClock
+        and c.prompt_seq == p.promptSeq and c.targetEpoch == p.epoch
+    end
 
     local function tryDecodeRoutingControl(raw)
       local ok, control = pcall(cjson.decode, raw)
       if not ok or type(control) ~= 'table' then return nil end
+      local p
+      if control.type == 'sealed_winner' then
+        p = control.p
+        if type(p) ~= 'table' or type(control.raw) ~= 'string'
+            or type(p.leaseId) ~= 'string' or p.leaseId:match('^%s*$')
+            or type(p.invocationId) ~= 'string' or p.invocationId:match('^%s*$')
+            or not positiveId(p.attachmentGeneration) or not positiveId(p.epoch)
+            or not positiveId(p.turnClock) or not positiveId(p.promptSeq) then return nil end
+        ok, control = pcall(cjson.decode, control.raw)
+        if not ok or type(control) ~= 'table' or not matchesPrompt(control, p) then return nil end
+      end
+      if control.type == 'acp_await_event' and not positiveId(control.await_id) then return nil end
       if type(control.type) ~= 'string' or type(control.commandId) ~= 'string' or control.commandId:match('^%s*$') then
         return nil
       end
-      return control
+      return control, p
     end
 
     local function decodeRoutingControl(raw)
-      local control = decodeRecord(raw, controls)
-      if type(control.type) ~= 'string' or type(control.commandId) ~= 'string' or control.commandId:match('^%s*$') then
+      local control, p = tryDecodeRoutingControl(raw)
+      if not control then
         corruptRecord(controls, 'Expected a control with a type and commandId')
       end
-      return control
+      return control, p
     end
 
     local function saveState(raw)
@@ -113,17 +137,23 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       return nil
     end
 
-    local function appendUnseen(raw, fingerprint, notAfterMs, repairMissingFailTurn)
+    local function appendUnseen(raw, fingerprint, notAfterMs, repairMissingFailTurn, validate)
       local existing = existingAdmissionFingerprint()
       if existing then
         if existing ~= fingerprint then return 'PayloadConflict' end
         if not repairMissingFailTurn then return 'AlreadyAccepted' end
       end
-      if notAfterMs and notAfterMs ~= '' and now > tonumber(notAfterMs) then
+      if notAfterMs and notAfterMs ~= '' and compareDecimal(nowText, notAfterMs) > 0 then
         return 'WindowExpired'
       end
+      local command, proof = decodeRoutingControl(raw)
+      if proof or (command.type == 'acp_await_event' and not validate) then return 'PayloadConflict' end
+      if validate then
+        local rejection = validate(command)
+        if rejection then return rejection end
+      end
       redis.call('SET', admission, fingerprint, 'PX', dedupTtl)
-      redis.call(decodeRoutingControl(raw).type == 'fail_turn' and 'LPUSH' or 'RPUSH', controls, raw)
+      redis.call(command.type == 'fail_turn' and 'LPUSH' or 'RPUSH', controls, raw)
       controlsChanged()
       return 'Accepted'
     end
@@ -201,6 +231,7 @@ internal val LUA_SIGNAL_CANCEL = turnScript("""
     if state.leaseId ~= ARGV[7] then return 'LeaseChanged' end
     if state.phase.type == 'cancelling' then return 'AlreadyRequested' end
     state.phase = {type = 'cancelling'}
+    state.promptSeq = state.promptSeq or '0'
     saveState(cjson.encode(state))
     return 'Requested'
 """)
@@ -228,6 +259,7 @@ internal val LUA_RELEASE_TURN = turnScript("""
 """)
 
 internal val LUA_ENQUEUE_CONTROL = turnScript("""
+    if decodeRecord(ARGV[7], controls).type == 'sealed_winner' then return 'PayloadConflict' end
     local admissionResult = appendUnseen(ARGV[7], ARGV[8], ARGV[9])
     if admissionResult ~= 'Accepted' then return admissionResult end
     -- Never clear unprocessed expired states or active Watchdog claims; only queue work.
@@ -315,23 +347,13 @@ internal val LUA_PEEK_HEAD_ENTRY = turnScript("""
     return {'OK', observedVersion, '0'}
 """)
 
-internal val LUA_ACK_CONTROL = turnScript("""
-    local state = ownedTurn(ARGV[7])
-    if not state then return {'INVALID_TURN'} end
-    if ARGV[9] ~= '' and (redis.call('GET', version) or '0') ~= ARGV[9] then
-      return {'CHANGED'}
-    end
-    local removed = redis.call('LREM', controls, 1, ARGV[8])
-    if removed == 0 then return {'CHANGED'} end
-    controlsChanged()
-    return {'OK'}
-""")
-
 internal val LUA_DEQUEUE_HEAD = turnScript("""
     $SELECT_CONTROL
     if observedVersion ~= ARGV[9] then return {'CHANGED'} end
-    local raw = selectControl(ARGV[8])
-    if not raw or decodeRoutingControl(raw).commandId ~= ARGV[10] then return {'CHANGED'} end
+    local raw, index = selectControl(ARGV[8])
+    if not raw or raw ~= ARGV[11] or tostring(index) ~= ARGV[12] then return {'CHANGED'} end
+    local command, proof = decodeRoutingControl(raw)
+    if proof or command.commandId ~= ARGV[10] then return {'CHANGED'} end
     if ARGV[8] == 'Head' then
       redis.call('LPOP', controls)
     else
@@ -349,7 +371,7 @@ internal val LUA_DEQUEUE_FAIL_TURN = turnScript("""
     local observedVersion = redis.call('GET', version) or '0'
     if observedVersion ~= ARGV[8] then return {'CHANGED'} end
     local raw = redis.call('LINDEX', controls, 0)
-    if not raw then return {'CHANGED'} end
+    if not raw or raw ~= ARGV[11] or ARGV[12] ~= '0' then return {'CHANGED'} end
     local head = decodeRoutingControl(raw)
     if head.type ~= 'fail_turn' or head.commandId ~= ARGV[9] then return {'CHANGED'} end
     -- Non-destructive verification only: do not LPOP and do not mutate lease phase to cancelling.
@@ -363,8 +385,8 @@ internal val LUA_LIST_CONTROLS = turnScript("""
 """)
 
 // Integer clocks may exceed Lua's exact double range, and come in as canonical decimal strings.
-private val COMPARE_CLOCKS = """
-    local function compareClock(a, b)
+private const val COMPARE_CLOCKS = """
+    local function compareDecimal(a, b)
       if a == b then return 0 end
       local aNeg, bNeg = a:sub(1, 1) == '-', b:sub(1, 1) == '-'
       if aNeg ~= bNeg then return aNeg and -1 or 1 end
@@ -373,7 +395,7 @@ private val COMPARE_CLOCKS = """
       if aNeg then smaller = not smaller end
       return smaller and -1 or 1
     end
-""".trimIndent()
+"""
 
 // Kotlin validates all records and chooses what to retain before any destructive write.
 internal val LUA_PRUNE_CONTROLS = turnScript("""
@@ -381,6 +403,9 @@ internal val LUA_PRUNE_CONTROLS = turnScript("""
     local keep = ARGV[8]
     local queue = redis.call('LRANGE', controls, 0, -1)
     if #queue ~= #keep then return 0 end
+    for i, raw in ipairs(queue) do
+      if raw ~= ARGV[8+i] then return 0 end
+    end
     redis.call('DEL', controls)
     for index, raw in ipairs(queue) do
       if keep:sub(index, index) == '1' then redis.call('RPUSH', controls, raw) end
@@ -394,7 +419,7 @@ internal val LUA_PUBLISH_HEAD = RedisLuaScript("""
     local previous = redis.call('GET', KEYS[1])
     if previous then
       local clock, index = previous:match('^(.-):(.*)$')
-      local order = compareClock(ARGV[1], clock)
+      local order = compareDecimal(ARGV[1], clock)
       if order < 0 or (order == 0 and tonumber(ARGV[2]) <= tonumber(index)) then return 0 end
     end
     redis.call('SET', KEYS[1], ARGV[1] .. ':' .. ARGV[2])
@@ -466,6 +491,7 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
 internal val LUA_RESOLVE_WATCHDOG = turnScript("""
     if not currentClaim(ARGV[7], ARGV[8]) then return 0 end
     if ARGV[9] == 'discard' then
+      redis.call('DEL', acpScope, waits)
       if redis.call('DEL', controls) == 1 then controlsChanged() end
     elseif redis.call('LLEN', controls) > 0 then
       return 0

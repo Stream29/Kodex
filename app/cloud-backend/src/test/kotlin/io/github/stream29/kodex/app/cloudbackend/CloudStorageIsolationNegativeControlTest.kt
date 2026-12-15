@@ -410,7 +410,7 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                     capturedNamespaces = lease.namespaces
                     capturedTempDir = lease.tempDir
 
-                    // Seed PG data, keys across all 6 Redis isolation patterns, and a real child process.
+                    // Seed PG data, keys across all Redis isolation patterns, and a real child process.
                     PostgresDeviceTokenStore(lease.database).createToken("mid-failure-token")
                     val probeKeys = listOf(
                         "${lease.turnKeyPrefix}:probe",
@@ -418,7 +418,6 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                         "$OAuthAttemptRedisRoot:${lease.commandAdmissionNamespace}:probe",
                         "$SubscriptionMuxRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                         "$EnvironmentConnectRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
-                        "$CliAskWaitRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                     )
                     lease.redis.connectStrings().use { conn ->
                         for (key in probeKeys) {

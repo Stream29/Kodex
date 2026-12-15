@@ -162,6 +162,7 @@ internal data class CloudNodeContext(
     val services: BackendServices,
     val handle: CloudBackendHandle,
     val turnStore: TurnStore,
+    val bridges: AcpBridgeRegistry? = null,
 )
 
 internal data class DualCloudContext(
@@ -402,7 +403,7 @@ internal suspend fun withDualCloudBackend(
                                                                 val context = DualCloudContext(
                                                                     database = database,
                                                                     nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
-                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
+                                                                    nodeB = CloudNodeContext(servicesB, handleB, turnStoreB, acpBridgesB),
                                                                     operatorToken = tokenStore.createToken("turn-control-operator").plaintextToken,
                                                                     turnPrefix = namespaces.turnKeyPrefix,
                                                                     namespaces = namespaces,

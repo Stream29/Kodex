@@ -4,6 +4,7 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -63,6 +64,75 @@ import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderCancelDisconnectWatchdogTest {
+    @Test
+    fun uncertainClaimOrRecheckAbortsPromptAndSealsEmpty() = runTest {
+        for (failAt in listOf(1, 2, 4)) {
+            val host = seededHost("ext-live")
+            val wire = ProviderWire()
+            withProvider(host, { wire }) { provider ->
+                val running = async { runCatching { request(provider, host, host.accept(user("Active"))) } }
+                wire.prompts.receive()
+                var checks = 0
+                host.beforePreemption = {
+                    if (++checks == failAt) error("uncertain winner")
+                }
+                host.liveWait = AwaitId(19L) to "wait:19"
+                host.signalControl()
+                advanceTimeBy(4_000)
+                runCurrent()
+                assertTrue(running.isCompleted)
+                assertEquals("uncertain winner", running.await().exceptionOrNull()?.message)
+                assertFalse(wire.isOpen)
+                assertNull(host.seals.single())
+            }
+        }
+    }
+
+    @Test
+    fun onlyCooperativeWaitCancellationSealsWinner() = runTest {
+        for (exit in listOf("cancelled", "end_turn", "timeout", "stop", "steer")) {
+            val host = seededHost("ext-live")
+            val wire = ProviderWire()
+            val winner = AwaitId(19L) to "wait:19"
+            val generation = 9_007_199_254_740_993L
+            withProvider(host, { wire }, nextAttachmentGeneration = { generation }) { provider ->
+                val running = async { request(provider, host, host.accept(user("Active"))) }
+                val prompt = wire.prompts.receive()
+                val opened = host.opened.single()
+                assertEquals(generation, opened.attachmentGeneration)
+                assertEquals(generation, currentLiveAttachment(AgentId(1), opened.invocationId, "env-1", 1L)?.attachmentGeneration)
+                if (exit == "steer") host.leading = user("Preempt") else host.liveWait = winner
+                host.signalControl()
+                runCurrent()
+                when (exit) {
+                    "stop" -> running.cancelAndJoin()
+                    "timeout" -> {
+                        host.leading = user("Drain after timeout")
+                        advanceTimeBy(8_100)
+                        assertEquals(RequestFinish.Continue, running.await())
+                    }
+                    "end_turn" -> {
+                        wire.update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Result"}}""")
+                        wire.complete(prompt, "end_turn")
+                        assertEquals(RequestFinish.Finish, running.await())
+                    }
+                    else -> {
+                        if (exit == "cancelled") {
+                            advanceTimeBy(4_000)
+                            runCurrent()
+                            assertTrue(wire.cancellations.size >= 2)
+                            assertTrue(host.winnerRechecks >= 3)
+                        }
+                        wire.complete(prompt, "cancelled")
+                        assertEquals(RequestFinish.Continue, running.await())
+                    }
+                }
+                assertEquals(if (exit == "steer") 0 else 1, host.claims)
+                assertEquals(if (exit == "cancelled") winner else null, host.seals.single())
+            }
+        }
+    }
+
     @Test
     fun userMessagePreemptsEvenWithUnansweredSynchronousAsk() = runTest {
         assertSteerPreempts(user("Follow-up"), pendingAsk = AskUserDeliveryMode.SynchronousCli)

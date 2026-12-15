@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -2759,6 +2760,45 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                     val appliedModel = Stage404Json.parseToJsonElement(appliedGet.requireSuccess())
                                         .jsonObject.getValue("responses").jsonObject.getValue("model").jsonPrimitive.content
                                     assertEquals("switched-model", appliedModel)
+
+                                    if (!notifyOnExit) {
+                                        val target = ports.global.spawnTestSession(workDir.canonicalPath, envId.value)
+                                        val targetId = target.value.toString()
+                                        val targetStorage = PostgresAgentStorage(database, target)
+                                        val sourceHead = storage.currentHead()
+                                        val operator = TestCloudCliCommands(http, baseHttp, feToken.plaintextToken)
+                                        val invalid = arrayOf("agent", "config", "set", "--agent", targetId, "--acp-config", "mode=fast")
+                                        val rejected = cli.run(*invalid, source = source)
+                                        assertEquals(1, rejected.exitCode, rejected.body)
+                                        assertContains(rejected.body, "AcpEnvironmentMismatch")
+                                        assertEquals(operator.run(*invalid), rejected)
+
+                                        val accepted = cli.run("agent", "config", "set", "--agent", targetId, "--model", "peer-model", source = source)
+                                        assertEquals(HttpStatusCode.Accepted, accepted.status, accepted.body)
+                                        assertEquals(0, accepted.exitCode, accepted.body)
+                                        val result = Stage404Json.parseToJsonElement(accepted.body).jsonObject.getValue("result").jsonObject
+                                        assertEquals(targetId, result.getValue("agent_id").jsonPrimitive.content)
+                                        assertTrue(result.getValue("accepted").jsonPrimitive.boolean)
+                                        assertTrue(result.getValue("command_id").jsonPrimitive.content.isNotBlank())
+                                        withTimeout(15.seconds) {
+                                            while (true) {
+                                                val runner = targetStorage.getSettingsAt(targetStorage.latestIndex()).runner
+                                                if (assertIs<AgentRunnerSettings.Responses>(runner).providerConfig.model == OpenAiModelId("peer-model")) break
+                                                delay(20.milliseconds)
+                                            }
+                                        }
+                                        val get = arrayOf("agent", "config", "get", "--agent", targetId)
+                                        val current = cli.run(*get, source = source).requireSuccess()
+                                        assertEquals(operator.run(*get).requireSuccess(), current)
+                                        assertContains(current, "peer-model")
+
+                                        val note = cli.run("agent", "commit", "--agent", targetId, "-m", "peer progress", source = source)
+                                        val index = Stage404Json.parseToJsonElement(note.requireSuccess()).jsonObject
+                                            .getValue("result").jsonObject.getValue("commit_index").jsonPrimitive.content.toInt()
+                                        val commit = targetStorage.getFirstCommitsIn(index..index, AgentCommitType.All).single().commit
+                                        assertEquals(StableMessageCommit("peer progress"), commit)
+                                        assertEquals(sourceHead, storage.currentHead())
+                                    }
 
                                     // Release the long follow-up command in the SAME terminal process and observe real exit semantics.
                                     releaseFile.writeText("go")

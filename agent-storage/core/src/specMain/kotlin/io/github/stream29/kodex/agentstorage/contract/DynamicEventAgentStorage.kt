@@ -44,6 +44,26 @@ public data class ManagedWaitSnapshot(
     public val consumed: Boolean,
 )
 
+public data class AcpWaitScopeKey(
+    public val leaseId: String,
+    public val turnClock: TurnClock,
+    public val promptSeq: Long,
+    public val invocationId: String,
+    public val attachmentGeneration: Long,
+    public val epoch: RevertClock,
+)
+
+public data class UnconsumedAcpWaitRecord(
+    public val awaitId: AwaitId,
+    public val scope: AcpWaitScopeKey,
+    public val outcome: EventOutcome?,
+)
+
+public data class SealedAcpWaitConsumptionResult(
+    public val alreadyConsumedOrTerminated: Boolean,
+    public val commitIndex: Int?,
+)
+
 /**
  * Optional extension capability implemented by unified dynamic-event storages (PostgreSQL production
  * and isomorphic in-memory test harnesses) for two-step `spawn_terminal` pre-allocation, atomic
@@ -83,6 +103,27 @@ public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
     ): BuiltinAwaitBatchSettlementResult
 
     public suspend fun inspectManagedWait(awaitId: AwaitId): ManagedWaitSnapshot?
+
+    public suspend fun inspectManagedWaits(awaitIds: Collection<AwaitId>): Map<AwaitId, ManagedWaitSnapshot>
+
+    /** Commit missing inbound data and consume the sealed wait atomically. Replays must not append again. */
+    public suspend fun consumeSealedAcpWaitIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        expectedLeaseId: String?,
+        awaitId: AwaitId,
+        outcome: EventOutcome,
+        timestamp: Instant,
+    ): SealedAcpWaitConsumptionResult
+
+    public suspend fun listUnconsumedAcpWaits(): List<UnconsumedAcpWaitRecord>
+
+    /** Recheck scope ownership under lock and close only arbitration-confirmed losers. */
+    public suspend fun closeArbitratedAcpWaits(
+        closableWaits: Collection<Pair<AcpWaitScopeKey, AwaitId>>,
+        terminationReason: String,
+        timestamp: Instant,
+    ): Set<AwaitId>
 
     public suspend fun markManagedWaitTerminatedOrConsumed(
         awaitId: AwaitId,

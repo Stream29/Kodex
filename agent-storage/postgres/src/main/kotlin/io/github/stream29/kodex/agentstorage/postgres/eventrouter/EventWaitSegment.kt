@@ -40,7 +40,7 @@ public fun <T> eventWaitSegment(
     clock: Clock = Clock.System,
     maxSegment: Duration = 5.minutes,
     heartbeat: Duration = 17.seconds,
-    reconnectPayload: (remainingMs: Long?) -> JsonElement,
+    reconnectPayload: suspend (remainingMs: Long?) -> JsonElement,
     awaitResult: suspend () -> T,
 ): Flow<EventWaitFrame<T>> {
     require(maxSegment.isFinite() && maxSegment.isPositive())
@@ -49,7 +49,7 @@ public fun <T> eventWaitSegment(
         coroutineScope {
             val result = async { awaitResult() }
             val started = TimeSource.Monotonic.markNow()
-            fun reconnect() = EventWaitFrame.Reconnect(
+            suspend fun reconnect() = EventWaitFrame.Reconnect(
                 reconnectPayload(timeoutAt?.let { (it - clock.now()).inWholeMilliseconds.coerceAtLeast(0L) }),
             )
             try {

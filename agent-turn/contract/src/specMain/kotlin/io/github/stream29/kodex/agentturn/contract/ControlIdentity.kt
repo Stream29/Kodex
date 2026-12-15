@@ -4,7 +4,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
-/** Stable request identity includes the expected epoch and treats object field order as insignificant. */
+/**
+ * Includes the epoch and all ACP prompt coordinates on the command. Queue observations and the
+ * outer sealed-winner proof are not command identity. Object field order is insignificant.
+ */
 public fun TurnControl.canonicalIdentity(): String {
     val command = when (val unobserved = withQueueObservation(null, null)) {
         is TurnControl.ReconfigureExecution -> unobserved.copy(intent = unobserved.intent.orderedIncludes())

@@ -13,8 +13,8 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.Notification
@@ -22,10 +22,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.withContext
 
 internal class BackendAskUserService(
@@ -38,12 +34,20 @@ internal class BackendAskUserService(
         agentId: AgentId,
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
-    ): Pair<AskUserEntry, RevertClock> = mapRevertMismatch {
+    ): Pair<AskUserEntry, RevertClock> = createAndNotify(agentId) { storage, epoch ->
+        val entry = storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = epoch)
+        entry to (entry to epoch)
+    }
+
+    suspend fun <T> createAndNotify(
+        agentId: AgentId,
+        create: suspend (MutableKodexAgentStorage, RevertClock) -> Pair<AskUserEntry, T>,
+    ): T = mapRevertMismatch {
         val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
-        val entry = try {
-            storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
+        val (entry, result) = try {
+            create(storage, head.revertClock)
         } catch (disabled: AskUserDisabledException) {
             throw AgentAskDisabled(disabled.message ?: "Asking the user is disabled for this Agent.").apply {
                 initCause(disabled)
@@ -54,7 +58,7 @@ internal class BackendAskUserService(
         } catch (failure: Exception) {
             AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
         }
-        entry to head.revertClock
+        result
     }
 
     override suspend fun create(
@@ -132,37 +136,4 @@ internal class BackendAskUserService(
         askId: AskId,
         request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry = answer(agentId, askId, request.response, request.expectedEpoch)
-
-    suspend fun awaitAnswer(
-        agentId: AgentId,
-        askId: AskId,
-        expectedRevertClock: RevertClock,
-    ): RequestUserInputResponse {
-        val storage = access.storage(agentId)
-        // The published head is a signal, not a read boundary. Its subscription replays the
-        // latest publication, including a write that races the initial durable check.
-        return turnStore.subscribeHead(agentId)
-            .map { Unit }
-            .onStart { emit(Unit) }
-            .mapNotNull {
-                val snapshot = try {
-                    storage.getLastCommitsIn(
-                        0..Int.MAX_VALUE,
-                        AgentCommitType.AskUserTypes,
-                        limit = 1,
-                        expectedRevertClock = expectedRevertClock,
-                    ).lastOrNull()?.commit as? AskUserSnapshot
-                } catch (mismatch: RevertClockMismatchException) {
-                    throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(mismatch) }
-                }
-                val entry = snapshot?.entries?.firstOrNull { it.askId == askId }
-                    ?: throw AskAnswerRejected(alreadyAnswered = false)
-                if (entry.cancelled != null) {
-                    throw AskAnswerRejected(alreadyAnswered = false, alreadyCancelled = true)
-                        .apply { initCause(AskUserAlreadyCancelled(askId)) }
-                }
-                entry.answer?.response
-            }
-            .first()
-    }
 }

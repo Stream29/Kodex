@@ -26,7 +26,7 @@ dependencies {
     api(libs.exposed.kotlin.datetime)
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
-    implementation(project(":agent-turn-contract"))
+    api(project(":agent-turn-contract"))
     implementation(project(":openai-json-codec"))
     implementation(project(":tool-spawn-terminal-contract"))
     implementation(libs.postgresql)

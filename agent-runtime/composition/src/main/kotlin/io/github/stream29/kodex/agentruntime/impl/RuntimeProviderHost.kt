@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
@@ -39,7 +40,13 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationW
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentstate.contract.AcpPreemptDecision
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
+import io.github.stream29.kodex.agentturn.contract.AcpPreemptionInspection
+import io.github.stream29.kodex.agentturn.contract.AcpScopeStatus
+import io.github.stream29.kodex.agentturn.contract.AcpWinnerClaimResult
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -58,8 +65,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
@@ -78,49 +86,48 @@ private val inMemoryAwaitIdCounter = AtomicLong(0L)
 /** Source-compatible name for hosts using the original runtime assembly API. */
 public typealias TurnStreamPublisher = io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 
+// A malformed entry is a FIFO barrier until the worker isolates it at the head.
+internal val RawControlsSnapshot.commands: List<TurnControl>
+    get() = buildList {
+        for (entry in entries) add((entry as? QueuedControlEntry.Valid)?.control ?: break)
+    }
+
 internal class ControlsMirror(
     private val store: TurnStore,
     private val agentId: AgentId,
     private val leaseId: TurnLeaseId,
 ) {
-    val snapshots = MutableStateFlow<ControlsSnapshot?>(null)
+    private val snapshots = MutableStateFlow<RawControlsSnapshot?>(null)
+    val changes = MutableSharedFlow<Unit>(replay = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    private fun merge(snapshot: ControlsSnapshot) {
+    suspend fun refresh(): RawControlsSnapshot {
+        val snapshot = store.listRawControlsWithVersion(agentId)
         snapshots.update { current -> if (current == null || snapshot.version >= current.version) snapshot else current }
-    }
-
-    suspend fun refresh(): ControlsSnapshot {
-        merge(store.listControlsWithVersion(agentId))
         return checkNotNull(snapshots.value)
     }
 
     suspend fun observe() {
-        store.subscribeControls(agentId).collect(::merge)
-    }
-
-    fun current(): ControlsSnapshot = checkNotNull(snapshots.value)
-
-    private fun ControlsSnapshot.removeExactOrNull(index: Int, command: TurnControl): ControlsSnapshot? {
-        if (index !in commands.indices || commands[index].commandId != command.commandId) return null
-        val remaining = commands.toMutableList().apply { removeAt(index) }
-        return ControlsSnapshot(version + 1, remaining)
-    }
-
-    suspend fun dequeue(snapshot: ControlsSnapshot, command: TurnControl, selection: ControlSelection): Boolean {
-        val claimed = store.dequeueHead(agentId, leaseId, ControlClaim(command, snapshot.version, selection))
-        if (claimed) {
-            val index = snapshot.commands.candidateIndex(selection)
-            val next = snapshot.removeExactOrNull(index, command)
-            if (next != null) merge(next) else refresh()
-        } else {
-            refresh()
+        store.subscribeControls(agentId).collect {
+            if (it.version != snapshots.value?.version) refresh()
+            changes.tryEmit(Unit) // Re-arming a paused wait can wake us without changing Q.
         }
+    }
+
+    fun current(): RawControlsSnapshot = checkNotNull(snapshots.value)
+
+    fun currentOrNull(): RawControlsSnapshot? = snapshots.value
+
+    suspend fun dequeue(snapshot: RawControlsSnapshot, command: TurnControl, selection: ControlSelection): Boolean {
+        val index = snapshot.commands.candidateIndex(selection)
+        val entry = snapshot.entries[index] as QueuedControlEntry.Valid
+        val claimed = store.dequeueHead(agentId, leaseId, ControlClaim(command, snapshot.version, selection, entry.rawToken, index))
+        refresh()
         return claimed
     }
 
-    suspend fun dequeueFailTurn(snapshot: ControlsSnapshot, command: TurnControl.FailTurn): Boolean {
+    suspend fun dequeueFailTurn(snapshot: RawControlsSnapshot, command: TurnControl.FailTurn): Boolean {
         // Non-destructive verification only: LUA_DEQUEUE_FAIL_TURN does NOT LPOP and does NOT set phase=cancelling.
-        val verified = store.dequeueFailTurn(agentId, leaseId, ControlClaim(command, snapshot.version, ControlSelection.Head))
+        val verified = store.dequeueFailTurn(agentId, leaseId, ControlClaim(command, snapshot.version, ControlSelection.Head, snapshot.entries.first().rawToken))
         if (!verified) refresh()
         return verified
     }
@@ -130,10 +137,29 @@ internal class ControlsMirror(
         allowWhileCancelling: Boolean = false,
     ): PeekedControlEntry? = store.peekHeadEntry(agentId, leaseId, selection, allowWhileCancelling)
 
-    suspend fun ackControl(rawToken: String, expectedVersion: Long? = null): Boolean {
-        val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion)
+    suspend fun ackControl(rawToken: String, expectedVersion: Long? = null, expectedIndex: Int? = null): Boolean {
+        val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
         refresh()
         return acked
+    }
+
+    suspend fun ackExact(entry: QueuedControlEntry.Valid, version: Long, verifyRetry: suspend () -> Unit) {
+        var expectedVersion = version
+        var index = entry.index
+        repeat(8) {
+            if (ackControl(entry.rawToken, expectedVersion, index)) return
+            val latest = current() // ackControl refreshed Q even on a CAS miss.
+            val match = latest.entries.firstOrNull {
+                it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken &&
+                    it.control == entry.control && it.sealedScope == entry.sealedScope
+            } ?: return
+            verifyRetry()
+            expectedVersion = latest.version
+            index = match.index
+        }
+        throw RecoverableTurnInterruptionException(
+            "Queue kept changing while acknowledging ${entry.control.commandId}; retaining exact wrapper for recovery.",
+        )
     }
 }
 
@@ -187,8 +213,14 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
     commands: List<TurnControl>,
     frontier: MainTrackFrontier,
     knownPhase: AgentState? = null,
-): Boolean {
-    if (commands.isEmpty()) return false
+): Boolean = isPreemptingControl(validHead(commands, frontier, knownPhase))
+
+private suspend fun KodexAgentStorage.validHead(
+    commands: List<TurnControl>,
+    frontier: MainTrackFrontier,
+    knownPhase: AgentState? = null,
+): TurnControl? {
+    if (commands.isEmpty()) return null
     val phase = knownPhase ?: if (frontier.mainTrackIndex >= 0) {
         getStateAt(frontier.revertClock, frontier.mainTrackIndex)
     } else {
@@ -247,22 +279,21 @@ internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
             // Pure in-memory storage without event_awaits rows: non-pending BuiltinAwaitEvent is safe to treat as no-op.
             candidateBuiltinAwaitIds
         } else {
+            val waits = dynamicStorage.inspectManagedWaits(candidateBuiltinAwaitIds)
             candidateBuiltinAwaitIds.filterTo(HashSet()) { awaitId ->
-                val snap = dynamicStorage.inspectManagedWait(awaitId)
+                val snap = waits[awaitId]
                 snap == null || snap.consumed
             }
         }
     }
-    return isPreemptingControl(
-        effectivePreemptingHead(
+    return effectivePreemptingHead(
             commands = commands,
             revertClock = frontier.revertClock,
             activeAwaitCallIds = activeAwaitCallIds,
             absorbedTerminalRefs = absorbedTerminalRefs,
             committedSourceEventIds = committedSourceEventIds,
             consumedBuiltinAwaitIds = consumedBuiltinAwaitIds,
-        ),
-    )
+        )
 }
 
 internal class TurnOwnershipLost : CancellationException("Turn no longer owns its lease.")
@@ -410,16 +441,99 @@ internal class RuntimeProviderHost(
     }
 
     override fun observePreemptingControl(): Flow<Unit> =
-        controls.snapshots
-            .filterNotNull()
-            .filter { snapshot -> isPreemptingControl(effectivePreemptingHead(snapshot.commands, revertClock)) }
-            .map {}
+        controls.changes.filter { controls.currentOrNull()?.entries?.isNotEmpty() == true }
+
+    internal val acp = AcpWaitLifecycle(mutableStorage, store, agentId, leaseId, clock, controls)
+
+    override suspend fun openAcpPromptScope(
+        invocationId: String, attachmentGeneration: Long, expectedEpoch: RevertClock,
+    ): AcpPromptScope? = writes.withLock {
+        val active = ownState()
+        if (active.phase !is TurnPhase.RequestLlm || revertClock != expectedEpoch) return@withLock null
+        val snapshot = controls.refresh()
+        if (snapshot.entries.any { it is QueuedControlEntry.Corrupted ||
+                (it is QueuedControlEntry.Valid && it.control is TurnControl.AcpAwaitEvent) } ||
+            mutableStorage.hasValidPreemptingHead(snapshot.commands, ownedFrontier())
+        ) return@withLock null
+        // phase() and OutputScope always read the current lease before copying it, including the new promptSeq.
+        store.openAcpPromptScope(agentId, active, snapshot.version, invocationId, attachmentGeneration, expectedEpoch)
+    }
+
+    override suspend fun evaluateAcpPreemption(
+        scope: AcpPromptScope, existingWinner: Pair<AwaitId, String>?,
+    ): AcpPreemptDecision {
+        requireActiveTurn()
+        if (existingWinner != null) {
+            return if (store.checkAcpWinnerStillValid(agentId, scope, existingWinner.first)) {
+                AcpPreemptDecision.AcpAwaitWon(existingWinner.first, existingWinner.second)
+            } else AcpPreemptDecision.None
+        }
+        suspend fun recoverWinner(inspection: AcpPreemptionInspection): AcpPreemptDecision.AcpAwaitWon {
+            val id = checkNotNull(inspection.winnerAwaitId)
+            val commandId = inspection.winnerCommandId ?: checkNotNull(inspection.controls.entries.firstNotNullOfOrNull {
+                val command = (it as? QueuedControlEntry.Valid)?.control as? TurnControl.AcpAwaitEvent
+                command?.takeIf { it.awaitId == id && it.matches(scope) }?.commandId
+            })
+            requireActiveTurn()
+            return AcpPreemptDecision.AcpAwaitWon(id, commandId)
+        }
+        while (true) {
+            val inspection = store.inspectControlsAndAcpScope(agentId, scope)
+            if (inspection.scopeStatus == AcpScopeStatus.Winner) return recoverWinner(inspection)
+            if (inspection.scopeStatus != AcpScopeStatus.Open) return AcpPreemptDecision.None
+            val raw = inspection.controls
+            val skippedBeforeHead = mutableSetOf<AwaitId>()
+            val candidates = buildList {
+                for (entry in raw.entries) {
+                    if (entry !is QueuedControlEntry.Valid || entry.sealedScope != null) break
+                    val command = entry.control
+                    if (command is TurnControl.AcpAwaitEvent) {
+                        if (!command.matches(scope)) continue
+                        if (command.awaitId !in inspection.liveAwaitIds) {
+                            skippedBeforeHead.add(command.awaitId)
+                            continue
+                        }
+                        add(command)
+                        break // A live wait for this scope cannot be a no-op.
+                    }
+                    add(command)
+                }
+            }
+            val head = mutableStorage.validHead(candidates, currentFrontier())
+            if (head !is TurnControl.AcpAwaitEvent) {
+                return if (isPreemptingControl(head)) AcpPreemptDecision.NormalPreempt else AcpPreemptDecision.None
+            }
+            val entry = raw.entries.first { it is QueuedControlEntry.Valid && it.control === head }
+            val claim = try {
+                store.tryClaimAcpAwaitWinner(
+                    agentId, scope, raw.version, entry.index, entry.rawToken, head.awaitId, head.commandId,
+                    skippedPrecedingAwaitIds = skippedBeforeHead,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val reread = store.inspectControlsAndAcpScope(agentId, scope)
+                if (reread.scopeStatus != AcpScopeStatus.Winner) throw failure
+                return recoverWinner(reread)
+            }
+            val won = when (claim) {
+                is AcpWinnerClaimResult.Won -> claim.awaitId
+                is AcpWinnerClaimResult.AlreadyWinner -> claim.awaitId
+                is AcpWinnerClaimResult.Rejected -> continue
+            }
+            if (won == head.awaitId) return AcpPreemptDecision.AcpAwaitWon(won, head.commandId)
+        }
+    }
+
+    override suspend fun sealAcpPromptScope(scope: AcpPromptScope, winner: Pair<AwaitId, String>?) {
+        acp.seal(scope, winner)
+    }
 
     override suspend fun hasValidPreemptingControl(): Boolean {
         ownState()
         val snapshot = controls.refresh()
         val frontier = currentFrontier()
-        return mutableStorage.hasValidPreemptingHead(snapshot.commands, frontier)
+        return mutableStorage.hasValidPreemptingHead(snapshot.commands.filterNot { it is TurnControl.AcpAwaitEvent }, frontier)
     }
 
     suspend fun phase(phase: TurnPhase) {

@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -66,6 +65,7 @@ import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ResponseItem
+import kotlinx.coroutines.flow.first
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
@@ -87,7 +87,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
@@ -108,9 +107,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -493,20 +490,6 @@ internal class FakeAgentBackend(
         }
     }
 
-    private suspend fun awaitAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse {
-        val storage = requireAgent(agentId).storage
-        return observeHead(agentId).mapNotNull { head ->
-            val snapshot = try {
-                storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.AskUserTypes, 1, head.revertClock)
-                    .singleOrNull()?.commit as? AskUserSnapshot
-            } catch (_: RevertClockMismatchException) {
-                return@mapNotNull null
-            }
-            val entry = snapshot?.entries?.firstOrNull { it.askId == askId } ?: rejectFakeRoute(ASK_NOT_FOUND)
-            entry.answer?.response
-        }.first()
-    }
-
     private suspend fun rename(agentId: AgentId, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) rejectFakeRoute(INVALID_REQUEST)
@@ -702,6 +685,7 @@ internal class FakeAgentBackend(
                 }
             }
             is TurnControl.AwaitTimeout -> controlFailure("Unsupported", "The fixture does not schedule await timeouts.")
+            is TurnControl.AcpAwaitEvent -> controlFailure("Unsupported", "The fixture has no ACP prompt host.")
             is TurnControl.BuiltinAwaitEvent -> controlFailure("Unsupported", "The fixture does not schedule builtin await events.")
             is TurnControl.FailTurn -> controlFailure("Unsupported", "Stop recovery is server-internal.")
             is TurnControl.Revert -> {
@@ -939,6 +923,7 @@ private fun TurnControl.kind(): String = when (this) {
     is TurnControl.ClearPending -> "clear_pending"
     is TurnControl.AwaitTimeout -> "await_timeout"
     is TurnControl.BuiltinAwaitEvent -> "builtin_await_event"
+    is TurnControl.AcpAwaitEvent -> "acp_await_event"
     is TurnControl.FailTurn -> "fail_turn"
     is TurnControl.ReconfigureExecution -> "reconfigure_execution"
     is TurnControl.Revert -> "revert"

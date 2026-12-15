@@ -688,19 +688,8 @@ private fun SearchCommands.ongoingToolSummary(): String = when {
         ?.let { query -> "Searching the web: $query" }
         ?: "Searching the web"
 
-    !imageQuery.isNullOrEmpty() -> imageQuery.orEmpty().first().q.singleLineSummary()
-        .takeIf(String::isNotBlank)
-        ?.let { query -> "Searching images: $query" }
-        ?: "Searching images"
-
     !open.isNullOrEmpty() -> "Opening a web page"
-    !click.isNullOrEmpty() -> "Following a web link"
     !find.isNullOrEmpty() -> "Searching a web page for text"
-    !screenshot.isNullOrEmpty() -> "Capturing a web page"
-    !finance.isNullOrEmpty() -> "Looking up market data"
-    !weather.isNullOrEmpty() -> "Checking the weather"
-    !sports.isNullOrEmpty() -> "Checking sports information"
-    !time.isNullOrEmpty() -> "Checking the time"
     else -> "Using web search"
 }
 

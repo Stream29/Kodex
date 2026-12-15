@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstate.contract
 
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -10,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -17,6 +20,12 @@ import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.flow.Flow
+
+public sealed interface AcpPreemptDecision {
+    public data object None : AcpPreemptDecision
+    public data object NormalPreempt : AcpPreemptDecision
+    public data class AcpAwaitWon(public val awaitId: AwaitId, public val commandId: String) : AcpPreemptDecision
+}
 
 /**
  * Runner-owned continuation obligation when no new renderable inbound input is present for a
@@ -156,6 +165,25 @@ public interface ProviderHost {
      * [TurnControl.ReconfigureExecution], or [TurnControl.Revert].
      */
     public suspend fun hasValidPreemptingControl(): Boolean
+
+    /** Open a scope before dispatch. A null result requires rechecking the queue and lease. */
+    public suspend fun openAcpPromptScope(
+        invocationId: String,
+        attachmentGeneration: Long,
+        expectedEpoch: RevertClock,
+    ): AcpPromptScope? = null
+
+    /** Recheck the queue and claim a live wait at most once for this prompt. */
+    public suspend fun evaluateAcpPreemption(
+        scope: AcpPromptScope,
+        existingWinner: Pair<AwaitId, String>? = null,
+    ): AcpPreemptDecision = if (hasValidPreemptingControl()) AcpPreemptDecision.NormalPreempt else AcpPreemptDecision.None
+
+    /** Seal a winner only after cancellation was acknowledged without a superseding stop or error. */
+    public suspend fun sealAcpPromptScope(
+        scope: AcpPromptScope,
+        winner: Pair<AwaitId, String>? = null,
+    ) {}
 
     /**
      * Publishes at most one ordered output stream for the active turn. The host attaches the

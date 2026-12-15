@@ -9,6 +9,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.*
+import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.ScriptOutputType
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
@@ -161,6 +169,242 @@ val redisTurnStoreConfigTest by testSuite(testConfig = TestConfig.testScope(isEn
 val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     val redis = testFixture { RedisFixture.open() } closeWith { close() }
     val contract = TurnStoreContractTests
+
+    test("ACP exact tickets, same-version wake with a corrupt head, sealing and watchdog handoff") {
+        val keys = uniqueKeys()
+        val agent = AgentId(551)
+        val lease = TurnLeaseId("acp")
+        val clock = AtomicLong(1_000_000)
+        val big = 9_007_199_254_740_993L
+        val epoch = RevertClock(Long.MAX_VALUE)
+        val id = AwaitId(big)
+        val loser = AwaitId(big + 1)
+        val ticket = AcpWaitTicket(big, big, "h")
+        val next = AcpWaitTicket(big + 1, big + 1, "new-h")
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = clock::get).use { store ->
+                    store.startTurn(agent, lease)
+                    val state = TurnState.Active(lease, TurnClock(big), TurnPhase.RequestLlm(), big)
+                    assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), state))
+                    assertNull(store.openAcpPromptScope(agent, state, 1, "id", big, epoch))
+                    val p = assertNotNull(store.openAcpPromptScope(agent, state, 0, "id", big, epoch))
+                    assertEquals(big + 1, p.promptSeq)
+                    assertEquals(p to AcpScopeStatus.Open, store.inspectCurrentAcpPromptScope(agent))
+                    assertEquals(state.copy(promptSeq = big + 1), store.getTurnState(agent))
+                    assertNull(store.openAcpPromptScope(agent, state.copy(promptSeq = big + 1), 0, "id", big, epoch))
+                    val event = TurnControl.AcpAwaitEvent(
+                        "wait:$big", epoch, id, lease, p.turnClock, p.promptSeq,
+                        EventOutcome.Occurred("event", Instant.fromEpochSeconds(1_700_000_000), """{"id":$big}""", agent),
+                        enqueuedAtEpochMs = big,
+                    )
+                    suspend fun rejected(reason: AcpNotLiveReason) {
+                        assertEquals(AcpControlAdmission.NotLiveAwait(reason), store.enqueueAcpAwaitControl(agent, event))
+                    }
+                    rejected(AcpNotLiveReason.Unarmed)
+                    assertEquals(AcpControlAdmission.WindowExpired, store.enqueueAcpAwaitControl(agent, event, notAfterMs = 0))
+                    assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, id, ticket, 5))
+                    clock.addAndGet(4)
+                    assertEquals(AcpWaitArmResult.AlreadyLiveSameTicket, store.armOrResumeAcpWait(agent, p, id, ticket, 500))
+                    clock.addAndGet(2)
+                    rejected(AcpNotLiveReason.PausedOrActiveExpired)
+                    assertEquals(AcpWaitPauseResult.Paused, store.pauseAcpWait(agent, p, id, ticket))
+                    assertEquals(AcpWaitArmResult.RejectedStaleTicket, store.armOrResumeAcpWait(agent, p, id, ticket, 500))
+                    assertEquals(AcpWaitArmResult.RejectedStaleTicket,
+                        store.armOrResumeAcpWait(agent, p, id, next.copy(attachVersion = big - 1), 500))
+                    assertEquals(AcpWaitHeartbeatResult.RejectedNotLive, store.heartbeatAcpWait(agent, p, id, ticket, 500))
+                    commands.rpush(keys.controlsKey(agent), "bad").awaitRedisCancellable()
+                    var first = true
+                    val updates = withTimeout(5_000) {
+                        store.subscribeControls(agent).onEach {
+                            if (first) {
+                                first = false
+                                assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, id, next, 500))
+                            }
+                        }.take(2).toList()
+                    }
+                    assertEquals(List(2) { ControlsSnapshot(0, emptyList()) }, updates)
+                    assertTrue(store.ackControl(agent, lease, "bad"))
+                    assertEquals(AcpWaitPauseResult.Superseded, store.pauseAcpWait(agent, p, id, ticket))
+                    assertEquals(AcpWaitRevokeResult.NotMatched, store.revokeAcpWait(agent, p, id, big, big))
+                    assertEquals(AcpWaitHeartbeatResult.Renewed, store.heartbeatAcpWait(agent, p, id, next, 500))
+                    assertEquals(AcpWaitRevokeResult.Revoked, store.revokeAcpWait(agent, p, loser))
+                    assertEquals(AcpWaitArmResult.RejectedRevoked, store.armOrResumeAcpWait(agent, p, loser, next, 500))
+                    assertEquals(AcpControlAdmission.NotLiveAwait(AcpNotLiveReason.RevokedOrScopeClosed),
+                        store.enqueueAcpAwaitControl(agent, event.copy(awaitId = loser)))
+                    store.enqueueControl(agent, TurnControl.Resume("old", RevertClock(big)))
+                    assertEquals(AcpControlAdmission.Accepted, store.enqueueAcpAwaitControl(agent, event))
+                    val q = store.inspectControlsAndAcpScope(agent, p)
+                    assertEquals(setOf(id), q.liveAwaitIds)
+                    val raw = q.controls.entries[1].rawToken
+                    suspend fun claim(index: Int, token: String) = store.tryClaimAcpAwaitWinner(
+                        agent, p, q.controls.version, index, token, id, event.commandId,
+                    )
+                    assertIs<AcpWinnerClaimResult.Rejected>(claim(0, raw))
+                    assertIs<AcpWinnerClaimResult.Rejected>(claim(1, raw + " "))
+                    assertEquals(AcpWinnerClaimResult.Won(id), claim(1, raw))
+                    assertEquals(AcpWinnerClaimResult.AlreadyWinner(id), claim(1, raw))
+                    assertTrue(store.checkAcpWinnerStillValid(agent, p, id))
+                    assertEquals(AcpWaitPauseResult.AlreadyWinner, store.pauseAcpWait(agent, p, id, next))
+                    assertEquals(AcpWaitRevokeResult.ProtectedWinner, store.revokeAcpWait(agent, p, id))
+                    assertEquals(AcpControlAdmission.AlreadyAccepted, store.enqueueAcpAwaitControl(agent, event, notAfterMs = 0))
+                    val pgOnly = AwaitId(Long.MAX_VALUE)
+                    val seal = AcpScopeArbitrationMode.SealWinner(p, id, event.commandId, setOf(id, pgOnly))
+                    val recover = AcpScopeArbitrationMode.RecoverStaleScope(p, setOf(pgOnly))
+                    val expected = AcpScopeArbitrationResult.SealedWinner(id, listOf(AcpClosableWait(p, loser), AcpClosableWait(p, pgOnly)))
+                    val results = contend(2) { store.arbitrateAcpPromptScope(agent, if (it == 0) seal else recover) }
+                    assertEquals(expected, results[0])
+                    assertTrue(results[1] == expected || results[1] == AcpScopeArbitrationResult.StillActive)
+                    assertEquals(expected, store.arbitrateAcpPromptScope(agent, recover))
+                    val after = store.listRawControlsWithVersion(agent)
+                    assertEquals(q.controls.version + 1, after.version)
+                    val proof = assertIs<QueuedControlEntry.Valid>(after.entries[1])
+                    assertEquals(p, proof.sealedScope)
+                    assertEquals(event, proof.control)
+                    val envelope = TurnControlJson.parseToJsonElement(proof.rawToken).jsonObject
+                    assertEquals(raw, envelope.getValue("raw").jsonPrimitive.content)
+                    assertTrue(envelope.getValue("p").jsonObject.values.all { it.jsonPrimitive.isString })
+                    assertEquals("PayloadConflict", connection.evalLuaScript<String, String, String>(
+                        LUA_ENQUEUE_CONTROL, ScriptOutputType.VALUE, Array(14) { keys.controlsKey(agent) },
+                        arrayOf("", "551", "5000", "10000", "100", "10000", proof.rawToken, "f", ""),
+                    ))
+                    store.pruneClosedAcpWaits(agent, listOf(AcpClosableWait(p, id)))
+                    store.pruneControls(agent, RevertClock(big))
+                    assertEquals(listOf(event), store.listControlsWithVersion(agent).commands)
+                    store.releaseAndWake(agent, lease)
+                    clock.addAndGet(10_001)
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
+                    val replacement = TurnLeaseId("replacement")
+                    store.startTurn(agent, replacement)
+                    val claim = assertNotNull(store.claimHead(agent, replacement))
+                    assertEquals(proof.rawToken, claim.rawToken)
+                    assertEquals(p, claim.sealedScope)
+                    assertFalse(store.dequeueHead(agent, replacement, claim))
+                    assertFalse(store.ackControl(agent, replacement, raw))
+                    assertEquals(expected, store.arbitrateAcpPromptScope(agent, recover))
+                    assertEquals(1, store.ackTerminatedAcpControls(agent, replacement, setOf(id)))
+                    assertIs<AcpScopeArbitrationResult.SealedEmpty>(store.arbitrateAcpPromptScope(agent, recover))
+                    assertEquals(0L, commands.exists("${keys.prefix}:{${agent.value}}:acp_sealed").awaitRedisCancellable())
+                    clock.addAndGet(5_001)
+                    assertTrue(store.discardWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
+                    assertEquals(0L, commands.exists(keys.acpScopeKey(agent), keys.acpWaitsKey(agent)).awaitRedisCancellable())
+                }
+            }
+        }
+    }
+
+    test("ACP rechecks a resumed predecessor and consumes only the indexed winner proof") {
+        redis().withStore { store ->
+            val agent = AgentId(553)
+            val lease = TurnLeaseId("resume")
+            store.startTurn(agent, lease)
+            val state = TurnState.Active(lease, TurnClock(1), TurnPhase.RequestLlm())
+            assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), state))
+            val p = assertNotNull(store.openAcpPromptScope(agent, state, 0, "first", 1, RevertClock(1)))
+            val ticket = AcpWaitTicket(1, 1, "a")
+            val a = AwaitId(1)
+            val b = AwaitId(2)
+            for (id in listOf(a, b)) {
+                assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, id, ticket, 60_000))
+                val event = TurnControl.AcpAwaitEvent("wait:${id.value}", p.epoch, id, lease, p.turnClock, p.promptSeq,
+                    EventOutcome.DeliveryFailed("no delivery"))
+                assertEquals(AcpControlAdmission.Accepted, store.enqueueAcpAwaitControl(agent, event))
+            }
+            assertEquals(AcpWaitPauseResult.Paused, store.pauseAcpWait(agent, p, a, ticket))
+            val observed = store.inspectControlsAndAcpScope(agent, p)
+            assertEquals(setOf(b), observed.liveAwaitIds)
+            val q = observed.controls
+            val next = AcpWaitTicket(2, 2, "resumed")
+            assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, a, next, 60_000))
+            suspend fun claimB() = store.tryClaimAcpAwaitWinner(
+                agent, p, q.version, 1, q.entries[1].rawToken, b, "wait:2", skippedPrecedingAwaitIds = setOf(a),
+            )
+            assertEquals(AcpWinnerClaimResult.Rejected("preceding_wait_became_live"), claimB())
+            assertEquals(AcpWaitPauseResult.Paused, store.pauseAcpWait(agent, p, a, next))
+            assertEquals(AcpWinnerClaimResult.Won(b), claimB())
+            val won = store.inspectControlsAndAcpScope(agent, p)
+            assertEquals(b, won.winnerAwaitId)
+            assertEquals("wait:2", won.winnerCommandId)
+            val seal = AcpScopeArbitrationMode.SealWinner(p, b, "wait:2")
+            assertIs<AcpScopeArbitrationResult.SealedWinner>(store.arbitrateAcpPromptScope(agent, seal))
+            val sealed = store.listRawControlsWithVersion(agent)
+            val proof = sealed.entries[1].rawToken
+            assertFalse(store.ackControl(agent, lease, proof, sealed.version, 0))
+            assertFalse(store.ackControl(agent, lease, proof, q.version, 1))
+            assertTrue(store.ackControl(agent, lease, proof, sealed.version, 1))
+            assertEquals(q.entries.first().rawToken, store.listRawControlsWithVersion(agent).entries.single().rawToken)
+            assertEquals(AcpWaitRevokeResult.NotMatched, store.revokeAcpWait(agent, p, b))
+            assertNull(store.inspectControlsAndAcpScope(agent, p).winnerCommandId)
+            assertIs<AcpScopeArbitrationResult.SealedEmpty>(
+                store.arbitrateAcpPromptScope(agent, AcpScopeArbitrationMode.RecoverStaleScope(p)))
+            assertIs<AcpScopeArbitrationResult.CannotSealWinner>(store.arbitrateAcpPromptScope(agent, seal))
+            assertEquals(1, store.ackTerminatedAcpControls(agent, lease, setOf(a)))
+            assertEquals(AcpWaitRevokeResult.NotMatched, store.revokeAcpWait(agent, p, a))
+        }
+    }
+
+    test("ACP recovery pauses an expired older ticket without letting a heartbeat revive it") {
+        val clock = AtomicLong(1_000_000)
+        redis().withStore(clock) { store ->
+            val agent = AgentId(554)
+            val lease = TurnLeaseId("pause-recovery")
+            store.startTurn(agent, lease)
+            val state = TurnState.Active(lease, TurnClock(1), TurnPhase.RequestLlm())
+            assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), state))
+            val p = assertNotNull(store.openAcpPromptScope(agent, state, 0, "first", 1, RevertClock(1)))
+            val id = AwaitId(1)
+            val old = AcpWaitTicket(0, 1, "old")
+            val recovered = AcpWaitTicket(1, 2, "recovered")
+            assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, id, old, 100))
+            assertEquals(AcpWaitPauseResult.Superseded, store.pauseAcpWait(agent, p, id, recovered))
+            clock.addAndGet(101)
+            assertEquals(AcpWaitPauseResult.Paused, store.pauseAcpWait(agent, p, id, recovered))
+            for (ticket in listOf(old, recovered)) {
+                assertEquals(AcpWaitHeartbeatResult.RejectedNotLive, store.heartbeatAcpWait(agent, p, id, ticket, 500))
+                assertEquals(AcpWaitArmResult.RejectedStaleTicket, store.armOrResumeAcpWait(agent, p, id, ticket, 500))
+            }
+            assertTrue(store.inspectControlsAndAcpScope(agent, p).liveAwaitIds.isEmpty())
+            val next = AcpWaitTicket(1, 3, "reconnected")
+            assertEquals(AcpWaitArmResult.Armed, store.armOrResumeAcpWait(agent, p, id, next, 500))
+            assertEquals(AcpWaitPauseResult.Superseded, store.pauseAcpWait(agent, p, id, recovered))
+            assertEquals(setOf(id), store.inspectControlsAndAcpScope(agent, p).liveAwaitIds)
+        }
+    }
+
+    test("ACP active recovery, explicit termination, cancellation and expired scope recovery") {
+        val clock = AtomicLong(1_000_000)
+        redis().withStore(clock) { store ->
+            val agent = AgentId(552)
+            val lease = TurnLeaseId("recover")
+            store.startTurn(agent, lease)
+            val state = TurnState.Active(lease, TurnClock(Long.MAX_VALUE), TurnPhase.RequestLlm(), Long.MAX_VALUE - 2)
+            assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), state))
+            val p = assertNotNull(store.openAcpPromptScope(agent, state, 0, "one", 1, RevertClock(1)))
+            val id = AwaitId(1)
+            val event = TurnControl.AcpAwaitEvent("wait:1", p.epoch, id, lease, p.turnClock, p.promptSeq,
+                EventOutcome.DeliveryFailed("no delivery"))
+            store.armOrResumeAcpWait(agent, p, id, AcpWaitTicket(0, 1, "h"), 100)
+            assertEquals(AcpControlAdmission.Accepted, store.enqueueAcpAwaitControl(agent, event))
+            val q = store.listRawControlsWithVersion(agent)
+            assertEquals(AcpWinnerClaimResult.Won(id),
+                store.tryClaimAcpAwaitWinner(agent, p, q.version, 0, q.entries.single().rawToken, id, event.commandId))
+            val recover = AcpScopeArbitrationMode.RecoverStaleScope(p)
+            assertEquals(AcpScopeArbitrationResult.StillActive, store.arbitrateAcpPromptScope(agent, recover))
+            val closed = assertIs<AcpScopeArbitrationResult.SealedEmpty>(
+                store.arbitrateAcpPromptScope(agent, AcpScopeArbitrationMode.ForbidNewSeal()))
+            assertIs<AcpScopeArbitrationResult.CannotSealWinner>(store.arbitrateAcpPromptScope(agent,
+                AcpScopeArbitrationMode.SealWinner(p, id, event.commandId)))
+            assertEquals(1, store.pruneClosedAcpWaits(agent, closed.closableLosers))
+            val second = assertNotNull(store.openAcpPromptScope(agent, state.copy(promptSeq = p.promptSeq),
+                q.version + 1, "two", 2, p.epoch))
+            assertEquals(Long.MAX_VALUE, second.promptSeq)
+            store.signalCancel(agent, lease)
+            assertEquals(state.copy(phase = TurnPhase.Cancelling, promptSeq = Long.MAX_VALUE), store.getTurnState(agent))
+            clock.addAndGet(5_001)
+            assertIs<AcpScopeArbitrationResult.SealedEmpty>(store.arbitrateAcpPromptScope(agent, recover.copy(scope = second)))
+        }
+    }
 
     test("active lease snapshot uses EVALSHA for a thousand candidates, falls back on NOSCRIPT, and excludes expired or missing leases") {
         val clock = AtomicLong(1_000_000L)

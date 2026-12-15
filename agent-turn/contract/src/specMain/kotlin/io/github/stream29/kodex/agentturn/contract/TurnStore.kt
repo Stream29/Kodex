@@ -1,11 +1,16 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
 
 import kotlin.time.Clock
+
+private fun unsupportedAcpAwait(): Nothing = throw UnsupportedOperationException(
+    "ACP prompt scope operations require a TurnStore implementation that supports L2 ACP awaits.",
+)
 
 /** Atomic runtime lease, single FIFO, and notifications. Durable business effects live in storage. */
 public interface TurnStore : AutoCloseable {
@@ -83,6 +88,105 @@ public interface TurnStore : AutoCloseable {
      */
     public suspend fun signalCancel(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
 
+    /** Verify RequestLlm state, FIFO version and previous seal, then advance promptSeq and open the scope. */
+    public suspend fun openAcpPromptScope(
+        agentId: AgentId,
+        expectedState: TurnState.Active,
+        expectedControlsVersion: Long,
+        invocationId: String,
+        attachmentGeneration: Long,
+        epoch: RevertClock,
+    ): AcpPromptScope? = unsupportedAcpAwait()
+
+    public suspend fun inspectCurrentAcpPromptScope(agentId: AgentId): Pair<AcpPromptScope, AcpScopeStatus>? =
+        unsupportedAcpAwait()
+
+    /** Wake queue observers whenever the wait becomes live, even if the FIFO version did not change. */
+    public suspend fun armOrResumeAcpWait(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        awaitId: AwaitId,
+        ticket: AcpWaitTicket,
+        remainingActiveMs: Long,
+    ): AcpWaitArmResult = unsupportedAcpAwait()
+
+    /** Renew only the exact live ticket; never revive a paused or revoked attachment. */
+    public suspend fun heartbeatAcpWait(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        awaitId: AwaitId,
+        ticket: AcpWaitTicket,
+        remainingActiveMs: Long,
+    ): AcpWaitHeartbeatResult = unsupportedAcpAwait()
+
+    /** Pause the exact attachment before handoff or disconnect unless it already won. */
+    public suspend fun pauseAcpWait(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        awaitId: AwaitId,
+        ticket: AcpWaitTicket,
+    ): AcpWaitPauseResult = unsupportedAcpAwait()
+
+    /** Revoke a matching wait without disturbing a winner, sealed or otherwise. */
+    public suspend fun revokeAcpWait(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        awaitId: AwaitId,
+        expectedAttachVersion: Long? = null,
+        expectedAttachSeq: Long? = null,
+    ): AcpWaitRevokeResult = unsupportedAcpAwait()
+
+    /** Admit new deliveries only for the active, non-cancelling scope and an unexpired live wait. */
+    public suspend fun enqueueAcpAwaitControl(
+        agentId: AgentId,
+        control: TurnControl.AcpAwaitEvent,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.System,
+        notAfterMs: Long? = null,
+    ): AcpControlAdmission = unsupportedAcpAwait()
+
+    public suspend fun inspectControlsAndAcpScope(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+    ): AcpPreemptionInspection = unsupportedAcpAwait()
+
+    /** Recheck skipped waits alongside candidate liveness: resume does not change the FIFO version. */
+    public suspend fun tryClaimAcpAwaitWinner(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        expectedControlsVersion: Long,
+        candidateIndex: Int,
+        candidateRawToken: String,
+        candidateAwaitId: AwaitId,
+        candidateCommandId: String,
+        skippedPrecedingAwaitIds: Set<AwaitId> = emptySet(),
+    ): AcpWinnerClaimResult = unsupportedAcpAwait()
+
+    /** Recheck lease, Stop and winner identity without requiring the winner to be live again. */
+    public suspend fun checkAcpWinnerStillValid(
+        agentId: AgentId,
+        scope: AcpPromptScope,
+        winnerAwaitId: AwaitId,
+    ): Boolean = unsupportedAcpAwait()
+
+    /** Single atomic decision for normal sealing, stale-scope recovery and explicit termination. */
+    public suspend fun arbitrateAcpPromptScope(
+        agentId: AgentId,
+        mode: AcpScopeArbitrationMode,
+    ): AcpScopeArbitrationResult = unsupportedAcpAwait()
+
+    /** After durable closure, remove matching tickets and unsealed queue items only. */
+    public suspend fun pruneClosedAcpWaits(
+        agentId: AgentId,
+        closedWaits: Collection<AcpClosableWait>,
+    ): Int = unsupportedAcpAwait()
+
+    /** Acknowledge matching items, including sealed winners, after durable Revert, FailTurn or Stop. */
+    public suspend fun ackTerminatedAcpControls(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        terminatedAwaitIds: Set<AwaitId>,
+    ): Int = unsupportedAcpAwait()
+
     /**
      * In one atomic operation, check/record the fingerprint ([canonicalIdentity]) in a bounded TTL
      * deduplication window scoped by [deduplicationScope], append new work, increment the FIFO
@@ -147,7 +251,7 @@ public interface TurnStore : AutoCloseable {
         allowCancellingForFailTurn: Boolean = false,
     ): PeekedControlEntry? = claimHead(agentId, leaseId, selection)?.let { claim ->
         PeekedControlEntry(
-            entry = QueuedControlEntry.Valid(claim.rawToken, 0, claim.control),
+            entry = QueuedControlEntry.Valid(claim.rawToken, claim.index, claim.control, claim.sealedScope),
             version = claim.version,
             selection = claim.selection,
         )
@@ -158,6 +262,7 @@ public interface TurnStore : AutoCloseable {
      * owns the active slot (including if `signalCancel` transitioned the lease to cancelling after
      * durable PG settlement already committed under [leaseId]). Never deletes any other element.
      * When [expectedVersion] is non-null, requires the FIFO version to still equal [expectedVersion].
+     * When supplied, [expectedIndex] must still contain [rawToken] at that zero-based position.
      * @throws TurnInvalidException if [leaseId] no longer owns the live slot.
      */
     public suspend fun ackControl(
@@ -165,6 +270,7 @@ public interface TurnStore : AutoCloseable {
         leaseId: TurnLeaseId,
         rawToken: String,
         expectedVersion: Long? = null,
+        expectedIndex: Int? = null,
     ): Boolean = false
 
     /**

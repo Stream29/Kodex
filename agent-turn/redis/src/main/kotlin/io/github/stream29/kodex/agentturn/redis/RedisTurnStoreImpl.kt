@@ -1,6 +1,11 @@
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentturn.contract.*
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -168,6 +173,181 @@ internal class RedisTurnStoreImpl(
     override suspend fun signalCancel(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult =
         StopResult.valueOf(runTurnScript(agentId, LUA_SIGNAL_CANCEL, ScriptOutputType.VALUE, expectedLeaseId?.value.orEmpty()))
 
+    override suspend fun openAcpPromptScope(
+        agentId: AgentId, expectedState: TurnState.Active, expectedControlsVersion: Long,
+        invocationId: String, attachmentGeneration: Long, epoch: RevertClock,
+    ): AcpPromptScope? {
+        if (expectedState.phase !is TurnPhase.RequestLlm || expectedState.promptSeq == Long.MAX_VALUE) return null
+        val scope = AcpPromptScope(
+            expectedState.leaseId, expectedState.turnClock ?: return null, expectedState.promptSeq + 1,
+            invocationId, attachmentGeneration, epoch,
+        )
+        val expected = encodeTurn(expectedState)
+        val legacy = if (expectedState.promptSeq == 0L) {
+            JsonObject(TurnControlJson.parseToJsonElement(expected).jsonObject - "promptSeq").toString()
+        } else ""
+        val result = runTurnScript<Long>(
+            agentId, LUA_OPEN_ACP, ScriptOutputType.INTEGER, encodeScope(scope), expectedState.promptSeq.toString(),
+            expectedControlsVersion.toString(), expected, encodeTurn(expectedState.copy(promptSeq = scope.promptSeq)), legacy,
+        )
+        return scope.takeIf { result == 1L }
+    }
+
+    private fun status(raw: String): AcpScopeStatus = when (raw) {
+        "open" -> AcpScopeStatus.Open
+        "winner" -> AcpScopeStatus.Winner
+        "sealed_empty" -> AcpScopeStatus.SealedEmpty
+        "sealed_winner" -> AcpScopeStatus.SealedWinner
+        else -> error("Unknown ACP status: $raw")
+    }
+
+    override suspend fun inspectCurrentAcpPromptScope(agentId: AgentId): Pair<AcpPromptScope, AcpScopeStatus>? {
+        val raw = commands().get(keys.acpScopeKey(agentId)).awaitRedisCancellable() ?: return null
+        val record = TurnControlJson.parseToJsonElement(raw).jsonObject
+        return decodeScope(record.getValue("p").jsonObject) to status(record.getValue("status").jsonPrimitive.content)
+    }
+
+    private suspend fun updateTicket(
+        action: String, agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId,
+        ticket: AcpWaitTicket, remainingActiveMs: Long = 0L,
+    ): String {
+        require(remainingActiveMs >= 0)
+        return runTurnScript(
+            agentId, LUA_ACP_TICKET, ScriptOutputType.VALUE, action, encodeScope(scope), awaitId.value.toString(),
+            ticket.attachVersion.toString(), ticket.attachSeq.toString(), ticket.attachHandle, remainingActiveMs.toString(),
+        )
+    }
+
+    override suspend fun armOrResumeAcpWait(
+        agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId, ticket: AcpWaitTicket, remainingActiveMs: Long,
+    ): AcpWaitArmResult = AcpWaitArmResult.valueOf(updateTicket("arm", agentId, scope, awaitId, ticket, remainingActiveMs))
+
+    override suspend fun heartbeatAcpWait(
+        agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId, ticket: AcpWaitTicket, remainingActiveMs: Long,
+    ): AcpWaitHeartbeatResult = AcpWaitHeartbeatResult.valueOf(
+        updateTicket("heartbeat", agentId, scope, awaitId, ticket, remainingActiveMs),
+    )
+
+    override suspend fun pauseAcpWait(
+        agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId, ticket: AcpWaitTicket,
+    ): AcpWaitPauseResult = AcpWaitPauseResult.valueOf(updateTicket("pause", agentId, scope, awaitId, ticket))
+
+    override suspend fun revokeAcpWait(
+        agentId: AgentId, scope: AcpPromptScope, awaitId: AwaitId, expectedAttachVersion: Long?, expectedAttachSeq: Long?,
+    ): AcpWaitRevokeResult = AcpWaitRevokeResult.valueOf(
+        runTurnScript(
+            agentId, LUA_ACP_TICKET, ScriptOutputType.VALUE, "revoke", encodeScope(scope), awaitId.value.toString(),
+            expectedAttachVersion?.toString().orEmpty(), expectedAttachSeq?.toString().orEmpty(),
+        ),
+    )
+
+    override suspend fun enqueueAcpAwaitControl(
+        agentId: AgentId, control: TurnControl.AcpAwaitEvent, deduplicationScope: ControlDeduplicationScope, notAfterMs: Long?,
+    ): AcpControlAdmission = when (val result = runTurnScript<String>(
+        agentId, LUA_ENQUEUE_ACP, ScriptOutputType.VALUE, encodeControl(control), controlFingerprint(control),
+        notAfterMs?.toString().orEmpty(), commandId = control.commandId, deduplicationScope = deduplicationScope,
+    )) {
+        "Accepted" -> AcpControlAdmission.Accepted
+        "AlreadyAccepted" -> AcpControlAdmission.AlreadyAccepted
+        "WindowExpired" -> AcpControlAdmission.WindowExpired
+        "PayloadConflict" -> AcpControlAdmission.PayloadConflict
+        else -> AcpControlAdmission.NotLiveAwait(AcpNotLiveReason.valueOf(result))
+    }
+
+    override suspend fun inspectControlsAndAcpScope(agentId: AgentId, scope: AcpPromptScope): AcpPreemptionInspection {
+        val result = runTurnScript<List<String>>(agentId, LUA_INSPECT_ACP, ScriptOutputType.MULTI, encodeScope(scope))
+        val offset = 5 + result[4].toInt()
+        val key = keys.controlsKey(agentId)
+        return AcpPreemptionInspection(
+            RawControlsSnapshot(result[0].toLong(), result.drop(offset).mapIndexed { i, raw ->
+                decodeQueuedControlEntry(raw, i, agentId, key)
+            }),
+            result[1].takeIf { it.isNotEmpty() }?.let(::status),
+            result[2].toLongOrNull()?.let(::AwaitId),
+            result.subList(5, offset).mapTo(mutableSetOf()) { AwaitId(it.toLong()) },
+            result[3].ifEmpty { null },
+        )
+    }
+
+    override suspend fun tryClaimAcpAwaitWinner(
+        agentId: AgentId, scope: AcpPromptScope, expectedControlsVersion: Long, candidateIndex: Int,
+        candidateRawToken: String, candidateAwaitId: AwaitId, candidateCommandId: String,
+        skippedPrecedingAwaitIds: Set<AwaitId>,
+    ): AcpWinnerClaimResult = when (val result = runTurnScript<String>(
+        agentId, LUA_CLAIM_ACP, ScriptOutputType.VALUE, encodeScope(scope), candidateAwaitId.value.toString(),
+        expectedControlsVersion.toString(), candidateIndex.toString(), candidateRawToken, candidateCommandId,
+        *skippedPrecedingAwaitIds.map { it.value.toString() }.toTypedArray(),
+    )) {
+        "Won" -> AcpWinnerClaimResult.Won(candidateAwaitId)
+        "AlreadyWinner" -> AcpWinnerClaimResult.AlreadyWinner(candidateAwaitId)
+        else -> AcpWinnerClaimResult.Rejected(result)
+    }
+
+    override suspend fun checkAcpWinnerStillValid(
+        agentId: AgentId, scope: AcpPromptScope, winnerAwaitId: AwaitId,
+    ): Boolean = runTurnScript<Long>(
+        agentId, LUA_CHECK_ACP, ScriptOutputType.INTEGER, encodeScope(scope), winnerAwaitId.value.toString(),
+    ) == 1L
+
+    override suspend fun arbitrateAcpPromptScope(
+        agentId: AgentId, mode: AcpScopeArbitrationMode,
+    ): AcpScopeArbitrationResult {
+        val (action, scope, ids) = when (mode) {
+            is AcpScopeArbitrationMode.SealWinner -> Triple("winner", mode.scope, mode.candidatePgAwaitIds)
+            is AcpScopeArbitrationMode.SealEmpty -> Triple("empty", mode.scope, mode.candidatePgAwaitIds)
+            is AcpScopeArbitrationMode.RecoverStaleScope -> Triple("recover", mode.scope, mode.candidatePgAwaitIds)
+            is AcpScopeArbitrationMode.ForbidNewSeal -> Triple("forbid", mode.scope, mode.candidatePgAwaitIds)
+        }
+        val winner = mode as? AcpScopeArbitrationMode.SealWinner
+        val result = runTurnScript<List<String>>(
+            agentId, LUA_ARBITRATE_ACP, ScriptOutputType.MULTI, action, scope?.let(::encodeScope).orEmpty(),
+            winner?.winnerAwaitId?.value?.toString().orEmpty(), winner?.winnerCommandId.orEmpty(),
+            *ids.map { it.value.toString() }.toTypedArray(),
+        )
+        val losers = if (result.size <= 3) emptyList() else {
+            val p = decodeScope(TurnControlJson.parseToJsonElement(result[2]).jsonObject)
+            result.drop(3).map { AcpClosableWait(p, AwaitId(it.toLong())) }.sortedBy { it.awaitId }
+        }
+        return when (result[0]) {
+            "active" -> AcpScopeArbitrationResult.StillActive
+            "winner" -> AcpScopeArbitrationResult.SealedWinner(AwaitId(result[1].toLong()), losers)
+            "empty" -> AcpScopeArbitrationResult.SealedEmpty(losers)
+            "rejected" -> AcpScopeArbitrationResult.CannotSealWinner(result[1], losers)
+            else -> error("Unknown ACP arbitration result: ${result[0]}")
+        }
+    }
+
+    override suspend fun pruneClosedAcpWaits(agentId: AgentId, closedWaits: Collection<AcpClosableWait>): Int =
+        if (closedWaits.isEmpty()) 0 else runTurnScript<Long>(
+            agentId, LUA_CLEAN_ACP, ScriptOutputType.INTEGER,
+            *closedWaits.flatMap { listOf(it.awaitId.value.toString(), encodeScope(it.scope)) }.toTypedArray(),
+        ).toInt()
+
+    override suspend fun ackTerminatedAcpControls(
+        agentId: AgentId, leaseId: TurnLeaseId, terminatedAwaitIds: Set<AwaitId>,
+    ): Int {
+        val snapshot = listRawControlsWithVersion(agentId)
+        val pairs = buildList {
+            for (entry in snapshot.entries.asReversed()) {
+                val control = (entry as? QueuedControlEntry.Valid)?.control as? TurnControl.AcpAwaitEvent ?: continue
+                if (control.awaitId !in terminatedAwaitIds) continue
+                add(entry.index.toString())
+                add(entry.rawToken)
+            }
+        }
+        return ackEntries(agentId, leaseId, snapshot.version, *pairs.toTypedArray())
+    }
+
+    private suspend fun ackEntries(
+        agentId: AgentId, leaseId: TurnLeaseId, expectedVersion: Long?, vararg pairs: String,
+    ): Int {
+        val count = runTurnScript<Long>(
+            agentId, LUA_ACK_CONTROL, ScriptOutputType.INTEGER, leaseId.value, expectedVersion?.toString().orEmpty(), *pairs,
+        )
+        if (count < 0) throw TurnInvalidException()
+        return count.toInt()
+    }
+
     override suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
@@ -201,15 +381,14 @@ internal class RedisTurnStoreImpl(
         )
         checkOwnedResult(result.first())
         val controlsKey = keys.controlsKey(agentId)
-        var last: TurnControl? = null
-        var lastRaw = ""
+        var last: QueuedControlEntry.Valid? = null
         // A malformed leading Steer or non-selected blocker must not look like no eligible work.
         for (i in 3 until result.size) {
-            lastRaw = result[i]
-            last = decodeControl(lastRaw, agentId, controlsKey)
+            last = decodeValidEntry(result[i], i - 3, agentId, controlsKey)
         }
         if (result[2] == "0") return null
-        return ControlClaim(checkNotNull(last), result[1].toLong(), selection, rawToken = lastRaw)
+        val entry = checkNotNull(last)
+        return ControlClaim(entry.control, result[1].toLong(), selection, entry.rawToken, entry.index, entry.sealedScope)
     }
 
     override suspend fun peekHeadEntry(
@@ -236,20 +415,14 @@ internal class RedisTurnStoreImpl(
         leaseId: TurnLeaseId,
         rawToken: String,
         expectedVersion: Long?,
-    ): Boolean {
-        val result = runTurnScript<List<String>>(
-            agentId, LUA_ACK_CONTROL, ScriptOutputType.MULTI,
-            leaseId.value, rawToken, expectedVersion?.toString().orEmpty(),
-        )
-        if (result.single() == "CHANGED") return false
-        checkOwnedResult(result.single())
-        return true
-    }
+        expectedIndex: Int?,
+    ): Boolean = ackEntries(agentId, leaseId, expectedVersion, expectedIndex?.toString().orEmpty(), rawToken) == 1
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
         val result = runTurnScript<List<String>>(
             agentId, LUA_DEQUEUE_HEAD, ScriptOutputType.MULTI,
             leaseId.value, claim.selection.name, claim.version.toString(), claim.control.commandId,
+            claim.rawToken, claim.index.toString(),
         )
         if (result.single() == "CHANGED") return false
         checkOwnedResult(result.single())
@@ -261,6 +434,7 @@ internal class RedisTurnStoreImpl(
         val result = runTurnScript<List<String>>(
             agentId, LUA_DEQUEUE_FAIL_TURN, ScriptOutputType.MULTI,
             leaseId.value, claim.version.toString(), claim.control.commandId, isHeadFailTurn,
+            claim.rawToken, claim.index.toString(),
         )
         if (result.single() == "CHANGED") return false
         checkOwnedResult(result.single())
@@ -299,15 +473,21 @@ internal class RedisTurnStoreImpl(
     }
 
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> =
-        subscribeSnapshot(keys.controlsChannel(agentId)) { listControlsWithVersion(agentId) }
+        subscribeSnapshot(keys.controlsChannel(agentId), distinct = false) {
+            val raw = listRawControlsWithVersion(agentId)
+            ControlsSnapshot(raw.version, raw.entries.mapNotNull { (it as? QueuedControlEntry.Valid)?.control })
+        }
 
     override suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl> {
         while (true) {
             currentCoroutineContext().ensureActive()
-            val snapshot = listControlsWithVersion(agentId)
+            val raw = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
+            val key = keys.controlsKey(agentId)
+            val entries = raw.drop(1).mapIndexed { index, token -> decodeValidEntry(token, index, agentId, key) }
             val removed = mutableListOf<TurnControl>()
-            val keep = buildString(snapshot.commands.size) {
-                for (control in snapshot.commands) {
+            val keep = buildString(entries.size) {
+                for (entry in entries) {
+                    val control = entry.control
                     val epoch = control.targetEpoch
                     if (epoch != null && epoch.value <= oldRevertClock.value) {
                         removed += control
@@ -319,7 +499,8 @@ internal class RedisTurnStoreImpl(
             }
             if (removed.isEmpty()) return emptyList()
             val applied = runTurnScript<Long>(
-                agentId, LUA_PRUNE_CONTROLS, ScriptOutputType.INTEGER, snapshot.version.toString(), keep,
+                agentId, LUA_PRUNE_CONTROLS, ScriptOutputType.INTEGER, raw.first(), keep,
+                *entries.map { it.rawToken }.toTypedArray(),
             )
             if (applied == 1L) return removed
         }
@@ -358,12 +539,13 @@ internal class RedisTurnStoreImpl(
         }
 
     // Notifications are invalidations, not a replay log. Always read after subscribing and on reconnect.
-    private fun <T : Any> subscribeSnapshot(channel: String, read: suspend () -> T?): Flow<T> = flow {
-        pubSubBus.withSubscription(channel, Channel.CONFLATED, BufferOverflow.SUSPEND) { events ->
+    private fun <T : Any> subscribeSnapshot(channel: String, distinct: Boolean = true, read: suspend () -> T?): Flow<T> = flow {
+        val capacity = if (distinct) Channel.CONFLATED else Channel.UNLIMITED
+        pubSubBus.withSubscription(channel, capacity, BufferOverflow.SUSPEND) { events ->
             read()?.let { emit(it) }
             for (event in events) read()?.let { emit(it) }
         }
-    }.distinctUntilChanged()
+    }.let { if (distinct) it.distinctUntilChanged() else it }
 
     override suspend fun clearPendingWakeup(agentId: AgentId) {
         commands().del(keys.wakeupQueuedKey(agentId)).awaitRedisCancellable()
@@ -554,6 +736,7 @@ internal class RedisTurnStoreImpl(
                 keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
                 keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
                 keys.legacyAdmissionKey(agentId, commandId),
+                keys.acpScopeKey(agentId), keys.acpWaitsKey(agentId),
             ),
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),

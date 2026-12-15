@@ -256,7 +256,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         SessionSpawnRequest(cwd = AgentCwd(TestDaemonId, resolvedHome.toString())),
                     ) as SessionSpawnResult.Created).rootAgentId
 
-                    // 1. Parallel AskUser (WaitForAnswer) resolves awaitAskUserAnswer and publishes Notification.AskUserCreated.
+                    // 1. Parallel AskUser (SynchronousCli) persists answer and publishes Notification.AskUserCreated.
                     val notifications = mutableListOf<Notification>()
                     val notifJob = launch(start = CoroutineStart.UNDISPATCHED) {
                         backend.notifications.collect { notifications += it }
@@ -271,7 +271,6 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                                 deliveryMode = AskUserDeliveryMode.SynchronousCli,
                             ),
                         )
-                        val awaited = async { backend.agent.awaitAskUserAnswer(rootId, ask.askId, askEpoch) }
                         val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
                         val answered = stateless.submitAskUserAnswer(
                             rootId,
@@ -280,7 +279,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         )
                         assertEquals(ask.askId, answered.askId)
                         assertEquals(askEpoch, answered.answer?.resolvedEpoch)
-                        assertEquals(response, awaited.await())
+                        assertEquals(response, backend.agent.readAskUserAtEpoch(rootId, ask.askId, askEpoch)?.answer?.response)
                         assertTrue(notifications.any { it is Notification.AskUserCreated && it.entry.askId == ask.askId })
 
                         // 2. Subagent spawn + catalog + completion notifies parent.
@@ -323,12 +322,15 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             }.reportedError?.code,
                         )
 
-                        val frontier = storage.currentMainTrackFrontier()
+                        val leaseId = "fixture-park-lease"
+                        val (_, frontier) = storage.beginTurn(leaseId)
                         val parkedIndex = storage.commitIfAt(
                             frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                             listOf(UnstableSnapshot(listOf(PendingAwait("parked", arguments = AwaitEventArguments("Wait for deadline", 60),
                                 timeoutAt = kotlin.time.Clock.System.now() + 60.seconds)))),
+                            expectedLeaseId = leaseId,
                         )
+                        storage.stopTurn(frontier.turnClock, leaseId)
                         stateless.completeAgent(childId, BusinessRequests.CompleteAgent())
                         assertTrue(checkNotNull(backend.sessionRepository.getAgentRecord(childId)).completed)
                         val storedAsk = storage.getAskUsersAt(Int.MAX_VALUE).single()

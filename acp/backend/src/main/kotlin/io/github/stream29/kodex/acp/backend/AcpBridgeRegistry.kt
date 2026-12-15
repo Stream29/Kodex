@@ -4,6 +4,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -48,6 +49,7 @@ public class DefaultAcpBridgeRegistry(
     private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
     private val monotonicTimeMs: () -> Long = DefaultRegistryMonotonicTimeMs,
+    private val nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
 ) : AcpBridgeRegistry {
     private class Entry(val generation: Long?, val handle: AcpBridgeHandle) {
         val promptMutex = Mutex()
@@ -120,6 +122,17 @@ public class DefaultAcpBridgeRegistry(
                 key.agentId == agentId && key.cwd.environmentId == envId &&
                     entry.handle.hasLiveProcess(invocationId, envId, generation)
             }
+        }
+    }
+
+    override suspend fun currentLiveAttachment(
+        agentId: AgentId, invocationId: String, envId: String, generation: Long,
+    ): LiveAcpAttachment? = synchronized(lock) {
+        if (closed || !scope.isActive || isDisconnected(envId, generation)) return@synchronized null
+        entries.value.firstNotNullOfOrNull { (key, entry) ->
+            if (key.agentId == agentId && key.cwd.environmentId == envId) {
+                entry.handle.currentLiveAttachment(invocationId, envId, generation)
+            } else null
         }
     }
 
@@ -306,6 +319,7 @@ public class DefaultAcpBridgeRegistry(
                         scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
                         loadAgentPath = { loadAgentPath(key.agentId) }, registryManaged = true, expectedGeneration = generation,
                         monotonicTimeMs = monotonicTimeMs,
+                        nextAttachmentGeneration = nextAttachmentGeneration,
                     ),
                 )
                 val replaced = existing?.takeIf { it !== entry }

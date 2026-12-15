@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.agentschedule.postgres
 
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -483,7 +484,7 @@ public fun CoroutineScope.PostgresScheduleRepository(
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     requireAccess: () -> Unit = {},
     scheduleWakeups: Flow<Unit>? = null,
-    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
 ): PostgresScheduleRepository = PostgresScheduleRepository(
     database = database,
     dispatcher = dispatcher,

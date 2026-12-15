@@ -13,6 +13,9 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.UnconsumedReso
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -37,6 +40,23 @@ val cloudOrphanWaitTest by testSuite {
                 wait, { RawControlsSnapshot(1L, listOf(queued(id))) }, { false }, { null },
             )
             assertEquals(OrphanWaitEvidence.StillInQueueOrAdmitted, evidence)
+        }
+    }
+
+    test("plain and sealed ACP controls prove delivery only for the matching wait and mode") {
+        val scope = AcpPromptScope(TurnLeaseId("lease"), TurnClock(1), 1, "inv", 1, RevertClock(1))
+        val acp = TurnControl.AcpAwaitEvent(
+            "wait:42", scope.epoch, wait.awaitId, scope.leaseId, scope.turnClock, scope.promptSeq,
+            EventOutcome.DeliveryFailed("example"),
+        )
+        for (proof in listOf(null, scope)) {
+            val entry = QueuedControlEntry.Valid("token", 0, acp, proof)
+            suspend fun evidence(mode: EventWaitMode, candidate: QueuedControlEntry.Valid) = inspectUnconsumedWaitEvidence(
+                wait.copy(mode = mode), { RawControlsSnapshot(1L, listOf(candidate)) }, { false }, { null },
+            )
+            assertEquals(OrphanWaitEvidence.StillInQueueOrAdmitted, evidence(EventWaitMode.Acp, entry))
+            assertEquals(OrphanWaitEvidence.Uncertain, evidence(EventWaitMode.Builtin, entry))
+            assertEquals(OrphanWaitEvidence.Uncertain, evidence(EventWaitMode.Acp, entry.copy(control = acp.copy(awaitId = AwaitId(43)))))
         }
     }
 

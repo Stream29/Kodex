@@ -63,10 +63,10 @@ public data class UnconsumedResolvedWait(
 )
 
 /**
- * Independent managed Wait consumer (`mode IN ('builtin', 'acp')`) living in `agent-storage/postgres`.
+ * Independent Wait consumer for all modes living in `agent-storage/postgres`.
  *
  * Driven by [wakeups] (from [PostgresListenHub.dynamicEventWakeups]) plus a bounded periodic sweep:
- * 1. Scans unresolved managed waits whose target event has occurred using `idx_event_awaits_managed_pending`
+ * 1. Scans unresolved waits whose target event has occurred using `idx_event_awaits_managed_pending`
  *    and `idx_event_interests_wait_event`.
  * 2. Resolves each wait strictly in §四.1 Receiver-Tree lock order (`ReceiverTree Shared -> ReceiverAgent KEY SHARE
  *    -> W FOR UPDATE -> target dynamic_events C ↑`), never locking the emitter tree.
@@ -83,7 +83,7 @@ public class DynamicEventWaitConsumer(
     private val sweepInterval: Duration = 2.seconds,
     private val eventRetention: Duration = DefaultOccurredEventRetention,
     private val awaitRetention: Duration = DefaultAwaitResultRetention,
-    private val acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    private val acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
     private val onUnconsumedResolvedWait: (suspend (UnconsumedResolvedWait) -> Unit)? = null,
     schedulerDeadLetters: Flow<SchedulerDiagnostic.DeadLettered>? = null,
     private val inspectOrphanWait: (suspend (UnconsumedResolvedWait) -> OrphanWaitEvidence)? = null,
@@ -131,7 +131,7 @@ public class DynamicEventWaitConsumer(
         }
     }
 
-    /** Runs one complete drain of currently ready managed waits (also callable directly from tests). */
+    /** Runs one complete drain of currently ready waits (also callable directly from tests). */
     public suspend fun drainReadyManagedWaits(): Int {
         var resolvedCount = 0
         var afterAwaitId = 0L
@@ -146,8 +146,8 @@ public class DynamicEventWaitConsumer(
                     JOIN event_interests i ON i.await_id = w.await_id
                     JOIN dynamic_events e ON e.event_id = i.event_id
                     WHERE w.result_json IS NULL
-                      AND w.await_id > ?
                       AND w.mode IN ('builtin', 'acp')
+                      AND w.await_id > ?
                       AND e.occurred_at IS NOT NULL
                     ORDER BY w.await_id ASC
                     LIMIT ?
@@ -305,7 +305,7 @@ public class DynamicEventWaitConsumer(
                 }
                 if (!exhausted) return@suspendTransactionRetryingDrift false
             }
-            if (wait == null || wait.resultJson != null || (failure == null && fire == null && !wait.mode.isManaged)) {
+            if (wait == null || wait.resultJson != null) {
                 if (failure != null) deleteExhaustedExpiry(jdbc, awaitId)
                 return@suspendTransactionRetryingDrift false
             }

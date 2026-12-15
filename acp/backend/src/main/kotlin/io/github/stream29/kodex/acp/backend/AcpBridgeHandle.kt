@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
+import io.github.stream29.kodex.agentstate.contract.AcpPreemptDecision
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentturn.contract.AcpPromptScope
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
@@ -167,6 +173,15 @@ internal data class AcpPromptPrefixPlan(
         }
 }
 
+internal val DefaultAttachmentGenerationSequence: () -> Long = java.util.concurrent.atomic.AtomicLong()::incrementAndGet
+
+internal class AcpPromptAttempt(val host: ProviderHost, val epoch: io.github.stream29.kodex.agentstorage.contract.RevertClock) {
+    var opened: AcpPromptScope? = null
+    var winner: Pair<AwaitId, String>? = null
+    var cancelWriteAttempted = false
+    var cancelFailed = false
+}
+
 /** A single reusable ACP binding; the registry owns its lifetime independently of Agent residency. */
 public class AcpBridgeHandle(
     private val scope: CoroutineScope,
@@ -178,6 +193,7 @@ public class AcpBridgeHandle(
     private val registryManaged: Boolean = false,
     private val expectedGeneration: Long? = null,
     private val monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
 ) : AutoCloseable {
     private val mutex = Mutex()
     // The RPC reader must not wait for the operation mutex: it delivers the responses its owner awaits.
@@ -206,6 +222,8 @@ public class AcpBridgeHandle(
     private val normalizedAskCalls = LinkedHashSet<Pair<String, String>>()
 
     private class LiveAttachment(
+        val invocationId: String?,
+        val attachmentGeneration: Long,
         val client: AcpClientConfig,
         val generation: Long,
         val cwd: String,
@@ -933,6 +951,8 @@ public class AcpBridgeHandle(
                     }
             }
             val active = LiveAttachment(
+                invocationId = attempt.invocationId,
+                attachmentGeneration = nextAttachmentGeneration().also { require(it > 0L) },
                 client = clientConfig,
                 generation = ready.generation,
                 cwd = cwd,
@@ -1124,7 +1144,8 @@ public class AcpBridgeHandle(
         onUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
         onQuarantineRequired: suspend () -> Unit = {},
         canSendStopCancel: suspend () -> Boolean = { true },
-        canPreempt: suspend () -> Boolean,
+        attempt: AcpPromptAttempt? = null,
+        canPreempt: suspend () -> Boolean = { false },
     ): AcpPromptOutcome = coroutineScope {
         val (active, expectedProcess) = mutex.withLock {
             synchronized(attachmentStateLock) {
@@ -1182,7 +1203,55 @@ public class AcpBridgeHandle(
                 if (!beforeSendFinalCheck()) {
                     return@promptFenced false
                 }
-                requireCurrentAttachment()
+                val invocation = synchronized(attachmentStateLock) {
+                    requireCurrentAttachment()
+                    active.invocationId
+                }
+                if (attempt != null) {
+                    withContext(NonCancellable) {
+                        attempt.opened = attempt.host.openAcpPromptScope(
+                            checkNotNull(invocation), active.attachmentGeneration, attempt.epoch,
+                        )
+                    }
+                    if (attempt.opened == null) return@promptFenced false
+                    currentCoroutineContext().ensureActive()
+                }
+                fun currentRequest() = synchronized(attachmentStateLock) {
+                    !retired && process === expectedProcess && active.activePromptGate === gate &&
+                        !gate.isSealed() && isAttachmentCurrent(active)
+                }
+                suspend fun evaluatePreemption(): Boolean {
+                    if (!currentRequest()) return false
+                    if (attempt == null) return canPreempt()
+                    val decision = attempt.host.evaluateAcpPreemption(checkNotNull(attempt.opened), attempt.winner)
+                    if (!currentRequest()) return false
+                    return when (decision) {
+                        is AcpPreemptDecision.AcpAwaitWon -> {
+                            attempt.winner = decision.awaitId to decision.commandId
+                            true
+                        }
+                        AcpPreemptDecision.NormalPreempt -> true
+                        AcpPreemptDecision.None -> false
+                    }
+                }
+                suspend fun checkPreemption(): Boolean? = try {
+                    evaluatePreemption()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (attempt?.opened != null && gate.tryFailOrTimeout(failure) {
+                            if (attachment === active && active.activePromptGate === gate) {
+                                active.plannedRetirement = true
+                                attachment = null
+                                process = null
+                                mutableSessionConfig.value = null
+                                if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+                            }
+                        }
+                    ) active.bridge.closeWithCause(failure)
+                    null
+                }
+                if (!currentRequest()) return@promptFenced false
 
                 // Pre-arm replayable observer and single cancel writer before entering send().
                 // Preemption winning during a slow sendLine records t0 and arms the 8 s budget,
@@ -1197,13 +1266,7 @@ public class AcpBridgeHandle(
                         triggerChannel.receiveCatching().getOrNull() ?: break
                         if (gate.isSealed()) break
                         if (!promptState.preemptionWon) {
-                            val valid = try {
-                                canPreempt()
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                break
-                            }
+                            val valid = checkPreemption() ?: break
                             if (!valid || gate.isSealed()) continue
                             promptState.preemptionWon = true
                             val wonAt = monotonicTimeMs()
@@ -1269,13 +1332,7 @@ public class AcpBridgeHandle(
                             if (monotonicTimeMs() - firstWinMs >= CancelTotalBudgetMs) break
                             if (attachment !== active || active.identity !== expectedIdentity || !isAttachmentCurrent(active)) break
 
-                            val stillPreemptable = try {
-                                canPreempt()
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                break
-                            }
+                            val stillPreemptable = checkPreemption() ?: break
                             if (!stillPreemptable || gate.isSealed()) break
 
                             // Before sending cancel_2, durably quarantine the session while keeping A open.
@@ -1298,13 +1355,7 @@ public class AcpBridgeHandle(
                                 }
                                 if (gate.isSealed()) break
                                 if (attachment !== active || active.identity !== expectedIdentity || !isAttachmentCurrent(active)) break
-                                val stillValidAfterQuarantine = try {
-                                    canPreempt()
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    break
-                                }
+                                val stillValidAfterQuarantine = checkPreemption() ?: break
                                 if (!stillValidAfterQuarantine || gate.isSealed()) break
                             }
 
@@ -1319,6 +1370,7 @@ public class AcpBridgeHandle(
                             } ?: break
 
                             lastWriteMs = monotonicTimeMs()
+                            if (attempt?.winner != null) attempt.cancelWriteAttempted = true
                             var writeSucceeded = false
                             try {
                                 withTimeout(writeTimeoutMs) {
@@ -1326,6 +1378,9 @@ public class AcpBridgeHandle(
                                 }
                                 writeSucceeded = true
                             } catch (failure: Throwable) {
+                                if (failure !is CancellationException || failure is TimeoutCancellationException) {
+                                    attempt?.cancelFailed = true
+                                }
                                 gate.finishCancelWrite(succeeded = false)
                                 if (failure !is AcpCancelBudgetExpiredInternal) {
                                     val writeErr = when (failure) {
@@ -1911,6 +1966,15 @@ public class AcpBridgeHandle(
         if (launched.generation == null) launched.disconnectedDuringOpen.add(generation)
         launched.takeIf { it.generation == generation }
     }
+
+    internal fun currentLiveAttachment(invocationId: String, envId: String, generation: Long): LiveAcpAttachment? =
+        synchronized(attachmentStateLock) {
+            val current = attachment ?: return@synchronized null
+            if (retired || process?.invocationId != invocationId || current.invocationId != invocationId ||
+                current.client.environmentId != envId || current.generation != generation || !isAttachmentCurrent(current)
+            ) return@synchronized null
+            LiveAcpAttachment(checkNotNull(agentId), invocationId, envId, generation, current.attachmentGeneration)
+        }
 
     internal fun hasLiveProcess(invocationId: String, environmentId: String, generation: Long): Boolean =
         synchronized(attachmentStateLock) {

@@ -18,11 +18,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
-private fun decodeAwaitEventsRequest(input: String): AwaitEventsRequest =
-    Json.decodeFromString(AwaitEventsRequest.serializer(), input)
-
 val awaitEventToolsTest by testSuite {
-    test("serialized await_event schema requires only a message and an integer timeout in seconds") {
+    test("serialized await_event schema requires message and exposes optional timeout and event_ids") {
         val spec = AwaitEventTools.spec
         assertEquals("await_event", AwaitEventTools.Name)
         assertEquals(AwaitEventTools.Name, spec.name)
@@ -32,9 +29,13 @@ val awaitEventToolsTest by testSuite {
         assertFalse(spec.strict)
         val schema = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), spec.parameters).jsonObject
         assertEquals(JsonPrimitive(false), schema["additionalProperties"])
-        assertEquals(setOf(JsonPrimitive("message"), JsonPrimitive("timeout")), assertIs<JsonArray>(schema["required"]).toSet())
+        assertEquals(setOf(JsonPrimitive("message")), assertIs<JsonArray>(schema["required"]).toSet())
         val properties = schema.getValue("properties").jsonObject
-        assertEquals(setOf("message", "timeout"), properties.keys)
+        assertEquals(setOf("message", "timeout", "event_ids"), properties.keys)
+        val ids = properties.getValue("event_ids").jsonObject
+        assertEquals(JsonPrimitive("array"), ids["type"])
+        assertEquals(JsonPrimitive(1), ids["minItems"])
+        assertEquals(JsonPrimitive("string"), ids.getValue("items").jsonObject["type"])
         val message = properties.getValue("message").jsonObject
         assertEquals(JsonPrimitive("string"), message["type"])
         assertContains(assertIs<JsonPrimitive>(message["description"]).content, "single-line")
@@ -86,6 +87,8 @@ val awaitEventToolsTest by testSuite {
         val serializer = AwaitEventArguments.serializer()
         val args = OpenAiJsonCodec.decodeFromString(serializer, input)
         assertEquals(args, Json.decodeFromString(serializer, input))
+        assertFailsWith<IllegalArgumentException> { decodeAwaitEventArguments(input) }
+        assertNull(args.eventIds)
         assertEquals("Wait for work", args.message)
         assertEquals(args.message, args.displayMessage)
         assertNull(args.timeoutSeconds)
@@ -144,66 +147,43 @@ val awaitEventToolsTest by testSuite {
         }
     }
 
-    test("CLI wait supports all three targets, distinct ask IDs, and an optional timeout") {
-        val request = decodeAwaitEventsRequest("""
-            {"events":[
-                {"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"},
-                {"type":"agent_stopped","agent_id":0,"expected_cache_nonce":9007199254740997},
-                {"type":"ask_user_answered","agent_id":3,"ask_id":0},
-                {"type":"ask_user_answered","agent_id":3,"ask_id":1},
-                {"type":"ask_user_answered","agent_id":4,"ask_id":1}
-            ]}
-        """.trimIndent())
-        assertEquals(listOf(
-            CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")),
-            CliAwaitEventInput.AgentStopped(0, 9007199254740997),
-            CliAwaitEventInput.AskUserAnswered(3, 0),
-            CliAwaitEventInput.AskUserAnswered(3, 1),
-            CliAwaitEventInput.AskUserAnswered(4, 1),
-        ), request.events)
-        assertNull(request.timeoutDelay)
-        val finite = request.copy(events = request.events + CliAwaitEventInput.Timeout(960_000))
-        assertEquals(960_000.milliseconds, finite.timeoutDelay)
-        assertEquals(finite, decodeAwaitEventsRequest(Json.encodeToString(AwaitEventsRequest.serializer(), finite)))
-    }
-
-    test("CLI JSON and direct request construction reject every duplicate semantic key") {
-        val terminal = CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"))
-        val stop = CliAwaitEventInput.AgentStopped(3, 1)
-        val ask = CliAwaitEventInput.AskUserAnswered(3, 2)
-        val timeout = CliAwaitEventInput.Timeout(10)
-        for ((events, diagnostic) in listOf(
-            listOf(terminal, terminal) to "Duplicate `terminal_exited` event for terminal `AAAAAAAAAAAAAAAAAAAAAA`",
-            listOf(stop, stop.copy(expectedCacheNonce = 9)) to "Duplicate `agent_stopped` event for agent 3",
-            listOf(ask, ask) to "Duplicate `ask_user_answered` event for agent 3 ask 2",
-            listOf(timeout, timeout.copy(durationMillis = 20)) to "Duplicate `timeout` event",
-        )) {
-            val wire = """{"events":${Json.encodeToString<List<CliAwaitEventInput>>(events)}}"""
-            val decoded = assertFailsWith<IllegalArgumentException> { decodeAwaitEventsRequest(wire) }
-            val constructed = assertFailsWith<IllegalArgumentException> { AwaitEventsRequest(events) }
-            assertContains(decoded.message.orEmpty(), diagnostic)
-            assertEquals(decoded.message, constructed.message)
+    test("event_ids preserve order with or without a timeout") {
+        for (timeout in listOf(null, 3L)) {
+            val input = """{"message":"Wait"${if (timeout == null) "" else ",\"timeout\":3"},"event_ids":["b","a"]}"""
+            val args = decodeAwaitEventArguments(input)
+            assertEquals(AwaitEventArguments("Wait", timeout, eventIds = listOf("b", "a")), args)
+            assertEquals(timeout?.seconds, args.timeoutDelay)
+            assertEquals(input, OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), args))
         }
     }
 
-    test("CLI wait rejects wrong root and event shapes, unknown fields and noninteger timeouts") {
-        for (input in listOf(
-            "[]", "{}", """{"events":[]}""", """{"events":null}""",
-            """{"events":[false]}""", """{"events":[{"type":7}]}""",
-            """{"events":[{"type":"user_message"}]}""",
-            """{"events":[{"type":"timeout","duration_ms":1}],"name":"wait"}""",
-            """{"events":[{"type":"timeout","duration_ms":1,"wrong":2}]}""",
-            """{"events":[{"type":"terminal_exited","session_id":7}]}""",
-            """{"events":[{"type":"terminal_exited","terminal_id":7}]}""",
-            """{"events":[{"type":"acp_session_stopped","acp_session_id":1}]}""",
-            """{"events":[{"type":"agent_stopped","agent_id":-1}]}""",
-            """{"events":[{"type":"agent_stopped","agent_id":0,"expected_cache_nonce":"1"}]}""",
-            """{"events":[{"type":"ask_user_answered","agent_id":1}]}""",
-            """{"events":[{"type":"ask_user_answered","agent_id":1,"ask_id":1.0}]}""",
-        ) + listOf(
-            "0", "-1", "1.0", "1e1", "01", "\"1\"", "null", "true", "9223372036854775807", "9223372036854775808",
-        ).map { """{"events":[{"type":"timeout","duration_ms":$it}]}""" }) {
-            assertFailsWith<IllegalArgumentException>(input) { decodeAwaitEventsRequest(input) }
+    test("event_ids reject empty, blank, non-string and duplicate targets even with a timeout") {
+        for (ids in listOf("null", "[]", "{}", "7", "\"a\"", "[null]", "[1]", "[true]", "[{}]", "[[]]",
+            """["a",""]""", """[" "]""", """["a","a"]""")) {
+            assertFailsWith<IllegalArgumentException>(ids) {
+                decodeAwaitEventArguments("""{"message":"Wait","timeout":3,"event_ids":$ids}""")
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AwaitEventArguments("Wait", events = listOf(AwaitEventInput.UserMessage), eventIds = listOf("a"))
+        }
+    }
+
+    test("structured event outcomes omit unrelated fields and round-trip") {
+        val now = Instant.parse("2026-11-18T00:00:01Z")
+        val occurred = now - 1.seconds
+        val payload = Json.parseToJsonElement("""{"values":[1,true]}""")
+        val serializer = AwaitEventOutput.serializer()
+        for ((result, fields) in listOf(
+            AwaitEventOutput(now, eventId = "a", occurredAt = occurred, payload = payload) to
+                """"event_id":"a","occurred_at":"$occurred","payload":$payload""",
+            AwaitEventOutput(now, retiredReason = "gone") to """"retired_reason":"gone"""",
+            AwaitEventOutput(now, deliveryFailedReason = "failed") to """"delivery_failed_reason":"failed"""",
+            AwaitEventOutput(now, interrupted = true) to """"interrupted":true""",
+        )) {
+            val wire = """{"timestamp":"$now",$fields}"""
+            assertEquals(wire, OpenAiJsonCodec.encodeToString(serializer, result))
+            assertEquals(result, OpenAiJsonCodec.decodeFromString(serializer, wire))
         }
     }
 

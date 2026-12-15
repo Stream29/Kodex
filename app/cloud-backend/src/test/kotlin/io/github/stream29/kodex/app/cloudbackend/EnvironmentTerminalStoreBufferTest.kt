@@ -152,7 +152,19 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                 assertEquals(1, reconcileUnclosedTurnsOnce(database, turns, batchLimit = 1))
                 val wait = UnconsumedResolvedWait(AwaitId(7L), lost, EventWaitMode.Builtin, false, null)
                 assertEquals(OrphanWaitEvidence.Uncertain, inspectOrphanWait(database, turns, wait))
-                turns.enqueueControl(lost, TurnControl.Resume("wait-retry:7:42"))
+                turns.enqueueControl(
+                    lost,
+                    TurnControl.BuiltinAwaitEvent(
+                        commandId = "wait-retry:7:42",
+                        targetEpoch = io.github.stream29.kodex.agentstorage.contract.RevertClock(1L),
+                        awaitId = AwaitId(7L),
+                        callId = "call-7",
+                        outcome = io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.TimedOut(
+                            eventId = "await:7:timeout",
+                            occurredAt = kotlin.time.Instant.fromEpochMilliseconds(1_000L),
+                        ),
+                    ),
+                )
                 assertEquals(OrphanWaitEvidence.StillInQueueOrAdmitted, inspectOrphanWait(database, turns, wait))
             }
         }
