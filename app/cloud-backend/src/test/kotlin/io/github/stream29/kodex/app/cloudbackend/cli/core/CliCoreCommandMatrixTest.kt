@@ -89,12 +89,16 @@ import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.FindOperation
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenOperation
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.SearchResponseLength
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -638,7 +642,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         checkCompletion(operatorContext(command, agentHeader = "21", invocationHeader = "claimed"), AgentId(21), "claimed")
     }
 
-    test("acp, mcp non-oauth, provider non-oauth, settings, hook, and search commands execute end-to-end") {
+    test("acp, mcp non-oauth, provider non-oauth, settings, and hook commands execute end-to-end") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
 
@@ -764,19 +768,57 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertContains(hookList.body, "notify")
         val hookRemove = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("hook", "remove", "--name", "notify"))))
         assertEquals(0, hookRemove.exitCode)
+    }
 
-        // Search
-        val searchQuery = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("search", "-q", "kodex", "--domain", "example.com", "--recency", "7"))),
+    test("search forwards queries and page commands to the selected scope without dropping empty groups") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        suspend fun search(vararg args: String, stdin: String? = null) = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("search") + args, stdin = stdin)),
         )
-        assertEquals(0, searchQuery.exitCode)
-        assertEquals("search-ok\n", searchQuery.body)
-        val searchJson = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("search", "--json", """{"search_query":[{"q":"kotlin"}]}"""))),
+        assertEquals(2, search("--domain", "example.com").exitCode)
+        assertEquals(2, search("--json", "{}", "--stdin", stdin = "{}").exitCode)
+        val query = search("-q", "kodex", "-q", "kotlin", "--domain", "example.com", "--recency", "7")
+        assertEquals(0, query.exitCode)
+        assertEquals("search-ok\n", query.body)
+        assertEquals(0, search("--json", """{"search_query":[{"q":"kotlin"}]}""").exitCode)
+        assertEquals(0, search("--json", "{}").exitCode)
+        val pages = """{"search_query":[],"open":[{"ref_id":"url","lineno":2}],"find":[{"ref_id":"p","pattern":"x"}],"response_length":"long"}"""
+        assertEquals(0, search("--agent", "7", "--stdin", stdin = pages).exitCode)
+        assertEquals(
+            listOf(
+                null to SearchCommands(searchQuery = listOf(
+                    SearchQuery("kodex", 7, listOf("example.com")),
+                    SearchQuery("kotlin", 7, listOf("example.com")),
+                )),
+                null to SearchCommands(searchQuery = listOf(SearchQuery("kotlin"))),
+                null to SearchCommands(),
+                AgentId(7) to SearchCommands(
+                    searchQuery = emptyList(),
+                    open = listOf(OpenOperation("url", 2)),
+                    find = listOf(FindOperation("p", "x")),
+                    responseLength = SearchResponseLength.Long,
+                ),
+            ),
+            fake.searchCalls,
         )
-        assertEquals(0, searchJson.exitCode)
-        val badSearch = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("search", "--domain", "example.com"))))
-        assertEquals(2, badSearch.exitCode)
+    }
+
+    test("search rejects retired and unknown keys before dispatch for both JSON inputs") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        for (key in listOf("image_query", "click", "screenshot", "finance", "weather", "sports", "time", "unknown")) {
+            val mixed = """{"search_query":[{"q":"private query"}],"$key":[]}"""
+            for (context in listOf(
+                operatorContext(listOf("search", "--json", """{"$key":null}""")),
+                operatorContext(listOf("search", "--agent", "7", "--stdin"), stdin = mixed),
+            )) {
+                val result = assertIs<CliResult.Text>(engine.execute(context))
+                assertEquals(2, result.exitCode, key)
+                assertEquals("Invalid SearchCommands JSON.\n", result.body, key)
+            }
+        }
+        assertTrue(fake.searchCalls.isEmpty())
     }
 
     test("terminal read selects the stream handler when --follow is present") {
@@ -1740,6 +1782,10 @@ internal class FakeCliCoreBackend : CliCoreBackend {
         return true
     }
 
-    override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse =
-        SearchResponse(output = "search-ok")
+    val searchCalls = mutableListOf<Pair<AgentId?, SearchCommands>>()
+
+    override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse {
+        searchCalls += agentId to commands
+        return SearchResponse(output = "search-ok")
+    }
 }
