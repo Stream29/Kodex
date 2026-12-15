@@ -144,7 +144,7 @@ val settingsPanelsPureTruthTableTest by testSuite(compartment = { TestCompartmen
 }
 
 val settingsPanelsTruthTableTest by testSuite {
-    test("Context Sources: all five built-in toggles, ContextPathEvaluation.Failure, and list rejection truth table") {
+    test("Context Sources: all five built-in toggles, invalid drafts and list rejection") {
         runTest {
             val ports = TruthContextPorts()
             val vm = createContextSourceSettingsViewModel(ports, backgroundScope)
@@ -173,16 +173,14 @@ val settingsPanelsTruthTableTest by testSuite {
                 vm.removeCustom("/non-existent")
                 assertEquals(3, ports.failures.size)
 
-                // ContextPathEvaluation.Failure retains draft and shows safe evaluation message.
-                ports.evalResult = ContextPathEvaluation.Failure(ContextPathEvaluationFailure.EnvironmentUnavailable)
                 vm.add()
                 val token = assertIs<ContextSourceSettingsDialog.Adding>(vm.state.value.dialog).token
-                vm.updateDraft(token, "/some/path")
+                vm.updateDraft(token, "relative/path")
                 vm.save(token)
                 runCurrent()
                 val adding = assertIs<ContextSourceSettingsDialog.Adding>(vm.state.value.dialog)
-                assertEquals("/some/path", adding.draft)
-                assertEquals("Could not evaluate '/some/path': the backend environment is unavailable.", adding.error)
+                assertEquals("relative/path", adding.draft)
+                assertEquals("Enter an absolute path, ~, or ~/path.", adding.error)
                 assertEquals(3, ports.failures.size)
             } finally {
                 vm.close()
@@ -597,8 +595,6 @@ private fun usageSnapshotWith(count: Long?, credits: List<CodexRateLimitResetCre
 private class TruthContextPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
     val operationFailure = MutableStateFlow(false)
-    var evalResult: ContextPathEvaluation = ContextPathEvaluation.Evaluated(ContextPathComparison("/p", false), emptyList())
-    override val pathPolicy = ContextSourcePathPolicy { _, _ -> evalResult }
     var listAdmission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     val builtInCalls = mutableListOf<Triple<BuiltInContextSource, Boolean, Boolean>>()
     val failures = mutableListOf<Throwable>()

@@ -22,6 +22,11 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     val developerSections = listOfNotNull(
         offlineContext?.render(),
         if (workingDirectoryMissing) renderMissingWorkingDirectory() else null,
+        if (contextScanTruncated) promptXml {
+            tag("degraded_context") {
+                text("The daemon reached a context scan limit. Some instructions or skills may be missing.")
+            }
+        } else null,
         renderToolCliInstructions(requestUserInputMode),
         renderSharedPersistentInstructions(),
         if (agentPath.size >= 2) subagentHierarchyInstructions(agentPath) else null,

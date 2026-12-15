@@ -2,7 +2,6 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -62,9 +61,6 @@ public object GlobalBusinessRoutes {
     public val listDirectories: BusinessHttpRoute<Unit, DirectoryQuery, DirectoryListResult> =
         g("G09", GlobalBusiness::listDirectories, "/directories/list", Directory)
         .post(DirectoryQuery.serializer(), DirectoryListResult.serializer(), QD)
-    public val evaluateContextPaths: BusinessHttpRoute<Unit, ContextPathQuery, ContextPathEvaluation> =
-        g("G10", GlobalBusiness::evaluateContextPaths, "/context-paths/evaluate", Settings)
-        .post(ContextPathQuery.serializer(), ContextPathEvaluation.serializer(), Q)
     public val getFrontendSettings: BusinessHttpRoute<Unit, Unit, CliFrontendSettings> =
         g("G11", GlobalBusiness::getFrontendSettings, "/settings/frontend", Settings)
         .get(CliFrontendSettings.serializer(), QX)
@@ -376,7 +372,7 @@ public object GlobalBusinessRoutes {
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
-        logoutAllBrowserSessions, validateDirectory, listDirectories, evaluateContextPaths, getFrontendSettings,
+        logoutAllBrowserSessions, validateDirectory, listDirectories, getFrontendSettings,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettings, getSettingsFlow, compareAndSetSettings,
         listProviders, getProvidersFlow, upsertCodexApiProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogs, getProviderCatalogsFlow, refreshProviderModelCatalog,

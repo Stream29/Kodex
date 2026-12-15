@@ -63,8 +63,16 @@ class ClientAgentMissingWorkingDirectoryTest {
 
             val userContents = setOf("user rules", "user skill", "custom user rules")
             val before = scan(cwd, "available")
+            assertFalse(before.truncated)
             assertEquals(ContextWorkingDirectoryStatus.Available, before.workingDirectoryStatus)
             assertEquals(userContents + setOf("git rules", "cwd rules"), before.files.map { it.content }.toSet())
+
+            val oversized = Path(home, ".agents/AGENTS.override.md")
+            fs.writeString(oversized, "x".repeat(256 * 1024 + 2))
+            val limited = scan(cwd, "oversized")
+            assertTrue(limited.truncated)
+            assertEquals(before.files, limited.files)
+            fs.delete(oversized)
 
             suspend fun assertUserOnly(path: Path, call: String) {
                 val partial = scan(path, call)
@@ -84,6 +92,7 @@ class ClientAgentMissingWorkingDirectoryTest {
             fs.createDirectories(cwd)
             fs.writeString(Path(cwd, "AGENTS.md"), "new cwd rules")
             val recovered = scan(cwd, "recovered")
+            assertFalse(recovered.truncated)
             assertEquals(ContextWorkingDirectoryStatus.Available, recovered.workingDirectoryStatus)
             assertEquals(userContents + setOf("git rules", "new cwd rules"), recovered.files.map { it.content }.toSet())
         } finally {

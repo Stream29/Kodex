@@ -55,7 +55,6 @@ private class HttpGlobalBusiness(
         call(G.readWorkspaceFile, query)
     override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
         call(G.openWorkspaceFileLocally, query)
-    override suspend fun evaluateContextPaths(query: ContextPathQuery) = call(G.evaluateContextPaths, query)
 
     override suspend fun getFrontendSettings() = call(G.getFrontendSettings)
     override fun getFrontendSettingsFlow() = watch(G.getFrontendSettingsFlow)

@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.*
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
 
@@ -23,7 +23,9 @@ val sidebarSettingsViewModelTest by testSuite {
     }
 
     test("active tools and widths remain invocation-local") {
-        applicationFixture { app, home ->
+        val persistence = InMemorySettingsPersistence()
+        applicationFixture(settingsPersistence = persistence) { app, _ ->
+            val before = assertNotNull(persistence.current)
             val vm = app.sidebarSettings
             assertEquals(30, vm.state.value.leftWidth)
             vm.toggle(ToolWindowId.HistoryIndex)
@@ -34,8 +36,7 @@ val sidebarSettingsViewModelTest by testSuite {
             vm.state.first { it.activeLeft == ToolWindowId.Sessions }
             vm.toggle(ToolWindowId.Schedules)
             vm.state.first { it.activeLeft == ToolWindowId.Schedules && it.activeRight == ToolWindowId.TerminalSessions }
-            val schedules = UnifiedSettingsStore.open(home, defaultBackendSettings()).frontendSettings.value.sidebars
-            assertNull(schedules.activeLeft)
+            assertEquals(before, persistence.current)
             vm.collapse(ToolWindowSide.Left)
             vm.resizeLeft(19)
             vm.resizeRight(17)
@@ -45,9 +46,7 @@ val sidebarSettingsViewModelTest by testSuite {
             }
             vm.initializeViewport(200) // Later resizes must not reset the user's widths.
             assertEquals(result, vm.state.value)
-            val persisted = UnifiedSettingsStore.open(home, defaultBackendSettings()).frontendSettings.value
-            assertNull(persisted.sidebars.activeLeft)
-            assertNull(persisted.sidebars.activeRight)
+            assertEquals(before, persistence.current)
         }
     }
 }

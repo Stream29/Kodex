@@ -45,7 +45,7 @@ val settingsPopupInputTest by testSuite(compartment = { TestCompartment.RealTime
                 val target = fixture.create("captured Settings target")
                 fixture.create("other target")
                 val view = fixture.views.open(target.rootAgentId)
-                val editor = RpcGlobalEditor(global, rpc, fixture, fixture.root.toString())
+                val editor = RpcGlobalEditor(global, rpc, fixture)
                 val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, fixture), global.providerCatalogs), fixture)
                 val defaults = RpcNewSessionSettings(global, fixture)
                 val vm = createSettingsViewModel(SettingsPage.General, editor, session, defaults)

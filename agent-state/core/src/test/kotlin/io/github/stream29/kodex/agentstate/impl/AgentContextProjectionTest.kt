@@ -58,7 +58,7 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
             request(prefix = prefix)
 
             fixture.writeUserAgentsMd("second instructions")
-            fixture.settings.value = ProjectionContextSettings(fixture.agentsHome, fixture.kodexHome)
+            fixture.settings.value = ProjectionContextSettings(AgentContextSourceSettings(codexHomeEnabled = false))
             val current = storage.getSettingsAt(storage.latestIndex())
             assertTrue(state.compareAndSetSettings(current, current.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
             assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(current.cwd.copy(path = updatedProject.toString()), current.runner.providerConfig), provider.switchCodec))
@@ -163,11 +163,9 @@ private fun contextFixture(name: String): ContextFixture {
     val root = Path("/daemon-fixtures/$name")
     val agentsHome = Path(root, "agents-home")
     val kodexHome = Path(root, "kodex-home")
-    return ContextFixture(root, agentsHome, kodexHome, Path(root, "project"), MutableStateFlow(ProjectionContextSettings(agentsHome, kodexHome)))
+    return ContextFixture(root, agentsHome, kodexHome, Path(root, "project"), MutableStateFlow(ProjectionContextSettings()))
 }
 
 private data class ProjectionContextSettings(
-    override val agentsHome: Path, override val kodexHome: Path,
-    override val codexHome: Path = Path(kodexHome, "codex-home"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings

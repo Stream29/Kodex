@@ -38,10 +38,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
-import io.github.stream29.kodex.rpc.models.ContextPathQuery
-import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluationFailure
 import kotlinx.serialization.modules.SerializersModule
 import kotlinx.serialization.modules.contextual
 
@@ -69,10 +65,6 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(DirectoryValidationResult::class, DirectoryValidationResult.serializer())
     contextual(DirectoryListResult::class, DirectoryListResult.serializer())
     contextual(BackendChildDirectory::class, BackendChildDirectory.serializer())
-    contextual(ContextPathQuery::class, ContextPathQuery.serializer())
-    contextual(ContextPathComparison::class, ContextPathComparison.serializer())
-    contextual(ContextPathEvaluation::class, ContextPathEvaluation.serializer())
-    contextual(ContextPathEvaluationFailure::class, ContextPathEvaluationFailure.serializer())
     contextual(AgentStateValue::class, AgentStateValue.serializer())
     contextual(ContentItem::class, ContentItem.serializer())
     contextual(ResponsesStreamEvent::class, ResponsesStreamEvent.serializer())

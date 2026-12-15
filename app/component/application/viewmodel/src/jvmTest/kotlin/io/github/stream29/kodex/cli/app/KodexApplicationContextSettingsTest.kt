@@ -3,11 +3,16 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.deleteTestDirectory
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.CliSidebarSettings
+import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
@@ -28,7 +33,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     Fs.createDirectories(home)
                     val caught = assertFailsWith<IllegalArgumentException> {
                         withKodexApplication(
-                            home, home, Path(home, "codex"), Path(home, "agents"),
+                            home, home,
                             createClient = {
                                 created++
                                 object : OpenAiClient by applicationClient() {
@@ -51,10 +56,9 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
             try {
                 Fs.createDirectories(home)
                 val value = withKodexApplication(
-                    home, home, Path(home, "missing-codex"), Path(home, "missing-agents"),
+                    home, home,
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                 ) {
-                    assertFalse(Fs.exists(Path(home, "missing-agents")))
                     assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd?.path)
                     "rendered"
                 }
@@ -62,26 +66,29 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
             } finally { deleteTestDirectory(home) }
         }
     }
-    test("custom Home reads current settings and creates a Session") {
+    test("startup reads persisted backend and frontend settings and creates a Session") {
         coroutineScope {
             val home = Path(SystemTemporaryDirectory, "kodex-cutover-upgrade-${Random.nextLong()}")
             try {
                 Fs.createDirectories(home)
-                Fs.writeString(Path(home, "settings.yml"), """
-                    backend:
-                      new_session: {model: configured-model}
-                      session_title: {enabled: false}
-                    frontend:
-                      new_line_key: enter
-                      sidebars: {active_left: null, active_right: history_index}
-                """.trimIndent())
+                val persistence = InMemorySettingsPersistence()
+                val defaults = defaultBackendSettings()
+                val provider = assertIs<AgentProviderSelection.Responses>(defaults.newSession.providerConfig)
+                val settings = UnifiedSettings(
+                    backend = defaults.copy(newSession = defaults.newSession.copy(
+                        providerConfig = provider.copy(model = OpenAiModelId("configured-model")),
+                    )),
+                    frontend = CliFrontendSettings(
+                        newLineKey = NewLineKey.Enter,
+                        sidebars = CliSidebarSettings(activeRight = ToolWindowId.HistoryIndex),
+                    ),
+                )
+                assertEquals(1L, persistence.save(settings))
                 withKodexApplication(
-                    home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
+                    home, home, applicationWidth = 120,
+                    settingsPersistence = persistence,
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                 ) {
-                    assertTrue(Fs.exists(Path(home, "settings.yml")))
-                    assertFalse(Fs.exists(Path(home, "settings.backend.yml")))
-                    assertFalse(Fs.exists(Path(home, "settings.frontend.cli.yml")))
                     assertEquals(
                         "configured-model",
                         assertIs<AgentProviderSelection.Responses>(
@@ -111,7 +118,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     Fs.createDirectories(home)
                     val work = launch {
                         withKodexApplication(
-                            home, home, Path(home, "codex"), Path(home, "agents"),
+                            home, home,
                             createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                         ) { entered.complete(Unit); awaitCancellation() }
                     }
@@ -130,7 +137,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     Fs.createDirectories(home)
                     val caught = assertFailsWith<IllegalStateException> {
                         withKodexApplication(
-                            home, home, Path(home, "codex"), Path(home, "agents"),
+                            home, home,
                             createClient = {
                                 object : OpenAiClient by applicationClient() {
                                     override fun close() {

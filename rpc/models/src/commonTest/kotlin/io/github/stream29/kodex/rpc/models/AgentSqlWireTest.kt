@@ -10,7 +10,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val agentSqlWireTest by testSuite {
-    test("canonical body preserves positional duplicates and represents every SQLite scalar") {
+    test("canonical PostgreSQL body preserves positional duplicates and typed SQL values") {
         fun tagged(type: String, field: String, data: String) = buildJsonObject {
             put("type", type)
             put(field, data)
@@ -24,6 +24,7 @@ val agentSqlWireTest by testSuite {
                 JsonNull, JsonPrimitive(1.5), tagged("real", "value", "+infinity"),
             )), truncated = false)
         val wire = AgentSqlResultJson.encodeToString(AgentSqlQueryResult.serializer(), result)
+        assertTrue(wire.contains("\"engine\":\"postgresql\""))
         assertTrue(wire.contains("\"columns\":[\"same\",\"same\""))
         assertTrue(wire.contains("\"value\":\"9223372036854775807\""))
         assertTrue(wire.contains("\"value\":\"-9223372036854775808\""))
@@ -31,6 +32,13 @@ val agentSqlWireTest by testSuite {
         assertTrue(wire.contains("\"truncated\":false"))
         assertTrue(wire.encodeToByteArray().size > wire.length)
         assertEquals(result, AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), wire))
+    }
+
+    test("schema describes PostgreSQL types and nullability") {
+        val column = AgentSqlColumn("completion_status", "TEXT", true)
+        val wire = AgentSqlResultJson.encodeToString(AgentSqlColumn.serializer(), column)
+        assertTrue(wire.contains("\"postgres_type\":\"TEXT\""))
+        assertEquals(column, AgentSqlResultJson.decodeFromString(AgentSqlColumn.serializer(), wire))
     }
 
     test("timeout has one stable diagnostic and cannot contain incomplete rows or columns") {

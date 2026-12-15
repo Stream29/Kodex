@@ -5,7 +5,6 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -78,7 +77,6 @@ public interface GlobalBusiness {
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
     public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult
-    public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation
     public suspend fun getFrontendSettings(): CliFrontendSettings
     public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
     public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
