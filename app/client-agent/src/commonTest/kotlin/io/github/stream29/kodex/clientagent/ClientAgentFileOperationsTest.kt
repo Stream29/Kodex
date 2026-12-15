@@ -27,6 +27,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.io.Buffer
 import kotlinx.io.files.Path
 import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.test.Test
@@ -38,6 +39,23 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ClientAgentFileOperationsTest {
+    @Test
+    fun digestIncludesEverySegmentOfALargeReadAndItsShortTail(): Unit = runBlocking {
+        val payload = ByteArray(64 * 1024 + 17) { (it % 251).toByte() }
+        val fs = object : CoroutineFileSystem by SystemCoroutineFileSystem {
+            override suspend fun <R> useSource(path: Path, block: suspend (CoroutineRawSource) -> R): R {
+                val input = Buffer().apply { write(payload) }
+                val source = object : CoroutineRawSource {
+                    override suspend fun readAtMostTo(sink: Buffer, byteCount: Long): Long =
+                        input.readAtMostTo(sink, byteCount)
+                    override suspend fun close() = input.clear()
+                }
+                return try { block(source) } finally { source.close() }
+            }
+        }
+        assertEquals(SHA256().digest(payload).toHexString(), fs.fileSha256(Path("multi-segment")))
+    }
+
     @Test
     fun metadataAndMutationsUseTheRequestedWorkingDirectory(): Unit = runBlocking {
         val dir = createTempTestDirectory("daemon-vfs-metadata")
