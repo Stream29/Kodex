@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.skiko.wasm.onWasmReady
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.KeyboardEvent
@@ -58,10 +59,20 @@ val browserFocusHostTest by testSuite {
             lateinit var manager: FocusManager
             lateinit var clip: () -> HTMLElement?
             lateinit var scope: SceneFocusScope
-            suspend fun waitFor(condition: () -> Boolean) {
-                withTimeout(10_000) { while (!condition()) delay(16) }
+            suspend fun waitFor(stage: String, condition: () -> Boolean) {
+                withTimeoutOrNull(10_000) {
+                    while (!condition()) delay(16)
+                    true
+                } ?: fail(
+                    "Timed out waiting for $stage: active=${deepActiveElement()?.tagName}, " +
+                        "documentFocused=${document.hasFocus()}, safe=$safe, " +
+                        "projection=${host?.hostAllowsProjection}, recovery=${host?.allowsRecovery}",
+                )
             }
             try {
+                // Enter Karma's test document, then leave focus on the page for host admission.
+                banner.focus()
+                banner.blur()
                 ComposeViewport(container) {
                     if (mounted) WithBrowserFocusHost(container) {
                         WithBrowserComponentRenderers {
@@ -84,7 +95,7 @@ val browserFocusHostTest by testSuite {
                         }
                     }
                 }
-                waitFor { host != null && safe }
+                waitFor("initial safe anchor") { host != null && safe }
                 val browser = checkNotNull(host)
                 val canvas = assertNotNull(deepActiveElement())
                 assertEquals("CANVAS", canvas.tagName)
@@ -111,34 +122,34 @@ val browserFocusHostTest by testSuite {
                 assertTrue(deepActiveElement() === banner)
                 canvas.focus()
                 veil.hidden = false
-                waitFor { !browser.hostAllowsProjection }
+                waitFor("veil to block projection") { !browser.hostAllowsProjection }
                 canvas.blur()
                 val blocked = hostNavigationKey("ArrowDown")
                 body.dispatchEvent(blocked)
                 assertFalse(blocked.defaultPrevented)
                 veil.hidden = true
                 signalAdmission()
-                waitFor { browser.allowsRecovery && deepActiveElement() === canvas }
+                waitFor("canvas readmission") { browser.allowsRecovery && deepActiveElement() === canvas }
 
                 assertTrue(manager.moveFocus(androidx.compose.ui.focus.FocusDirection.Previous))
-                waitFor { clip()?.let { it.isConnected && it === deepActiveElement() } == true }
+                waitFor("private input focus") { clip()?.let { it.isConnected && it === deepActiveElement() } == true }
                 val backing = assertNotNull(clip())
                 assertTrue(browser.hostAllowsProjection)
                 assertFalse(browser.allowsRecovery)
                 assertTrue(anchor.requestFocus())
-                waitFor { !backing.isConnected && safe && deepActiveElement() === canvas }
+                waitFor("private input removal") { !backing.isConnected && safe && deepActiveElement() === canvas }
                 assertTrue(browser.allowsRecovery)
 
-                waitFor { hostFrame(container)?.style?.visibility == "visible" }
+                waitFor("visible workspace frame") { hostFrame(container)?.style?.visibility == "visible" }
                 val frame = assertNotNull(hostFrame(container))
                 frame.focus()
-                waitFor { deepActiveElement() === frame && !browser.hostAllowsProjection }
+                waitFor("workspace frame focus") { deepActiveElement() === frame && !browser.hostAllowsProjection }
                 frameVisible = false
-                waitFor { frame.style.visibility == "hidden" && deepActiveElement() === canvas }
+                waitFor("hidden frame to return focus") { frame.style.visibility == "hidden" && deepActiveElement() === canvas }
                 assertTrue(frame === hostFrame(container))
             } finally {
                 mounted = false
-                try { waitFor { host == null } } finally {
+                try { waitFor("host disposal") { host == null } } finally {
                     banner.remove()
                     veil.remove()
                     container.remove()
@@ -154,5 +165,16 @@ private fun hostNavigationKey(key: String): KeyboardEvent = js("""new KeyboardEv
 
 private fun signalAdmission(): Unit = js("window.dispatchEvent(new Event('kodex-app-admitted'))")
 
-private fun hostFrame(container: HTMLElement): HTMLElement? =
-    container.querySelector("iframe[data-kodex-workspace-html]") as? HTMLElement
+private fun hostFrame(container: HTMLElement): HTMLElement? = js("""{
+    function find(root) {
+        const frame = root.querySelector('iframe[data-kodex-workspace-html]');
+        if (frame) return frame;
+        for (const node of root.querySelectorAll('*')) {
+            if (!node.shadowRoot) continue;
+            const nested = find(node.shadowRoot);
+            if (nested) return nested;
+        }
+        return null;
+    }
+    return find(container.shadowRoot || container);
+}""")
