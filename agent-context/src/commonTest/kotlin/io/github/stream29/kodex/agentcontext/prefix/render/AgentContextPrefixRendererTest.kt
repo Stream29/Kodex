@@ -55,8 +55,9 @@ val agentContextPrefixRendererTest by testSuite {
             rendered,
         )
         val runtime = renderBuiltInSessionRuntimeInstructions(RequestUserInputMode.AskUser)
-        assertContains(runtime, "`kodex ask (create | list | get)`")
-        assertContains(runtime, "use `await_event(message, timeout)` to wait for the answer in your mailbox")
+        assertContains(runtime, "`kodex ask create`")
+        assertContains(runtime, "`await_event` for the mailbox answer")
+        assertContains(runtime, "`kodex ask wait` only observes")
         assertContains(runtime, "`kodex ask create --wait`")
         assertContains(runtime, "Match the user's conversation language in all user-visible text, even after English notices or tool outputs.")
         assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex agent complete (--success | --failure")
@@ -189,12 +190,14 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(runtime, "With the default `notify_on_exit = true`, a background terminal's exit is delivered automatically")
             assertContains(runtime, "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`")
             assertContains(runtime, "Use `workdir` or explicit paths")
-            assertContains(runtime, "`await_event(message, timeout)` to suspend the running turn until the next mailbox event")
-            assertContains(runtime, "background terminal exit, subagent completion, ask_user answer, or schedule trigger")
+            assertContains(runtime, "`await_event(message, timeout, event_ids?)`")
+            assertContains(runtime, "Omit `event_ids` for your own mailbox notifications")
+            assertContains(runtime, "background terminal exit, subagent completion, asynchronous answer, or schedule trigger")
+            assertContains(runtime, "cross-session events")
             assertContains(runtime, "a positive integer `timeout` in seconds")
-            assertContains(runtime, "Do not run `kodex event await` inside `spawn_terminal` to suspend your own turn; use the `await_event` model tool instead.")
+            assertContains(runtime, "Never run `kodex event await` in `spawn_terminal`")
             assertContains(runtime, "Pass `shell` with an available shell name from `<environment_context>` (`<shells>`) or `kodex shell list`")
-            assertContains(runtime, "If you are only waiting for the user's next turn, end your response instead")
+            assertContains(runtime, "only when work is complete and you are waiting for the user's next turn")
             for (retired in listOf("\"events\"", "`events`", "agent_stopped", "terminal_exited", "ask_user_answered", "duration_ms")) {
                 assertFalse(retired in runtime, "Built-in guidance for $mode contains $retired")
             }
@@ -211,12 +214,15 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "`kodex terminal spawn --no-notify` to suppress exit notifications to the calling Agent")
-        assertContains(shared, "kodex event await (--json JSON | --stdin)")
-        assertContains(shared, "Wait for one or more backend events.")
-        assertFalse("not for suspending a model turn" in shared)
-        assertContains(shared, "List each event target at most once and specify at most one `timeout`")
-        assertContains(shared, """{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"}""")
-        assertFalse("shortest" in shared)
+        assertContains(shared, "kodex event await --timeout <sec> [--message <text>] [--event <id>]...")
+        assertContains(shared, "kodex event await --event <id> [--event <id>]... [--timeout <sec>]")
+        for (field in listOf("exited_event_id", "completion_event_id", "current_stop_event_id",
+            "last_stop_event_id", "next_stop_event_id", "resolved_event_id", "next_fire_event_id")) {
+            assertContains(shared, field)
+        }
+        for (retired in listOf("\"events\"", "terminal_exited", "agent_stopped", "duration_ms", "await_event")) {
+            assertFalse(retired in shared, retired)
+        }
         assertFalse("kodex ask" in shared)
         assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {

@@ -122,18 +122,20 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
             "Inspect local images with `read_media(path)`.",
     )
     appendLine(
-        "- Use `await_event(message, timeout)` to suspend the running turn until the next mailbox event " +
-            "(background terminal exit, subagent completion, ask_user answer, or schedule trigger) or timeout. " +
-            "Pass a short, single-line `message` and a positive integer `timeout` in seconds. " +
-            "Do not run `kodex event await` inside `spawn_terminal` to suspend your own turn; use the `await_event` model tool instead. " +
-            "If you are only waiting for the user's next turn, end your response instead.",
+        "- When work is pending, use `await_event(message, timeout, event_ids?)` with a short, single-line `message` " +
+            "and a positive integer `timeout` in seconds. Omit `event_ids` for your own mailbox notifications " +
+            "(background terminal exit, subagent completion, asynchronous answer, or schedule trigger). " +
+            "For other events, including cross-session events, add the returned event IDs in `event_ids`. " +
+            "Any listed event, a mailbox notification, or the timeout can wake you. " +
+            "Never run `kodex event await` in `spawn_terminal` or another shell to suspend your own turn. " +
+            "End your response instead only when work is complete and you are waiting for the user's next turn.",
     )
     when (mode) {
         RequestUserInputMode.AskUser -> {
             appendLine(
-                "- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), " +
-                    "then use `await_event(message, timeout)` to wait for the answer in your mailbox. " +
-                    "A shell script can instead use `kodex ask create --wait` to create and wait on one question.",
+                "- Use `kodex ask create` (`--json` / `--stdin`) to ask asynchronously, then `await_event` for the mailbox answer. " +
+                    "Use `kodex ask list` or `kodex ask get` to inspect existing questions. " +
+                    "In scripts, `kodex ask create --wait` returns the answer directly; `kodex ask wait` only observes an existing question.",
             )
             appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
         }

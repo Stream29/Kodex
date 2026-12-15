@@ -6,8 +6,24 @@ import kotlin.time.Duration.Companion.seconds
 
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
 private const val eventAwaitExamples =
-    "kodex event await --event terminal:<ref>:exited --timeout 60\n" +
-        "kodex event await --event agent:<id>:stopped:<turn> --timeout 60"
+    "Managed ACP: kodex event await --timeout 60 --message 'Waiting for a child'\n\n" +
+        "External script (replace the sample IDs with yours):\n\n" +
+        "kodex event await --event agent:43:completed:0 --event schedule:8:fired:12"
+
+private const val eventAwaitHelp =
+    "Managed ACP requires --timeout. Wait for your own notifications by default; add --event for other targets, " +
+        "including across Sessions. The host can interrupt the wait and deliver the event in the next prompt.\n\n" +
+        "External scripts and spawned terminals require at least one --event. Omit --timeout to wait indefinitely. " +
+        "Read the single JSON result even on exit 0: occurred, timed_out, retired or delivery_failed. " +
+        "Retired means the target can no longer occur; inspect event_id and reason.\n\n" +
+        "Copy IDs from command output:\n\n" +
+        "terminal spawn/list/details: exited_event_id\n\n" +
+        "agent spawn/reopen/complete/status: completion_event_id (subagents only)\n\n" +
+        "agent status: current_stop_event_id, last_stop_event_id or next_stop_event_id (one specific turn)\n\n" +
+        "ask create/list/get: resolved_event_id (answer or cancellation)\n\n" +
+        "schedule create/update/list: next_fire_event_id\n\n" +
+        "If disconnected before the first resume cursor, the outcome is unknown. Check the target's state before " +
+        "retrying. Do not poll with status, read or sleep.\n\n$eventAwaitExamples"
 
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
@@ -18,7 +34,7 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("agent", "config") to "Read or change an Agent's execution configuration.",
     listOf("ask") to "Create, inspect, or answer structured user-input questions for an Agent.",
     listOf("environment") to "Inspect, connect, rename, or remove execution environments registered on the backend.",
-    listOf("event") to "Wait for events across terminals, Agents, and user questions.",
+    listOf("event") to "Wait for terminal exits, Agent events, question resolutions or schedule triggers.",
     listOf("hook") to "Manage notification hooks.",
     listOf("mcp") to "Inspect, configure, authenticate, or reconnect MCP servers.",
     listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).",
@@ -170,11 +186,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("stdin", "Read one UTF-8 SQL statement from standard input (maximum 64 KiB)."),
         flag("schema", "Print public relations, functions, and query examples without running a query."),
     ), stdin = smallTextStdin) { either("--stdin", "--schema") },
-    CliLeaf(AskCreate, "Create a user-input prompt and return its receipt or wait for its answer.", listOf(
-        agentOrCaller, json, stdin, flag("wait", "Return the answer to this CLI instead of steering the target Agent."),
-    ), stdin = textStdin) { either("--json", "--stdin") },
-    CliLeaf(AskList, "List all AskUserSnapshot entries for the target Agent.", listOf(agentOrCaller)),
-    CliLeaf(AskGet, "Get one AskUserSnapshot entry by its local ask-id.", listOf(agentOrCaller), askId) {
+    CliLeaf(AskCreate, "Create a question. By default, return a receipt with resolved_event_id and expected_epoch " +
+        "and notify the target Agent when answered.", listOf(
+        agentOrCaller, json, stdin, flag("wait", "Wait synchronously and return the answer to this call instead " +
+            "of notifying the Agent. If this creator stays disconnected past the reconnect grace period, " +
+            "the pending question is cancelled."),
+    ), epilog = "If the outcome is unknown, check ask list before creating another question. " +
+        "Use ask wait to observe an existing one.", stdin = textStdin) { either("--json", "--stdin") },
+    CliLeaf(AskList, "List questions with expected_epoch and resolved_event_id when available.", listOf(agentOrCaller)),
+    CliLeaf(AskGet, "Inspect a question by local ID, including expected_epoch and resolved_event_id when available.", listOf(agentOrCaller), askId) {
         validateAskId(positionals.single())
     },
     CliLeaf(
@@ -182,7 +202,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         "Submit a structured answer to an Agent question.",
         listOf(
             agentOrCaller,
-            opt("expected-epoch", "EPOCH", "Expected Agent revert clock epoch for CAS fencing."),
+            opt("expected-epoch", "EPOCH", "Use expected_epoch from the question receipt, ask list or ask get."),
             json,
             stdin,
         ),
@@ -197,9 +217,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
         either("--json", "--stdin")
     },
-    CliLeaf(AskWait, "Wait for an existing AskUser prompt to be answered.", listOf(
+    CliLeaf(AskWait, "Observe an existing question. Return the answer or report cancellation.", listOf(
         agentOrCaller, opt("ask", "ID", "Existing AskUser ID to wait on."),
-    ), operand("ASK-ID", optional = true)) {
+    ), operand("ASK-ID", optional = true), epilog = "This observer does not take ownership or redirect notifications. " +
+        "Disconnecting it never cancels the question. For a new synchronous question use kodex ask create --wait.") {
         requireSyntax(positionals.isNotEmpty() != flag("--ask")) { "Specify either ASK-ID or --ask." }
         validateAskId(option("--ask") ?: positionals.single())
     },
@@ -211,15 +232,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(EnvironmentRename, "Rename an active execution environment identified by its current env_name.",
         operands = listOf(CliOperand("NAME"), CliOperand("NEW-NAME"))),
     CliLeaf(EnvironmentRemove, "Revoke and remove an execution environment identified by its env_name.", operands = operand("NAME")),
-    CliLeaf(EventAwait, "Wait until any listed event is satisfied or the optional timeout expires.", listOf(
-        opt("event", "ID", "Canonical DynamicEventId to wait on (repeatable).", repeat = true),
-        opt("timeout", "SEC", "Positive integer timeout in seconds."),
+    CliLeaf(EventAwait, "Wait for any one event (ANY) or a timeout.", listOf(
+        opt("event", "ID", "Event ID from command output. Repeat for distinct targets.", repeat = true),
+        opt("timeout", "SEC", "Positive whole seconds. Required for managed ACP; optional for external scripts."),
         opt("message", "TEXT", "Optional single-line wait description."),
         json.copy(hidden = true), stdin.copy(hidden = true),
-    ), epilog = "External callers must supply at least one unique event ID. Managed ACP waits require a timeout " +
-        "and can omit --event to wait for their own events.\n\n$eventAwaitExamples", stdin = textStdin) {
+    ), epilog = eventAwaitHelp, stdin = textStdin) {
         if (flag("--json") || flag("--stdin")) requireSyntax(false) {
-            "event await no longer accepts --json or --stdin. Choose the target event ID:\n$eventAwaitExamples\n" +
+            "event await no longer accepts --json or --stdin. Copy an event ID from command output, " +
+                "e.g. exited_event_id (terminal:<ref>:exited) from terminal details.\n$eventAwaitExamples\n" +
                 "The old agent_stopped idle condition with optional expected_cache_nonce differs from " +
                 "agent:<id>:stopped:<turn>, which waits for the specified turn to stop. " +
                 "Only whole seconds convert losslessly from milliseconds (duration_ms)."

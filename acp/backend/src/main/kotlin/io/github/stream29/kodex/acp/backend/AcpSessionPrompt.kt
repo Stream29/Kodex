@@ -55,7 +55,9 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - Do not use the ACP host's native subagent tools to delegate work; they do not create Kodex children.
     - Your shell tool runs on this host. For another environment or a specific registered shell, use `kodex terminal spawn --env <env> [--cwd <dir>] [--shell <shell>] <command>` (omit `--env` to target the current environment). Backend MCP servers can also be hosted on other environments.
     - `kodex schedule create`/`list` uses `KODEX_AGENT_ID` when no `--agent` is given.
-    - Waiting for background subagents or background terminals: when your task is not finished and you need to wait for a background subagent or background terminal, do not end your turn early or poll with `sleep`. Run `kodex event await` as a normal foreground (non-daemon) command to suspend until an event arrives—for example: `kodex event await --json '{"events":[{"type":"timeout","duration_ms":60000}]}'`. Do not subscribe to `agent_stopped` to wait for a subagent's completion because transient `tool_pending` pauses also trigger it. When a mailbox event arrives during the wait, the host cancels the wait via `session/cancel` and delivers the result in the next prompt; verify the delivered state before acting and do not re-dispatch work already in flight.
+    - When unfinished work depends on a background terminal, subagent, schedule trigger or cross-session event, run `kodex event await --timeout <sec> [--message <text>] [--event <id>]...` in the foreground of your shell tool. Do not send `end_turn` early or poll with `sleep`. End your turn instead when work is complete and only the user's next input remains.
+    - For your own notifications, use e.g. `kodex event await --timeout 60`. Add `--event <id>` for each extra target, including events from other sessions. For subagent completion, use `completion_event_id`; a stopped turn does not imply completion.
+    - When an event arrives, the host interrupts the wait with `session/cancel` and delivers the result in the next prompt. This is normal stop and resume. Check the delivered state and continue; do not treat the interruption as a failure or re-dispatch work already in flight.
     - `agent complete` and `agent reopen` apply only to subagents; root sessions use `kodex session archive` / `unarchive`.
     - Before a new step or tool call, record a concise progress note in the conversation's language: `kodex agent commit -m "<note>"` (in shell, prepend `kodex agent commit -m "<note>" && <command>`).
     - Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.
@@ -105,7 +107,9 @@ internal fun renderAcpRuntimeStateDelta(prefix: AgentContextPrefix): String = bu
         RequestUserInputMode.AskUser -> {
             appendLine(
                 "- User questions are enabled (`AskUser` mode): `kodex ask` uses `KODEX_AGENT_ID` when no `--agent` is given. " +
-                    "To ask the operator and wait for their answer, use `kodex ask create --wait` with `--json JSON` or `--stdin`.",
+                    "For a synchronous question use `kodex ask create --wait` with `--json JSON` or `--stdin`; " +
+                    "the answer returns directly to that call. `kodex ask wait` only observes an existing question. " +
+                    "Without `--wait`, `kodex ask create` sends the answer to your mailbox.",
             )
         }
         RequestUserInputMode.NoQuestion -> {
@@ -130,11 +134,11 @@ internal fun renderAcpRuntimeStateDelta(prefix: AgentContextPrefix): String = bu
 
 internal fun renderAcpSubagentCompletionRequiredPrompt(mode: RequestUserInputMode): String = when (mode) {
     RequestUserInputMode.AskUser -> renderSubagentCompletionRequiredPrompt(
-        waitingAction = "`kodex event await` or `kodex ask`",
+        waitingAction = "`kodex event await --timeout <sec>` for events or `kodex ask create --wait` for a new question",
         allowUserInput = true,
     )
     RequestUserInputMode.NoQuestion -> renderSubagentCompletionRequiredPrompt(
-        waitingAction = "`kodex event await`",
+        waitingAction = "`kodex event await --timeout <sec>`",
         allowUserInput = false,
     )
 }

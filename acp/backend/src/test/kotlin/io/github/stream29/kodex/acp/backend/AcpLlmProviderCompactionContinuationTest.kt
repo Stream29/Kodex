@@ -374,7 +374,8 @@ class AcpLlmProviderCompactionContinuationTest {
         val promptText = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.AskUser)
         assertContains(promptText, "`kodex agent complete --success`")
         assertContains(promptText, "`kodex agent complete --failure --reason \"<reason>\"`")
-        assertContains(promptText, "`kodex event await` or `kodex ask`")
+        assertContains(promptText, "`kodex event await --timeout <sec>`")
+        assertContains(promptText, "`kodex ask create --wait`")
         for (rebuild in listOf(false, true)) {
             val host = TestHost(acpSettings())
             val liveWire = ProviderWire(createdSessionId = "ext-live")

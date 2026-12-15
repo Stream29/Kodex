@@ -113,7 +113,10 @@ class CliContractTest {
     @Test
     fun eventAwaitHelpAndLegacyMigration() {
         val help = assertIs<CliParseResult.Help>(CliContract.parse(listOf("event", "await", "--help"))).text
-        for (option in listOf("--event", "--timeout", "--message")) assertContains(help, option)
+        for (part in listOf("--event", "--timeout", "--message", "ANY", "ACP", "retired", "unknown",
+            "completion_event_id", "exited_event_id", "resolved_event_id", "next_fire_event_id", "current_stop_event_id")) {
+            assertContains(help, part)
+        }
         for (option in listOf("--stdin", "--json")) assertFalse(option in help)
         for (option in listOf("--stdin", "--json={}")) {
             val error = usage("event", "await", option).text

@@ -252,10 +252,15 @@ class AcpV1BridgeSystemPromptTest {
             "Your shell tool runs on this host", "kodex terminal spawn --env <env> [--cwd <dir>] [--shell <shell>] <command>",
             "Backend MCP servers can also be hosted on other environments",
             "kodex schedule",
-            "do not end your turn early or poll with `sleep`",
-            """`kodex event await --json '{"events":[{"type":"timeout","duration_ms":60000}]}'`""",
-            "Do not subscribe to `agent_stopped`",
+            "Do not send `end_turn` early or poll with `sleep`",
+            "`kodex event await --timeout <sec> [--message <text>] [--event <id>]...`",
+            "`kodex event await --timeout 60`",
+            "cross-session event",
+            "`completion_event_id`",
             "session/cancel",
+            "stop and resume",
+            "next prompt",
+            "re-dispatch work already in flight",
             "`agent complete` and `agent reopen` apply only to subagents; root sessions use `kodex session archive` / `unarchive`.",
             "Before a new step or tool call, record a concise progress note in the conversation's language: " +
                 """`kodex agent commit -m "<note>"`""",
@@ -271,6 +276,7 @@ class AcpV1BridgeSystemPromptTest {
         }
         for (text in listOf(
             "await_event", "set_cwd", "read_media", "exec_command", "kodex terminal await",
+            "event await --json", "event await (--json", "duration_ms", "agent_stopped",
             "KODEX_ACP_SESSION_ID", "--acp-session", "kodex ask", "not for suspending a model turn", "--script-stdin",
         )) {
             assertFalse(text in prompt, text)
@@ -322,6 +328,8 @@ class AcpV1BridgeSystemPromptTest {
         assertContains(askDelta, "<acp_runtime_state>")
         assertContains(askDelta, "`AskUser` mode")
         assertContains(askDelta, "`kodex ask create --wait`")
+        assertContains(askDelta, "`kodex ask wait` only observes")
+        assertContains(askDelta, "Without `--wait`, `kodex ask create`")
         assertContains(askDelta, "<shell>bash</shell>")
         assertContains(askDelta, "<shell>conda&amp;ml</shell>")
         assertContains(askDelta, "<shell>python</shell>")
@@ -341,11 +349,12 @@ class AcpV1BridgeSystemPromptTest {
 
         val askReminder = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.AskUser)
         assertContains(askReminder, "terminal, subagent, or user input")
-        assertContains(askReminder, "`kodex event await` or `kodex ask`")
+        assertContains(askReminder, "`kodex event await --timeout <sec>`")
+        assertContains(askReminder, "`kodex ask create --wait`")
 
         val noQuestionReminder = renderAcpSubagentCompletionRequiredPrompt(RequestUserInputMode.NoQuestion)
         assertContains(noQuestionReminder, "terminal or subagent")
-        assertContains(noQuestionReminder, "`kodex event await`")
+        assertContains(noQuestionReminder, "`kodex event await --timeout <sec>`")
         assertFalse("or user input" in noQuestionReminder)
         assertFalse("kodex ask" in noQuestionReminder)
     }

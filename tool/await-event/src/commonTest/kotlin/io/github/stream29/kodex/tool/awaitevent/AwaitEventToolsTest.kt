@@ -24,7 +24,11 @@ val awaitEventToolsTest by testSuite {
         assertEquals("await_event", AwaitEventTools.Name)
         assertEquals(AwaitEventTools.Name, spec.name)
         assertEquals(AwaitEventTools.Description, spec.description)
-        assertContains(AwaitEventTools.Description, "mailbox")
+        assertContains(AwaitEventTools.Description, "`await_event(message, timeout, event_ids?)`")
+        assertContains(AwaitEventTools.Description, "mailbox notification")
+        assertContains(AwaitEventTools.Description, "cross-session events")
+        assertContains(AwaitEventTools.Description, "omit it only with explicit `event_ids`")
+        assertContains(AwaitEventTools.Description, "Never use `kodex event await` in a shell")
         assertContains(AwaitEventTools.Description, "end your response without calling `await_event`")
         assertFalse(spec.strict)
         val schema = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), spec.parameters).jsonObject
