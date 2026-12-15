@@ -1,0 +1,130 @@
+# PostgreSQL v9 -> v10: Unified Dynamic Event Ledger, L0 Scheduler, Turn Barrier, and Built-In Await Cutover
+
+Use `export-v9-migration-manifest.py` together with `v9-to-v10.sql` **once** on a quiescent v9 schema before starting a v10 Cloud Backend. `v9-to-v10.sql` locks `schema_version` (`version = 9`) and fails closed on earlier schemas, already-v10 schemas, missing/stale manifests, undrained obligations, or privilege drift.
+
+## What Changes in v10
+
+- **Turn write barrier & completion epoch on `agents`**: adds `completion_epoch BIGINT NOT NULL DEFAULT 0`, `stopped_through BIGINT NOT NULL DEFAULT 0`, `active_lease_id TEXT`, `agents_turn_barrier_check` (`NOT VALID` -> backfilled `stopped_through = turn_clock, active_lease_id = NULL` -> `VALIDATE CONSTRAINT`), and partial index `idx_agents_unclosed_turn`.
+- **Idempotent Owner-body deduplication on `agent_commits`**: adds nullable `source_event_id TEXT COLLATE "C"` (no FK to `dynamic_events`; historical rows stay `NULL`) and partial unique index `idx_agent_commits_source_event`.
+- **Four new core private tables + three non-cyclic standalone sequences**:
+  - `scheduled_jobs` + `scheduler_ticket_seq` (L0 PostgreSQL scheduler kernel)
+  - `dynamic_events` + `event_awaits` + `event_interests`
+  - `terminal_ref_seq` (reversible RFC 9562 UUIDv8 terminal references; high-water mark advanced from existing Kodex v8 refs while skipping legacy random v4 UUIDs) and `event_await_id_seq` (Home-monotonic `AwaitId`)
+- **`schedules` cutover**: migrates every active schedule (`trigger_at` non-null finite; cron syntax + IANA timezone validated against `pg_catalog.pg_timezone_names` and L0 `TimeZone.of`, rejecting `localtime`/`posixrules`) to L0 `scheduled_jobs` (`kind = 'schedule.fire'`, `fire_seq = 1`, original `trigger_at` preserved) + Pending `schedule:<id>:fired:1` with root Owner interest; then drops `schedules.trigger_at`, `schedules.cron`, and `idx_schedules_trigger_at`, rebuilding `idx_schedules_root_agent_id(root_agent_id, schedule_id)`.
+- **Pure immediate `pg_wakeup_outbox` Relay**: verifies and removes audited v9 `await_timeout` rows (never by command-ID prefix), drops `deliver_after` and `idx_pg_wakeup_outbox_deliver_after`, adds `event_id`, `claim_token`, `claim_until`, `attempts`, `next_attempt_at`, `not_after_ms`, `dead_letter_error`, and live/dead-letter indexes.
+- **Least-privilege security boundary**: revokes `PUBLIC` and `read_only_role` access from all `CorePrivateTables` (`scheduled_jobs`, `dynamic_events`, `event_awaits`, `event_interests`, `sessions`, `schedules`, `pg_wakeup_outbox`), `schema_version`, any `CloudAuthTables`, and **all sequences** in the target schema, and verifies effective (including inherited) privileges by namespace/relation OID inside the migration transaction.
+
+---
+
+## 1. Stop-Writer Freeze Sequence (Mandatory L1 Evidence Rules)
+
+1. **Close ingress and old schedule claiming first**, while keeping v9 runners and `WakeupOutboxWorker` alive long enough to drain:
+   - active environment terminals (`<terminalPrefix>:leases` and `running` terminals) and `<terminalPrefix>:terminal-event-outbox`,
+   - in-flight synchronous CLI asks (`delivery_mode = 'synchronous_cli'`),
+   - **all** immediate `pg_wakeup_outbox` rows regardless of age (`steer`, `resume`, `clear_pending`, `revert`, `compact`, `reconfigure_execution`, `fail_turn`), and
+   - already-due v9 `await_timeout` outbox rows (`deliver_after <= now`).
+2. **Stop all v9 `WakeupOutboxWorker` processes**, wait for any in-flight DB claims to roll back or commit and for queued Redis `await_timeout` / `fail_turn` commands and runners to finish settling, then **disable all PG and Redis writes**.
+3. **Preserve ordinary queued Redis `:controls` in original FIFO order**; verify zero live `:turn` leases, zero Watchdog `claims`/`turn_states`/`active_turns`, zero queued `await_timeout` or `fail_turn` controls, and zero active terminals.
+4. **Take a matched quiescent backup** of both PostgreSQL (v9) and Redis before running the cutover.
+
+---
+
+## 2. Export & Audit the v9 Migration Manifest
+
+Regenerate the manifest with this exporter. The migration requires manifest version 2; version 1 lacks the clock audit and explicit timezone checks.
+
+`export-v9-migration-manifest.py` uses Python 3.9+ (no pip packages), reads PostgreSQL in a single `REPEATABLE READ READ ONLY` transaction via `psql`, and audits Redis over RESP2 (or an offline `--redis-dump-json` snapshot for drills).
+
+For recurring schedules, use the **original v9 deployment's IANA timezone**. The example assumes `Asia/Shanghai`; change it to the actual deployment zone. There is no UTC fallback. Use `--schedule-zone 42=Europe/Berlin` for a specific schedule. Omit `--default-timezone` only if every recurring schedule has an explicit override or all schedules are one-shot.
+
+Set `JAVA_HOME` to the target backend JVM and `KODEX_MIGRATION_CLASSPATH` to its full v10 runtime classpath (including agent-storage-postgres, clean models, agent-turn-contract, scheduler-contract and their runtime dependencies). With a distribution containing `lib/*.jar`, use the wildcard below. `V9MigrationPayloadAudit` decodes the original bytes of all active `unstable_snapshot` arrays and every `pg_wakeup_outbox` control in one JVM batch, even if there are no recurring schedules. `V9ScheduleAudit` separately checks recurring schedules against the target scheduler and timezone database. Missing classes, incomplete replies or any codec failure block export.
+
+```sh
+export KODEX_MIGRATION_CLASSPATH="$KODEX_V10_HOME/lib/*"
+python3 scripts/maintenance/export-v9-migration-manifest.py \
+    --database-url "$DATABASE_URL" \
+    --schema kodex \
+    --redis-url "$REDIS_URL" \
+    --redis-turn-prefix kodex:turn \
+    --redis-terminal-prefix kodex:env-terminal:v1 \
+    --default-timezone Asia/Shanghai \
+    --manifest-json /tmp/kodex-v9-manifest.json \
+    --staging-sql /tmp/kodex-v9-manifest.pg_temp.sql
+```
+
+### Blocking Conditions Checked by the Exporter
+
+- **Outbox payload classification (strict v9 codec, never prefix-based)**:
+  - Any immediate control row (`steer`, `resume`, `clear_pending`, `revert`, `compact`, `reconfigure_execution`, `fail_turn`) blocks regardless of age.
+  - Any unknown type, malformed JSON, wrong `targetEpoch` (`!= agents.cache_nonce`), duplicate `(agent_id, call_id)`, non-canonical `command_id`, or orphaned `await_timeout` without a matching active `PendingAwaitRecord` blocks.
+- **Exact microsecond rounding parity from one raw `timeout_at` value**:
+  - `pg_wakeup_outbox.deliver_after` **must** equal `normalizeToPostgresMicros(snapshot.timeoutAt)` (half-up at 500ns).
+  - `event_awaits.expires_at` receives `normalizeToPostgresMicros(snapshot.timeoutAt)`.
+  - L0 `scheduled_jobs.scheduled_at` / `ready_at` (`kind = 'await.expire'`) receives `ceilMicros(snapshot.timeoutAt)` (`normalizeJobInstant`).
+- **Not-claimable proof & Redis dedup audit**:
+  - `WakeupOutboxWorker` claims with `deliver_after <= statement_timestamp()`. For active outbox rows the exporter checks the latest persisted creation/update times against PG `now()`, `statement_timestamp()` and the export `clock_timestamp()`. Missing or regressing samples block export. Samples alone cannot rule out a temporary clock jump.
+  - Add `--audited-monotonic-clock` only after verifying PG clock history from creation of the oldest active row through shutdown of all v9 workers. The deadline must also be strictly in the future at export and under the migration lock. Without that proof, supply `--audited-undelivered-outbox-ids` only for rows with independent durable non-delivery evidence. Otherwise resume v9, drain, and freeze again.
+  - Any trace in Redis `:controls`, System dedup (`:admission:system:<cmdId>`), or legacy unscoped dedup (`:admission:<cmdId>`) blocks immediately. **Absence of a Redis dedup key is never accepted as proof of non-delivery.**
+- **Active waits (`checked_waits`: `'scheduled' | 'no_timeout'`)**:
+  - Covers both `await_pending` and mixed `tool_pending` batches, orthogonal to subagent `completion_status`.
+  - An active v9 `spawn_terminal` carries no dispatch ticket. Even with `arguments.timeout = 0`, dispatch cannot be excluded. `UnknownOutcome` blocks migration until settled under v9. Missing or malformed wait arguments also block export.
+  - Redis terminal hashes use `status` (`running`, `exited`, `killed`), `updatedAtMs`, `agentId`, `environmentId` and `exitCode`. A running terminal blocks export even if its lease is absent.
+  - `PendingSpawnTerminalAwait` requires verifiable terminal exit state; ready exits are frozen immediately in `event_awaits.result_json` + `wait:<awaitId>` outbox with **zero** private `await:<id>:timeout` shell and **zero** `await.expire` job.
+- **Schedules & Timezones**:
+  - `schedules.trigger_at` must be non-null and finite (`isfinite`).
+  - L0 `CronExpression` and `nextCronTriggerAt` compute the earliest occurrence strictly after `trigger_at` within the scheduler's eight-year search horizon. Restricted day-of-month and weekday fields use OR; if either starts with `*`, both must match. JVM zone rules skip DST gaps and consider both instants in an overlap. `next_trigger_at` is audit information only; the first fire retains `trigger_at`.
+  - Timezones must pass `pg_catalog.pg_timezone_names` and L0 `TimeZone.of`; `localtime`, `posixrules`, `Factory`, `posix/*`, and `right/*` are rejected.
+
+If any check fails, the exporter writes diagnostics to `--manifest-json`, deletes any stale `--staging-sql`, prints every blocker to `stderr`, and exits with code `2`.
+
+---
+
+## 3. Execute `v9-to-v10.sql`
+
+Run as the schema owner (or superuser; newly created tables and sequences automatically adopt the existing `schema_version` owner).
+
+### Single-role deployment
+
+```sh
+psql -X "$DATABASE_URL" \
+    -v target_schema=kodex \
+    -v read_only_role=kodex_sql_ro \
+    -v manifest_sql=/tmp/kodex-v9-manifest.pg_temp.sql \
+    -f scripts/maintenance/v9-to-v10.sql
+```
+
+### Dual-role deployment (separate owner and non-owner app role)
+
+```sh
+psql -X "$OWNER_DATABASE_URL" \
+    -v target_schema=kodex \
+    -v app_role=kodex_app \
+    -v read_only_role=kodex_sql_ro \
+    -v manifest_sql=/tmp/kodex-v9-manifest.pg_temp.sql \
+    -f scripts/maintenance/v9-to-v10.sql
+```
+
+Inside one `BEGIN ... COMMIT` transaction with `SET LOCAL search_path TO pg_catalog, pg_temp`:
+
+1. Locks all v9 tables in `ACCESS EXCLUSIVE MODE` and asserts `schema_version.version = 9`.
+2. Loads `pg_temp.v9_manifest_*` and runs bidirectional UTF-8 `bytea` `EXCEPT ALL` reconciliation against live `agent_commits` (latest `unstable_snapshot` & `ask_user_snapshot`) and `pg_wakeup_outbox`.
+3. Re-verifies every outbox payload, microsecond rounding (`normalize_pg_micros` vs `ceil_pg_micros`), future claimability, ask delivery mode, and schedule timezone directly in SQL before running any DDL.
+4. Applies the v10 DDL (100% isomorphic to fresh `PostgresSchema.ensureSchema`), backfills `scheduled_jobs`, `dynamic_events`, `event_awaits`, `event_interests`, snapshot `await_id` writebacks, and `terminal_ref_seq` v8 high-water mark without regressing any sequence.
+5. Enforces ownership, revokes private tables & all sequences from `PUBLIC` and `read_only_role`, optionally grants DML + sequence usage to `app_role`, verifies effective (including inherited) privileges by OID, and executes `UPDATE <schema>.schema_version SET version = 10 WHERE singleton AND version = 9` (asserting exactly 1 row updated).
+
+---
+
+## 4. Post-Migration Verification
+
+1. Verify `SELECT version FROM <schema>.schema_version WHERE singleton;` returns `10`.
+2. Verify re-running `v9-to-v10.sql` fails closed (`Expected PostgreSQL schema_version = 9, found 10`).
+3. Verify `read_only_role` can run `SELECT * FROM <schema>.agents LIMIT 1;` and `SELECT * FROM <schema>.session_catalog_view LIMIT 5;`, while receiving `42501` (`permission denied`) on all 7 `CorePrivateTables`, `schema_version`, and all sequences (`scheduler_ticket_seq`, `terminal_ref_seq`, `event_await_id_seq`, and identity sequences).
+4. Start the v10 Cloud Backend; confirm `requireKodexPostgresSchema` and `verifyReadOnlySqlRole` pass before reopening external ingress.
+
+---
+
+## 5. Rollback & Disaster-Recovery Boundaries
+
+- **If `v9-to-v10.sql` fails**: the single PostgreSQL transaction rolls back atomically with zero partial DDL or data changes. Fix the reported cause, re-export the manifest, and retry.
+- **If `v9-to-v10.sql` committed, before reopening v10 traffic**: restore **both** the matching quiescent v9 PostgreSQL backup and pre-cutover Redis snapshot together before restarting v9. Never start a v9 backend against a v10 schema.
+- **Disaster-recovery honesty boundary**: once-only event identity injectivity relies on non-regressing sequences (`terminal_ref_seq`, `event_await_id_seq`, `scheduler_ticket_seq`) and per-entity counters (`cache_nonce`, `turn_clock`, `completion_epoch`, `fire_seq`). If an outage requires restoring an older backup whose per-entity watermarks cannot be recovered, rotate the logical Kodex Home and clear Redis keyspace/cursors rather than attempting partial `setval` repair.
