@@ -302,7 +302,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(ProviderAddDeepSeekResponses, "Create a DeepSeek Responses Provider using an API key from stdin.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("base-url", "URL", "Optional base URL for a DeepSeek Responses gateway. Defaults to the official endpoint."),
-        opt("capability", "CAP", "Enabled capability (llm). Defaults to llm.", repeat = true),
+        opt("capability", "CAP", "Repeatable capability (llm, web_search). Defaults to llm.", repeat = true),
         opt("compaction", "MODE", "Compaction strategy: local_summary (default) or disabled."),
         flag("stdin", "Read the API key secret from standard input."),
     ) + providerModelOptions, stdin = secretStdin) {

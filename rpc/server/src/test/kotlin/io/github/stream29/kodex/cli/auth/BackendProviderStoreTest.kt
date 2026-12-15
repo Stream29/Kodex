@@ -86,9 +86,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
         assertFailsWith<IllegalArgumentException> { request.copy(apiKey = null) }
         assertFailsWith<IllegalArgumentException> { request.copy(imageModel = "image") }
         assertFailsWith<IllegalArgumentException> { request.copy(compactionStrategy = ProviderCompactionStrategy.RemoteV2) }
-        assertIs<ProviderMutationResult.Invalid>(
-            repo.upsertApiKey(request.copy(capabilities = setOf(ProviderCapability.WebSearch)), now),
-        )
+        assertFailsWith<IllegalArgumentException> { request.copy(capabilities = setOf(ProviderCapability.Image)) }
         val row = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
         assertEquals("https://api.deepseek.com", row.baseUrl)
         assertFalse(requireNotNull(request.apiKey) in row.toSummary().toString())
@@ -103,6 +101,69 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(row.baseUrl, changed.baseUrl)
         assertEquals(row.apiKey, changed.apiKey)
         assertEquals(ProviderMutationResult.GenerationConflict, repo.updateProvider(patch, now))
+    }
+
+    test("DeepSeek search uses only verified IDs and defaults from the current connection") {
+        coroutineScope {
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val (flash, pro) = OpenAiResponsesProtocol.DeepSeekResponses.builtInCatalog
+            val secondCatalog = CompletableDeferred<ModelsResponse>()
+            val store = BackendProviderStore(
+                owner = this, repository = InMemoryProviderRepository(), settingsStore = unified.backendStore,
+                loginClient = ControlledRefreshLoginClient(),
+                openAiClient = mockOpenAiClient {
+                    fetchModelCatalogWithTarget { target ->
+                        val catalog = when (target?.baseUrl) {
+                            "https://first.invalid" -> ModelsResponse(listOf(
+                                flash.copy(slug = OpenAiModelId("deepseek-flash-preview")),
+                                flash.copy(defaultReasoningLevel = ReasoningEffort.Auto),
+                                pro.copy(defaultReasoningLevel = ReasoningEffort.Low),
+                            ))
+                            "https://second.invalid" -> secondCatalog.await()
+                            else -> error("Unexpected catalog request")
+                        }
+                        OpenAiModelCatalogFetchResult.Success(catalog)
+                    }
+                },
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+                val provider = store.upsertApiKeyProvider(UpsertApiKeyProviderRequest(
+                    label = "search", protocol = ProviderProtocol.DeepSeekResponses,
+                    baseUrl = "https://first.invalid", apiKey = "synthetic",
+                    capabilities = setOf(ProviderCapability.WebSearch),
+                ))
+                suspend fun route() = store.resolveWebSearchTarget { error(it) }
+                assertNull(route())
+                unified.backendStore.update { it.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = provider.id)) }
+                assertNull(store.catalogManager.storeOrNull(provider.id))
+                assertEquals(flash.slug, assertNotNull(route()).model)
+                val both = store.updateProvider(UpdateProviderRequest(
+                    provider.id, provider.generation, capabilities = setOf(ProviderCapability.WebSearch, ProviderCapability.Llm),
+                ))
+                suspend fun awaitCatalog() = withTimeout(5.seconds) {
+                    store.providerCatalogs.first { it.single().catalogStatus.lastSucceededAt != null }
+                }
+                awaitCatalog()
+                val first = assertNotNull(route())
+                assertEquals(pro.slug, first.model)
+                assertEquals(ReasoningEffort.Low, first.effort)
+                store.updateProvider(UpdateProviderRequest(
+                    provider.id, both.generation, baseUrl = "https://second.invalid", apiKey = "synthetic-next",
+                ))
+                val cold = assertNotNull(route())
+                assertEquals("https://second.invalid", cold.target.baseUrl)
+                assertEquals(flash.slug, cold.model)
+                assertEquals(ReasoningEffort.High, cold.effort)
+                secondCatalog.complete(ModelsResponse(emptyList()))
+                awaitCatalog()
+                val missing = assertFailsWith<IllegalStateException> { route() }
+                assertTrue(missing.message.orEmpty().contains("no compatible model"))
+            } finally {
+                store.close()
+            }
+        }
     }
 
     test("DeepSeek and OpenAI defaults follow the target protocol without reviving tool routes") {

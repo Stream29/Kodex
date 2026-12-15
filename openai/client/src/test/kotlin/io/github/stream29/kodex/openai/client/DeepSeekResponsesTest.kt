@@ -22,7 +22,11 @@ import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.SearchRequest
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.SearchSettings
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.TextFormat
@@ -208,7 +212,11 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
                 val buffer = Buffer()
                 request.body?.writeTo(buffer)
                 bodies += buffer.readUtf8()
-                val mediaType = if (status == 200) "text/event-stream" else "text/html"
+                val mediaType = when {
+                    status != 200 -> "text/html"
+                    request.url.encodedPath.endsWith("/alpha/search") -> "application/json"
+                    else -> "text/event-stream"
+                }
                 okhttp3.Response.Builder().request(request).code(status).message("synthetic")
                     .protocol(Protocol.HTTP_1_1)
                     .header("Content-Type", mediaType)
@@ -264,7 +272,23 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             assertEquals(503, busy.error.diagnostic?.httpStatus)
             assertEquals("trace-8", busy.error.diagnostic?.requestId)
             assertEquals(8, requests.size)
+            status = 200
+            payload = """{"output":"{\"answer\":1}","results":[]}"""
+            val query = search.copy(
+                commands = SearchCommands(searchQuery = listOf(SearchQuery("synthetic", recency = 5))),
+                settings = SearchSettings(), maxOutputTokens = 10000L,
+            )
+            val result = client.search(query, gateway)
+            assertTrue(result is OpenAiResult.Success)
+            assertEquals(SearchResponse(output = """{"answer":1}"""), result.value)
+            assertEquals("POST", requests.last().method)
             assertEquals("/path/alpha/search", requests.last().url.encodedPath)
+            val sent = OpenAiJsonCodec.decodeFromString(SearchRequest.serializer(), bodies.last())
+            assertEquals(query.copy(reasoning = Reasoning(ReasoningEffort.High)), sent)
+            assertFailsWith<IllegalArgumentException> {
+                client.search(query.copy(reasoning = Reasoning(ReasoningEffort.Auto)), gateway)
+            }
+            assertEquals(9, requests.size)
             for (request in requests) {
                 assertEquals("Bearer fixture", request.header("Authorization"))
                 assertNull(request.url.query)

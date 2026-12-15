@@ -17,7 +17,7 @@ val webRunRequestControlsTest by testSuite {
                 OpenAiResult.Success(SearchResponse(output = "test"))
             }
         }
-        WebRunToolClient(client, "session", { OpenAiModelId("test") }).run(SearchCommands())
+        WebRunToolClient(client, "session", OpenAiModelId("test")).run(SearchCommands())
         val encoded = OpenAiJsonCodec.encodeToJsonElement(SearchRequest.serializer(), captured).jsonObject
         assertEquals(JsonPrimitive("medium"), encoded["reasoning"]!!.jsonObject["effort"])
     }

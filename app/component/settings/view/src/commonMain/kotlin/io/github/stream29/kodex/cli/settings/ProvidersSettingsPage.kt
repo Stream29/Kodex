@@ -19,13 +19,13 @@ import io.github.stream29.kodex.app.providerssettings.RuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
 import io.github.stream29.kodex.app.providerssettings.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
-import io.github.stream29.kodex.app.providerssettings.settingsCapabilities
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.models
@@ -419,7 +419,7 @@ private fun ProviderDetailContent(
 
         // 2. Capabilities
         renderer.Section("Capabilities") {
-            val allowedCaps = provider.protocol.settingsCapabilities()
+            val allowedCaps = provider.protocol.maxCapabilities()
             renderer.Item(
                 label = "Enabled capabilities",
                 supportingText = "At least one capability must remain enabled.",
@@ -691,7 +691,7 @@ public actual fun ProvidersSettingsDialogHost(
                 UiColumn {
                     UiText("Delete '${dialog.provider.label}'?")
                     UiProse(
-                        "Global default routing (new sessions, session titles, web search, and image generation) will automatically reassign to another available provider, or become Disabled if none remains. Existing sessions bound to this provider will become ExecutionUnavailable and require explicit switching.",
+                        "New sessions can use another available provider. Session titles, web search, and image generation routed to this provider will be disabled. Existing sessions bound to it require a manual switch.",
                         UiTextRole.Supporting,
                     )
                     dialog.error?.let { UiProse(it, UiTextRole.Error) }
@@ -782,7 +782,7 @@ private fun AddApiKeyModal(
     val draft = dialog.draft
     val editable = !dialog.saving
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val allowedCaps = draft.protocol.settingsCapabilities()
+    val allowedCaps = draft.protocol.maxCapabilities()
 
     frame("Add ${draft.protocol.displayLabel()} provider", dismiss) {
         UiColumn {

@@ -192,7 +192,7 @@ val providersSettingsViewModelTest by testSuite {
                 val request = ds.upsertedApiKeys.single()
                 assertEquals(ProviderProtocol.DeepSeekResponses, request.protocol)
                 assertEquals("https://relay.example.test/v1", request.baseUrl)
-                assertEquals(setOf(ProviderCapability.Llm), request.capabilities)
+                assertEquals(setOf(ProviderCapability.Llm, ProviderCapability.WebSearch), request.capabilities)
                 assertEquals(ProviderCompactionStrategy.LocalSummary(OpenAiModelId("deepseek-flash")), request.compactionStrategy)
                 assertNull(request.imageModel)
                 assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
@@ -216,7 +216,6 @@ val providersSettingsViewModelTest by testSuite {
             val vm = createProvidersSettingsViewModel(ds, this)
             try {
                 vm.openProviderDetail(provider.id)
-                vm.toggleProviderCapability(provider.id, ProviderCapability.WebSearch, true)
                 vm.toggleProviderCapability(provider.id, ProviderCapability.Image, true)
                 vm.setProviderCompactionKind(provider.id, CompactionStrategyKind.RemoteV2)
                 vm.openEditImageModel(provider.id)
@@ -253,6 +252,12 @@ val providersSettingsViewModelTest by testSuite {
                 vm.setProviderCompactionKind(provider.id, CompactionStrategyKind.Disabled)
                 runCurrent()
                 assertEquals(ProviderCompactionStrategy.Disabled, ds.updatedProviders.last().compactionStrategy)
+                vm.toggleProviderCapability(provider.id, ProviderCapability.WebSearch, true)
+                runCurrent()
+                assertEquals(provider.id, vm.state.value.webSearchProviders.single().id)
+                vm.setWebSearchProvider(provider.id)
+                runCurrent()
+                assertEquals(provider.id, ds.toolRoutingWrites.single().second.webSearchProviderId)
             } finally {
                 vm.close()
             }

@@ -14,7 +14,6 @@ import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.auth.StoredProvider
-import io.github.stream29.kodex.cli.auth.disabledCapabilityError
 import io.github.stream29.kodex.cli.auth.validatePatch
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
@@ -211,7 +210,6 @@ internal class PostgresProviderRepository(
         request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult = providerIo("Saving API provider") {
-        request.protocol.disabledCapabilityError(request.capabilities)?.let { return@providerIo it }
         val trimmedLabel = request.label.trim()
         val trimmedBaseUrl = request.resolvedBaseUrl
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)
