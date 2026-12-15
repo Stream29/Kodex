@@ -548,7 +548,7 @@ internal suspend fun <R> withFrontendHttpFixture(
             installFixtureFaults(fixture)
             routing {
                 installCloudHttpRoutes(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry, adminStore, password, passkey,
-                    CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
+                    CloudDeviceAuth(db, tokenStore), hub, null, subscriptions::revokeBrowser, { true }, { true })
                 installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
                     timing, { observation ->
                         logBusinessObservation(observation)

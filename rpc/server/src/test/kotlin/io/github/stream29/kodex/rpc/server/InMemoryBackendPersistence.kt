@@ -94,7 +94,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSummary
@@ -902,7 +901,6 @@ internal class InMemoryBackendPersistence(
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
 
     private val groupsNonceFlow = MutableStateFlow(1L)
-    private val perGroupNonces = MutableStateFlow<Map<AgentCwd, Long>>(emptyMap())
     private val remoteEnvironments = MutableStateFlow(
         listOf(
             EnvironmentDescriptor(
@@ -935,16 +933,7 @@ internal class InMemoryBackendPersistence(
         turnStore = turnStore,
         checkAdmission = ::ensureAdmission,
         onDelete = { deletedIds -> scheduleRepository.deleteForAgents(deletedIds) },
-        onGroupsChanged = { affectedGroups ->
-            groupsNonceFlow.update { it + 1L }
-            perGroupNonces.update { current ->
-                val updated = current.toMutableMap()
-                for (group in affectedGroups) {
-                    updated[group] = (updated[group] ?: 0L) + 1L
-                }
-                updated
-            }
-        },
+        onGroupsChanged = { groupsNonceFlow.update { it + 1L } },
         hasSchedules = { agentId -> scheduleRepository.hasSchedulesFor(agentId) },
         clock = dependencies.clock,
     )
@@ -960,8 +949,6 @@ internal class InMemoryBackendPersistence(
         ensureOpen()
         checkAdmission()
     }
-
-    override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
 
     override val unifiedSessionCatalogNonce: Flow<Long> = combine(
         groupsNonceFlow,
@@ -1001,11 +988,11 @@ internal class InMemoryBackendPersistence(
         val entries = sessions.listEntries(includeArchived = query.includeArchived)
             .filter {
                 it.cwd.environmentId == envId &&
-                    (query.cwd == null || it.cwd.path == query.cwd) &&
+                    it.cwd.path == query.cwd &&
                     (query.includeScheduled || !it.lifecycle.isScheduled)
             }
             .sortedWith(compareByDescending<KodexSessionEntry> { it.lastActivityAt }.thenByDescending { it.rootAgentId })
-        val shown = if (query.limit != null && query.limit!! >= 0) entries.take(query.limit!!) else entries
+        val shown = entries.take(query.limit ?: 5)
         val hidden = (entries.size - shown.size).coerceAtLeast(0)
         return UnifiedSessionGroupPage(
             environmentId = envId,
@@ -1042,26 +1029,6 @@ internal class InMemoryBackendPersistence(
         return sessions.listSubagentsSnapshot(agentId, online, query)
     }
 
-    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> =
-        perGroupNonces.map { it[cwd] ?: 0L }.distinctUntilChanged()
-
-    override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
-        ensureAdmission()
-        val entries = sessions.listEntries(includeArchived = true)
-        return entries.groupBy { it.cwd }.entries.map { (groupKey, groupEntries) ->
-            BackendSessionGroupSummary(
-                cwd = groupKey,
-                latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
-                hasRunning = groupEntries.any { it.running },
-                hasUnarchived = groupEntries.any { !it.lifecycle.isArchived },
-            )
-        }.sortedWith(
-            compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }
-                .thenBy { it.cwd.environmentId }
-                .thenBy { it.cwd.path },
-        )
-    }
-
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
@@ -1083,20 +1050,6 @@ internal class InMemoryBackendPersistence(
                 updatedAt = entry.lastActivityAt,
             )
         }
-    }
-
-    override suspend fun listSessionsInGroup(
-        cwd: AgentCwd,
-        includeArchived: Boolean,
-        limit: Int?,
-    ): BackendSessionGroupPage {
-        ensureAdmission()
-        val entries = sessions.listEntries(includeArchived = includeArchived).filter { it.cwd == cwd }.sortedWith(
-            compareByDescending<KodexSessionEntry> { it.lastActivityAt }.thenByDescending { it.rootAgentId },
-        )
-        val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
-        val hidden = (entries.size - shown.size).coerceAtLeast(0)
-        return BackendSessionGroupPage(entries = shown, hiddenCount = hidden)
     }
 
     override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
@@ -1330,9 +1283,7 @@ internal class InMemoryBackendPersistence(
 }
 
 internal suspend fun <R> withInMemoryBackendServices(
-    home: Path,
-    codexHome: Path,
-    agentsHome: Path,
+    settingsPersistence: InMemoryUnifiedSettingsPersistence = InMemoryUnifiedSettingsPersistence(),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
@@ -1340,18 +1291,13 @@ internal suspend fun <R> withInMemoryBackendServices(
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     providerRepository: ProviderRepository? = null,
-    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener = { _, _, _ ->
-        error("OAuth listener not configured in test.")
-    },
     turnStore: TurnStore? = null,
     acpClientConfigService: AcpClientConfigService? = null,
     invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true },
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R = withBackendServicesCore(
-    home = home,
-    codexHome = codexHome,
-    agentsHome = agentsHome,
+    settingsPersistence = settingsPersistence,
     defaults = defaults,
     createLoginClient = createLoginClient,
     createClient = createClient,
@@ -1360,7 +1306,6 @@ internal suspend fun <R> withInMemoryBackendServices(
     clock = clock,
     turnStore = turnStore,
     providerRepository = providerRepository,
-    openOAuthListener = openOAuthListener,
     createPersistence = { owner, dependencies, admission ->
         InMemoryBackendPersistence(
             owner = owner,

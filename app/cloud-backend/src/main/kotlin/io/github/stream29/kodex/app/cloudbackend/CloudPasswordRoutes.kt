@@ -37,6 +37,7 @@ internal class CliPasswordLoginRequest(
     @SerialName("environment_id") val environmentId: String? = null,
 )
 
+@Serializable
 internal data class DeviceTokenTarget(val role: TokenRole, val label: String, val environmentId: EnvironmentId?) {
     companion object {
         fun parse(role: String, label: String, environmentId: String?): DeviceTokenTarget? {

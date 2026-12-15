@@ -172,7 +172,7 @@ val mcpOAuthIoTest by testSuite(
             assertEquals(HttpStatusCode.Found, browserResponse.status)
             val callbackUrl = Url(checkNotNull(browserResponse.headers[HttpHeaders.Location]))
             assertEquals(prepared.state, callbackUrl.parameters["state"])
-            val tokens = prepared.exchangeCode(checkNotNull(callbackUrl.parameters["code"]))
+            val tokens = oauthClient.exchangeAuthorizationCode(prepared.context, checkNotNull(callbackUrl.parameters["code"]))
 
             assertEquals(McpSecret("access-one"), tokens.accessToken)
             assertEquals(McpSecret("refresh-one"), tokens.refreshToken)
@@ -253,7 +253,7 @@ val mcpOAuthIoTest by testSuite(
             assertEquals(HttpStatusCode.Found, browserResponse.status)
             val callbackUrl = Url(checkNotNull(browserResponse.headers[HttpHeaders.Location]))
             assertEquals(preparedLogin.state, callbackUrl.parameters["state"])
-            val tokens = preparedLogin.exchangeCode(checkNotNull(callbackUrl.parameters["code"]))
+            val tokens = oauthClient.exchangeAuthorizationCode(preparedLogin.context, checkNotNull(callbackUrl.parameters["code"]))
 
             assertEquals(DynamicClientId, tokens.client.clientId)
             assertEquals(McpSecret("dynamic-access"), tokens.accessToken)

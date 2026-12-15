@@ -28,8 +28,6 @@ import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport
-import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
@@ -41,8 +39,6 @@ import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
-import io.github.stream29.kodex.rpc.server.OAuthAttemptProjection
-import io.github.stream29.kodex.rpc.server.OAuthAttemptProjectionSink
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -56,67 +52,33 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.serialization.KSerializer
 import java.net.URLDecoder
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Wires T16b's stateless [BackendServices] directly onto T14a's [InMemoryBusinessHttpTransport]
  * using the canonical v0.15 JSON/SSE wire protocol and 5 orthogonal Agent subscriptions.
  */
 public fun inMemoryBackendBusinessTransport(backend: BackendServices): BusinessHttpTransport {
-    val oauthStore = InMemoryOAuthAttemptStore()
-    backend.oauthAttempts.attachProjectionSink(oauthStore.sink)
     val router = InMemoryBusinessRouter()
-    router.registerGlobalRoutes(backend, oauthStore)
+    router.registerGlobalRoutes(backend)
     router.registerStatelessAgentRoutes(backend)
     router.registerSharedAgentRoutes(backend)
     return InMemoryBusinessHttpTransport { request -> router.dispatch(request) }
 }
 
-private class InMemoryOAuthAttemptStore {
-    private val states = ConcurrentHashMap<AttemptRef, MutableStateFlow<OAuthAttemptState?>>()
-
-    val sink: OAuthAttemptProjectionSink = OAuthAttemptProjectionSink { projection: OAuthAttemptProjection ->
-        val slot = states.computeIfAbsent(projection.ref) { MutableStateFlow(null) }
-        slot.value = projection.state
-        true
-    }
-
-    fun get(ref: AttemptRef, fallback: () -> OAuthAttemptProjection?): OAuthAttemptState =
-        states[ref]?.value ?: fallback()?.state ?: throw AgentOperationRejected(
-            BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE,
-            "OAuth attempt ${ref.value} is unavailable.",
-        )
-
-    fun observe(ref: AttemptRef, fallback: () -> OAuthAttemptProjection?): Flow<OAuthAttemptState> {
-        val initial = get(ref, fallback)
-        val slot = states.computeIfAbsent(ref) { MutableStateFlow(initial) }
-        if (slot.value == null) slot.value = initial
-        return slot.filterNotNull().transformWhile { value ->
-            emit(value)
-            value !is OAuthAttemptState.Terminal
-        }
-    }
-}
-
 private fun InMemoryBusinessRouter.registerGlobalRoutes(
     backend: BackendServices,
-    oauth: InMemoryOAuthAttemptStore,
 ) {
     val global = backend.global
     // Directories & Context Paths
     unary(G.validateDirectory) { _, body -> global.validateDirectory(body) }
     unary(G.listDirectories) { _, body -> global.listDirectories(body) }
-    unary(G.evaluateContextPaths) { _, body -> global.evaluateContextPaths(body) }
 
     // Use the production route serializers and forward the complete workspace query unchanged.
     unary(G.listWorkspaceEntries) { _, body -> global.listWorkspaceEntries(body) }
@@ -157,12 +119,7 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     stream(G.getAcpClientAccountUsageFlow) { p, _ -> global.getAcpClientAccountUsageFlow(p.clientId) }
     unary(G.refreshAcpClientAccountUsage) { p, body -> global.refreshAcpClientAccountUsage(p.clientId, body.maxAgeSeconds) }
 
-    // OAuth & Frontend Errors
-    unary(G.startOAuthAttempt) { _, body -> global.startOAuthAttempt(body.target, oauth.sink) }
-    unary(G.getOAuthAttempt) { p, _ -> oauth.get(p.ref) { backend.oauthAttempts.lookupLocal(p.ref) } }
-    stream(G.observeOAuthAttempt) { p, _ -> oauth.observe(p.ref) { backend.oauthAttempts.lookupLocal(p.ref) } }
-    unary(G.releasePendingOAuthAttempt) { p, _ -> global.releasePendingOAuthAttempt(p.ref, oauth.sink) }
-    unary(G.cancelOAuthAttempt) { p, _ -> global.cancelOAuthAttempt(p.ref, oauth.sink) }
+    // Interactive login is exercised through the PG-backed cloud routes in OAuthDomainTest.
     unary(G.reportFrontendError) { _, body -> global.reportFrontendError(body.message) }
 
     // MCP Servers

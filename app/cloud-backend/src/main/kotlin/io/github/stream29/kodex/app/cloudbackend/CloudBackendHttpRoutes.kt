@@ -9,7 +9,6 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.request.queryString
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -87,7 +86,7 @@ internal fun Routing.installCloudHttpRoutes(
     passkeyAuth: CloudPasskeyAuth,
     deviceAuth: CloudDeviceAuth,
     activeHub: EnvironmentConnectionHub,
-    oauthCallbackHub: CloudOAuthCallbackHub,
+    oauthAttempts: PostgresOAuthAttemptStore?,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: suspend () -> Boolean,
@@ -233,20 +232,12 @@ internal fun Routing.installCloudHttpRoutes(
 
     installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
 
-    for ((callbackPath, target) in listOf(
-        CloudMcpOAuthCallbackPath to CloudOAuthCallbackTarget.Mcp,
-    )) {
-        route(callbackPath) {
+    if (oauthAttempts != null) {
+        route(CloudMcpOAuthCallbackPath) {
             install(NoStoreHeadersPlugin)
             get {
                 call.response.header("Referrer-Policy", "no-referrer")
-                val rawQuery = call.request.queryString()
-                val queryMap = call.request.queryParameters.toMap()
-                val accepted = oauthCallbackHub.handleCallback(
-                    target = target,
-                    query = queryMap,
-                    rawQuery = rawQuery,
-                )
+                val accepted = oauthAttempts.handleCallback(call.request.queryParameters.toMap())
                 val html = if (accepted) OAuthCallbackSuccessHtml else OAuthCallbackRejectedHtml
                 val status = if (accepted) HttpStatusCode.OK else HttpStatusCode.BadRequest
                 call.respondText(

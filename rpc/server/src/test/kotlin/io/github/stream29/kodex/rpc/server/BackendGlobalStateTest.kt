@@ -20,8 +20,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -31,16 +29,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
-import kotlin.random.Random
 import kotlin.test.*
 
 val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     test("stdio environment admission checks only added or rebound settings entries") {
         val checked = mutableListOf<String>()
         val allowed = mutableSetOf("old", "new")
-        withGlobalFixture(isStdioEnvironmentAvailable = { id -> checked += id; id in allowed }) { global, _, fs, _ ->
+        withGlobalFixture(isStdioEnvironmentAvailable = { id -> checked += id; id in allowed }) { global, _, persistence ->
             val initial = global.settings.value
             val old = McpServerConfiguration.Stdio("never-run", "old", enabled = false)
             val added = initial.copy(mcpServers = initial.mcpServers + ("stdio" to old))
@@ -56,11 +51,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             val invalid = edited.copy(mcpServers = edited.mcpServers + ("stdio" to old.copy(environmentId = "unknown")))
             assertFalse(global.compareAndSetSettings(added, invalid))
             assertEquals(listOf("old"), checked)
-            val beforeReject = fs.moves
+            val beforeReject = persistence.revision
             assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(edited, invalid) }
             val renamed = edited.copy(mcpServers = edited.mcpServers - "stdio" + ("renamed" to old))
             assertFailsWith<IllegalArgumentException> { global.compareAndSetSettings(edited, renamed) }
-            assertEquals(beforeReject, fs.moves)
+            assertEquals(beforeReject, persistence.revision)
             assertEquals(edited, global.settings.value)
 
             val rebound = edited.copy(mcpServers = edited.mcpServers + ("stdio" to old.copy(environmentId = "new")))
@@ -70,11 +65,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
     }
 
     test("complete snapshot preserves secrets and a same-value CAS never writes") {
-        withGlobalFixture { global, _, fs, _ ->
+        withGlobalFixture { global, _, persistence ->
             val initial = global.settings.value
             assertTrue(global.compareAndSetSettings(initial, initial))
-            assertEquals(0, fs.moves)
-            assertFalse(fs.exists(global.unified.path))
+            assertNull(persistence.current)
+            assertEquals(0L, global.unified.current.revision)
             val config = assertIs<McpServerConfiguration.StreamableHttp>(initial.mcpServers["alpha"])
             assertEquals(McpSecret("header-secret"), config.headers["Authorization"])
             val oauth = assertIs<McpOAuthConfiguration.Initialized>(config.oauth)
@@ -88,7 +83,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         }
     }
     test("background credential refresh makes the complete stale CAS fail") {
-        withGlobalFixture { global, _, fs, _ ->
+        withGlobalFixture { global, _, persistence ->
             val old = global.settings.value
             global.mcpConfigurations.update { current ->
                 val config = current.getValue("alpha") as McpServerConfiguration.StreamableHttp
@@ -96,25 +91,23 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 current + ("alpha" to config.copy(oauth = oauth.copy(accessToken = McpSecret("new-token"))))
             }
             assertFalse(global.compareAndSetSettings(old, old.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
-            assertEquals(1, fs.moves)
+            assertEquals(1L, persistence.revision)
             assertEquals(null, global.settings.value.toolRouting.webSearchProviderId)
             val current = global.settings.value
             assertTrue(global.compareAndSetSettings(current, current.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
-            val saved = UnifiedSettingsStore.open(
-                Path(global.unified.path.parent!!.toString()), old,
-            ).current.backend
+            val saved = UnifiedSettingsStore.open(persistence, old).current.backend
             assertEquals(global.settings.value, saved)
         }
     }
     test("invalid configuration fails before persistence and does not become CAS false") {
-        withGlobalFixture { global, _, fs, _ ->
+        withGlobalFixture { global, _, persistence ->
             val initial = global.settings.value
             assertFailsWith<IllegalArgumentException> {
                 global.compareAndSetSettings(initial, initial.copy(mcpServers = mapOf(
                     " " to McpServerConfiguration.Stdio("never-run", "dev", enabled = false),
                 )))
             }
-            assertEquals(0, fs.moves)
+            assertNull(persistence.current)
             assertEquals(initial, global.settings.value)
             // A stale proposal is rejected by comparison, not validated against a different snapshot.
             assertFalse(global.compareAndSetSettings(initial.copy(mcpServers = emptyMap()),
@@ -122,7 +115,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         }
     }
     test("rename requires OAuth reset while nonidentity edits preserve complete credentials") {
-        withGlobalFixture { global, _, _, _ ->
+        withGlobalFixture { global, _, _ ->
             val initial = global.settings.value
             val config = initial.mcpServers.getValue("alpha") as McpServerConfiguration.StreamableHttp
             assertFailsWith<IllegalArgumentException> {
@@ -144,25 +137,26 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             global.mcpServers.first { it.singleOrNull()?.serverName == "renamed" }
         }
     }
-    test("failed file replacement publishes neither settings nor fake connection success") {
-        withGlobalFixture { global, _, fs, _ ->
+    test("failed persistence leaves the previous settings unchanged") {
+        withGlobalFixture { global, _, persistence ->
             val initial = global.settings.value
-            fs.fail = true
+            persistence.beforeSave = { error("Synthetic persistence failure.") }
             assertFailsWith<IllegalStateException> {
                 global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1")))
             }
             assertEquals(initial, global.settings.value)
-            fs.fail = false
+            assertNull(persistence.current)
+            persistence.beforeSave = {}
             assertTrue(global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
         }
     }
     test("CAS publication and a queued token write share the actual store lock") {
         kotlinx.coroutines.coroutineScope {
-            withGlobalFixture { global, _, fs, _ ->
+            withGlobalFixture { global, _, persistence ->
                 val initial = global.settings.value
                 val entered = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
-                fs.beforeMove = { entered.complete(Unit); release.await() }
+                persistence.beforeSave = { entered.complete(Unit); release.await() }
                 val cas = async {
                     global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1")))
                 }
@@ -171,18 +165,18 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                     global.mcpConfigurations.update { current -> current - "alpha" }
                 }
                 assertFalse(refresh.isCompleted)
-                fs.beforeMove = {}
+                persistence.beforeSave = {}
                 release.complete(Unit)
                 assertTrue(cas.await())
                 refresh.await()
                 assertEquals("cred-1", global.settings.value.toolRouting.webSearchProviderId)
                 assertEquals(emptyMap(), global.settings.value.mcpServers)
-                assertEquals(2, fs.moves)
+                assertEquals(2L, persistence.revision)
             }
         }
     }
     test("observing and cancelling one frontend does not close shared resources") {
-        withGlobalFixture { global, service, _, _ ->
+        withGlobalFixture { global, service, _ ->
             kotlinx.coroutines.coroutineScope {
                 val observer = launch(start = CoroutineStart.UNDISPATCHED) { global.mcpServers.collect() }
                 observer.cancelAndJoin()
@@ -192,21 +186,19 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             assertFailsWith<IllegalArgumentException> { global.reconnectMcpServer("missing") }
         }
     }
-    test("context projection follows backend settings with backend-owned roots") {
-        withGlobalFixture { global, _, _, root ->
+    test("context projection follows source settings") {
+        withGlobalFixture { global, _, _ ->
             val initial = global.settings.value
             val source = initial.contextSources.copy(agentsHomeEnabled = false)
             assertTrue(global.compareAndSetSettings(initial, initial.copy(contextSources = source)))
             val context = global.contextSettings.first { it.sources == source }
-            assertEquals(Path(root, "agents"), context.agentsHome)
-            assertEquals(root, context.kodexHome)
-            assertEquals(Path(root, "codex"), context.codexHome)
+            assertFalse(context.sources.agentsHomeEnabled)
         }
     }
     test("model bootstrap preserves source order under the backend owner") {
         val expected = listOf("z-model", "a-model").map { ModelInfo(OpenAiModelId(it), it) }
         val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(expected)) } }
-        withGlobalFixture(client) { global, _, _, _ ->
+        withGlobalFixture(client) { global, _, _ ->
             assertEquals(expected, global.models.first { it == expected })
         }
     }
@@ -219,11 +211,10 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 finally { cleaned.complete(Unit) }
             }
         }
-        withGlobalFixture(client) { _, _, _, _ -> entered.await() }
+        withGlobalFixture(client) { _, _, _ -> entered.await() }
         assertTrue(cleaned.isCompleted)
     }
     test("real MCP service reconciles CAS enable disable and rename without frontend reconnect") {
-        val root = Path(SystemTemporaryDirectory, "kodex-rpc-global-${Random.nextLong()}")
         val initial = globalDefaults().copy(mcpServers = mapOf(
             "alpha" to McpServerConfiguration.StreamableHttp(
                 "https://never-contacted.example.test/mcp",
@@ -231,47 +222,43 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 enabled = false,
             ),
         ))
-        try {
-            val unified = UnifiedSettingsStore.open(root, initial)
-            kotlinx.coroutines.coroutineScope {
-                val catalog = ownedOpenAiModelCatalog(
-                    client = mockOpenAiClient { listModels { awaitCancellation() } },
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
-                )
-                try {
-                    withBackendGlobalState(
-                        unified, root, root, root, catalog,
-                        tokenRefresher = { error("No initialized credentials in this test.") },
-                        loginPreparer = { error("No login in this test.") },
-                    ) { global ->
-                        global.mcpServers.first { it.singleOrNull()?.enabled == false }
-                        assertTrue(global.mcpService.clients.value.isEmpty())
-                        val config = initial.mcpServers.getValue("alpha") as McpServerConfiguration.StreamableHttp
-                        val enabled = initial.copy(mcpServers = mapOf("alpha" to config.copy(enabled = true)))
-                        assertTrue(global.compareAndSetSettings(initial, enabled))
-                        val first = global.mcpService.clients.first { "alpha" in it }.getValue("alpha")
-                        first.state.first { it == McpClientState.AuthenticationBlocked }
-                        assertTrue(global.compareAndSetSettings(enabled, enabled))
-                        assertSame(first, global.mcpService.clients.value["alpha"])
-                        val renamed = enabled.copy(mcpServers = mapOf("beta" to config.copy(enabled = true)))
-                        assertTrue(global.compareAndSetSettings(enabled, renamed))
-                        val next = global.mcpService.clients.first { "beta" in it && "alpha" !in it }.getValue("beta")
-                        assertNotSame(first, next)
-                        assertTrue(global.compareAndSetSettings(renamed, initial))
-                        global.mcpService.clients.first { it.isEmpty() }
-                        global.mcpServers.first { it.singleOrNull()?.serverName == "alpha" && !it.single().enabled }
-                    }
-                } finally {
-                    catalog.close()
+        val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), initial)
+        kotlinx.coroutines.coroutineScope {
+            val catalog = ownedOpenAiModelCatalog(
+                client = mockOpenAiClient { listModels { awaitCancellation() } },
+                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+            )
+            try {
+                withBackendGlobalState(
+                    unified, catalog,
+                    tokenRefresher = { error("No initialized credentials in this test.") },
+                    loginPreparer = { error("No login in this test.") },
+                ) { global ->
+                    global.mcpServers.first { it.singleOrNull()?.enabled == false }
+                    assertTrue(global.mcpService.clients.value.isEmpty())
+                    val config = initial.mcpServers.getValue("alpha") as McpServerConfiguration.StreamableHttp
+                    val enabled = initial.copy(mcpServers = mapOf("alpha" to config.copy(enabled = true)))
+                    assertTrue(global.compareAndSetSettings(initial, enabled))
+                    val first = global.mcpService.clients.first { "alpha" in it }.getValue("alpha")
+                    first.state.first { it == McpClientState.AuthenticationBlocked }
+                    assertTrue(global.compareAndSetSettings(enabled, enabled))
+                    assertSame(first, global.mcpService.clients.value["alpha"])
+                    val renamed = enabled.copy(mcpServers = mapOf("beta" to config.copy(enabled = true)))
+                    assertTrue(global.compareAndSetSettings(enabled, renamed))
+                    val next = global.mcpService.clients.first { "beta" in it && "alpha" !in it }.getValue("beta")
+                    assertNotSame(first, next)
+                    assertTrue(global.compareAndSetSettings(renamed, initial))
+                    global.mcpService.clients.first { it.isEmpty() }
+                    global.mcpServers.first { it.singleOrNull()?.serverName == "alpha" && !it.single().enabled }
                 }
+            } finally {
+                catalog.close()
             }
-        } finally {
-            deleteGlobalTestTree(root)
         }
     }
     test("backend and frontend hook CAS validate added or changed environment ids while keeping unchanged bindings") {
         val available = mutableSetOf("env-live")
-        withGlobalFixture(isStdioEnvironmentAvailable = { it in available }) { global, _, _, _ ->
+        withGlobalFixture(isStdioEnvironmentAvailable = { it in available }) { global, _, _ ->
             val backendInitial = global.settings.value
             val validBackendHook = io.github.stream29.kodex.rpc.models.NotificationHook(
                 "notify", setOf(io.github.stream29.kodex.rpc.models.NotificationHookType.StopAssistantMessage),
@@ -307,7 +294,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         }
     }
     test("projectedMcpServers preserves oauth summary and persisted authentication immediately after settings mutations") {
-        withGlobalFixture { global, _, _, _ ->
+        withGlobalFixture { global, _, _ ->
             val toggled = global.setMcpServerEnabled("alpha", enabled = true)
             assertTrue(toggled.enabled)
             assertEquals(McpAuthenticationState.Authorized, toggled.authentication)
@@ -352,33 +339,28 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
 private suspend fun withGlobalFixture(
     client: OpenAiClient = mockOpenAiClient { listModels { awaitCancellation() } },
     isStdioEnvironmentAvailable: (suspend (String) -> Boolean)? = null,
-    block: suspend (BackendGlobalState, GlobalTestMcpService, GlobalTestFileSystem, Path) -> Unit,
+    block: suspend (BackendGlobalState, GlobalTestMcpService, InMemoryUnifiedSettingsPersistence) -> Unit,
 ) {
-    val root = Path(SystemTemporaryDirectory, "kodex-rpc-global-${Random.nextLong()}")
-    val fs = GlobalTestFileSystem()
+    val persistence = InMemoryUnifiedSettingsPersistence()
     val service = GlobalTestMcpService()
-    try {
-        val unified = UnifiedSettingsStore.open(root, globalDefaults(), fs)
-        kotlinx.coroutines.coroutineScope {
-            val catalog = ownedOpenAiModelCatalog(
-                client = client,
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
-            )
-            try {
-                withBackendGlobalState(
-                    unified, Path(root, "agents"), root, Path(root, "codex"), catalog,
-                    loginPreparer = { error("No browser login in this fixture.") },
-                    serviceFactory = { _, _ -> service },
-                    isStdioEnvironmentAvailable = isStdioEnvironmentAvailable,
-                ) { global -> block(global, service, fs, root) }
-            } finally {
-                catalog.close()
-            }
+    val unified = UnifiedSettingsStore.open(persistence, globalDefaults())
+    kotlinx.coroutines.coroutineScope {
+        val catalog = ownedOpenAiModelCatalog(
+            client = client,
+            authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+        )
+        try {
+            withBackendGlobalState(
+                unified, catalog,
+                loginPreparer = { error("No browser login in this fixture.") },
+                serviceFactory = { _, _ -> service },
+                isStdioEnvironmentAvailable = isStdioEnvironmentAvailable,
+            ) { global -> block(global, service, persistence) }
+        } finally {
+            catalog.close()
         }
-        assertTrue(service.closed)
-    } finally {
-        deleteGlobalTestTree(root)
     }
+    assertTrue(service.closed)
 }
 
 private class GlobalTestMcpService : McpService {
@@ -386,18 +368,6 @@ private class GlobalTestMcpService : McpService {
     override val authentication = MutableStateFlow<Map<String, McpAuthenticationState>>(emptyMap())
     var closed = false
     override fun close() { closed = true }
-}
-
-private class GlobalTestFileSystem : CoroutineFileSystem by SystemCoroutineFileSystem {
-    var moves = 0
-    var fail = false
-    var beforeMove: suspend () -> Unit = {}
-    override suspend fun atomicMove(source: Path, destination: Path) {
-        beforeMove()
-        if (fail) error("Synthetic persistence failure.")
-        SystemCoroutineFileSystem.atomicMove(source, destination)
-        moves++
-    }
 }
 
 private fun globalDefaults(): BackendSettings = BackendSettings(
@@ -412,9 +382,3 @@ private fun globalDefaults(): BackendSettings = BackendSettings(
         ), enabled = false,
     )),
 )
-
-private suspend fun deleteGlobalTestTree(path: Path) {
-    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
-    if (metadata.isDirectory) SystemCoroutineFileSystem.list(path).forEach { deleteGlobalTestTree(it) }
-    SystemCoroutineFileSystem.delete(path)
-}

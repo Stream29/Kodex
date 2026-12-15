@@ -96,7 +96,6 @@ public expect class RpcGlobalEditor(
     global: RpcGlobalSettings,
     rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
-    launchBaseDirectory: String,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)? = null,
 ) : GlobalSettingsViewModel {
     override val environmentSettings: EnvironmentSettingsViewModel

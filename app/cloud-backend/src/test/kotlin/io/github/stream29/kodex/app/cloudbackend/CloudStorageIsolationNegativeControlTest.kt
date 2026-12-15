@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -173,7 +174,7 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
             withCloudStorageSlot("neg:pg-cross-schema") {
                 val initWithRo: suspend (io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase) -> Unit = { db ->
                     withContext(Dispatchers.IO) {
-                        ensureKodexCloudPostgresSchema(db)
+                        ensureKodexPostgresSchema(db)
                         grantReadOnlySqlRole(db, adminPool().postgres.roUser, enforceReadOnlyRole = false)
                     }
                 }
@@ -223,8 +224,6 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                                 }
                                 SessionsTable.insert {
                                     it[rootAgentId] = seededAgentId.value
-                                    it[cwdEnvironment] = cwd.environmentId
-                                    it[cwdPath] = cwd.path
                                 }
                             }
                         }
@@ -251,7 +250,7 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                     schemaPrefix = "neg_pg_noro",
                     enableReadOnlyPool = false,
                     initializeSchema = { db ->
-                        withContext(Dispatchers.IO) { ensureKodexCloudPostgresSchema(db) }
+                        withContext(Dispatchers.IO) { ensureKodexPostgresSchema(db) }
                     },
                 ) { dbNoRo, nameNoRo ->
                     schemaNoRo = nameNoRo
@@ -415,7 +414,6 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                     val probeKeys = listOf(
                         "${lease.turnKeyPrefix}:probe",
                         "$CommandAdmissionRedisRoot:${lease.commandAdmissionNamespace}:probe",
-                        "$OAuthAttemptRedisRoot:${lease.commandAdmissionNamespace}:probe",
                         "$SubscriptionMuxRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                         "$EnvironmentConnectRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                     )

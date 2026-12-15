@@ -3,8 +3,6 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
@@ -17,7 +15,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
-import io.github.stream29.kodex.rpc.models.ContextPathQuery
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -27,7 +24,6 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.toList
@@ -164,21 +160,17 @@ val rpcPathAdaptersTest by testSuite {
         }
     }
 
-    test("directory and Context cancellation transport failures and Errors are not swallowed") {
+    test("directory cancellation transport failures and Errors are not swallowed") {
         for (failure in listOf(CancellationException("cancelled"), IOException("transport"), AssertionError("bug"))) {
             val rpc = pathTestGlobal { _, _ -> throw failure }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
-            val policy = RpcContextSourcePathPolicy(rpc, "/captured")
-            for ((context, operation) in listOf<Pair<String?, suspend () -> Any>>(
+            for ((context, operation) in listOf<Pair<String, suspend () -> Any>>(
                 "Could not validate directory '/requested'" to { browser.validate("/requested") },
                 "Could not list directory '/requested'" to { browser.load("/requested") },
-                null to { policy.evaluate("~", emptyList()) },
             )) {
                 val actual = when (failure) {
                     is CancellationException -> assertFailsWith<CancellationException> { operation() }
-                    is IOException -> if (context == null) {
-                        assertFailsWith<IOException> { operation() }
-                    } else {
+                    is IOException -> {
                         val wrapped = assertFailsWith<IllegalStateException> { operation() }
                         assertTrue(wrapped.message.orEmpty().startsWith(context))
                         assertTrue("launch directory: '/captured'" in wrapped.message.orEmpty())
@@ -189,33 +181,6 @@ val rpcPathAdaptersTest by testSuite {
                 }
                 assertSame(failure, actual)
             }
-        }
-    }
-
-    test("Context forwards frozen spelling and original ordering without local normalization or merging") {
-        runTest {
-            val originals = mutableListOf("~\\kept", "C:relative", "\\\\host\\share\\资料", "/has\$dollar", "")
-            val snapshot = originals.toList()
-            val entered = CompletableDeferred<ContextPathQuery>()
-            val reply = CompletableDeferred<ContextPathEvaluation>()
-            val rpc = pathTestGlobal { method, body ->
-                assertEquals("evaluateContextPaths", method)
-                entered.complete(body as ContextPathQuery)
-                reply.await()
-            }
-            val policy = RpcContextSourcePathPolicy(rpc, "C:\\launch")
-            val pending = async { policy.evaluate("  ~/original spelling  ", originals) }
-            val query = entered.await()
-            originals.clear()
-            assertEquals(snapshot, query.originalPaths)
-            assertEquals("  ~/original spelling  ", query.candidate)
-            assertEquals("C:\\launch", query.launchBaseDirectory)
-            val evaluation = ContextPathEvaluation.Evaluated(
-                ContextPathComparison("/backend-key", false),
-                snapshot.map { ContextPathComparison(null, false) },
-            )
-            reply.complete(evaluation)
-            assertSame(evaluation, pending.await())
         }
     }
 

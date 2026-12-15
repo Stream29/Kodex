@@ -71,14 +71,13 @@ internal class CloudCliBackend(
     private val turnStore: TurnStore,
     private val terminals: CloudTerminalOperations?,
     private val connectStore: CloudEnvironmentConnectStore,
-    private val oauthStore: RedisOAuthAttemptStore,
+    private val oauthStore: PostgresOAuthAttemptStore,
     private val backendUrl: () -> String,
     override val clock: Clock,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
 ) : CliCoreBackend, CliOAuthBackend {
     private val agent get() = services.agent
     private val global get() = services.global
-    private val oauth get() = services.oauthAttempts
     override val publicBackendUrl: String? get() = backendUrl().takeIf(String::isNotEmpty)
 
     override suspend fun getEnvironments() = global.getEnvironments()
@@ -357,7 +356,7 @@ internal class CloudCliBackend(
             if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else agent.runWebSearch(agentId, commands)
         }
 
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauth.start(target, oauthStore) }
+    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.start(target) }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {
         val expected = when (target) {
             is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
@@ -366,9 +365,9 @@ internal class CloudCliBackend(
             is CliOAuthResumeTarget.McpLogin -> OAuthTarget.Mcp(target.serverName)
             is CliOAuthResumeTarget.McpAdd -> OAuthTarget.Mcp(target.serverName)
         }
-        oauthStore.read(ref, oauth, expectedTarget = expected)
+        oauthStore.read(ref, expectedTarget = expected)
     }
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.read(ref, oauth)
-    override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observe(ref, oauth)
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauth.releasePending(ref, oauthStore)
+    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.read(ref)
+    override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observe(ref)
+    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.cancel(ref, pendingOnly = true)
 }

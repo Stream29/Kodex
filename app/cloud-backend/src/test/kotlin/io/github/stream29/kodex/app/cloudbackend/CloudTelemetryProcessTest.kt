@@ -477,8 +477,6 @@ private class TelemetryFixture(
             }
             SessionsTable.insert {
                 it[rootAgentId] = id.value
-                it[cwdEnvironment] = cwd.environmentId
-                it[cwdPath] = cwd.path
             }
         }
         PostgresAgentStorage.open(database, id).initialize(KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.Responses(config)))

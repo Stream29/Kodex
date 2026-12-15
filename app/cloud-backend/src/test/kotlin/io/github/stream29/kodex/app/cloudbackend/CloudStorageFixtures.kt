@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.invocation
 import de.infix.testBalloon.framework.core.testScope
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -217,7 +218,6 @@ internal data class CloudRedisNamespaces(
         return listOf(
             "$turnRoot:*",
             "$CommandAdmissionRedisRoot:$commandAdmissionNamespace:*",
-            "$OAuthAttemptRedisRoot:$commandAdmissionNamespace:*",
             "$SubscriptionMuxRedisRootForTest:$commandAdmissionNamespace:*",
             "$EnvironmentConnectRedisRootForTest:$commandAdmissionNamespace:*",
         )
@@ -578,7 +578,7 @@ internal suspend fun <T> withIsolatedCloudPostgresSchema(
     semaphore = semaphore,
     initializeSchema = { database ->
         withContext(Dispatchers.IO) {
-            ensureKodexCloudPostgresSchema(database)
+            ensureKodexPostgresSchema(database)
             if (enableReadOnlyPool) {
                 grantReadOnlySqlRole(database, postgres.roUser, enforceReadOnlyRole = false)
             }
@@ -605,7 +605,7 @@ internal suspend fun <T> withIsolatedAuthDatabase(
     semaphore = semaphore,
     initializeSchema = { database ->
         withContext(Dispatchers.IO) {
-            ensureCloudAuthSchema(database)
+            ensureKodexPostgresSchema(database)
         }
     },
 ) { database, _ ->
@@ -737,7 +737,7 @@ internal suspend fun <T> withIsolatedCloudStorage(
                 initializeSchema = { database ->
                     if (initializeCloudSchema) {
                         withContext(Dispatchers.IO) {
-                            ensureKodexCloudPostgresSchema(database)
+                            ensureKodexPostgresSchema(database)
                             if (enableReadOnlyPool) {
                                 grantReadOnlySqlRole(database, postgres.roUser, enforceReadOnlyRole = false)
                             }

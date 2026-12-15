@@ -16,24 +16,12 @@ import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import kotlinx.coroutines.CoroutineDispatcher
 
 internal class PostgresBackendAgentSqlService(
-    private val database: PostgresDatabase,
+    database: PostgresDatabase,
     dispatcher: CoroutineDispatcher,
 ) : BackendAgentSqlService {
     private val engine: PostgresAgentSql = PostgresAgentSql(database = database, dispatcher = dispatcher)
 
-    override suspend fun query(sql: String): AgentSqlQueryResult {
-        if (!database.hasReadOnlyPool) {
-            return AgentSqlQueryResult(
-                elapsedMillis = 0L,
-                error = AgentSqlDiagnostic(
-                    code = AgentSqlError.UNAVAILABLE,
-                    message = "Read-only PostgreSQL pool (kodex_sql_ro) is not configured on this cloud backend.",
-                ),
-                engine = "postgresql",
-            )
-        }
-        return engine.query(sql).toRpcResult()
-    }
+    override suspend fun query(sql: String): AgentSqlQueryResult = engine.query(sql).toRpcResult()
 
     override suspend fun schema(): AgentSqlSchemaResult = engine.schema().toRpcSchema()
 }
@@ -56,7 +44,6 @@ private fun PostgresAgentSqlQueryResult.toRpcResult(): AgentSqlQueryResult = Age
 private fun PostgresAgentSqlError.toRpcError(): AgentSqlError = when (this) {
     PostgresAgentSqlError.INVALID_INPUT -> AgentSqlError.INVALID_INPUT
     PostgresAgentSqlError.DENIED -> AgentSqlError.DENIED
-    PostgresAgentSqlError.BUSY -> AgentSqlError.BUSY
     PostgresAgentSqlError.TIMEOUT -> AgentSqlError.TIMEOUT
     PostgresAgentSqlError.VALUE_TOO_LARGE -> AgentSqlError.VALUE_TOO_LARGE
     PostgresAgentSqlError.UNAVAILABLE -> AgentSqlError.UNAVAILABLE
@@ -71,7 +58,7 @@ private fun PostgresAgentSqlSchemaResult.toRpcSchema(): AgentSqlSchemaResult = A
             columns = rel.columns.map { col ->
                 AgentSqlColumn(
                     name = col.name,
-                    sqliteType = col.postgresType,
+                    postgresType = col.postgresType,
                     nullable = col.nullable,
                 )
             },

@@ -81,7 +81,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             }
             createDirectoryPickerViewModel(path, deps, scope, normalized, label)
         },
-        editSettings = { RpcGlobalEditor(settings, global, scope, workingDirectory, startLogin) },
+        editSettings = { RpcGlobalEditor(settings, global, scope, startLogin) },
         editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { global }, scope, accessBackendUrl) },
         login = OpenAiLoginViewModelFactory { target ->
             createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope) }, scope)

@@ -18,8 +18,7 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.settings.UnifiedSettings
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
+import io.github.stream29.kodex.rpc.server.InMemoryUnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelInfo
@@ -566,14 +565,6 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 store.close()
             }
         }
-    }
-}
-
-private class InMemoryUnifiedSettingsPersistence : UnifiedSettingsPersistence {
-    private var stored: UnifiedSettings? = null
-    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = stored ?: defaults
-    override suspend fun save(value: UnifiedSettings) {
-        stored = value
     }
 }
 

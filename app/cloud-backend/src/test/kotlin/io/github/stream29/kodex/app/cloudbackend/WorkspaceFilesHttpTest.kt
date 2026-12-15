@@ -59,8 +59,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.assertContains
@@ -217,12 +215,9 @@ internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(Environmen
             isBrowserActive = { false }, isTokenActive = { it == "operator-token" }, isLiveHost = { false },
         )
         val usedNonces = ConcurrentHashMap.newKeySet<String>()
-        val home = Files.createTempDirectory("kodex-workspace-http-").toFile()
         try {
-            val path = Path(home.path)
             withInMemoryBackendServices(
-                home = path, codexHome = path, agentsHome = path, createClient = { mockOpenAiClient() },
-                openOAuthListener = { _, _, _ -> error("No OAuth listener expected") },
+                createClient = { mockOpenAiClient() },
                 seedDefaultProvider = false, workspaceFiles = CloudWorkspaceFiles { hub },
             ) { services ->
                 val subscriptions = CloudBusinessSubscriptions(this, config)
@@ -250,14 +245,10 @@ internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(Environmen
                         }
                     }
                 }
-                try {
-                    withTimeout(15.seconds) { block(hub) }
-                } finally {
-                    hub.closeAll()
-                }
+                withTimeout(15.seconds) { block(hub) }
             }
         } finally {
-            home.deleteRecursively()
+            hub.closeAll()
         }
     }
 }

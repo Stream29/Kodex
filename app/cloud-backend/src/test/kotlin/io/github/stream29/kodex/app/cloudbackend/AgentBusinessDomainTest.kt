@@ -277,7 +277,6 @@ private suspend fun withRealAgentHttp(
             val cfg = lease.namespaces.serverConfig()
             val bridge = CloudEnvironmentRuntimeBridge(dispatcher = lease.database.ioDispatcher, sharedRedis = lease.redis)
             val registry = AgentCliCredentialRegistry()
-            val oauth = CloudOAuthCallbackHub()
             val providerRepo = PostgresProviderRepository(lease.database)
             val now = kotlin.time.Clock.System.now()
             val seededOAuth = providerRepo.createOAuth(
@@ -300,9 +299,7 @@ private suspend fun withRealAgentHttp(
             )
             val seededProviderId = (seededOAuth as io.github.stream29.kodex.cli.auth.ProviderMutationResult.Success).record.id
             withBackendServicesWithPersistence(
-                home = Path(holder.root.toString(), "home"),
-                codexHome = Path(holder.root.toString(), "codex"),
-                agentsHome = Path(holder.root.toString(), "agents"),
+                settingsPersistence = PostgresUnifiedSettingsPersistence(holder.database),
                 defaults = defaultBackendSettings().copy(
                     newSession = io.github.stream29.kodex.cli.settings.KodexNewSessionSettings(
                         providerConfig = AgentProviderConfig.Responses(seededProviderId, fixtureModel).toSelection(),
@@ -316,7 +313,6 @@ private suspend fun withRealAgentHttp(
                 createClient = { createClient() },
                 providerRepository = providerRepo,
                 turnStore = turns,
-                openOAuthListener = { _, _, _ -> error("OAuth not used in fixture") },
                 createPersistence = { owner, dependencies, admission ->
                     createPostgresBackendPersistence(owner, lease.database, dependencies, admission, environmentBridge = bridge)
                 },
@@ -328,7 +324,7 @@ private suspend fun withRealAgentHttp(
                     consumerGroup = lease.wakeupConsumerGroup,
                 ).use { wakeups ->
                 withCloudBackendServer(
-                    TestBusinessProtocolVersion, cfg, lease.database, tokens, services, oauth, { true },
+                    TestBusinessProtocolVersion, cfg, lease.database, tokens, services, { true },
                     environmentBridge = bridge, agentCliRegistry = registry,
                     turnStore = turns,
                     turnWakeupSource = wakeups.asTurnWakeupSource(),

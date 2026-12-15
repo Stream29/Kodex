@@ -166,9 +166,6 @@ public suspend fun startRpcFrontendFixture(
             SystemCoroutineFileSystem.createDirectories(root)
             val resolvedRoot = SystemCoroutineFileSystem.resolve(root)
             withInMemoryBackendServices(
-                home = resolvedRoot,
-                codexHome = Path(resolvedRoot, "codex"),
-                agentsHome = Path(resolvedRoot, "agents"),
                 defaults = defaultBackendSettings().let {
                     it.copy(
                         sessionTitle = SessionTitleSettings(),

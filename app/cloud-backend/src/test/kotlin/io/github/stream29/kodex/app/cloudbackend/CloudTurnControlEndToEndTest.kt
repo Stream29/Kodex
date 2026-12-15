@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -214,7 +215,7 @@ internal suspend fun withDualCloudBackend(
                 maxAppPoolSize = 8,
                 initializeSchema = { database ->
                     withContext(Dispatchers.IO) {
-                        ensureKodexCloudPostgresSchema(database)
+                        ensureKodexPostgresSchema(database)
                     }
                 },
             ) { database, _ ->
@@ -280,8 +281,6 @@ internal suspend fun withDualCloudBackend(
                                                 streamKey = namespaces.wakeupStreamKey,
                                                 consumerGroup = namespaces.wakeupConsumerGroup,
                                             ).use { wakeupsB ->
-                                                val oauthA = CloudOAuthCallbackHub()
-                                                val oauthB = CloudOAuthCallbackHub()
                                                 val bridgeA = CloudEnvironmentRuntimeBridge(
                                                     dispatcher = database.ioDispatcher,
                                                     sharedRedis = redisA.takeIf { enableSessionTitles },
@@ -294,9 +293,7 @@ internal suspend fun withDualCloudBackend(
                                                 var acpBridgesA: AcpBridgeRegistry? = null
                                                 var acpBridgesB: AcpBridgeRegistry? = null
                                                 withBackendServicesWithPersistence(
-                                                    home = Path(File(tempRoot, "home-a").absolutePath),
-                                                    codexHome = Path(File(tempRoot, "codex-a").absolutePath),
-                                                    agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
+                                                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                                                     defaults = defaultBackendSettings().copy(
                                                         sessionTitle = titleSettings,
                                                         newSession = KodexNewSessionSettings(
@@ -307,9 +304,6 @@ internal suspend fun withDualCloudBackend(
                                                     createClient = { clientA() },
                                                     providerRepository = providerRepository,
                                                     turnStore = turnStoreA,
-                                                    openOAuthListener = { scope, target, candidates ->
-                                                        oauthA.openListener(scope, target, candidates)
-                                                    },
                                                     createPersistence = { owner, deps, admission ->
                                                         createPostgresBackendPersistence(
                                                             owner = owner,
@@ -321,9 +315,7 @@ internal suspend fun withDualCloudBackend(
                                                     },
                                                 ) { servicesA ->
                                                     withBackendServicesWithPersistence(
-                                                        home = Path(File(tempRoot, "home-b").absolutePath),
-                                                        codexHome = Path(File(tempRoot, "codex-b").absolutePath),
-                                                        agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
+                                                        settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                                                         defaults = defaultBackendSettings().copy(
                                                             sessionTitle = titleSettings,
                                                             newSession = KodexNewSessionSettings(
@@ -336,9 +328,6 @@ internal suspend fun withDualCloudBackend(
                                                         providerRepository = providerRepository,
                                                         turnStore = runtimeTurnStoreB,
                                                         streamingContentReader = StreamingContentReader(streamingStoreB::follow),
-                                                        openOAuthListener = { scope, target, candidates ->
-                                                            oauthB.openListener(scope, target, candidates)
-                                                        },
                                                         createPersistence = { owner, deps, admission ->
                                                             createPostgresBackendPersistence(
                                                                 owner = owner,
@@ -365,7 +354,6 @@ internal suspend fun withDualCloudBackend(
                                                             database = database,
                                                             tokenStore = tokenStore,
                                                             services = servicesA,
-                                                            oauthCallbackHub = oauthA,
                                                             environmentBridge = bridgeA,
                                                             acpBridges = acpBridgesA,
                                                             checkRedisReady = { redisA.ping() },
@@ -381,7 +369,6 @@ internal suspend fun withDualCloudBackend(
                                                                 database = database,
                                                                 tokenStore = tokenStore,
                                                                 services = servicesB,
-                                                                oauthCallbackHub = oauthB,
                                                                 environmentBridge = bridgeB,
                                                                 acpBridges = acpBridgesB,
                                                                 checkRedisReady = { redisB.ping() },
@@ -1278,7 +1265,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertIs<TurnState.Active>(ctx.nodeA.services.agent.observeTurnState(agentId).first())
                 assertTrue(ctx.nodeA.services.sessionRepository.getEntry(agentId).running)
                 assertTrue(ctx.nodeA.services.sessionRepository.listEntries().single { it.rootAgentId == agentId }.running)
-                assertTrue(ctx.nodeA.services.global.listSessionGroups().single { it.cwd.path == "/scenario-1" }.hasRunning)
+                assertTrue(ctx.nodeA.services.global.listSessionGroupHeads().single { it.cwd == "/scenario-1" }.partitions.values.any { it.hasRunning })
                 assertTrue(ctx.nodeA.turnStore.listControlsWithVersion(agentId).commands.isEmpty())
 
                 // Cross-instance delete() check: seed an active Turn lease on a child subagent and verify Node A refuses deletion.
@@ -1308,7 +1295,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 release.complete(Unit)
                 ctx.nodeA.turnStore.awaitIdle(agentId)
                 assertEquals(TurnState.NotActive, ctx.nodeA.turnStore.getTurnState(agentId))
-                assertFalse(ctx.nodeA.services.global.listSessionGroups().single { it.cwd.path == "/scenario-1" }.hasRunning)
+                assertFalse(ctx.nodeA.services.global.listSessionGroupHeads().single { it.cwd == "/scenario-1" }.partitions.values.any { it.hasRunning })
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
             }
         }

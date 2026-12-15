@@ -520,7 +520,6 @@ val frontendHttpFoundationTest by testSuite(
         withTimeout(30.seconds) {
             withFixture(listen = false) { f ->
                 val now = Clock.System.now()
-                val oauth = CloudOAuthCallbackHub()
                 RedisTurnStore(
                     client = f.redis,
                     keyPrefix = f.namespaces.turnKeyPrefix,
@@ -528,13 +527,10 @@ val frontendHttpFoundationTest by testSuite(
                 ).use { turns ->
                     lateinit var persistence: BackendPersistence
                     withBackendServicesWithPersistence(
-                        home = Path(f.root.toString(), "schedule-home"),
-                        codexHome = Path(f.root.toString(), "schedule-codex"),
-                        agentsHome = Path(f.root.toString(), "schedule-agents"),
+                        settingsPersistence = PostgresUnifiedSettingsPersistence(f.database),
                         clock = Clock.System,
                         turnStore = turns,
                         createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
-                        openOAuthListener = { _, _, _ -> error("OAuth not used in the schedule test") },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }
                         },
@@ -551,7 +547,6 @@ val frontendHttpFoundationTest by testSuite(
                             database = f.database,
                             tokenStore = f.tokens,
                             services = services,
-                            oauthCallbackHub = oauth,
                             checkRedisReady = { f.redis.ping() },
                             enableTurnWakeupWorker = false,
                             enableTurnWatchdog = false,
@@ -1081,7 +1076,7 @@ private fun FrontendHttpFixture.seedScheduleSessions() {
         val config = """'{"type":"responses","providerId":"test-provider","model":"test-model"}'::jsonb"""
         exec("INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config) " +
             "VALUES (37, 37, 'fixture', '/work', $config), (38, 38, 'fixture', '/work', $config)")
-        exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (37, 'fixture', '/work'), (38, 'fixture', '/work')")
+        exec("INSERT INTO sessions (root_agent_id) VALUES (37), (38)")
     }
 }
 private val spawnBody = body(SessionSpawnRequest.serializer(),

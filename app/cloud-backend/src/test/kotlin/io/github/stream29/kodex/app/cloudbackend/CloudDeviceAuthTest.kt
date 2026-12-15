@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -27,6 +28,7 @@ import kotlinx.coroutines.withContext
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -37,92 +39,113 @@ private const val ApprovalPath = "/auth/device"
 private const val StartPath = "/api/v1/auth/device/start"
 private const val PollPath = "/api/v1/auth/device/poll"
 
-private class DeviceTestClock {
-    private var seconds = 0L
-    fun nanoTime(): Long = seconds * 1_000_000_000
-    fun advance(seconds: Long) {
-        this.seconds += seconds
+val deviceAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("canonicalize only valid user codes and reject inconsistent role bindings") {
+        assertEquals("ABCD-2345", canonicalDeviceUserCode(" abcd2345 "))
+        assertEquals("ABCD-2345", canonicalDeviceUserCode("abcd-2345"))
+        assertNull(canonicalDeviceUserCode("<script>"))
+        assertNull(DeviceTokenTarget.parse("frontend", "Laptop", "node"))
+        assertNull(DeviceTokenTarget.parse("agent", "Laptop", null))
     }
 }
 
-val deviceAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("enforce initial and subsequent polling cadence and the fixed five-minute expiry") {
-        val clock = DeviceTestClock()
-        val auth = CloudDeviceAuth(clock::nanoTime)
-        val target = assertNotNull(DeviceTokenTarget.parse("frontend", "Laptop", null))
-        val started = assertNotNull(auth.start(target, "source"))
-
-        assertEquals(5, started.intervalSeconds)
-        assertEquals(43, started.deviceCode.length)
-        assertEquals(started.userCode, canonicalDeviceUserCode(started.userCode.lowercase().replace("-", "")))
-        assertNull(canonicalDeviceUserCode("<script>"))
-        assertEquals(CloudDeviceAuth.Poll.Expired, auth.poll(started.userCode))
-        assertEquals(CloudDeviceAuth.Poll.SlowDown(10), auth.poll(started.deviceCode))
-        clock.advance(10)
-        assertEquals(CloudDeviceAuth.Poll.Pending, auth.poll(started.deviceCode))
-        clock.advance(5)
-        assertEquals(CloudDeviceAuth.Poll.SlowDown(15), auth.poll(started.deviceCode))
-        clock.advance(15)
-        assertEquals(CloudDeviceAuth.Poll.Pending, auth.poll(started.deviceCode))
-        clock.advance(269)
-        assertEquals(target, auth.pendingTarget(started.userCode))
-        clock.advance(1)
-        assertEquals(CloudDeviceAuth.Poll.Expired, auth.poll(started.deviceCode))
-        assertNull(auth.pendingTarget(started.userCode))
-        assertFalse(auth.decide(started.userCode, approved = true))
+private suspend fun PostgresDatabase.advanceDeviceTime(seconds: Int) {
+    suspendTransaction {
+        exec(
+            """UPDATE cloud_device_auth SET next_poll_at = next_poll_at - interval '$seconds seconds',
+               expires_at = expires_at - interval '$seconds seconds'""",
+        )
     }
-
-    test("only one concurrent poll claims an approval and a denial is terminal") {
-        val clock = DeviceTestClock()
-        val auth = CloudDeviceAuth(clock::nanoTime)
-        val target = assertNotNull(DeviceTokenTarget.parse("agent", "Workstation", "node"))
-        val approved = assertNotNull(auth.start(target, "source"))
-        val denied = assertNotNull(auth.start(target, "source"))
-        assertNotEquals(approved.deviceCode, denied.deviceCode)
-        assertNotEquals(approved.userCode, denied.userCode)
-        assertTrue(auth.decide(approved.userCode, approved = true))
-        assertFalse(auth.decide(approved.userCode, approved = false))
-        assertTrue(auth.decide(denied.userCode, approved = false))
-        assertFalse(auth.decide(denied.userCode, approved = true))
-
-        clock.advance(5)
-        val results = coroutineScope {
-            List(8) { async(Dispatchers.Default) { auth.poll(approved.deviceCode) } }.awaitAll()
-        }
-        assertEquals(1, results.count { it == CloudDeviceAuth.Poll.Claimed(target) })
-        assertEquals(7, results.count { it == CloudDeviceAuth.Poll.Expired })
-        assertEquals(CloudDeviceAuth.Poll.Denied, auth.poll(denied.deviceCode))
-        assertEquals(CloudDeviceAuth.Poll.Expired, auth.poll(denied.deviceCode))
-    }
-
-    test("limit active grants globally and per source and reclaim abandoned approvals on expiry") {
-        val clock = DeviceTestClock()
-        val auth = CloudDeviceAuth(clock::nanoTime, maxActive = 2, maxActivePerSource = 1)
-        val target = assertNotNull(DeviceTokenTarget.parse("frontend", "Laptop", null))
-        val abandoned = assertNotNull(auth.start(target, "one"))
-        assertTrue(auth.decide(abandoned.userCode, approved = true))
-        assertNull(auth.start(target, "one"))
-        assertNotNull(auth.start(target, "two"))
-        assertNull(auth.start(target, "three"))
-
-        clock.advance(300)
-        assertNotNull(auth.start(target, "one"))
-        assertEquals(CloudDeviceAuth.Poll.Expired, auth.poll(abandoned.deviceCode))
-    }
-
 }
 
 val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    test("two replicas share polling cadence and atomically issue only one token with its original binding") {
+        val pool = adminPool()
+        withIsolatedAuthDatabase(pool) { db ->
+            openBoundedReadOnlyCopy(db, pool.postgres.credentials).use { peer ->
+                val tokens = PostgresDeviceTokenStore(db)
+                val a = CloudDeviceAuth(db, tokens)
+                val b = CloudDeviceAuth(peer, PostgresDeviceTokenStore(peer))
+                for (target in listOf(
+                    assertNotNull(DeviceTokenTarget.parse("frontend", "Laptop", null)),
+                    assertNotNull(DeviceTokenTarget.parse("agent", "Workstation", "node")),
+                )) {
+                    val started = assertNotNull(a.start(target, "source"))
+                    assertEquals(5, started.intervalSeconds)
+                    assertEquals(43, started.deviceCode.length)
+                    assertNotEquals(started.deviceCode, started.userCode)
+                    assertEquals(target, b.pendingTarget(started.userCode))
+                    assertEquals(CloudDeviceAuth.Poll.Expired, b.poll(started.userCode))
+                    assertEquals(CloudDeviceAuth.Poll.SlowDown(10), b.poll(started.deviceCode))
+                    db.advanceDeviceTime(10)
+                    assertEquals(CloudDeviceAuth.Poll.Pending, a.poll(started.deviceCode))
+                    assertTrue(b.decide(started.userCode, approved = true))
+                    assertFalse(a.decide(started.userCode, approved = false))
+                    assertEquals(CloudDeviceAuth.Poll.SlowDown(15), b.poll(started.deviceCode))
+                    db.advanceDeviceTime(15)
+                    val results = coroutineScope {
+                        listOf(a, b).map { async { it.poll(started.deviceCode) } }.awaitAll()
+                    }
+                    val issued = results.filterIsInstance<CloudDeviceAuth.Poll.Claimed>().single().issued
+                    assertEquals(1, results.count { it == CloudDeviceAuth.Poll.Expired })
+                    val stored = assertNotNull(tokens.verifyDeviceToken(issued.plaintextToken))
+                    assertEquals(target.label, stored.label)
+                    assertEquals(target.role, stored.role)
+                    assertEquals(target.environmentId, stored.boundEnvironmentId)
+                    assertEquals(1, tokens.listTokens().count { it.label == target.label })
+                }
+            }
+        }
+    }
+
+    test("a failed token write rolls the claim back") {
+        withIsolatedAuthDatabase(adminPool()) { db ->
+            val tokens = PostgresDeviceTokenStore(db)
+            val auth = CloudDeviceAuth(db, tokens)
+            val started = assertNotNull(auth.start(DeviceTokenTarget(TokenRole.FrontendClient, "", null), "source"))
+            assertTrue(auth.decide(started.userCode, approved = true))
+            db.advanceDeviceTime(5)
+            assertFailsWith<IllegalArgumentException> { auth.poll(started.deviceCode) }
+            assertFailsWith<IllegalArgumentException> { auth.poll(started.deviceCode) }
+            assertTrue(tokens.listTokens().isEmpty())
+        }
+    }
+
+    test("share admission limits across replicas, expire abandoned approvals and consume denials once") {
+        val pool = adminPool()
+        withIsolatedAuthDatabase(pool) { db ->
+            openBoundedReadOnlyCopy(db, pool.postgres.credentials).use { peer ->
+                val a = CloudDeviceAuth(db, PostgresDeviceTokenStore(db), maxActive = 2, maxActivePerSource = 1)
+                val b = CloudDeviceAuth(peer, PostgresDeviceTokenStore(peer), maxActive = 2, maxActivePerSource = 1)
+                val target = assertNotNull(DeviceTokenTarget.parse("frontend", "Laptop", null))
+                val abandoned = coroutineScope {
+                    listOf(a, b).map { async { it.start(target, "one") } }.awaitAll().filterNotNull().single()
+                }
+                assertTrue(b.decide(abandoned.userCode, approved = true))
+                assertNull(a.start(target, "one"))
+                val denied = assertNotNull(a.start(target, "two"))
+                assertNull(b.start(target, "three"))
+                assertTrue(b.decide(denied.userCode, approved = false))
+                assertFalse(a.decide(denied.userCode, approved = true))
+                db.advanceDeviceTime(5)
+                assertEquals(CloudDeviceAuth.Poll.Denied, a.poll(denied.deviceCode))
+                assertEquals(CloudDeviceAuth.Poll.Expired, b.poll(denied.deviceCode))
+                db.advanceDeviceTime(295)
+                assertEquals(CloudDeviceAuth.Poll.Expired, b.poll(abandoned.deviceCode))
+                assertNotNull(a.start(target, "one"))
+            }
+        }
+    }
+
     test("authorize from a browser session, enforce role and Origin, and persist only a claimed scoped token") {
         withIsolatedAuthDatabase(adminPool()) { database ->
             withContext(Dispatchers.IO) {
-            val clock = DeviceTestClock()
             val config = CloudBackendServerConfig(publicBaseUrl = DeviceTestOrigin, insecureHttp = true)
             val proxies = TrustedProxyAllowlist(emptyList())
             val tokens = PostgresDeviceTokenStore(database)
             val registry = AgentCliCredentialRegistry()
-            val auth = CloudDeviceAuth(clock::nanoTime)
+            val auth = CloudDeviceAuth(database, tokens)
             val session = database.transaction { tokens.insertBrowserSession(this, null, BrowserAuthMethod.Password, 3600) }
             val environmentBearer = tokens.createToken("Existing daemon", TokenRole.EnvironmentAgent, EnvironmentId("existing"))
             val agentCli = registry.issue(
@@ -229,7 +252,7 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
                 val slow = sendJson(PollPath, pollBody)
                 slow.assertDevicePollError(HttpStatusCode.TooManyRequests, "slow_down")
                 assertEquals("10", slow.headers[HttpHeaders.RetryAfter])
-                clock.advance(10)
+                database.advanceDeviceTime(10)
                 sendJson(PollPath, pollBody).assertDevicePollError(HttpStatusCode.BadRequest, "pending")
                 val approval = decide(started.userCode, confirmation = started.userCode.lowercase().replace("-", ""))
                 assertEquals(HttpStatusCode.OK, approval.status)
@@ -240,7 +263,7 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
                 assertEquals(HttpStatusCode.Gone, decide(started.userCode).status)
                 assertEquals(1, tokens.listTokens().size) // Only the pre-existing daemon token.
 
-                clock.advance(10)
+                database.advanceDeviceTime(10)
                 val result = sendJson(PollPath, pollBody)
                 assertEquals(HttpStatusCode.OK, result.status)
                 assertEquals("no-store", result.headers[HttpHeaders.CacheControl])
@@ -261,7 +284,7 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
                 assertEquals(HttpStatusCode.OK, decide(denied.userCode, decision = "deny").status)
                 assertEquals(HttpStatusCode.OK, decide(abandoned.userCode).status)
                 assertEquals(HttpStatusCode.OK, decide(frontend.userCode).status)
-                clock.advance(5)
+                database.advanceDeviceTime(5)
                 sendJson(PollPath, """{"device_code":"${denied.deviceCode}"}""")
                     .assertDevicePollError(HttpStatusCode.BadRequest, "denied")
                 val frontendResult = sendJson(PollPath, """{"device_code":"${frontend.deviceCode}"}""")
@@ -269,7 +292,7 @@ val cloudDeviceAuthTest by testSuite(compartment = { CloudStorageConcurrentCompa
                 val issuedFrontend = WireJson.decodeFromString<IssuedDeviceToken>(frontendResult.bodyAsText())
                 assertEquals(TokenRole.FrontendClient, issuedFrontend.record.role)
                 assertNull(issuedFrontend.record.boundEnvironmentId)
-                clock.advance(295)
+                database.advanceDeviceTime(295)
                 sendJson(PollPath, """{"device_code":"${abandoned.deviceCode}"}""")
                     .assertDevicePollError(HttpStatusCode.BadRequest, "expired")
                 assertEquals(3, tokens.listTokens().size)

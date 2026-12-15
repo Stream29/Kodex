@@ -22,7 +22,6 @@ import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.ktor.client.HttpClient
@@ -68,7 +67,6 @@ private val E2eJson = Json { ignoreUnknownKeys = true }
 private data class CloudTlsE2eHarness(
     val lease: IsolatedCloudStorageLease,
     val tokenStore: PostgresDeviceTokenStore,
-    val oauthHub: CloudOAuthCallbackHub,
     val handle: CloudBackendHandle,
     val certFile: File,
     val client: HttpClient,
@@ -93,12 +91,9 @@ private suspend fun withCloudTlsE2eServer(
     ) { lease ->
         val cert = createLoopbackTlsCert(lease.tempDir)
         val tokenStore = PostgresDeviceTokenStore(lease.database)
-        val oauthHub = CloudOAuthCallbackHub()
         val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = lease.database.ioDispatcher)
         withBackendServicesWithPersistence(
-            home = Path(File(lease.tempDir, "home").absolutePath),
-            codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-            agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+            settingsPersistence = PostgresUnifiedSettingsPersistence(lease.database),
             defaults = defaultBackendSettings().copy(
                 sessionTitle = SessionTitleSettings(),
                 newSession = KodexNewSessionSettings(
@@ -112,9 +107,6 @@ private suspend fun withCloudTlsE2eServer(
                 mockOpenAiClient {
                     listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                 }
-            },
-            openOAuthListener = { scope, target, candidates ->
-                oauthHub.openListener(scope, target, candidates)
             },
             createPersistence = { owner, deps, admission ->
                 createPostgresBackendPersistence(
@@ -136,7 +128,6 @@ private suspend fun withCloudTlsE2eServer(
                 database = lease.database,
                 tokenStore = tokenStore,
                 services = services,
-                oauthCallbackHub = oauthHub,
                 checkRedisReady = { lease.redis.ping() },
                 checkTurnWakeupWorkerReady = { true },
                 environmentBridge = environmentBridge,
@@ -149,7 +140,6 @@ private suspend fun withCloudTlsE2eServer(
                         CloudTlsE2eHarness(
                             lease = lease,
                             tokenStore = tokenStore,
-                            oauthHub = oauthHub,
                             handle = handle,
                             certFile = cert.certFile,
                             client = client,
@@ -749,18 +739,12 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
             ) { lease ->
                 val tokenStore = PostgresDeviceTokenStore(lease.database)
                 val issued = tokenStore.createToken("proxy-test")
-                val oauthHub = CloudOAuthCallbackHub()
                 withBackendServicesWithPersistence(
-                    home = Path(File(lease.tempDir, "home").absolutePath),
-                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(lease.database),
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = InMemoryTurnStore(),
                     createClient = {
                         mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
-                    },
-                    openOAuthListener = { scope, target, candidates ->
-                        oauthHub.openListener(scope, target, candidates)
                     },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(owner, lease.database, deps, admission)
@@ -775,7 +759,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                             database = lease.database,
                             tokenStore = tokenStore,
                             services = services,
-                            oauthCallbackHub = oauthHub,
                             checkRedisReady = { lease.redis.ping() },
                             checkTurnWakeupWorkerReady = { true },
                             sharedRedis = lease.redis,
@@ -803,7 +786,6 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                             database = lease.database,
                             tokenStore = tokenStore,
                             services = services,
-                            oauthCallbackHub = oauthHub,
                             checkRedisReady = { lease.redis.ping() },
                             checkTurnWakeupWorkerReady = { true },
                             sharedRedis = lease.redis,
@@ -831,7 +813,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
         }
     }
 
-    test("Cloud OAuth endpoints deliver MCP HTTPS callback atomically and serve OpenAI probe + device code flow over HTTPS") {
+    test("Unknown MCP HTTPS callbacks are rejected without caching or exposing the referrer") {
         withTimeout(60.seconds) {
             withCloudTlsE2eServer(
                 adminPool = adminPool(),
@@ -843,31 +825,10 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 val client = harness.client
                 val issued = harness.tokenStore.createToken("oauth-test")
 
-                // 1. MCP HTTPS callback delivered atomically to armed listener
-                val listener = harness.oauthHub.openListener(
-                    scope = this,
-                    target = OAuthTarget.Mcp("github"),
-                    candidates = harness.oauthHub.candidateRedirectUris(baseHttps, OAuthTarget.Mcp("github")),
-                )
-                try {
-                    listener.armStateWithAdmission("mcp-state-xyz") { true }
-                    val callbackWaiter = async { listener.awaitCallback() }
-
-                    val cbResp = client.get("$baseHttps/oauth/mcp/callback?state=mcp-state-xyz&code=mcp-auth-code-99")
-                    assertEquals(HttpStatusCode.OK, cbResp.status)
-                    assertEquals("no-store", cbResp.headers[HttpHeaders.CacheControl])
-                    assertEquals("no-referrer", cbResp.headers["Referrer-Policy"])
-                    assertEquals(
-                        "$baseHttps/oauth/mcp/callback?state=mcp-state-xyz&code=mcp-auth-code-99",
-                        callbackWaiter.await(),
-                    )
-
-                    // Replay rejected (single-use)
-                    val replayResp = client.get("$baseHttps/oauth/mcp/callback?state=mcp-state-xyz&code=mcp-auth-code-99")
-                    assertEquals(HttpStatusCode.BadRequest, replayResp.status)
-                } finally {
-                    listener.closeAndJoin()
-                }
+                val cbResp = client.get("$baseHttps/oauth/mcp/callback?state=mcp-state-xyz&code=mcp-auth-code-99")
+                assertEquals(HttpStatusCode.BadRequest, cbResp.status)
+                assertEquals("no-store", cbResp.headers[HttpHeaders.CacheControl])
+                assertEquals("no-referrer", cbResp.headers["Referrer-Policy"])
 
                 // 2. Deleted OAuth device-auth & environment REST stubs are no longer wired
                 assertEquals(

@@ -56,6 +56,7 @@ public actual class McpServiceImpl internal constructor(
     private val processClientFactory: () -> ProcessClient = { scope.ProcessClient() },
     private val ownsProcessClient: Boolean = true,
     private val stdioWorkingDirectoryOverride: Path? = null,
+    private val coordinateRefresh: McpRefreshCoordinator? = null,
 ) : McpService, CoroutineScope by scope {
     actual override val coroutineContext: CoroutineContext
         get() = scope.coroutineContext
@@ -189,9 +190,9 @@ public actual class McpServiceImpl internal constructor(
     ): McpClientOwner {
         val authorizationMutex = Mutex()
         val serverHttpClient = if (configuration is McpServerConfiguration.StreamableHttp) {
-            requireHttpClient().withMcpAuthorization { forceRefresh ->
+            requireHttpClient().withMcpAuthorization { rejectedToken ->
                 authorizationMutex.withLock {
-                    authorizationToken(name, forceRefresh)
+                    authorizationToken(name, rejectedToken)
                 }
             }
         } else {
@@ -228,12 +229,14 @@ public actual class McpServiceImpl internal constructor(
 
     private suspend fun authorizationToken(
         serverName: String,
-        forceRefresh: Boolean,
+        rejectedToken: String?,
     ): String? {
         val current = settings.value.mcpServers[serverName]
             as? McpServerConfiguration.StreamableHttp
             ?: return null
         val initialized = current.oauth as? McpOAuthConfiguration.Initialized ?: return null
+        val forceRefresh = rejectedToken != null
+        if (forceRefresh && rejectedToken != initialized.accessToken.value) return initialized.accessToken.value
         val expiresSoon = initialized.expiresAtEpochSeconds?.let { expiresAt ->
             expiresAt <= Clock.System.now().epochSeconds + OAuthRefreshSkewSeconds
         } ?: false
@@ -264,18 +267,21 @@ public actual class McpServiceImpl internal constructor(
         updateAuthentication(serverName, McpAuthenticationState.Refreshing)
         var refreshedCredentials: McpOAuthConfiguration.Initialized? = null
         return try {
-            val refreshed = refresher.refresh(initialized)
-            refreshedCredentials = refreshed
-            val persisted = store.update { configurations ->
-                val latest = configurations[serverName]
-                    as? McpServerConfiguration.StreamableHttp
-                    ?: return@update configurations
-                if (latest.oauth != initialized) return@update configurations
-                configurations + (serverName to latest.copy(oauth = refreshed))
+            suspend fun exchangeAndSave(): McpOAuthConfiguration.Initialized? {
+                val refreshed = refresher.refresh(initialized)
+                refreshedCredentials = refreshed
+                val persisted = store.update { configurations ->
+                    val latest = configurations[serverName] as? McpServerConfiguration.StreamableHttp
+                        ?: return@update configurations
+                    if (latest.oauth != initialized) return@update configurations
+                    configurations + (serverName to latest.copy(oauth = refreshed))
+                }
+                val latest = persisted[serverName] as? McpServerConfiguration.StreamableHttp
+                return latest?.oauth as? McpOAuthConfiguration.Initialized
             }
-            val latest = persisted[serverName]
-                as? McpServerConfiguration.StreamableHttp
-            val token = (latest?.oauth as? McpOAuthConfiguration.Initialized)?.accessToken?.value
+            val credentials = if (coordinateRefresh == null) exchangeAndSave()
+                else coordinateRefresh.coordinate(serverName, initialized, ::exchangeAndSave)
+            val token = credentials?.accessToken?.value
             updateAuthentication(
                 serverName,
                 if (token == null) {
@@ -349,6 +355,7 @@ public actual fun CoroutineScope.McpServiceImpl(
     stdioWorkingDirectoryOverride: Path?,
     httpClientFactory: (() -> HttpClient)?,
     processClientFactory: (() -> ProcessClient)?,
+    coordinateRefresh: McpRefreshCoordinator?,
 ): McpServiceImpl {
     val trimmedNames = settings.value.mcpServers.keys.map(String::trim)
     require(trimmedNames.none(String::isEmpty)) { "An MCP server name must not be blank." }
@@ -364,6 +371,7 @@ public actual fun CoroutineScope.McpServiceImpl(
             processClientFactory = processClientFactory ?: { serviceScope.ProcessClient() },
             ownsProcessClient = processClientFactory == null,
             stdioWorkingDirectoryOverride = stdioWorkingDirectoryOverride,
+            coordinateRefresh = coordinateRefresh,
         )
     }
 }

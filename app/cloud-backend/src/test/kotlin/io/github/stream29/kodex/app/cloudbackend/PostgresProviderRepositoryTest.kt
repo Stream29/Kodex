@@ -15,6 +15,9 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.server.CredentialDiagnostic
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -29,6 +32,53 @@ val postgresProviderRepositoryTest by testSuite(
     compartment = { CloudStorageConcurrentCompartment },
 ) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
+    test("OAuth login commits with the provider and a lost claim rolls back both create and relogin") {
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "provlogin") { database, _ ->
+            val repo = PostgresProviderRepository(database)
+            val now = Instant.parse("2026-12-04T00:00:00Z")
+            val payload = CredentialWritePayload(
+                authMode = "chatgpt", accountId = "acct", email = null, planType = null,
+                tokens = OpenAiSubscriptionTokens("id", "access", "refresh", "acct"),
+                expiresAt = now + 3600.seconds, lastRefreshAt = now,
+            )
+            val create = AttemptRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val relogin = AttemptRef("BBBBBBBBBBBBBBBBBBBBBA")
+            database.suspendTransaction {
+                exec(
+                    """INSERT INTO cloud_oauth_attempts
+                       (attempt_id, target_json, context_json, status, expires_at, updated_at)
+                       VALUES ('${create.value}', '{}', '{}', 'EXCHANGING', now() + interval '1 minute', now()),
+                              ('${relogin.value}', '{}', '{}', 'EXCHANGING', now() + interval '1 minute', now())""",
+                )
+            }
+            suspend fun status(ref: AttemptRef) = database.suspendTransaction {
+                exec("SELECT status FROM cloud_oauth_attempts WHERE attempt_id='${ref.value}'") {
+                    check(it.next())
+                    it.getString(1)
+                }
+            }
+            withContext(OAuthCommit(create, mcp = false)) {
+                assertIs<ProviderMutationResult.Success>(repo.createOAuth("work", "Work", payload, now))
+                assertEquals("COMMITTED", status(create))
+                assertFailsWith<CredentialDiagnostic> { repo.createOAuth("other", "Other", payload, now) }
+                assertNull(repo.findById("other"))
+                assertFailsWith<CredentialDiagnostic> { repo.commitOAuthRelogin("work", payload, now) }
+                assertEquals(0L, repo.findById("work")?.generation)
+            }
+            withContext(OAuthCommit(relogin, mcp = true)) {
+                assertIs<ProviderMutationResult.Success>(repo.createOAuth("other", "Other", payload, now))
+            }
+            withContext(OAuthCommit(relogin, mcp = false)) {
+                assertEquals(ProviderMutationResult.LabelConflict, repo.createOAuth("dup", "Work", payload, now))
+                assertNull(repo.commitOAuthRelogin("missing", payload, now))
+                assertEquals(1L, repo.commitOAuthRefresh("work", 0L, payload, now)?.generation)
+                assertEquals("EXCHANGING", status(relogin))
+                assertEquals(2L, repo.commitOAuthRelogin("work", payload, now)?.generation)
+                assertEquals("COMMITTED", status(relogin))
+            }
+        }
+    }
 
     test("Postgres cloud_providers table enforces UNIQUE labels, capability upper bounds, CAS generations, non-resurrection, and denies read-only SQL access") {
         withTimeout(45.seconds) {
@@ -90,6 +140,19 @@ val postgresProviderRepositoryTest by testSuite(
                         t0,
                     ),
                 )
+                val replace = UpsertCodexApiProviderRequest(
+                    id = apiProvider.id, expectedGeneration = apiProvider.generation,
+                    label = "Renamed", baseUrl = "https://new.example.test/v1",
+                )
+                val replaced = assertIs<ProviderMutationResult.Success>(repo.upsertCodexApi(replace, t0)).record
+                assertEquals(apiProvider.apiKey, replaced.apiKey)
+                assertEquals(replace.baseUrl, replaced.baseUrl)
+                assertEquals(apiProvider.generation + 1L, replaced.generation)
+                assertEquals(ProviderMutationResult.GenerationConflict, repo.upsertCodexApi(replace, t0))
+                assertIs<ProviderMutationResult.Invalid>(repo.upsertCodexApi(replace.copy(id = created.id), t0))
+                assertNull(repo.commitOAuthRelogin(apiProvider.id, payload1, t0))
+                assertNull(repo.commitOAuthRefresh(apiProvider.id, replaced.generation, payload1, t0))
+                assertEquals(replaced, repo.findByLabel("Renamed"))
                 assertTrue(repo.delete(apiProvider.id))
 
                 // Rename uniqueness, missing row, CAS generation conflict, and model overrides persistence

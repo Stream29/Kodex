@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.app.test
 
-import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
@@ -11,7 +10,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
-import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
@@ -57,7 +55,6 @@ import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -77,7 +74,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
@@ -86,17 +82,13 @@ import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendWorkspaceFiles
 import io.github.stream29.kodex.rpc.server.BackendServices
-import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
-import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.rpc.server.InMemoryBackendEnvironmentShells
-import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -113,18 +105,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import java.net.InetSocketAddress
-import java.net.URI
-import java.net.URLDecoder
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
@@ -157,16 +145,12 @@ public fun createInMemoryBackendPersistence(
  * [BackendPersistence], typed single-stream [InMemoryStreamingStore], and T16e notification hooks.
  */
 public suspend fun <R> withInMemoryBackendServices(
-    home: Path,
-    codexHome: Path,
-    agentsHome: Path,
+    settingsPersistence: UnifiedSettingsPersistence = InMemorySettingsPersistence(),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
-    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener =
-        { _, _, candidates -> openTestLoopbackOAuthListener(candidates) },
     additionalDaemons: List<String> = emptyList(),
     providerRepository: ProviderRepository? = null,
     seedDefaultProvider: Boolean = true,
@@ -203,17 +187,13 @@ public suspend fun <R> withInMemoryBackendServices(
     }
     val notificationSink = AtomicReference<(Notification) -> Unit>({})
     return withBackendServicesWithPersistence(
-        home = home,
-        codexHome = codexHome,
-        agentsHome = agentsHome,
         defaults = effectiveDefaults,
         createLoginClient = createLoginClient,
         createClient = createClient,
         checkAdmission = checkAdmission,
         clock = clock,
-        openOAuthListener = openOAuthListener,
         providerRepository = activeProviderRepository,
-        settingsPersistence = ChangeOnlyFileSettingsPersistence(home),
+        settingsPersistence = settingsPersistence,
         executeFrontendErrorHook = executeFrontendErrorHook,
         createPersistence = { owner, dependencies, admission ->
             TestInMemoryBackendPersistence(
@@ -232,79 +212,6 @@ public suspend fun <R> withInMemoryBackendServices(
             block(services)
         },
     )
-}
-
-private fun openTestLoopbackOAuthListener(candidates: List<String>): OAuthLoopbackListener {
-    val parsedCandidates = candidates.mapNotNull { raw ->
-        runCatching {
-            val uri = URI(raw)
-            val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
-            val port = uri.port.takeIf { it in 1..65535 } ?: return@runCatching null
-            val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/auth/callback"
-            Triple(raw, InetSocketAddress(host, port), Triple(host, port, path))
-        }.getOrNull()
-    }
-    var lastError: Throwable? = null
-    var bound: Pair<HttpServer, Triple<String, Triple<String, Int, String>, String>>? = null
-    for ((raw, address, parts) in parsedCandidates) {
-        try {
-            val server = HttpServer.create(address, 0)
-            bound = server to Triple(raw, parts, parts.third)
-            break
-        } catch (error: Throwable) {
-            lastError = error
-        }
-    }
-    val (server, info) = bound ?: run {
-        if (parsedCandidates.isNotEmpty()) {
-            throw IllegalStateException("Unable to bind any OAuth callback candidate: $candidates", lastError)
-        }
-        val fallback = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val port = fallback.address.port
-        val raw = "http://127.0.0.1:$port/auth/callback"
-        fallback to Triple(raw, Triple("127.0.0.1", port, "/auth/callback"), "/auth/callback")
-    }
-    val (redirectUri, hostPortPath, path) = info
-    val (host, port, _) = hostPortPath
-    val armed = AtomicReference<Pair<String, suspend () -> Boolean>?>(null)
-    val callback = CompletableDeferred<String>()
-    server.createContext(path) { exchange ->
-        val query = exchange.requestURI.rawQuery.orEmpty()
-        val state = query.split('&')
-            .mapNotNull { part ->
-                val eq = part.indexOf('=')
-                if (eq <= 0) null
-                else URLDecoder.decode(part.substring(0, eq), Charsets.UTF_8) to
-                    URLDecoder.decode(part.substring(eq + 1), Charsets.UTF_8)
-            }
-            .firstOrNull { it.first == "state" }
-            ?.second
-        val expected = armed.get()
-        val accepted = expected != null && state == expected.first && runBlocking { expected.second() }
-        if (accepted) {
-            val fullUrl = "http://$host:$port${exchange.requestURI}"
-            val body = "OK".encodeToByteArray()
-            exchange.sendResponseHeaders(200, body.size.toLong())
-            exchange.responseBody.use { it.write(body) }
-            callback.complete(fullUrl)
-        } else {
-            val body = "Invalid OAuth callback".encodeToByteArray()
-            exchange.sendResponseHeaders(400, body.size.toLong())
-            exchange.responseBody.use { it.write(body) }
-        }
-    }
-    server.start()
-    return object : OAuthLoopbackListener {
-        override val redirectUri: String = redirectUri
-        override suspend fun armStateWithAdmission(state: String, admit: suspend () -> Boolean) {
-            armed.set(state to admit)
-        }
-        override suspend fun awaitCallback(): String = callback.await()
-        override suspend fun closeAndJoin() {
-            callback.cancel()
-            server.stop(0)
-        }
-    }
 }
 
 internal class TestInMemoryBackendPersistence(
@@ -369,16 +276,8 @@ internal class TestInMemoryBackendPersistence(
     override val invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true }
 
     private val groupsNonceFlow = MutableStateFlow(1L)
-    private val perGroupNonces = MutableStateFlow<Map<AgentCwd, Long>>(emptyMap())
-    private val notifySessionGroupsChanged: (Set<AgentCwd>) -> Unit = { affectedGroups ->
+    private val notifySessionGroupsChanged: (Set<AgentCwd>) -> Unit = {
         groupsNonceFlow.update { it + 1L }
-        perGroupNonces.update { current ->
-            val updated = current.toMutableMap()
-            for (group in affectedGroups) {
-                updated[group] = (updated[group] ?: 0L) + 1L
-            }
-            updated
-        }
     }
 
     private val sessionStore = InMemorySessionStore()
@@ -429,10 +328,9 @@ internal class TestInMemoryBackendPersistence(
         checkAdmission()
     }
 
-    override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
     private val unifiedCatalog = InMemoryUnifiedSessionCatalog(delegateSessions, scheduleRepository, ::getEnvironments)
     override val unifiedSessionCatalogNonce: Flow<Long>
-        get() = unifiedCatalog.changes(sessionGroupsNonce, getEnvironmentsFlow())
+        get() = unifiedCatalog.changes(groupsNonceFlow, getEnvironmentsFlow())
     override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
@@ -472,53 +370,6 @@ internal class TestInMemoryBackendPersistence(
             hiddenIdleCount = (idle - limit).coerceAtLeast(0),
             selected = neighborhood.selected?.let { project(it) },
             selectedSessionLifecycle = neighborhood.selectedSessionLifecycle,
-        )
-    }
-
-    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = flow {
-        var last: Long? = null
-        perGroupNonces.collect { map ->
-            val value = map[cwd] ?: 0L
-            if (value != last) {
-                last = value
-                emit(value)
-            }
-        }
-    }
-
-    override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
-        ensureAdmission()
-        val entries = delegateSessions.listEntries(includeArchived = true)
-        val grouped = entries.groupBy { it.cwd }
-        return grouped.entries.map { (groupKey, groupEntries) ->
-            BackendSessionGroupSummary(
-                cwd = groupKey,
-                latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
-                hasRunning = groupEntries.any { it.running },
-                hasUnarchived = groupEntries.any { !it.lifecycle.isArchived },
-            )
-        }.sortedWith(
-            compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }
-                .thenBy { it.cwd.environmentId }
-                .thenBy { it.cwd.path },
-        )
-    }
-
-    override suspend fun listSessionsInGroup(
-        cwd: AgentCwd,
-        includeArchived: Boolean,
-        limit: Int?,
-    ): BackendSessionGroupPage {
-        ensureAdmission()
-        val entries = delegateSessions.listEntries(includeArchived = includeArchived).filter { it.cwd == cwd }.sortedWith(
-            compareByDescending<KodexSessionEntry> { it.lastActivityAt }
-                .thenByDescending { it.rootAgentId },
-        )
-        val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
-        val hidden = (entries.size - shown.size).coerceAtLeast(0)
-        return BackendSessionGroupPage(
-            entries = shown,
-            hiddenCount = hidden,
         )
     }
 
@@ -921,24 +772,17 @@ private class PublishingStorage(
     ): AskUserEntry = delegate.answerAskUser(askId, response, timestamp, expectedRevertClock).also { publish() }
 }
 
-private class ChangeOnlyFileSettingsPersistence(
-    private val home: Path,
-    private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
-) : UnifiedSettingsPersistence {
-    private val path = Path(home, "settings.yml")
-    private var lastKnown: UnifiedSettings? = null
+public class InMemorySettingsPersistence : UnifiedSettingsPersistence {
+    private val stored = MutableStateFlow<UnifiedSettings?>(null)
+    public val current: UnifiedSettings? get() = stored.value
+    override val revisions: Flow<Long?> = stored.map { it?.revision }
 
-    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings {
-        val loaded = UnifiedSettingsStore.open(home, defaults.backend, fileSystem).current
-        lastKnown = loaded
-        return loaded
-    }
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = current ?: defaults
 
-    override suspend fun save(value: UnifiedSettings) {
-        if (lastKnown == value && !fileSystem.exists(path)) return
-        val store = UnifiedSettingsStore.open(home, value.backend, fileSystem)
-        store.backendStore.update { value.backend }
-        store.compareAndSetFrontend(store.current.frontend, value.frontend)
-        lastKnown = value
+    override suspend fun save(value: UnifiedSettings): Long? {
+        val previous = current
+        if ((previous?.revision ?: 0L) != value.revision) return null
+        val next = value.copy(revision = value.revision + 1)
+        return if (stored.compareAndSet(previous, next)) next.revision else null
     }
 }

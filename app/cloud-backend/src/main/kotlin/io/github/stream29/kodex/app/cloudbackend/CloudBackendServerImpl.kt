@@ -36,7 +36,6 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAgentSqlBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventWaits
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitAttachmentStore
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WaitAttachmentPolicy
@@ -118,7 +117,6 @@ public suspend fun <R> withCloudBackendServer(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     services: BackendServices,
-    oauthCallbackHub: CloudOAuthCallbackHub,
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
     environmentHub: EnvironmentConnectionHub? = null,
@@ -139,7 +137,6 @@ public suspend fun <R> withCloudBackendServer(
     database = database,
     tokenStore = tokenStore,
     services = services,
-    oauthCallbackHub = oauthCallbackHub,
     checkRedisReady = checkRedisReady,
     checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,
     environmentHub = environmentHub,
@@ -163,7 +160,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
     services: BackendServices,
-    oauthCallbackHub: CloudOAuthCallbackHub,
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: (suspend () -> Boolean)? = null,
     environmentHub: EnvironmentConnectionHub? = null,
@@ -184,7 +180,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
-    val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
     val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
     val environmentConnectStore = CloudEnvironmentConnectStore(
         sharedRedis = sharedRedis,
@@ -220,7 +215,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
         )
     }
     val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
-    val deviceAuth = CloudDeviceAuth()
+    val deviceAuth = CloudDeviceAuth(database, tokenStore)
     val previousBridgeDatabase = environmentBridge?.currentDatabase()
     environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
     environmentBridge?.attachDatabase(database)
@@ -257,6 +252,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
         protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
         acpBridges, environmentTerminalStore,
     )
+    val oauthAttemptStore = PostgresOAuthAttemptStore(
+        database, services.oauth, config.publicBaseUrl ?: "http://localhost:${config.port}",
+        sharedRedis, config.commandAdmissionNamespace, services::ensureAdmission,
+    )
     val cliBackend = CloudCliBackend(
         services, activeTurnStore, terminalOperations, environmentConnectStore, oauthAttemptStore,
         resolvedBackendUrl::get, activeHub.clock,
@@ -284,7 +283,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             if (agentId == null) services.providerTools.generateGlobalImage(arguments)
             else services.agent.generateImage(agentId, arguments)
         }
-        registerCliAgentSqlCommand(CliAgentSqlBackend.fromPostgresDatabase(database))
+        registerCliAgentSqlCommand(services.global::queryAgentSql, services.global::getAgentSqlSchema)
     })
 
     effectiveRegistry.setRevocationListener { revokedIds ->
@@ -370,7 +369,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 passkeyAuth = passkeyAuth,
                 deviceAuth = deviceAuth,
                 activeHub = activeHub,
-                oauthCallbackHub = oauthCallbackHub,
+                oauthAttempts = oauthAttemptStore,
                 onBrowserSessionRevoked = { revokedSessionId ->
                     businessSubscriptions.revokeBrowser(revokedSessionId)
                 },
@@ -389,7 +388,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                 registerGlobalDomains(services)
                 registerAgentDomains(services)
-                registerOAuthDomains(services, oauthAttemptStore)
+                registerOAuthDomains(oauthAttemptStore)
                 terminalOperations?.let { registerEnvironmentTerminalDomains(it) }
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
@@ -448,6 +447,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
+        backgroundScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
         attachmentSweepJob = backgroundScope.launch {
             val wakeups = sharedListenHub?.dynamicEventWakeups
             while (isActive) {

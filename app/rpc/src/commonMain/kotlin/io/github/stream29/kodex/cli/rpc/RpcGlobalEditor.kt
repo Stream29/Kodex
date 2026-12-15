@@ -34,7 +34,6 @@ public actual class RpcGlobalEditor actual constructor(
     private val global: RpcGlobalSettings,
     private val rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
-    launchBaseDirectory: String,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)?,
 ) : GlobalSettingsViewModel {
     private val loginStarter: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt =
@@ -90,7 +89,6 @@ public actual class RpcGlobalEditor actual constructor(
             global,
             global.settings.projectState { it.contextSources },
             writes,
-            RpcContextSourcePathPolicy(rpc, launchBaseDirectory),
             ::write,
         ),
         scope,

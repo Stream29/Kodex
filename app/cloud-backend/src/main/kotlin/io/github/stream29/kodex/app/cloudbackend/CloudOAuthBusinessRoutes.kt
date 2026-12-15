@@ -1,36 +1,26 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
-import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.rpc.server.CredentialDiagnostic
 import io.github.stream29.kodex.rpc.server.credentialFailure
 
-/**
- * Registers the 5 FHP-06 OAuth attempt routes (`G25`, `G27`, `OA-GET`, `OA-SSE`, `OA-REL`)
- * backed by the single-instance [BackendServices.oauthAttempts] owner and [RedisOAuthAttemptStore].
- */
-internal fun CloudBusinessRoutes.registerOAuthDomains(
-    services: BackendServices,
-    oauthAttempts: RedisOAuthAttemptStore,
-) {
-    val owner = services.oauthAttempts
-    owner.attachProjectionSink(oauthAttempts)
-
+internal fun CloudBusinessRoutes.registerOAuthDomains(oauthAttempts: PostgresOAuthAttemptStore) {
     unary(G.startOAuthAttempt) { _, body ->
-        oauthOutcome { owner.start(body.target, oauthAttempts) }
+        oauthOutcome { oauthAttempts.start(body.target) }
     }
     unary(G.getOAuthAttempt) { p, _ ->
-        oauthAttempts.read(p.ref, owner)
+        oauthAttempts.read(p.ref)
     }
     stream(G.observeOAuthAttempt) { p, _ ->
-        oauthAttempts.observe(p.ref, owner)
+        oauthAttempts.observe(p.ref)
     }
     unary(G.releasePendingOAuthAttempt) { p, _ ->
-        owner.releasePending(p.ref, oauthAttempts)
+        oauthAttempts.cancel(p.ref, pendingOnly = true)
     }
     unary(G.cancelOAuthAttempt) { p, _ ->
-        owner.cancel(p.ref, oauthAttempts)
+        oauthAttempts.cancel(p.ref)
     }
 }
 
@@ -42,6 +32,6 @@ internal inline fun <T> oauthOutcome(call: () -> T): T = try {
         ?: credentialFailure("Starting OAuth authorization", failure)
     when (val classified = original.cause) {
         is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect, message = diagnostic.message, cause = diagnostic)
-        else -> throw diagnostic
+        else -> throw BusinessRejected(BusinessErrorCode.INVALID_OAUTH_TARGET, message = diagnostic.message, cause = diagnostic)
     }
 }

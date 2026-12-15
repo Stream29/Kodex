@@ -298,13 +298,10 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                 val sharedRedisClient = lease.redis
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val registry = AgentCliCredentialRegistry()
-                val oauthHub = CloudOAuthCallbackHub()
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                 val turnStore = InMemoryTurnStore()
                 withBackendServicesWithPersistence(
-                    home = Path(File(lease.tempDir, "home").absolutePath),
-                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
@@ -313,7 +310,6 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turnStore,
                     createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
-                    openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(
                             owner = owner,
@@ -330,7 +326,6 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                         database = database,
                         tokenStore = tokenStore,
                         services = services,
-                        oauthCallbackHub = oauthHub,
                         agentCliRegistry = registry,
                         checkRedisReady = { sharedRedisClient.ping() },
                         checkTurnWakeupWorkerReady = { true },

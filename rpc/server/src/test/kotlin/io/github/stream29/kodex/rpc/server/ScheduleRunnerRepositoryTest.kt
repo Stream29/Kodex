@@ -34,7 +34,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -212,9 +211,6 @@ private suspend fun CoroutineScope.withTestDependencies(
     )
     val contextSettings = MutableStateFlow<AgentContextSettings>(
         object : AgentContextSettings {
-            override val agentsHome: Path = Path("/agents")
-            override val kodexHome: Path = Path("/kodex")
-            override val codexHome: Path = Path("/codex")
             override val sources: AgentContextSourceSettings = AgentContextSourceSettings()
         },
     )

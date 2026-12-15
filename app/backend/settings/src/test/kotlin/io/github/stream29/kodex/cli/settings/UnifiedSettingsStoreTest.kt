@@ -3,172 +3,65 @@ package io.github.stream29.kodex.cli.settings
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.rpc.models.NotificationHookType
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
-import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
 
 val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("read missing file has no side effects and writes preserve the other section") {
-        withSettingsDirectory { directory ->
-            val store = UnifiedSettingsStore.open(directory, backendDefaults())
-            assertFalse(SystemCoroutineFileSystem.exists(store.path))
-            val original = store.current
-            val changed = original.frontend.copy(newLineKey = NewLineKey.Enter)
-            assertTrue(store.compareAndSetFrontend(original.frontend, changed))
-            assertEquals(original.backend, store.current.backend)
-            store.backendStore.update { it.withDefaultEnvironment("test-env") }
-            assertEquals(changed, store.current.frontend)
-            val reopened = UnifiedSettingsStore.open(directory, backendDefaults())
-            assertEquals(store.current, reopened.current)
-        }
-    }
-    test("unreloaded manual disk edits do not enter runtime and may be overwritten") {
-        withSettingsDirectory { directory ->
-            val store = UnifiedSettingsStore.open(directory, backendDefaults())
-            SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session: {default_environment_id: test-env}\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
-            assertEquals(null, store.current.backend.newSession.defaultEnvironmentId)
-            assertEquals("test-env", store.readCandidate().backend.newSession.defaultEnvironmentId)
-            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)) }
-            assertEquals(null, store.readCandidate().backend.newSession.defaultEnvironmentId)
-            assertEquals(ReasoningEffort.High, store.readCandidate().backend.sessionTitle.reasoningEffort)
-        }
-    }
-    test("reload validation and concurrent runtime changes cannot partially publish") {
-        withSettingsDirectory { directory ->
-            val store = UnifiedSettingsStore.open(directory, backendDefaults())
-            SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session: {default_environment_id: test-env}\nfrontend:\n  new_line_key: enter\n")
-            val expected = store.current
-            val candidate = store.readCandidate()
-            assertFailsWith<IllegalArgumentException> {
-                store.acceptReload(expected, candidate) { _, _ -> throw IllegalArgumentException("rejected") }
-            }
-            assertEquals(expected, store.current)
-            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)) }
-            assertFalse(store.acceptReload(expected, candidate) { _, _ -> })
-            val latest = store.current
-            assertTrue(store.acceptReload(latest, candidate) { _, _ -> })
-            assertEquals("test-env", store.current.backend.newSession.defaultEnvironmentId)
-            assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
-        }
-    }
-    test("invalid file and invalid frontend hook types never reset runtime state") {
-        withSettingsDirectory { directory ->
-            val store = UnifiedSettingsStore.open(directory, backendDefaults())
-            val old = store.current
-            val bad = CliFrontendSettings(hooks = listOf(NotificationHook("bad", setOf(NotificationHookType.StopAssistantMessage), "cmd", "env-1")))
-            assertFailsWith<IllegalArgumentException> { store.compareAndSetFrontend(old.frontend, bad) }
-            SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session:\n    service_tier: invalid_tier\nfrontend: {}\n")
-            assertFailsWith<IllegalArgumentException> { store.readCandidate() }
-            assertEquals(old, store.current)
-        }
-    }
-    test("custom persistence supports CAS and reload without touching the filesystem") {
-        var persisted: UnifiedSettings? = null
-        val memoryPersistence = object : UnifiedSettingsPersistence {
-            override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = persisted ?: defaults
-            override suspend fun save(value: UnifiedSettings) { persisted = value }
-        }
-        val store = UnifiedSettingsStore.open(memoryPersistence, backendDefaults())
-        assertEquals(backendDefaults(), store.current.backend)
-        assertTrue(store.backendStore.compareAndSet(store.current.backend, store.current.backend.withDefaultEnvironment("env-db")))
-        assertEquals("env-db", persisted?.backend?.newSession?.defaultEnvironmentId)
-        assertTrue(store.compareAndSetFrontend(store.current.frontend, store.current.frontend.copy(newLineKey = NewLineKey.Enter)))
-        assertEquals(NewLineKey.Enter, persisted?.frontend?.newLineKey)
+    val initial = BackendSettings(
+        contextSources = AgentContextSourceSettings(),
+        newSession = KodexNewSessionSettings(),
+        sessionTitle = SessionTitleSettings(),
+        mcpServers = emptyMap(),
+    )
+    val changed = initial.copy(newSession = initial.newSession.copy(defaultEnvironmentId = "test-env"))
 
-        // External DB update is observed via readCandidate + acceptReload.
-        val currentPersisted = requireNotNull(persisted)
-        val external = currentPersisted.copy(backend = currentPersisted.backend.withDefaultEnvironment("env-reloaded"))
-        persisted = external
-        val candidate = store.readCandidate()
-        assertEquals("env-reloaded", candidate.backend.newSession.defaultEnvironmentId)
-        assertTrue(store.acceptReload(store.current, candidate) { _, _ -> })
-        assertEquals("env-reloaded", store.current.backend.newSession.defaultEnvironmentId)
+    test("stale concrete proposals fail and adopt the winning revision, including ABA") {
+        val persistence = MemorySettings(UnifiedSettings(initial, CliFrontendSettings()))
+        val first = UnifiedSettingsStore.open(persistence, initial)
+        val second = UnifiedSettingsStore.open(persistence, initial)
+        assertTrue(first.backendStore.compareAndSet(initial, changed))
+        assertTrue(first.backendStore.compareAndSet(changed, initial))
+        assertFalse(second.backendStore.compareAndSet(initial, changed))
+        assertEquals(first.current, second.current)
+        assertEquals(2L, second.current.revision)
+        assertFailsWith<IllegalArgumentException> {
+            second.backendStore.compareAndSet(initial, changed) { _, _ -> throw IllegalArgumentException() }
+        }
+        assertEquals(2L, persistence.value.revision)
+    }
+
+    test("pure merges retain concurrent frontend changes and stop after three conflicting writes") {
+        val persistence = MemorySettings(UnifiedSettings(initial, CliFrontendSettings()))
+        val store = UnifiedSettingsStore.open(persistence, initial)
+        persistence.conflicts = 2
+        assertEquals(changed, store.backendStore.update { changed })
+        assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
+        assertEquals(3L, store.current.revision)
+        persistence.conflicts = 4
+        assertFailsWith<IllegalStateException> { store.backendStore.update { initial } }
+        assertEquals(1, persistence.conflicts)
+        assertEquals(persistence.value, store.current)
+        assertEquals(changed, store.current.backend)
     }
 }
 
-internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCoroutineFileSystem {
-    var afterWrite: suspend () -> Unit = {}
-    var beforeMove: suspend () -> Unit = {}
-    var afterMove: suspend () -> Unit = {}
-    var afterDelete: suspend () -> Unit = {}
-
-    override suspend fun <T> useSink(
-        path: Path,
-        append: Boolean,
-        mustCreate: Boolean,
-        block: suspend (CoroutineRawSink) -> T,
-    ): T {
-        assertTrue(mustCreate)
-        val result = SystemCoroutineFileSystem.useSink(path, append, mustCreate, block)
-        afterWrite()
-        return result
-    }
-
-    override suspend fun atomicMove(source: Path, destination: Path) {
-        beforeMove()
-        SystemCoroutineFileSystem.atomicMove(source, destination)
-        afterMove()
-    }
-
-    override suspend fun delete(path: Path, mustExist: Boolean) {
-        currentCoroutineContext().ensureActive()
-        SystemCoroutineFileSystem.delete(path, mustExist)
-        afterDelete()
-    }
-}
-
-internal fun backendDefaults(): BackendSettings = BackendSettings(
-    contextSources = AgentContextSourceSettings(),
-    newSession = KodexNewSessionSettings(),
-    sessionTitle = SessionTitleSettings(),
-    mcpServers = emptyMap(),
-)
-
-internal fun BackendSettings.withDefaultEnvironment(id: String): BackendSettings =
-    copy(newSession = newSession.copy(defaultEnvironmentId = id))
-
-internal suspend fun writeFixture(path: Path, text: String) {
-    SystemCoroutineFileSystem.createDirectories(requireNotNull(path.parent))
-    SystemCoroutineFileSystem.writeString(path, text)
-}
-
-internal suspend fun withSettingsDirectory(block: suspend (Path) -> Unit) {
-    val root = Path(SystemTemporaryDirectory, "kodex-settings-${Random.nextLong()}")
-    SystemCoroutineFileSystem.createDirectories(root, mustCreate = true)
-    try {
-        block(Path(root, "settings"))
-    } finally {
-        withContext(NonCancellable) {
-            withTimeout(10.seconds) { deleteSettingsDirectory(root) }
+private class MemorySettings(var value: UnifiedSettings) : UnifiedSettingsPersistence {
+    var conflicts = 0
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = value
+    override suspend fun save(value: UnifiedSettings): Long? {
+        if (conflicts > 0) {
+            conflicts--
+            this.value = this.value.copy(
+                frontend = this.value.frontend.copy(newLineKey = NewLineKey.Enter),
+                revision = this.value.revision + 1,
+            )
         }
+        if (this.value.revision != value.revision) return null
+        this.value = value.copy(revision = value.revision + 1)
+        return this.value.revision
     }
-}
-
-private suspend fun deleteSettingsDirectory(path: Path) {
-    val metadata = SystemCoroutineFileSystem.metadataOrNull(path) ?: return
-    if (metadata.isDirectory) {
-        SystemCoroutineFileSystem.list(path).forEach { deleteSettingsDirectory(it) }
-    }
-    SystemCoroutineFileSystem.delete(path, mustExist = false)
 }

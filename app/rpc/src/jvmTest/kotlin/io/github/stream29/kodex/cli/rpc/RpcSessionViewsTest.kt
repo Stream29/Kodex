@@ -57,6 +57,7 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -938,6 +939,7 @@ internal class FrontendFixture(
 }
 
 internal suspend fun frontend(
+    settingsPersistence: InMemorySettingsPersistence = InMemorySettingsPersistence(),
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { answer() },
     decorate: (RpcClient) -> RpcClient = { it },
     login: OpenAiLoginClient = FixtureLoginClient(),
@@ -963,7 +965,7 @@ internal suspend fun frontend(
     }
     try {
         withInMemoryBackendServices(
-            root, Path(root, "codex"), Path(root, "agents"),
+            settingsPersistence = settingsPersistence,
             defaults = defaultBackendSettings().let {
                 it.copy(
                     sessionTitle = SessionTitleSettings(),

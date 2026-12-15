@@ -29,13 +29,7 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
-import io.github.stream29.kodex.mcp.impl.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.openai.OpenAiAuthState
-import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
-import io.github.stream29.kodex.openai.OpenAiLoginResult
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
@@ -61,7 +55,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -77,25 +70,19 @@ public class BackendMcpRuntime(
 
 /**
  * Owns a complete stateless backend service graph backed by a caller-supplied
- * [BackendPersistence] implementation and optional OAuth callback seam.
+ * [BackendPersistence] implementation.
  */
 public suspend fun <R> withBackendServicesWithPersistence(
-    home: Path = Path("/.kodex"),
-    codexHome: Path = Path("/.codex"),
-    agentsHome: Path = Path("/.agents"),
+    settingsPersistence: UnifiedSettingsPersistence,
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
-    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
-    oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     providerRepository: ProviderRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
-    settingsPersistence: UnifiedSettingsPersistence? = null,
     answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
@@ -107,9 +94,6 @@ public suspend fun <R> withBackendServicesWithPersistence(
     ) -> BackendPersistence,
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R = withBackendServicesCore(
-    home = home,
-    codexHome = codexHome,
-    agentsHome = agentsHome,
     defaults = defaults,
     createLoginClient = createLoginClient,
     createClient = createClient,
@@ -117,10 +101,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     checkAdmission = checkAdmission,
     clock = clock,
     turnStore = turnStore,
-    openOAuthListener = openOAuthListener,
-    oauthCandidates = oauthCandidates,
     mcpRuntime = mcpRuntime,
-    oauthTiming = oauthTiming,
     providerRepository = providerRepository,
     executeFrontendErrorHook = executeFrontendErrorHook,
     settingsPersistence = settingsPersistence,
@@ -133,9 +114,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
 )
 
 internal suspend fun <R> withBackendServicesCore(
-    home: Path = Path("/.kodex"),
-    codexHome: Path = Path("/.codex"),
-    agentsHome: Path = Path("/.agents"),
+    settingsPersistence: UnifiedSettingsPersistence,
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
@@ -143,13 +122,9 @@ internal suspend fun <R> withBackendServicesCore(
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
-    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener,
-    oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
-    oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
     providerRepository: ProviderRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
-    settingsPersistence: UnifiedSettingsPersistence? = null,
     answerTransaction: AskUserAnswerTransaction? = null,
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
@@ -167,25 +142,9 @@ internal suspend fun <R> withBackendServicesCore(
     var client: Client? = null
     var failure: Throwable? = null
     try {
-        val unified = if (settingsPersistence != null) {
-            UnifiedSettingsStore.open(settingsPersistence, defaults)
-        } else {
-            UnifiedSettingsStore.open(home, defaults)
-        }
+        val unified = UnifiedSettingsStore.open(settingsPersistence, defaults)
         val store = unified.backendStore
-        val persistenceTracker = OAuthPersistenceTracker()
-        val rawLoginClient = createLoginClient().also { login = it }
-        val loginClient = object : LoginClient by rawLoginClient {
-            override suspend fun exchangeAuthorizationCode(
-                request: OpenAiAuthorizationCodeExchange,
-            ): OpenAiLoginResult<OpenAiSubscriptionTokens> {
-                val result = rawLoginClient.exchangeAuthorizationCode(request)
-                if (result is OpenAiResult.Success) {
-                    persistenceTracker.markPersistenceStarted(request.authorizationCode)
-                }
-                return result
-            }
-        }
+        val loginClient = createLoginClient().also { login = it }
         val fallbackAuthState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
         val fallbackAuthStore = object : OpenAiAuthStore {
             override val state: StateFlow<OpenAiAuthState> = fallbackAuthState.asStateFlow()
@@ -205,65 +164,15 @@ internal suspend fun <R> withBackendServicesCore(
             it.start()
         }
         val mcpOAuth = owner.DefaultMcpOAuthClient()
-        val trackingMcpPreparer = McpOAuthLoginPreparer { config ->
-            val prepared = mcpOAuth.prepare(config)
-            PreparedMcpOAuthLogin(
-                preparedConfiguration = prepared.preparedConfiguration,
-                state = prepared.state,
-                authorizationUrl = prepared.authorizationUrl,
-            ) { code ->
-                val initialized = prepared.exchangeCode(code)
-                persistenceTracker.markPersistenceStarted(code)
-                initialized
-            }
-        }
         withBackendGlobalState(
             unified = unified,
-            agentsHome = agentsHome,
-            kodexHome = home,
-            codexHome = codexHome,
             modelCatalog = providerStore.asDefaultModelCatalogStore(),
             tokenRefresher = mcpOAuth,
-            loginPreparer = trackingMcpPreparer,
+            loginPreparer = mcpOAuth,
             mcpRuntime = mcpRuntime,
         ) { global ->
             val account = BackendAccountState(owner, providerStore)
-            val oauth = BackendOAuth(
-                owner,
-                providerStore,
-                loginClient,
-                global.mcpManager,
-                allowCustomRedirect = true,
-            )
-            val defaultCandidates: (OAuthTarget) -> List<String> = { target ->
-                when (target) {
-                    is OAuthTarget.OpenAi -> emptyList()
-
-                    is OAuthTarget.Mcp -> {
-                        val server = store.settings.value.mcpServers[target.serverName]
-                            as? McpServerConfiguration.StreamableHttp
-                        listOf(requireNotNull(server?.oauth?.client?.redirectUri) { "MCP OAuth is not configured." })
-                    }
-                }
-            }
-            val owned = BackendOwnedOAuth(
-                scope = owner,
-                candidates = oauthCandidates ?: defaultCandidates,
-                begin = oauth::begin,
-                waitingState = oauth::waitingState,
-                holdPendingDeadline = oauth::holdPendingDeadline,
-                complete = oauth::complete,
-                cancelInner = oauth::cancel,
-                releaseInner = oauth::abandonPending,
-                openTargetListener = openOAuthListener,
-                prepareOpenAiDeviceCode = oauth::prepareOpenAiDeviceCode,
-                pollOpenAiDeviceCode = oauth::pollOpenAiDeviceCode,
-                completeOpenAiDeviceCode = oauth::completeOpenAiDeviceCode,
-                callbackDeadline = oauthTiming.prepareAndWait,
-                clock = clock,
-                timing = oauthTiming,
-                persistenceTracker = persistenceTracker,
-            )
+            val oauth = BackendOAuth(providerStore, loginClient, global.mcpManager, mcpOAuth)
             owner.launch(start = CoroutineStart.UNDISPATCHED) {
                 var previousMcp = store.settings.value.mcpServers
                 store.settings.collect { next ->
@@ -273,7 +182,7 @@ internal suspend fun <R> withBackendServicesCore(
                         if (oldHttp.oauth == null) continue
                         val newHttp = currentMcp[name] as? McpServerConfiguration.StreamableHttp
                         if (newHttp == null || newHttp.oauth == null || newHttp.url != oldHttp.url) {
-                            owned.cancelTarget(OAuthTarget.Mcp(name))
+                            oauth.attempts?.cancelTarget(OAuthTarget.Mcp(name))
                         }
                     }
                     previousMcp = currentMcp
@@ -299,7 +208,7 @@ internal suspend fun <R> withBackendServicesCore(
                     }
                 }
             }
-            val effects = BackendFrontendEffectsImpl(owned, oauth, errors)
+            val effects = BackendFrontendEffectsImpl(oauth, errors)
             val dependencies = KodexAgentDependencies(
                 client = api,
                 modelCatalog = global.modelCatalog,
@@ -386,7 +295,6 @@ internal suspend fun <R> withBackendServicesCore(
                     settings = global,
                     account = account,
                     effects = effects,
-                    oauthAttempts = owned,
                     sessions = management,
                     persistence = activePersistence,
                     client = api,
@@ -403,7 +311,7 @@ internal suspend fun <R> withBackendServicesCore(
                     settings = global,
                     notificationBus = notificationBus,
                     persistence = activePersistence,
-                    oauthAttempts = owned,
+                    oauth = oauth,
                 )
                 coroutineScope {
                     val runnerMonitor = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -423,7 +331,6 @@ internal suspend fun <R> withBackendServicesCore(
                     operationFailure,
                     { persistence?.closeAndDrain() },
                     { effects.closeAndJoin() },
-                    { oauth.closeAndJoin() },
                     { account.closeAndJoin() },
                 )
             }
@@ -458,8 +365,10 @@ public class BackendServices internal constructor(
     public val settings: BackendGlobalState,
     private val notificationBus: MutableSharedFlow<Notification>,
     private val persistence: BackendPersistence,
-    public val oauthAttempts: OAuthAttemptOwner,
+    public val oauth: BackendOAuth,
 ) {
+    public fun ensureAdmission(): Unit = persistence.ensureAdmission()
+
     public suspend fun getSchedule(scheduleId: Long): ScheduleRecord? = schedules.get(scheduleId)
 
     private val subscriptions = MutableStateFlow(0)

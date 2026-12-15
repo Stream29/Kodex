@@ -172,7 +172,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                 }
                 val observed = RpcGlobalSettings.open(rpc, this, 80)
-                val page = if (defaults) null else RpcGlobalEditor(observed, rpc, this, home.toString())
+                val page = if (defaults) null else RpcGlobalEditor(observed, rpc, this)
                 val defaultPage = if (defaults) RpcNewSessionSettings(observed, this) else null
                 try {
                     if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("cancelled"))
@@ -499,7 +499,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 )
                 val factory = DefaultNewSessionViewModelFactory(customViews, customViews, customSettings, this)
                 val vm = factory.create(NewSessionViewModelArguments(backendUrl = "https://kodex.example"))
-                val editor = RpcGlobalEditor(customSettings, customServices.global, this, home.toString())
+                val editor = RpcGlobalEditor(customSettings, customServices.global, this)
                 try {
                     assertEquals("", vm.environmentId.value)
                     assertTrue("https://kodex.example" in vm.daemonRegistrationCommand)

@@ -20,9 +20,14 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-internal fun CloudEnvironmentRuntimeBridge.cloudMcpRuntime(tokenStore: PostgresDeviceTokenStore): BackendMcpRuntime =
+internal fun CloudEnvironmentRuntimeBridge.cloudMcpRuntime(
+    tokenStore: PostgresDeviceTokenStore,
+    persistence: PostgresUnifiedSettingsPersistence? = null,
+): BackendMcpRuntime =
     BackendMcpRuntime(
-        createService = { settings, store, refresher -> cloudMcpService(settings, store, refresher, this@cloudMcpRuntime) },
+        createService = { settings, store, refresher ->
+            cloudMcpService(settings, store, refresher, this@cloudMcpRuntime, persistence?.let(::PostgresMcpRefresh))
+        },
         isStdioEnvironmentAvailable = tokenStore::isMcpStdioEnvironmentAvailable,
     )
 
@@ -31,12 +36,13 @@ internal fun CoroutineScope.cloudMcpService(
     store: McpConfigurationStore,
     refresher: McpOAuthTokenRefresher,
     bridge: CloudEnvironmentRuntimeBridge,
+    coordinator: PostgresMcpRefresh? = null,
 ): McpService {
     val initial = settings.value.mcpServers
     validateMcpConfigurationUpdate(initial, initial)
     val scope = supervisorChildScope()
     return try {
-        CloudMcpService(scope, settings, store, refresher, bridge)
+        CloudMcpService(scope, settings, store, refresher, bridge, coordinator)
     } catch (failure: Throwable) {
         scope.cancel()
         throw failure
@@ -50,6 +56,7 @@ private class CloudMcpService(
     store: McpConfigurationStore,
     refresher: McpOAuthTokenRefresher,
     bridge: CloudEnvironmentRuntimeBridge,
+    coordinator: PostgresMcpRefresh?,
 ) : McpService {
     private val httpSettings: StateFlow<McpSettings> = settings.map(::httpOnlySettings)
         .stateIn(scope, SharingStarted.Eagerly, httpOnlySettings(settings.value))
@@ -57,6 +64,7 @@ private class CloudMcpService(
         settings = httpSettings,
         configurationStore = store,
         tokenRefresher = refresher,
+        coordinateRefresh = coordinator,
         processClientFactory = { error("Cloud MCP service must not instantiate ProcessClient.") },
     )
     private val remoteStdioProxyClients = RemoteStdioProxyClients(scope, settings, bridge)

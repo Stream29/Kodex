@@ -9,7 +9,9 @@ import kotlinx.serialization.json.jsonArray
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -41,6 +43,7 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -226,7 +229,6 @@ internal suspend fun withStage404LiveServerLease(
         val sharedRedisClient = lease.redis
         val tempRoot = lease.tempDir
         val tokenStore = PostgresDeviceTokenStore(database)
-        val oauthHub = CloudOAuthCallbackHub()
         val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedisClient)
         val wakeups = Channel<AgentId>(Channel.UNLIMITED)
         val turnStore = if (useRedisTurns) {
@@ -248,11 +250,10 @@ internal suspend fun withStage404LiveServerLease(
         } else {
             null
         }
+        val settingsBus = RedisPubSubBus(sharedRedisClient)
         try {
+            val settings = PostgresUnifiedSettingsPersistence(database, sharedRedisClient, settingsBus, lease.commandAdmissionNamespace)
             withBackendServicesWithPersistence(
-                home = Path(File(tempRoot, "home").absolutePath),
-                codexHome = Path(File(tempRoot, "codex").absolutePath),
-                agentsHome = Path(File(tempRoot, "agents").absolutePath),
                 defaults = defaultBackendSettings().copy(
                     sessionTitle = SessionTitleSettings(),
                     newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
@@ -261,10 +262,8 @@ internal suspend fun withStage404LiveServerLease(
                 createLoginClient = { StubOpenAiLoginClient },
                 createClient = { _ -> createClient() },
                 turnStore = turnStore,
-                mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
-                openOAuthListener = { scope, target, candidates ->
-                    oauthHub.openListener(scope, target, candidates)
-                },
+                settingsPersistence = settings,
+                mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
                 createPersistence = { owner, deps, admission ->
                     createPostgresBackendPersistence(
                         owner = owner,
@@ -287,7 +286,6 @@ internal suspend fun withStage404LiveServerLease(
                     database = database,
                     tokenStore = tokenStore,
                     services = services,
-                    oauthCallbackHub = oauthHub,
                     checkRedisReady = { sharedRedisClient.ping() },
                     checkTurnWakeupWorkerReady = { true },
                     turnStore = turnStore,
@@ -330,6 +328,7 @@ internal suspend fun withStage404LiveServerLease(
             }
         } finally {
             withContext(NonCancellable) {
+                settingsBus.close()
                 redisWakeups?.close()
                 wakeups.close()
                 turnStore.close()
@@ -744,30 +743,33 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
         block = block,
     )
 
-    test("a connected daemon's invalid context root and 2 MiB cap remain explicit failures") {
+    test("a connected daemon reports invalid roots as failures and scan limits as partial results") {
         withTimeout(30.seconds) {
             withLiveServer { _, tokens, _, handle, http, baseHttp, _ ->
                 val id = EnvironmentId("context-error-daemon")
                 val token = tokens.createToken("context-error", TokenRole.EnvironmentAgent, id)
-                val errorsByPath = mapOf(
-                    "/invalid" to "Invalid context root",
-                    "/too-large" to "Encoded context scan exceeds the 2 MiB cap",
-                )
                 withTrackOneCloudTestDaemon(baseHttp, handle, id, token.plaintextToken, httpClient = http,
                     handleOperation = { operation ->
                         if (operation is EnvironmentOperation.ScanEnvironmentContext) {
-                            error(errorsByPath.getValue(operation.workingDirectory))
-                        }
-                        null
+                            if (operation.workingDirectory == "/invalid") error("Invalid context root")
+                            EnvironmentOperationResult.EnvironmentContextScanned(
+                                operation.workingDirectory,
+                                listOf(DiscoveredContextFile("/AGENTS.md", "user", "agents_md", "rules")),
+                                truncated = true,
+                            )
+                        } else null
                     },
                 ) {
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
-                    for ((cwd, expected) in errorsByPath) {
-                        val failure = assertFailsWith<IllegalStateException> {
-                            bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, cwd), AgentContextSourceSettings())
-                        }
-                        assertTrue(expected in failure.message.orEmpty(), failure.message)
+                    val failure = assertFailsWith<IllegalStateException> {
+                        bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, "/invalid"), AgentContextSourceSettings())
                     }
+                    assertTrue("Invalid context root" in failure.message.orEmpty(), failure.message)
+                    val partial = assertIs<RemoteContextScan.Available>(
+                        bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, "/limited"), AgentContextSourceSettings()),
+                    )
+                    assertTrue(partial.truncated)
+                    assertEquals("rules", partial.documents.single().content)
                 }
             }
         }
@@ -1032,13 +1034,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
         }
     }
 
-    test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
+    test("PG identity, startup gate, role-scoped token constraints, and environment revocation cascade") {
         withTimeout(60.seconds) {
             withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "stage404", enableReadOnlyPool = false) { database, _ ->
                 val store = PostgresDeviceTokenStore(database)
                 val firstId = store.getBackendInstanceId()
-                // Calling ensureCloudAuthSchema repeatedly preserves the immutable BackendInstanceId.
-                ensureCloudAuthSchema(database)
+                ensureKodexPostgresSchema(database)
                 assertEquals(firstId, store.getBackendInstanceId())
 
                 // Enforce role-to-environmentId binding invariants: EnvironmentAgent requires boundEnvironmentId;
@@ -1110,7 +1111,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 assertFalse(stillValidFe.revoked)
             }
 
-            // Also verify seamless upgrade of legacy cloud_device_tokens schema (missing role / bound_environment_id).
+            // A cloud-only legacy schema must not be mistaken for an empty database.
             withIsolatedPostgresSchema(adminPool(), schemaPrefix = "stage404_upgrade", enableReadOnlyPool = false) { db, _ ->
                 db.transaction {
                     exec(
@@ -1134,13 +1135,14 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         listOf(VarCharColumnType() to sha256Hex("kdx_legacy_secret")),
                     )
                 }
-                ensureCloudAuthSchema(db)
-                val upgradedStore = PostgresDeviceTokenStore(db)
-                val legacyCtx = upgradedStore.verifyTokenContext("kdx_legacy_secret")
-                assertNotNull(legacyCtx)
-                assertEquals(TokenRole.FrontendClient, legacyCtx.role)
-                assertNull(legacyCtx.boundEnvironmentId)
-                assertFalse(legacyCtx.revoked)
+                val error = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+                assertTrue("schema_version" in error.message.orEmpty())
+                db.transaction {
+                    assertEquals(true, exec("SELECT to_regclass('schema_version') IS NULL") { rs ->
+                        check(rs.next())
+                        rs.getBoolean(1)
+                    })
+                }
             }
         }
     }

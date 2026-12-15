@@ -165,7 +165,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     }
                     routing {
                         installCloudHttpRoutes(protocolVersion, config, proxies, database, tokens, registry, admin, password, passkey,
-                            CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
+                            CloudDeviceAuth(database, tokens), hub, null, subscriptions::revokeBrowser, { true }, { true })
                         installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
                             logBusinessObservation(event)

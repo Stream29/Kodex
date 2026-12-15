@@ -7,8 +7,6 @@ import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.classifyAcpUsageEligibility
-import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -23,9 +21,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
@@ -398,12 +393,6 @@ internal class FakeGlobalBackend(
             }
             WorkspaceFileOpenLocalResult(started = false, message = "The test fixture does not launch a desktop application.")
         }
-        unary(G.evaluateContextPaths) { _, query ->
-            ContextPathEvaluation.Evaluated(
-                candidate = contextPathComparison(query.candidate),
-                originalPaths = query.originalPaths.map(::contextPathComparison),
-            )
-        }
 
         unary(G.getFrontendSettings) { _, _ -> frontendSettings.value }
         stream(G.getFrontendSettingsFlow) { _, _ -> frontendSettings }
@@ -507,7 +496,6 @@ internal class FakeGlobalBackend(
             else AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.EnvironmentOffline)
         }
 
-    private fun contextPathComparison(path: String) = ContextPathComparison(path.trim().takeIf(String::isNotEmpty), false)
 
     private fun directoryFailure(environmentId: String): DirectoryQueryFailure? =
         when (environmentsFlow.value.firstOrNull { it.environmentId.value == environmentId }?.status) {
@@ -728,39 +716,13 @@ internal class FakeGlobalBackend(
                 .collect { emit(++nonce) }
         }
 
-        private suspend fun sessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = kernel.mutex.withLock {
-            rootEntriesLocked().filter { includeArchived || !it.lifecycle.isArchived }
-                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
-        }
-
-        private suspend fun rootEntriesLocked(): List<SessionCatalogEntry> = kernel.agents.values
-            .filter { it.agentId == it.rootAgentId }.map { kernel.catalogEntry(it) }
-
-        private suspend fun listSessionGroups(): List<SessionGroupSummary> = kernel.mutex.withLock {
-            rootEntriesLocked().groupBy { it.cwd }.map { (cwd, rows) ->
-                SessionGroupSummary(
-                    cwd = cwd,
-                    latestUpdatedAt = rows.mapNotNull { it.updatedAt }.maxOrNull(),
-                    hasRunning = rows.any { it.running },
-                    hasUnarchived = rows.any { !it.lifecycle.isArchived },
-                )
-            }
-        }
-
-        private suspend fun listSessionsInGroup(query: BusinessRequests.SessionGroupQuery): SessionGroupPage {
-            val cwd = AgentCwd(query.environmentId.trim(), requireNotNull(query.cwd))
-            val entries = sessionCatalog(query.includeArchived).filter { it.cwd == cwd }
-            val shown = query.limit?.takeIf { it >= 0 }?.let(entries::take) ?: entries
-            return SessionGroupPage(cwd, shown, entries.size - shown.size)
-        }
-
         private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = kernel.mutex.withLock { unifiedEntriesLocked() }
 
         private suspend fun unifiedEntriesLocked(): List<UnifiedSessionEntry> {
             val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
             val online = onlineEnvironmentIds()
-            return rootEntriesLocked().map { entry ->
-                val agent = kernel.agents.getValue(entry.rootAgentId)
+            return kernel.agents.values.filter { it.agentId == it.rootAgentId }.map { agent ->
+                val entry = kernel.catalogEntry(agent)
                 val acp = entry.providerConfig as? AgentProviderConfig.Acp
                 val frontier = agent.storage.currentFrontierKind()
                 val ask = agent.storage.hasPendingAsk()

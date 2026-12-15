@@ -177,7 +177,6 @@ private suspend fun withLiveTlsCloudBackend(
         val cert = createLoopbackTlsCert(lease.tempDir)
         val database = lease.database
         val tokenStore = PostgresDeviceTokenStore(database)
-        val oauthHub = CloudOAuthCallbackHub()
         RedisTurnStore(
             lease.redis,
             keyPrefix = lease.turnKeyPrefix,
@@ -191,9 +190,7 @@ private suspend fun withLiveTlsCloudBackend(
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                 lateinit var acpBridges: AcpBridgeRegistry
                 withBackendServicesWithPersistence(
-                    home = Path(File(lease.tempDir, "home").absolutePath),
-                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(
@@ -224,9 +221,6 @@ private suspend fun withLiveTlsCloudBackend(
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    openOAuthListener = { scope, target, candidates ->
-                        oauthHub.openListener(scope, target, candidates)
-                    },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(
                             owner = owner,
@@ -247,7 +241,6 @@ private suspend fun withLiveTlsCloudBackend(
                         database = database,
                         tokenStore = tokenStore,
                         services = services,
-                        oauthCallbackHub = oauthHub,
                         checkRedisReady = { lease.redis.ping() },
                         environmentBridge = environmentBridge,
                         acpBridges = acpBridges,

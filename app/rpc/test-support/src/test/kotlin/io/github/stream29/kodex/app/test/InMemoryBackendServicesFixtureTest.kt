@@ -114,9 +114,6 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     emit(ResponsesStreamEvent.Completed(Response(id = "resp-1", endTurn = true)))
                 }
                 withInMemoryBackendServices(
-                    home = resolvedHome,
-                    codexHome = Path(resolvedHome, "codex"),
-                    agentsHome = Path(resolvedHome, "agents"),
                     defaults = defaultBackendSettings().let {
                         it.copy(
                             sessionTitle = SessionTitleSettings(),
@@ -234,9 +231,6 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                 val resolvedHome = Fs.resolve(home)
                 val client = fixtureModelClient { testAnswer() }
                 withInMemoryBackendServices(
-                    home = resolvedHome,
-                    codexHome = Path(resolvedHome, "codex"),
-                    agentsHome = Path(resolvedHome, "agents"),
                     defaults = defaultBackendSettings().let {
                         it.copy(
                             sessionTitle = SessionTitleSettings(),

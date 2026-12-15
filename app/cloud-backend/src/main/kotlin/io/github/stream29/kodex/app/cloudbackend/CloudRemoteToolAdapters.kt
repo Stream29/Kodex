@@ -354,12 +354,12 @@ public class CloudEnvironmentRuntimeBridge(
                 }
                 when (scan.workingDirectoryStatus) {
                     ContextWorkingDirectoryStatus.Available ->
-                        RemoteContextScan.Available(documents, qualifiedCwd)
+                        RemoteContextScan.Available(documents, qualifiedCwd, scan.truncated)
                     ContextWorkingDirectoryStatus.MissingOrNotDirectory -> {
                         check(documents.all { it.scope == "user" }) {
                             "Invalid context scan: project documents returned for an unavailable working directory."
                         }
-                        RemoteContextScan.WorkingDirectoryMissing(documents, qualifiedCwd)
+                        RemoteContextScan.WorkingDirectoryMissing(documents, qualifiedCwd, scan.truncated)
                     }
                 }
             }

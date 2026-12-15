@@ -339,7 +339,7 @@ public class BackendProviderStore(
             is OpenAiOAuthTarget.Relogin -> repository.commitOAuthRelogin(target.credentialId, payload, now)
                 ?: throw IllegalStateException("The target OAuth provider no longer exists.")
         }
-        syncFromRepository()
+        loadAndSyncProviders()
         bindEmptyDefaultsIfNeeded(committed)
         if (target is OpenAiOAuthTarget.CreateNew) bindFirstTitleProvider(committed, hadAnyLlmBefore)
         committed
@@ -352,7 +352,7 @@ public class BackendProviderStore(
         val hadAnyLlmBefore = repository.hasLlmProvider()
         val result = repository.upsertCodexApi(request, clock.now())
         val record = unwrapMutation(result, request.id ?: request.label)
-        syncFromRepository()
+        loadAndSyncProviders()
         reconcileSettingsReferences()
         bindEmptyDefaultsIfNeeded(record)
         bindFirstTitleProvider(record, hadAnyLlmBefore)
@@ -364,7 +364,7 @@ public class BackendProviderStore(
         val hadAnyLlmBefore = repository.hasLlmProvider()
         val result = repository.updateProvider(request, clock.now())
         val record = unwrapMutation(result, request.id)
-        syncFromRepository()
+        loadAndSyncProviders()
         reconcileSettingsReferences()
         bindFirstTitleProvider(record, hadAnyLlmBefore)
         record.toSummary()
@@ -374,7 +374,7 @@ public class BackendProviderStore(
         childScope.ensureActive()
         if (providerId.isBlank()) return false
         val deleted = repository.delete(providerId)
-        syncFromRepository()
+        loadAndSyncProviders()
         reconcileSettingsReferences()
         deleted
     }
@@ -500,10 +500,21 @@ public class BackendProviderStore(
     // --- Sync, OAuth Refresh & Settings Closure ---
 
     public suspend fun syncFromRepository() {
+        providerMutations.withLock { loadAndSyncProviders() }
+    }
+
+    // Hold providerMutations from the read through publication so an older sweep cannot undo a login.
+    private suspend fun loadAndSyncProviders(): List<StoredProvider> {
+        childScope.ensureActive()
         val rows = repository.listAll()
         val catalogConfigs = mutableListOf<ProviderCatalogConfig>()
         val removedUsageStores = mutableListOf<CodexAccountUsageStore>()
         writes.withLock {
+            childScope.ensureActive()
+            if (rows == loadedRecords.values.toList()) {
+                syncDefaultAuth()
+                return rows
+            }
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
 
@@ -535,12 +546,7 @@ public class BackendProviderStore(
                     }
                 }
             }
-            val preferredId = settingsStore.settings.value.preferredLlmProviderId
-            val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
-                ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
-            val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
-            mutableDefaultAuthState.value = nextAuthState
-            fallbackAuthStateSink?.value = nextAuthState
+            syncDefaultAuth()
             // Publish provider summaries only after usageStores and defaultAuthState are synchronized,
             // so eager collectors (e.g. providers.flatMapLatest { getAccountUsageFlow(...) }) never
             // observe a newly added OAuth provider before its usage store exists.
@@ -548,6 +554,16 @@ public class BackendProviderStore(
         }
         removedUsageStores.forEach { runCatching { it.close() } }
         catalogManager.syncProviders(catalogConfigs)
+        return rows
+    }
+
+    private fun syncDefaultAuth() {
+        val preferredId = settingsStore.settings.value.preferredLlmProviderId
+        val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
+            ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
+        val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
+        mutableDefaultAuthState.value = nextAuthState
+        fallbackAuthStateSink?.value = nextAuthState
     }
 
     /**
@@ -618,10 +634,11 @@ public class BackendProviderStore(
     }
 
     public suspend fun refreshAllDueOAuth() {
-        val rows = repository.listAll().filter { it.protocol == ProviderProtocol.ChatGptOAuth }
+        val rows = providerMutations.withLock { loadAndSyncProviders() }
         val now = clock.now()
         var mutated = false
         for (record in rows) {
+            if (record.protocol != ProviderProtocol.ChatGptOAuth) continue
             currentCoroutineContext().ensureActive()
             val tokens = record.tokens ?: continue
             val lastRefresh = record.lastRefreshAt ?: record.createdAt

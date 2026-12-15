@@ -9,8 +9,6 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationStat
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
-import io.github.stream29.kodex.cli.settings.UnifiedSettings
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -197,13 +195,7 @@ private suspend fun createAccountTestStore(
         now = now,
     )
     val unified = UnifiedSettingsStore.open(
-        object : UnifiedSettingsPersistence {
-            private var value: UnifiedSettings? = null
-            override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = value ?: defaults
-            override suspend fun save(value: UnifiedSettings) {
-                this.value = value
-            }
-        },
+        InMemoryUnifiedSettingsPersistence(),
         defaultBackendSettings().copy(
             newSession = defaultBackendSettings().newSession.copy(providerConfig = FixtureProvider.toSelection().copy(providerId = "cred-1")),
         ),

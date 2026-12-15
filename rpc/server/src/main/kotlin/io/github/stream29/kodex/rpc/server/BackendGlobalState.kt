@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
@@ -26,7 +27,7 @@ import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,7 +36,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.io.files.Path
 
 /**
  * Backend resources for the settings/models/MCP slice of global services.
@@ -44,9 +44,6 @@ import kotlinx.io.files.Path
  */
 internal suspend fun <R> withBackendGlobalState(
     unified: UnifiedSettingsStore,
-    agentsHome: Path,
-    kodexHome: Path,
-    codexHome: Path,
     modelCatalog: OpenAiModelCatalogStore,
     tokenRefresher: McpOAuthTokenRefresher,
     loginPreparer: McpOAuthLoginPreparer,
@@ -54,9 +51,6 @@ internal suspend fun <R> withBackendGlobalState(
     block: suspend CoroutineScope.(BackendGlobalState) -> R,
 ): R = withBackendGlobalState(
     unified = unified,
-    agentsHome = agentsHome,
-    kodexHome = kodexHome,
-    codexHome = codexHome,
     modelCatalog = modelCatalog,
     loginPreparer = loginPreparer,
     serviceFactory = { settings, configurations ->
@@ -72,9 +66,6 @@ internal suspend fun <R> withBackendGlobalState(
 
 internal suspend fun <R> withBackendGlobalState(
     unified: UnifiedSettingsStore,
-    agentsHome: Path,
-    kodexHome: Path,
-    codexHome: Path,
     modelCatalog: OpenAiModelCatalogStore,
     loginPreparer: McpOAuthLoginPreparer,
     serviceFactory: CoroutineScope.(StateFlow<McpSettings>, McpConfigurationStore) -> McpService,
@@ -87,11 +78,10 @@ internal suspend fun <R> withBackendGlobalState(
     var manager: McpManagerImpl? = null
     var failure: Throwable? = null
     try {
+        owner.launch { unified.observeRevisions() }
         val configurations = BackendMcpConfigurationStore(store)
         val mcpSettings = store.settings.project(owner) { McpSnapshot(it.mcpServers) }
-        val context = store.settings.project(owner) {
-            ContextSnapshot(agentsHome, kodexHome, codexHome, it)
-        }
+        val context = store.settings.project(owner) { ContextSnapshot(it.contextSources) }
         service = owner.serviceFactory(mcpSettings, configurations)
         manager = owner.McpManagerImpl(
             store = configurations,
@@ -154,7 +144,7 @@ public class BackendGlobalState internal constructor(
         }.distinctUntilChanged()
 
     internal suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
-        while (true) {
+        repeat(3) {
             val current = settings.value
             val existing = current.mcpServers[serverName]
                 ?: throw globalRejection(
@@ -167,8 +157,7 @@ public class BackendGlobalState internal constructor(
                 }
                 val updated = current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
                 if (!compareAndSetSettings(current, updated, stdioRejection = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)) {
-                    delay(25)
-                    continue
+                    return@repeat
                 }
             }
             return projectedMcpServers().firstOrNull { it.serverName == serverName }
@@ -177,6 +166,7 @@ public class BackendGlobalState internal constructor(
                     BusinessEffect.Unknown,
                 )
         }
+        throw globalRejection(BusinessErrorCode.INVALID_SETTINGS, "Settings changed concurrently; retry the update.")
     }
 
     internal suspend fun compareAndSetSettings(
@@ -227,42 +217,7 @@ public class BackendGlobalState internal constructor(
     internal suspend fun reconnectMcpServer(name: String): Unit = mcpManager.reconnect(name)
 
     /**
-     * Explicitly reloads settings and applies MCP configuration coordination.
-     *
-     * @throws IllegalStateException if settings changed while the reload candidate was read.
-     * @throws Throwable if reading, validation, persistence or MCP coordination fails.
-     */
-    public suspend fun reloadSettings() {
-        val expected = unified.current
-        val candidate = unified.readCandidate()
-        val accepted = mcpManager.commitConfigurationChange(expected.backend.mcpServers, candidate.backend.mcpServers) {
-            if (unified.current != expected) return@commitConfigurationChange false
-            val unavailableMcp = unavailableStdioEnvironments(expected.backend, candidate.backend)
-            val unavailableBackendHooks = unavailableHookEnvironments(expected.backend.hooks, candidate.backend.hooks)
-            val unavailableFrontendHooks = unavailableHookEnvironments(expected.frontend.hooks, candidate.frontend.hooks)
-            unified.acceptReload(
-                expected = expected,
-                candidate = candidate,
-                validate = { before, after ->
-                    validateMcpConfigurationUpdate(before.mcpServers, after.mcpServers) { id ->
-                        requireStdioEnvironmentAvailable(id, unavailableMcp)
-                    }
-                    validateHookEnvironmentsUpdate(before.hooks, after.hooks) { id ->
-                        requireHookEnvironmentAvailable(id, unavailableBackendHooks)
-                    }
-                },
-                validateFrontendUpdate = { before, after ->
-                    validateHookEnvironmentsUpdate(before.hooks, after.hooks) { id ->
-                        requireHookEnvironmentAvailable(id, unavailableFrontendHooks)
-                    }
-                },
-            )
-        }
-        check(accepted) { "Settings changed during reload; retry the explicit reload." }
-    }
-
-    /**
-     * Resolve durable inventory without holding the settings file mutex across database IO.
+     * Resolve durable inventory without holding the settings mutex across database IO.
      * The store still validates against its actual expected value before persisting.
      */
     private suspend fun unavailableStdioEnvironments(before: BackendSettings, after: BackendSettings): Set<String> {
@@ -304,20 +259,9 @@ public class BackendGlobalState internal constructor(
         }
     }
 
-    private fun requireStdioEnvironmentAvailable(environmentId: String, unavailable: Set<String>) {
-        require(environmentId !in unavailable) {
-            "MCP stdio environment '$environmentId' does not exist or is revoked."
-        }
-    }
-
-    private fun requireHookEnvironmentAvailable(environmentId: String, unavailable: Set<String>) {
-        require(environmentId !in unavailable) {
-            "Notification hook environment '$environmentId' does not exist or is revoked."
-        }
-    }
 }
 
-/** Token refresh and manager edits share the very same file update lock as CAS. */
+/** Token refresh and manager edits share the same revision as settings CAS. */
 internal class BackendMcpConfigurationStore(
     private val store: BackendSettingsStore,
 ) : McpConfigurationStore {
@@ -350,11 +294,4 @@ private fun <T, R> StateFlow<T>.project(owner: CoroutineScope, transform: (T) ->
 
 private data class McpSnapshot(override val mcpServers: Map<String, McpServerConfiguration>) : McpSettings
 
-private data class ContextSnapshot(
-    override val agentsHome: Path,
-    override val kodexHome: Path,
-    override val codexHome: Path,
-    private val settings: BackendSettings,
-) : AgentContextSettings {
-    override val sources get() = settings.contextSources
-}
+private data class ContextSnapshot(override val sources: AgentContextSourceSettings) : AgentContextSettings

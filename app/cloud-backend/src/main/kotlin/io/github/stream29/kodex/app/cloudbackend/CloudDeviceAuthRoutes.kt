@@ -17,7 +17,6 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -62,7 +61,9 @@ internal fun Route.installCloudDeviceAuthApi(
             )
             return@post
         }
-        val started = deviceAuth.start(target, clientIpRateLimitKey(call, proxies))
+        val started = credentialOperation("Starting device authorization") {
+            deviceAuth.start(target, clientIpRateLimitKey(call, proxies))
+        }
         if (started == null) {
             call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many active device requests."))
             return@post
@@ -80,7 +81,7 @@ internal fun Route.installCloudDeviceAuthApi(
         val origin = resolveEffectiveOrigin(call, config, proxies)
         if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin)) return@post
         val request = call.receive<PollDeviceAuthRequest>()
-        when (val result = deviceAuth.poll(request.deviceCode)) {
+        when (val result = credentialOperation("Polling device authorization") { deviceAuth.poll(request.deviceCode) }) {
             CloudDeviceAuth.Poll.Pending -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("pending"))
             CloudDeviceAuth.Poll.Expired -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("expired"))
             CloudDeviceAuth.Poll.Denied -> call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("denied"))
@@ -88,14 +89,7 @@ internal fun Route.installCloudDeviceAuthApi(
                 call.response.header(HttpHeaders.RetryAfter, result.retryAfterSeconds.toString())
                 call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("slow_down"))
             }
-            is CloudDeviceAuth.Poll.Claimed -> {
-                // No durable token or cached plaintext is left behind by an unclaimed approval.
-                val target = result.target
-                val issued = withContext(tokenStore.ioDispatcher) {
-                    tokenStore.createToken(target.label, target.role, target.environmentId)
-                }
-                call.respondNoStore(HttpStatusCode.OK, issued)
-            }
+            is CloudDeviceAuth.Poll.Claimed -> call.respondNoStore(HttpStatusCode.OK, result.issued)
         }
     }
 }
@@ -147,7 +141,7 @@ internal fun Route.installCloudDeviceApproval(
                     return@get
                 }
             }
-            val target = deviceAuth.pendingTarget(code)
+            val target = credentialOperation("Reading device authorization") { deviceAuth.pendingTarget(code) }
             if (target == null) {
                 call.respondDeviceApprovalPage(HttpStatusCode.Gone, "<p>This request is no longer pending.</p>")
                 return@get
@@ -189,7 +183,7 @@ internal fun Route.installCloudDeviceApproval(
             }
             if (code == null || confirmation != code || approved == null) {
                 call.respondDeviceApprovalPage(HttpStatusCode.BadRequest, "<p>Enter the matching code shown on your Kodex client.</p>")
-            } else if (!deviceAuth.decide(code, approved)) {
+            } else if (!credentialOperation("Deciding device authorization") { deviceAuth.decide(code, approved) }) {
                 call.respondDeviceApprovalPage(HttpStatusCode.Gone, "<p>This request is no longer pending.</p>")
             } else {
                 val result = if (approved) "Device approved." else "Device denied."

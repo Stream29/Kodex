@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -78,7 +79,6 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
     test("independent service observers share committed group changes and retain Session addressing") {
         lateinit var persistence: InMemoryBackendPersistence
         withServices(onPersistenceCreated = { persistence = it }) { services, _ ->
-            val home = services.settings.contextSettings.value.kodexHome
             suspend fun directory(name: String): Path {
                 val path = Path(home, name)
                 SystemCoroutineFileSystem.createDirectories(path)
@@ -104,36 +104,39 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                 }
             }
 
-            assertTrue(global.listSessionGroups().isEmpty())
+            assertTrue(global.listSessionGroupHeads().isEmpty())
             var root: AgentId? = null
             change(global.unifiedSessionCatalogNonce()) { root = global.spawnTestSession(oldPath) }
             val sessionId = checkNotNull(root)
             assertEquals(AgentCwd(FixtureDaemonId, oldPath), global.getSessionCatalog(false).single().cwd)
-            val page = global.listSessionsInGroup(oldPath, false, 5, FixtureDaemonId)
-            assertEquals(AgentCwd(FixtureDaemonId, oldPath), page.cwd)
+            val oldGroup = UnifiedSessionGroupQuery(FixtureDaemonId, oldPath)
+            val newGroup = oldGroup.copy(cwd = newPath)
+            val page = global.listUnifiedSessionsInGroup(oldGroup)
+            assertEquals(FixtureDaemonId, page.environmentId)
+            assertEquals(oldPath, page.entries.single().cwd)
             assertEquals(sessionId, page.entries.single().rootAgentId)
             assertEquals(0, page.hiddenCount)
 
-            change(global.getSessionGroupNonceFlow(oldPath, FixtureDaemonId)) {
+            change(global.unifiedSessionCatalogNonce()) {
                 agent.renameSession(sessionId, "Grouped fixture")
             }
-            assertEquals("Grouped fixture", global.listSessionsInGroup(oldPath, false, environmentId = FixtureDaemonId).entries.single().name)
+            assertEquals("Grouped fixture", global.listUnifiedSessionsInGroup(oldGroup).entries.single().name)
             change(global.unifiedSessionCatalogNonce()) {
                 persistence.sessions.updateAgentCwd(sessionId, AgentCwd(FixtureDaemonId, newPath))
             }
-            assertEquals(listOf(AgentCwd(FixtureDaemonId, newPath)), global.listSessionGroups().map { it.cwd })
-            assertTrue(global.listSessionGroups().single().hasUnarchived)
-            assertTrue(global.listSessionsInGroup(oldPath, true, environmentId = FixtureDaemonId).entries.isEmpty())
+            assertEquals(listOf(FixtureDaemonId to newPath), global.listSessionGroupHeads().map { it.environmentId to it.cwd })
+            assertEquals(sessionId, global.listUnifiedSessionsInGroup(newGroup).entries.single().rootAgentId)
+            assertTrue(global.listUnifiedSessionsInGroup(oldGroup.copy(includeArchived = true)).entries.isEmpty())
             change(global.unifiedSessionCatalogNonce()) { global.archiveSession(sessionId) }
-            assertEquals(AgentCwd(FixtureDaemonId, newPath), global.listSessionGroups().single().cwd)
-            assertFalse(global.listSessionGroups().single().hasUnarchived)
-            assertTrue(global.listSessionsInGroup(newPath, false, 5, FixtureDaemonId).entries.isEmpty())
-            assertTrue(global.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().lifecycle.isArchived)
+            assertEquals(newPath, global.listSessionGroupHeads().single().cwd)
+            assertTrue(global.listSessionGroupHeads().single().visiblePartitions(false, false).isEmpty())
+            assertTrue(global.listUnifiedSessionsInGroup(newGroup).entries.isEmpty())
+            assertTrue(global.listUnifiedSessionsInGroup(newGroup.copy(includeArchived = true)).entries.single().lifecycle.isArchived)
             change(global.unifiedSessionCatalogNonce()) { global.unarchiveSession(sessionId) }
-            assertTrue(global.listSessionGroups().single().hasUnarchived)
+            assertTrue(global.listSessionGroupHeads().single().visiblePartitions(false, false).isNotEmpty())
             assertEquals(sessionId, global.getSessionCatalog(false).single().rootAgentId)
-            change(global.getSessionGroupNonceFlow(newPath, FixtureDaemonId)) { assertTrue(global.deleteSession(sessionId)) }
-            assertTrue(global.listSessionGroups().isEmpty())
+            change(global.unifiedSessionCatalogNonce()) { assertTrue(global.deleteSession(sessionId)) }
+            assertTrue(global.listSessionGroupHeads().isEmpty())
         }
     }
 
@@ -143,9 +146,6 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
         try {
             var capturedPersistence: InMemoryBackendPersistence? = null
             withInMemoryBackendServices(
-                home = Path(tempRoot, "kodex"),
-                codexHome = Path(tempRoot, "codex"),
-                agentsHome = Path(tempRoot, "agents"),
                 providerRepository = testLlmProviderRepository(),
                 onPersistenceCreated = { capturedPersistence = it },
             ) { services ->
@@ -216,7 +216,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             ),
                         )
                         assertEquals(AgentCwd("env-b", "/child/work"), persistence.sessionRepository.getAgentCwd(childSpawn.agentId))
-                        assertTrue(global.listSessionGroups().none { it.cwd.path == "/child/work" })
+                        assertTrue(global.listSessionGroupHeads().none { it.cwd == "/child/work" })
 
                         // Remote "~" resolves via validateEnvironmentDirectory on target host.
                         val tildeRootB = global.spawnTestSession("~/proj", environmentId = "env-b")
@@ -233,39 +233,21 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                         ).single().commit as KodexAgentSettings
                         assertEquals(AgentCwd("env-b", "/home/bravo/proj"), tildeSettings.cwd)
 
-                        val groups = global.listSessionGroups()
-                        val repoGroups = groups.filter { it.cwd.path == "/workspace/repo" }
+                        val repoGroups = global.listSessionGroupHeads().filter { it.cwd == "/workspace/repo" }
                         assertEquals(2, repoGroups.size)
-                        assertEquals(setOf("env-a", "env-b"), repoGroups.map { it.cwd.environmentId }.toSet())
+                        assertEquals(setOf("env-a", "env-b"), repoGroups.map { it.environmentId }.toSet())
 
-                        val pageA = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-a")
-                        val pageB = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-b")
-                        val otherPage = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = FixtureDaemonId)
+                        val query = UnifiedSessionGroupQuery("env-a", "/workspace/repo")
+                        val pageA = global.listUnifiedSessionsInGroup(query)
+                        val pageB = global.listUnifiedSessionsInGroup(query.copy(environmentId = "env-b"))
+                        val otherPage = global.listUnifiedSessionsInGroup(query.copy(environmentId = FixtureDaemonId))
                         assertEquals(listOf(rootA), pageA.entries.map { it.rootAgentId })
                         assertEquals(listOf(rootB), pageB.entries.map { it.rootAgentId })
                         assertTrue(otherPage.entries.isEmpty())
 
-                        val nonceEventsA = global.getSessionGroupNonceFlow("/workspace/repo", environmentId = "env-a").produceIn(this)
-                        val nonceEventsB = global.getSessionGroupNonceFlow("/workspace/repo", environmentId = "env-b").produceIn(this)
-                        try {
-                            val initialNonceA = withTimeout(5.seconds) { nonceEventsA.receive() }
-                            val initialNonceB = withTimeout(5.seconds) { nonceEventsB.receive() }
-
-                            global.archiveSession(rootA)
-                            val nextNonceA = withTimeout(5.seconds) {
-                                var v = nonceEventsA.receive()
-                                while (v == initialNonceA) v = nonceEventsA.receive()
-                                v
-                            }
-                            assertTrue(nextNonceA > initialNonceA)
-                            assertTrue(
-                                nonceEventsB.tryReceive().isFailure,
-                                "env-b nonce must not emit when env-a mutates: initial=$initialNonceB",
-                            )
-                        } finally {
-                            nonceEventsA.cancel()
-                            nonceEventsB.cancel()
-                        }
+                        global.archiveSession(rootA)
+                        assertTrue(global.listUnifiedSessionsInGroup(query).entries.isEmpty())
+                        assertEquals(pageB, global.listUnifiedSessionsInGroup(query.copy(environmentId = "env-b")))
 
                         assertTrue(global.revokeEnvironment(EnvironmentId("env-b")))
                         val afterRevoke = withTimeout(5.seconds) { envEvents.receive() }

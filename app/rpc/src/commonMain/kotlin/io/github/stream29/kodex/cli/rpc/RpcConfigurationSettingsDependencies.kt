@@ -5,7 +5,6 @@ import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesDependencies
-import io.github.stream29.kodex.app.contextsourcesettings.ContextSourcePathPolicy
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDependencies
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsDependencies
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
@@ -38,7 +37,6 @@ internal class RpcContextSourceSettingsDependencies(
     private val global: RpcGlobalSettings,
     override val sources: StateFlow<AgentContextSourceSettings>,
     private val writes: RpcConfigurationWrites,
-    override val pathPolicy: ContextSourcePathPolicy,
     private val write: suspend (suspend () -> Unit) -> Unit,
 ) : ContextSourceSettingsDependencies {
 

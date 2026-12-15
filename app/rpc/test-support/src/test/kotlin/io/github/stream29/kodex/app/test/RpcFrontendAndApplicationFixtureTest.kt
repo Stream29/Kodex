@@ -101,7 +101,8 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
             val home = Path(SystemTemporaryDirectory, "kodex-t18c-app-${Random.nextLong()}")
             try {
                 Fs.createDirectories(home)
-                val store = UnifiedSettingsStore.open(home, defaultBackendSettings())
+                val persistence = InMemorySettingsPersistence()
+                val store = UnifiedSettingsStore.open(persistence, defaultBackendSettings())
                 val stopHook = NotificationHook(
                     name = "capture-stop",
                     types = setOf(NotificationHookType.StopAssistantMessage),
@@ -149,9 +150,8 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 withKodexApplication(
                     home = home,
                     workingDirectory = home,
-                    codexDirectory = Path(home, "codex"),
-                    agentsDirectory = Path(home, "agents"),
                     applicationWidth = 100,
+                    settingsPersistence = persistence,
                     createClient = { mockClient },
                     onPhase = { phases += it },
                     onNotificationHook = { hook, payloadJson -> recordedHooks.update { it + (hook to payloadJson) } },

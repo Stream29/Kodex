@@ -236,7 +236,6 @@ private suspend fun sessionFrontend(
     }
     try {
         withInMemoryBackendServices(
-            home, Path(home, "codex"), Path(home, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(
                     sessionTitle = SessionTitleSettings(),

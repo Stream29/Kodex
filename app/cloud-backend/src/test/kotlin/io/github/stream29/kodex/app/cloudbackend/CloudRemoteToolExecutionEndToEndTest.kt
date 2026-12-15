@@ -178,7 +178,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                 check(ImageIO.write(img, "png", pngFile)) { "Failed to write sample PNG" }
 
                 val tokenStore = PostgresDeviceTokenStore(database)
-                val oauthHub = CloudOAuthCallbackHub()
 
                 val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
                 val rootTurnStep = AtomicInteger(0)
@@ -480,9 +479,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     )
                     try {
                     withBackendServicesWithPersistence(
-                        home = Path(File(tempRoot, "home").absolutePath),
-                        codexHome = Path(File(tempRoot, "codex").absolutePath),
-                        agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                        settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                         defaults = defaultBackendSettings().copy(
                             sessionTitle = SessionTitleSettings(),
                             newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
@@ -491,9 +488,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         createLoginClient = { StubOpenAiLoginClient },
                         createClient = { openAiClient },
                         turnStore = turnStore,
-                        openOAuthListener = { scope, target, candidates ->
-                            oauthHub.openListener(scope, target, candidates)
-                        },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(
                                 owner = owner,
@@ -511,7 +505,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             database = database,
                             tokenStore = tokenStore,
                             services = services,
-                            oauthCallbackHub = oauthHub,
                             checkRedisReady = { sharedRedis.ping() },
                             checkTurnWakeupWorkerReady = { true },
                             environmentBridge = environmentBridge,

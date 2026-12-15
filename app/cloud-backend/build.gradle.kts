@@ -547,6 +547,13 @@ val cloudStorageSlots = providers.gradleProperty("kodexCloudSlots").orNull?.trim
 } ?: 1
 
 tasks.withType<Test>().configureEach {
+    val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/v10-to-v11.sql")
+    val postgres = rootProject.layout.projectDirectory.dir("agent-storage/postgres/src")
+    inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(postgres.file("main/resources/cloud-v11.sql")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(postgres.dir("test/resources").asFileTree.matching { include("V10ToV11*.sql") })
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("kodex.test.migration.v10-to-v11", migration.asFile.absolutePath)
     systemProperty("kodex.cloud.slots", cloudStorageSlots.toString())
     jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
         it.classpath.from(sourceSets.test.get().runtimeClasspath)

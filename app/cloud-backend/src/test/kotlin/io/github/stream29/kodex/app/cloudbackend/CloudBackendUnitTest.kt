@@ -14,8 +14,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.mock.MockEngine
@@ -249,99 +247,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         assertFalse(originsMatch("null", "https://kodex.example.com"))
     }
 
-    test("CloudOAuthCallbackHub enforces atomic admission, structural validation, and single-use win") {
-        withTimeout(10.seconds) {
-            coroutineScope {
-                val hub = CloudOAuthCallbackHub()
-                val mcpCandidates = hub.candidateRedirectUris("https://kodex.example.com/", OAuthTarget.Mcp("linear"))
-                assertEquals(listOf("https://kodex.example.com/oauth/mcp/callback"), mcpCandidates)
-                val openAiCandidates = hub.candidateRedirectUris(
-                    "https://kodex.example.com",
-                    OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew()),
-                )
-                assertEquals(emptyList(), openAiCandidates)
-
-                val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), mcpCandidates)
-                try {
-                    // Before arming -> rejected
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("abc")),
-                            "state=st-1&code=abc",
-                        ),
-                    )
-
-                    var admitCalls = 0
-                    listener.armStateWithAdmission("st-1") {
-                        admitCalls++
-                        admitCalls >= 2 // First admission rejects without consuming; second admits!
-                    }
-
-                    // Structural rejections (do not invoke admit)
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("   ")),
-                            "state=st-1&code=+++",
-                        ),
-                    )
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("a", "b")),
-                            "state=st-1&code=a&code=b",
-                        ),
-                    )
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("a"), "error" to listOf("denied")),
-                            "state=st-1&code=a&error=denied",
-                        ),
-                    )
-                    assertEquals(0, admitCalls)
-
-                    // First structurally valid callback -> admit returns false -> rejected without consuming!
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("first-try")),
-                            "state=st-1&code=first-try",
-                        ),
-                    )
-                    assertEquals(1, admitCalls)
-
-                    // Second structurally valid callback -> admit returns true -> wins atomically!
-                    val waiter = async { listener.awaitCallback() }
-                    assertTrue(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("winning-code")),
-                            "state=st-1&code=winning-code",
-                        ),
-                    )
-                    assertEquals(
-                        "https://kodex.example.com/oauth/mcp/callback?state=st-1&code=winning-code",
-                        waiter.await(),
-                    )
-                    assertEquals(2, admitCalls)
-
-                    // Third callback with same state -> rejected (single-use)
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("replay-code")),
-                            "state=st-1&code=replay-code",
-                        ),
-                    )
-                } finally {
-                    listener.closeAndJoin()
-                }
-            }
-        }
-    }
-
     test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
         withTimeout(10.seconds) {
             var now = kotlin.time.Instant.parse("2026-12-03T00:00:00Z")
@@ -385,32 +290,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             // Expiry invalidates credentials without DB churn.
             now = kotlin.time.Instant.parse("2026-12-03T00:00:11Z")
             assertNull(registry.verify(issuedGen2.plaintextToken))
-        }
-    }
-
-    test("CloudOAuthCallbackHub matches reverse-proxy path-prefixed redirect URIs by internal callback target") {
-        withTimeout(10.seconds) {
-            val hub = CloudOAuthCallbackHub()
-            val candidates = hub.candidateRedirectUris("https://proxy.example.com/kodex", OAuthTarget.Mcp("linear"))
-            assertEquals(listOf("https://proxy.example.com/kodex/oauth/mcp/callback"), candidates)
-
-            val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), candidates)
-            try {
-                listener.armStateWithAdmission("prefixed-state") { true }
-                val accepted = hub.handleCallback(
-                    target = CloudOAuthCallbackTarget.Mcp,
-                    query = mapOf("state" to listOf("prefixed-state"), "code" to listOf("auth-code-123")),
-                    rawQuery = "state=prefixed-state&code=auth-code-123",
-                )
-                assertTrue(accepted)
-                val callbackUrl = listener.awaitCallback()
-                assertEquals(
-                    "https://proxy.example.com/kodex/oauth/mcp/callback?state=prefixed-state&code=auth-code-123",
-                    callbackUrl,
-                )
-            } finally {
-                listener.closeAndJoin()
-            }
         }
     }
 

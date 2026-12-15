@@ -69,7 +69,7 @@ internal fun Route.installCloudPasskeyRoutes(
     post("/auth/passkey/login/options") {
         val rp = call.relyingParty(requireOperator = false) ?: return@post
         if (!call.optionsAllowed()) return@post
-        val options = auth.loginOptions(rp)
+        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey login") { auth.loginOptions(rp) } }
         if (options == null) {
             call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many active passkey requests."))
         } else {

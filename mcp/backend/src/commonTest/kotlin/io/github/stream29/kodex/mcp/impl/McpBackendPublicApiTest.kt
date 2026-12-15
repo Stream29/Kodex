@@ -3,58 +3,28 @@ package io.github.stream29.kodex.mcp.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
-import io.github.stream29.kodex.mcp.contract.McpSecret
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
-import kotlin.test.assertNull
-import kotlin.test.assertSame
+
+internal fun pendingContext(oauth: McpOAuthConfiguration.Uninitialized): McpOAuthPendingContext =
+    McpOAuthPendingContext(
+        "https://oauth.example.test/mcp",
+        oauth,
+        ResolvedOAuthMetadata(
+            "https://issuer.example.test/authorize", "https://issuer.example.test/token",
+            emptyList(), null, "https://oauth.example.test/mcp", oauth.scopes,
+        ),
+        "fixture-verifier",
+    )
 
 val mcpBackendPublicApiTest by testSuite {
-    test("prepared OAuth login retains its public values and exchange callback") {
-        val configuration = McpOAuthConfiguration.Uninitialized(
-            client = McpOAuthClient(clientId = "test-client"),
-            resource = "https://mcp.example.test",
-            scopes = listOf("tools"),
-        )
-        var exchangedCode: String? = null
-        val prepared = PreparedMcpOAuthLogin(
-            preparedConfiguration = configuration,
-            state = "state",
-            authorizationUrl = "https://auth.example.test/authorize",
-            exchange = { code ->
-                exchangedCode = code
-                McpOAuthConfiguration.Initialized(
-                    client = configuration.client,
-                    resource = configuration.resource,
-                    scopes = configuration.scopes,
-                    resolvedAuthorizationEndpoint = "https://auth.example.test/authorize",
-                    resolvedTokenEndpoint = "https://auth.example.test/token",
-                    accessToken = McpSecret("test-token"),
-                )
-            },
-        )
-        val preparer = McpOAuthLoginPreparer { prepared }
-
-        runTest {
-            assertSame(
-                prepared,
-                preparer.prepare(
-                    McpServerConfiguration.StreamableHttp(
-                        url = "https://mcp.example.test",
-                        oauth = configuration,
-                    ),
-                ),
-            )
-            assertEquals(configuration, prepared.preparedConfiguration)
-            assertEquals("state", prepared.state)
-            assertEquals("https://auth.example.test/authorize", prepared.authorizationUrl)
-            assertNull(exchangedCode)
-            assertEquals(
-                "test-token",
-                prepared.exchangeCode("authorization-code").accessToken.value,
-            )
-            assertEquals("authorization-code", exchangedCode)
-        }
+    test("pending login carries the complete exchange binding across a serialization boundary") {
+        val initial = pendingContext(McpOAuthConfiguration.Uninitialized(McpOAuthClient(clientId = "fixture")))
+        val restored = Json.decodeFromString<McpOAuthPendingContext>(Json.encodeToString(initial))
+        assertEquals(initial.serverUrl, restored.serverUrl)
+        assertEquals(initial.oauth, restored.oauth)
+        assertEquals(initial.resolvedMetadata, restored.resolvedMetadata)
+        assertEquals(initial.verifier, restored.verifier)
     }
 }

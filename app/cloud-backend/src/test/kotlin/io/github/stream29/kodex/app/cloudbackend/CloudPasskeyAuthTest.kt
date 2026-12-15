@@ -21,6 +21,8 @@ import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -33,34 +35,95 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.minutes
 
 val passkeyAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("challenge expiry, cross-origin and registration owner separation, and single-use consumption") {
-        val rp = PasskeyRelyingParty("https://macbook-pro:8443", "macbook-pro")
-        val elsewhere = rp.copy(origin = "https://macbook-pro:9000")
-        var now = 0L
-        val challenges = PasskeyChallenges(capacity = 1, nanoTime = { now })
-        val challenge = PasskeyChallenge(rp, PasskeyRegistration("browser", "Label", AdminPasswordRecord("admin", "hash")))
-        val first = assertNotNull(challenges.issue(challenge))
-        assertNull(challenges.issue(challenge))
-        assertNull(challenges.take(first, elsewhere, "browser"))
-        assertNull(challenges.take(first, rp, null))
-        assertEquals(challenge, challenges.take(first, rp, "browser"))
-        assertNull(challenges.take(first, rp, "browser"))
-        val second = assertNotNull(challenges.issue(challenge))
-        now += 5.minutes.inWholeNanoseconds
-        assertNull(challenges.take(second, rp, "browser"))
-        assertNotNull(challenges.issue(challenge))
+    test("canonicalize the RP origin and only allow secure domains or localhost") {
+        fun rp(scheme: String, host: String): PasskeyRelyingParty? {
+            val url = "$scheme://$host"
+            return PasskeyRelyingParty.from(EffectiveRequestOrigin(scheme, host, scheme == "https", url, url, false))
+        }
+        assertEquals(PasskeyRelyingParty("https://kodex.test", "kodex.test"), rp("https", "kodex.test:443"))
+        assertEquals(PasskeyRelyingParty("http://localhost:9000", "localhost"), rp("http", "localhost:9000"))
+        assertNull(rp("http", "kodex.test"))
+        assertNull(rp("https", "127.0.0.1"))
     }
 
 }
 
 val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    test("replicas share bounded challenges, reject changed administrators and commit each verified challenge once") {
+        val pool = adminPool()
+        withIsolatedAuthDatabase(pool) { db ->
+            withContext(Dispatchers.IO) {
+                openBoundedReadOnlyCopy(db, pool.postgres.credentials).use { peer ->
+                    val rp = PasskeyRelyingParty("https://kodex.test", "kodex.test")
+                    val backendId = BackendInstanceId("passkey-test")
+                    val admin = CloudAdminStore(db)
+                    assertTrue(admin.initialize("admin", "initial"))
+                    val tokens = PostgresDeviceTokenStore(db)
+                    val store = CloudPasskeyStore(db)
+                    val a = CloudPasskeyAuth(admin, store, tokens, backendId, challengeCapacity = 1)
+                    val b = CloudPasskeyAuth(
+                        CloudAdminStore(peer), CloudPasskeyStore(peer), PostgresDeviceTokenStore(peer), backendId, challengeCapacity = 1,
+                    )
+                    val owner = "operator"
+                    fun options() = assertNotNull(a.registerOptions(rp, owner, "Laptop"))
+                    fun expire() = db.transaction { exec("UPDATE cloud_passkey_challenges SET expires_at = now()") }
+                    val stale = options()
+                    val key = VirtualPasskey(rp, stale.user.id)
+                    assertNull(b.loginOptions(rp))
+                    assertTrue(admin.resetPassword("second"))
+                    assertFailsWith<PasskeyRejected> { b.register(rp, owner, key.register(stale.challenge)) }
+                    assertTrue(store.list().isEmpty())
+                    expire()
+                    val creation = options()
+                    val registration = key.register(creation.challenge)
+                    assertFailsWith<PasskeyRejected> { b.register(rp, "other", registration) }
+                    val otherRp = rp.copy(origin = "https://kodex.test:9000")
+                    val otherKey = VirtualPasskey(otherRp, creation.user.id)
+                    assertFailsWith<PasskeyRejected> { b.register(otherRp, owner, otherKey.register(creation.challenge)) }
+                    assertEquals("Laptop", assertNotNull(b.register(rp, owner, registration)).label)
+                    assertFailsWith<PasskeyRejected> { a.register(rp, owner, registration) }
+
+                    val registrationOnly = options()
+                    assertFailsWith<PasskeyRejected> { b.login(rp, key.assert(registrationOnly.challenge, 0), 60) }
+                    expire()
+                    fun assertion() = key.assert(assertNotNull(a.loginOptions(rp)).challenge, 0)
+                    val expired = assertion()
+                    expire()
+                    assertFailsWith<PasskeyRejected> { b.login(rp, expired, 60) }
+                    val beforeReset = assertion()
+                    assertTrue(admin.resetPassword("third"))
+                    assertFailsWith<PasskeyRejected> { b.login(rp, beforeReset, 60) }
+                    expire()
+                    // Synced keys use zero counters: only challenge consumption can prevent a second session.
+                    val request = assertion()
+                    assertFailsWith<IllegalArgumentException> { b.login(rp, request, 0) }
+                    assertNull(store.get(key.id)?.info?.lastUsedAt)
+                    val session = assertNotNull(b.login(rp, request, 60))
+                    assertEquals(BrowserAuthMethod.Passkey, tokens.verifyBrowserSession(session)?.method)
+                    assertFailsWith<PasskeyRejected> { a.login(rp, request, 60) }
+                    val race = assertion()
+                    val sessions = listOf(a, b).map { auth ->
+                        async {
+                            try {
+                                assertNotNull(auth.login(rp, race, 60))
+                            } catch (_: PasskeyRejected) {
+                                null
+                            }
+                        }
+                    }.awaitAll()
+                    assertEquals(1, sessions.filterNotNull().size)
+                }
+            }
+        }
+    }
+
     test("HTTP WebAuthn registers a public key, verifies real assertions, and rejects replay, cross-origin and counter rollback") {
         withIsolatedAuthDatabase(adminPool()) { db ->
             withContext(Dispatchers.IO) {

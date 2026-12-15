@@ -24,8 +24,6 @@ import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
-import io.github.stream29.kodex.rpc.models.OAuthChallenge
-import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -47,9 +45,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
         val root = Path(SystemTemporaryDirectory, "kodex-global-tools-jvm-${Random.nextLong()}")
         try {
             withBackendServicesWithPersistence(
-                home = Path(root, "home"),
-                codexHome = Path(root, "codex"),
-                agentsHome = Path(root, "agents"),
+                settingsPersistence = InMemoryUnifiedSettingsPersistence(),
                 defaults = defaultBackendSettings().copy(
                     newSession = KodexNewSessionSettings(
                         providerConfig = FixtureProvider.toSelection().copy(providerId = null, model = OpenAiModelId("test-default")),
@@ -66,7 +62,6 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                         generateImage { OpenAiResult.Success(ImageResponse(1, listOf(ImageData("AQID")))) }
                     }
                 },
-                openOAuthListener = { _, _, _ -> error("OAuth is not used") },
                 createPersistence = { owner, dependencies, admission ->
                     InMemoryBackendPersistence(owner, dependencies, admission)
                 },
@@ -91,9 +86,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
             try {
                 SystemCoroutineFileSystem.createDirectories(workspace)
                 withBackendServicesWithPersistence(
-                    home = Path(root, "home"),
-                    codexHome = Path(root, "codex"),
-                    agentsHome = Path(root, "agents"),
+                    settingsPersistence = InMemoryUnifiedSettingsPersistence(),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
@@ -105,7 +98,6 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    openOAuthListener = { _, _, _ -> error("OAuth listener not configured in test.") },
                     createPersistence = { owner, dependencies, checkAdmission ->
                         InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
@@ -181,28 +173,25 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
             try {
                 SystemCoroutineFileSystem.createDirectories(root)
                 withBackendServicesWithPersistence(
-                    home = Path(root, "home"),
-                    codexHome = Path(root, "codex"),
-                    agentsHome = Path(root, "agents"),
+                    settingsPersistence = InMemoryUnifiedSettingsPersistence(),
                     createLoginClient = { loginClient },
                     createClient = {
                         mockOpenAiClient {
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
-                    openOAuthListener = { _, _, _ -> error("Device code flow does not open HTTP callback listeners") },
                     createPersistence = { owner, dependencies, checkAdmission ->
                         InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
                 ) { services ->
                     val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("jvm-label"))
-                    val events = services.global.startOAuthLogin(target).toList()
-                    assertEquals(2, events.size)
-                    val authEvent = assertIs<OAuthLoginEvent.Authorization>(events[0])
-                    val challenge = assertIs<OAuthChallenge.DeviceCode>(authEvent.authorization.challenge)
+                    val challenge = services.oauth.prepareOpenAiDeviceCode(target)
                     assertEquals("https://auth.openai.com/codex/device", challenge.verificationUrl)
                     assertEquals("JVM-9999", challenge.userCode)
-                    assertEquals(OAuthLoginEvent.Committed, events[1])
+                    val result = services.oauth.pollOpenAiDeviceCode(challenge)
+                    check(result is OpenAiResult.Success)
+                    val poll = assertIs<OpenAiDeviceCodePoll.Authorized>(result.value)
+                    services.oauth.completeOpenAiDeviceCode(target, challenge, poll.authorization)
                     assertEquals("jvm-label", services.global.listProviders().single().label)
                 }
             } finally {

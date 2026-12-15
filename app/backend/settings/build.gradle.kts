@@ -9,7 +9,6 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.io.core)
     api(project(":utils-kotlinx-io-coroutines"))
-    implementation(libs.kaml)
     implementation(libs.kotlinx.serialization.core)
     testImplementation(libs.kotlinx.coroutines.test)
 }
