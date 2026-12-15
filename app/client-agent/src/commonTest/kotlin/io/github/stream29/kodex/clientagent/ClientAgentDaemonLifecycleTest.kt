@@ -540,6 +540,12 @@ class ClientAgentDaemonLifecycleTest {
                 server.awaitConnection(envId, ConnectionGeneration(1L))
                 val terminalRef = EnvironmentTerminalRef.random()
                 val callId = ExecutionCallId("call-env-print")
+                val shell = testDirectShellSpec()
+                val printEnvironment = if (shell.kind == io.github.stream29.kodex.utils.shellclient.ShellKind.PowerShell) {
+                    "(\$env:KODEX_BACKEND_URL, \$env:KODEX_BACKEND_ID, \$env:KODEX_AGENT_ID, \$env:KODEX_BACKEND_TOKEN) -join '|'"
+                } else {
+                    "printf '%s|%s|%s|%s\\n' \"\$KODEX_BACKEND_URL\" \"\$KODEX_BACKEND_ID\" \"\$KODEX_AGENT_ID\" \"\$KODEX_BACKEND_TOKEN\""
+                }
                 val injected = mapOf(
                     "KODEX_BACKEND_URL" to "https://cloud.kodex.example",
                     "KODEX_BACKEND_ID" to "backend-prod-99",
@@ -552,9 +558,9 @@ class ClientAgentDaemonLifecycleTest {
                     agentId = AgentId(42),
                     operation = EnvironmentOperation.SpawnTerminal(
                         terminalId = terminalRef,
-                        command = "printf '%s|%s|%s|%s\\n' \"\$KODEX_BACKEND_URL\" \"\$KODEX_BACKEND_ID\" \"\$KODEX_AGENT_ID\" \"\$KODEX_BACKEND_TOKEN\"",
+                        command = printEnvironment,
                         workingDirectory = tempDir.toString(),
-                        shellSpec = testDirectShellSpec(),
+                        shellSpec = shell,
                         login = false,
                         tty = false,
                     ),
