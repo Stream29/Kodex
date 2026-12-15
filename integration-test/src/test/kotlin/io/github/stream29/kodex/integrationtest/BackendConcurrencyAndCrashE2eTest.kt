@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -52,6 +53,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.finished(agent, "shell-finished")
                     assertEquals(json(Answer), json(Files.readString(answerFile)))
                     assertEquals(1, f.commits(agent, "tool_spawn_terminal", "blue"))
+                    f.assertCreatorResolved(agent, ask)
                     assertEquals(0, f.commits(agent, "turn_aborted"))
                 }
             }
@@ -79,6 +81,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                 acp.releaseSync()
                 f.finished(agent, "acp-finished")
                 assertEquals(0, acp.cancels(), "session/cancel is an observable wire message")
+                f.assertCreatorResolved(agent, sync)
                 assertEquals(0, f.commits(agent, "turn_aborted"))
 
                 f.submit(agent, "acp-async")
@@ -96,6 +99,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                 env.start()
                 f.finished(agent, "acp-resumed")
                 assertEquals(1, f.commits(agent, "event_ask_user", "blue"))
+                f.assertOwnerCommit(agent, async.text("resolved_event_id"), "event_ask_user")
                 assertTrue(acp.wire().any { "User answered ask" in it && "blue" in it })
             }
         }
@@ -155,7 +159,9 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     fun newAgent() = f.responses(env, peer, provider)
                     val askAgent = newAgent()
                     val ask = json(f.cli("ask", "create", "--agent", "$askAgent", "--stdin", stdin = Question).ok())
-                    val answer = f.park(peer, askAgent, "durable-ask")
+                    val resolvedId = ask.text("resolved_event_id")
+                    val answer = f.park(peer, askAgent, "durable-ask", eventId = resolvedId)
+                    val observer = f.park(peer, newAgent(), "durable-observer", eventId = resolvedId)
                     val schedule = f.park(peer, newAgent(), "durable-schedule")
                     val parent = newAgent()
                     val child = f.spawnChild(peer, parent, "durable-child")
@@ -163,18 +169,25 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     val deadline = f.park(peer, newAgent(), "durable-deadline", 12)
                     f.restart()
                     eventually("environment reconnected after backend SIGKILL") { true.takeIf { f.online(env.id) } }
-                    for (parked in listOf(answer, schedule, childWait)) f.assertParked(parked)
+                    for (parked in listOf(answer, observer, schedule, childWait)) f.assertParked(parked)
 
                     f.answer(askAgent, ask)
-                    f.cli("schedule", "create", "--agent", "${schedule.agent}", "--delay-seconds", "1",
-                        "--description", "durable-schedule-fired").ok()
-                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
+                    val fireId = json(f.cli("schedule", "create", "--agent", "${schedule.agent}", "--delay-seconds", "1",
+                        "--description", "durable-schedule-fired").ok()).text("next_fire_event_id")
+                    val completionId = json(f.cli("agent", "complete", "--success", "--agent", "$child").ok())
+                        .getValue("result").jsonObject.text("completion_event_id")
                     f.woke(answer)
+                    f.woke(observer)
                     f.woke(schedule)
                     f.woke(childWait)
                     assertEquals(1, f.commits(askAgent, "event_ask_user", "blue"))
+                    f.assertOwnerCommit(askAgent, resolvedId, "event_ask_user")
+                    assertEquals(0, f.commits(observer.agent, "event_ask_user"))
+                    assertTrue(f.admitted(observer.agent, observer.command))
                     assertEquals(1, f.commits(schedule.agent, "event_schedule", "durable-schedule-fired"))
+                    f.assertOwnerCommit(schedule.agent, fireId, "event_schedule")
                     assertEquals(1, f.commits(parent, "event_subagent_completed"))
+                    f.assertOwnerCommit(parent, completionId, "event_subagent_completed")
                     f.woke(deadline, timedOut = true)
                 }
             }
@@ -187,13 +200,14 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                 ResponsesPeer().use { peer ->
                     val id = f.responses(env, peer)
                     val wait = f.park(peer, id, "outbox-deadline", 8)
-                    f.withPgLock("SELECT id FROM pg_wakeup_outbox WHERE agent_id = $id AND command_id = '${wait.command}' FOR UPDATE") {
-                        eventually("committed PG wakeup becomes due while its row is locked") {
-                            true.takeIf { f.outbox(wait, due = true) == 1 }
-                        }
+                    // The row first exists at expiry. Block the Relay's UPDATE, not the scheduler's INSERT.
+                    f.gateRelayClaim(wait)
+                    f.withPgLock("SELECT pg_advisory_xact_lock($RelayGate)") {
+                        eventually("Relay reached the committed deadline control") { true.takeIf { f.blockedOn(RelayGate) } }
+                        f.assertTimeoutOutbox(wait)
                         assertFalse(f.admitted(id, wait.command))
                         f.stopBackend()
-                        assertEquals(1, f.outbox(wait), "SIGKILL must leave the committed row for the replacement")
+                        f.assertTimeoutOutbox(wait)
                     }
                     f.startBackend()
                     f.woke(wait, timedOut = true)
@@ -223,17 +237,30 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         val secondClock = f.agentValue(target, "turn_clock")
                         assertTrue(secondClock > firstClock)
                         assertEquals(nonce, f.agentValue(target, "cache_nonce"))
-                        f.cliStream("event", "await", "--json",
-                            """{"events":[{"type":"agent_stopped","agent_id":$target}]}""").use { stream ->
-                            // A keepalive proves this request was live while turn two was still active.
-                            stream.until { it == ": keepalive" }
+                        val status = json(f.cli("agent", "status", "--agent", "$target").ok()).getValue("result").jsonObject
+                        assertTrue(status.getValue("active").jsonPrimitive.boolean)
+                        assertEquals(secondClock.toString(), status.text("turn_clock"))
+                        val eventId = status.text("current_stop_event_id")
+                        assertEquals("agent:$target:stopped:$secondClock", eventId)
+                        f.cliStream("event", "await", "--event", eventId).use { stream ->
+                            eventually("external wait registered for the active turn") {
+                                true.takeIf { f.sql("""
+                                    SELECT count(*) FROM event_awaits w JOIN event_interests i USING (await_id)
+                                    WHERE w.mode = 'external' AND w.result_json IS NULL AND i.event_id = '$eventId'
+                                """.trimIndent()) == "1" }
+                            }
                             assertTrue(f.hasLease(target))
+                            assertTrue(f.agentValue(target, "stopped_through") < secondClock)
                             gate.release.countDown()
                             f.finished(target, "turn-two-finished")
-                            val trigger = stream.result().getValue("triggered").jsonArray.single().jsonObject
+                            val outcome = stream.result()
+                            assertEquals("occurred", outcome.text("type"))
+                            assertEquals(eventId, outcome.text("event_id"))
+                            val trigger = outcome.getValue("payload").jsonObject.getValue("body").jsonObject
                             assertEquals("agent_stopped", trigger.text("type"))
                             assertEquals(target, trigger.int("agent_id"))
-                            assertEquals(nonce.toString(), trigger.text("cache_nonce"))
+                            assertEquals(secondClock.toString(), trigger.text("turn_clock"))
+                            assertEquals(secondClock, f.agentValue(target, "stopped_through"))
                         }
                         assertEquals(nonce, f.agentValue(target, "cache_nonce"))
                     } finally {
@@ -258,6 +285,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals(17, instant.int("exit_code"))
                     assertTrue("instant" in instant.text("output"))
                     assertEquals(0, f.commits(agent, TerminalEvent, instant.text("terminal_id")))
+                    f.assertTerminalExit(agent, instant, notify = true)
                     assertEquals(2, peer.calls("instant"))
 
                     val early = f.responses(env, peer, provider)
@@ -274,9 +302,9 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             .single { it["agentId"]?.jsonPrimitive?.content == early.toString() }.text("ref")
                         Files.createFile(releaseEarly)
                         f.awaitTerminal(ref, "exited")
-                        eventually("early exit enters mailbox while execute_tool still owns the turn") {
-                            true.takeIf { f.admitted(early, "terminal-exit:$ref") }
-                        }
+                        // Replacement holds the event row. Redis has the exit; the PG bridge cannot yet publish it.
+                        assertEquals("1", f.redis("HEXISTS", "${f.turnKeyPrefix}:env-terminal:terminal-event-outbox", ref))
+                        assertEquals("1", f.sql("SELECT count(*) FROM dynamic_events WHERE event_id = 'terminal:$ref:exited' AND occurred_at IS NULL"))
                         assertEquals("execute_tool", f.turn(early)?.phase()?.text("type"))
                         ref
                     }
@@ -285,6 +313,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals(earlyRef, earlyOutput.text("terminal_id"))
                     assertEquals(23, earlyOutput.int("exit_code"))
                     assertEquals(0, f.commits(early, TerminalEvent, earlyRef))
+                    f.assertTerminalExit(early, earlyOutput, notify = true)
                     assertEquals(2, peer.calls("early"))
 
                     val release = f.scratch.resolve("release-timeout")
@@ -300,7 +329,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals("running", f.terminalStatus(timeout.text("terminal_id")))
                     Files.createFile(release)
                     f.awaitTerminal(timeout.text("terminal_id"), "exited")
-                    assertFalse(f.admitted(agent, "terminal-exit:${timeout.text("terminal_id")}"))
+                    f.assertTerminalExit(agent, timeout, notify = false)
 
                     val serviceRelease = f.scratch.resolve("release-service")
                     peer.script("service", spawnTool("service-call", waitForFile(serviceRelease), 0, notify = false), final("service-ready"))
@@ -312,7 +341,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals(0, f.outboxCount(agent))
                     Files.createFile(serviceRelease)
                     f.awaitTerminal(service.text("terminal_id"), "exited")
-                    assertFalse(f.admitted(agent, "terminal-exit:${service.text("terminal_id")}"))
+                    f.assertTerminalExit(agent, service, notify = false)
 
                     val steerRelease = f.scratch.resolve("release-steered")
                     peer.script("steered-terminal", spawnTool("steered-call", waitForFile(steerRelease), 90, notify = false))
@@ -328,6 +357,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertEquals(0, f.outboxCount(agent))
                     Files.createFile(steerRelease)
                     f.awaitTerminal(interrupted.text("terminal_id"), "exited")
+                    f.assertTerminalExit(agent, interrupted, notify = false)
 
                     peer.script("disconnect-terminal", spawnTool("disconnect-call", "exec sleep 30", 90), final("disconnect-done"))
                     f.submit(agent, "disconnect-terminal")
@@ -336,8 +366,9 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     val ref = disconnected.text("terminal_id")
                     f.cli("terminal", "kill", "--", ref).ok()
                     f.finished(agent, "disconnect-done")
-                    assertEquals("killed", f.toolOutput(agent, CommandCommit, "disconnect-call").text("status"))
-                    assertTrue(f.admitted(agent, "terminal-exit:$ref"), "Offline kill tombstone must admit the owning agent's Steer")
+                    val killed = f.toolOutput(agent, CommandCommit, "disconnect-call")
+                    assertEquals("killed", killed.text("status"))
+                    f.assertTerminalExit(agent, killed, notify = true)
                     assertEquals(0, f.commits(agent, TerminalEvent, ref), "The result must consume its own terminal Steer")
                     assertEquals(0, f.outboxCount(agent))
                 }
@@ -373,8 +404,8 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     Files.createFile(releaseB)
                     f.awaitTerminal(a, "exited")
                     f.awaitTerminal(b, "exited")
-                    assertTrue(f.admitted(agent, "terminal-exit:$a"))
-                    assertFalse(f.admitted(agent, "terminal-exit:$b"))
+                    f.assertTerminalExit(agent, outputA, notify = true)
+                    f.assertTerminalExit(agent, outputB, notify = false)
                     assertEquals(0, f.outboxCount(agent))
 
                     val slowAgent = f.responses(env, peer, provider)
@@ -382,14 +413,21 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     peer.script("mixed-timeout", batch(readTool("slow-call"), awaitTool("mixed-call", 2)).copy(gate = gate),
                         final("mixed-done"))
                     f.submit(slowAgent, "mixed-timeout")
-                    val mixed = Parked(slowAgent, "mixed-call", f.agentValue(slowAgent, "cache_nonce"), "mixed-done")
-                    env.withPausedTool(gate) {
+                    val mixed = env.withPausedTool(gate) {
+                        val pending = f.pending(slowAgent, "mixed-call", "await_event", parked = false)
+                        val wait = f.builtinWait(slowAgent, pending, "mixed-done")
                         eventually("deadline admitted while ordinary tool is executing") {
-                            true.takeIf { f.admitted(slowAgent, mixed.command) }
+                            true.takeIf { f.admitted(slowAgent, wait.command) }
                         }
+                        val queued = json(f.redis("LINDEX", "${f.turnKeyPrefix}:{$slowAgent}:controls", "0"))
+                        wait.assertTimeoutControl(queued)
+                        assertTrue(queued.getValue("await_id").jsonPrimitive.isString)
+                        assertTrue(queued.getValue("targetEpoch").jsonPrimitive.isString)
+                        f.assertTimeoutFrozen(wait)
                         assertEquals("execute_tool", f.turn(slowAgent)?.phase()?.text("type"))
                         assertEquals("tool_pending", f.state(slowAgent))
-                        assertEquals(0, f.toolCommits(slowAgent, "tool_await_event", mixed.call).size)
+                        assertEquals(0, f.toolCommits(slowAgent, "tool_await_event", wait.call).size)
+                        wait
                     }
                     f.woke(mixed, timedOut = true)
                     assertEquals(1, f.toolCommits(slowAgent, "tool_read_media", "slow-call").size)
@@ -431,7 +469,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                 ResponsesPeer().use { peer ->
                     val agent = f.responses(env, peer)
                     val marker = f.scratch.resolve("after-spawn-count")
-                    peer.script("after-replace", spawnTool("after-call", "echo run >> '$marker'; exec sleep 180", 4, notify = false),
+                    peer.script("after-replace", spawnTool("after-call", "echo run >> '$marker'; exec sleep 180", 10, notify = false),
                         final("replacement-timeout-done"))
                     f.gateSpawnReplacement(agent, "after-call")
                     try {
@@ -445,7 +483,8 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         val spawn = f.pending(agent, "after-call", "spawn_terminal_await", parked = false)
                         assertTrue(f.hasLease(agent))
                         assertEquals("await_pending", f.state(agent))
-                        assertEquals(1, f.outboxCount(agent))
+                        val wait = f.builtinWait(agent, spawn)
+                        f.assertRegistered(wait)
                         f.stopBackend()
                         f.redis("CLIENT", "UNPAUSE")
                         f.startBackend()
@@ -453,6 +492,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         val out = f.toolOutput(agent, CommandCommit, "after-call")
                         assertEquals(spawn.text("terminal_id"), out.text("terminal_id"))
                         assertTrue(out.getValue("timed_out").jsonPrimitive.boolean)
+                        f.assertConsumed(wait, "timed_out", wait.timeoutId)
                         assertEquals(listOf("run"), Files.readAllLines(marker))
                         assertEquals(2, peer.calls("after-replace"))
                         assertEquals(0, f.outboxCount(agent))
@@ -475,10 +515,13 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         val gate = StreamGate("", "")
                         peer.script(prompt, batch(readTool("$prompt-tool"), awaitTool("$prompt-await", 120)).copy(gate = gate))
                         f.submit(agent, prompt)
-                        env.withPausedTool(gate) {
+                        val wait = env.withPausedTool(gate) {
                             eventually("ordinary tool running before Stop") {
                                 true.takeIf { f.turn(agent)?.phase()?.text("type") == "execute_tool" }
                             }
+                            val pending = f.pending(agent, "$prompt-await", "await_event", parked = false)
+                            val registered = f.builtinWait(agent, pending)
+                            f.assertRegistered(registered)
                             assertEquals("tool_pending", f.state(agent))
                             if (crash) {
                                 f.withPgLock("SELECT agent_id FROM agents WHERE agent_id = $agent FOR UPDATE") {
@@ -494,6 +537,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                                 eventually("first observation of NotActive after Stop") { true.takeUnless { f.hasLease(agent) } }
                                 assertEquals("error", f.state(agent), "Stop must settle all pending work into Error before becoming idle")
                             }
+                            registered
                         }
                         if (crash) {
                             f.startBackend()
@@ -505,6 +549,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         assertEquals("error", f.state(agent))
                         assertTrue(f.snapshot(agent).records().isEmpty())
                         assertFalse(f.completed(agent))
+                        f.assertConsumed(wait, "delivery_failed")
                         assertEquals(0, f.outboxCount(agent))
                         assertEquals(1, peer.calls(prompt), "Stop or Cancelling recovery must not infer")
                     }
@@ -513,7 +558,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
         }
     }
 
-    test("late AwaitTimeout is discarded after an early Steer or Revert") {
+    test("late expiry cannot wake a wait closed by an early Steer or Revert") {
         T21bBackendFixture().use { f ->
             f.environment("late-timeout-env").running { env ->
                 ResponsesPeer().use { peer ->
@@ -523,23 +568,26 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         val before = f.head(agent).int("headIndex")
                         val prompt = "stale-timeout-$revert"
                         val wait = f.park(peer, agent, prompt)
-                        val original = f.timeoutPayload(wait)
+                        val expiry = f.expiryJob(wait)
                         if (revert) {
                             f.revert(agent, before + 1)
                             eventually("revert removed the parked call and its deadline") {
                                 true.takeIf { f.agentValue(agent, "cache_nonce") > wait.epoch &&
-                                    f.outbox(wait) == 0 && !f.hasLease(agent) }
+                                    !f.hasLease(agent) }
                             }
                         } else {
                             peer.script("wake-early", final("early-wake-done"))
                             f.submit(agent, "wake-early")
                             f.finished(agent, "early-wake-done")
-                            assertEquals(0, f.outbox(wait))
                             val result = f.toolOutput(agent, "tool_await_event", wait.call)
                             assertFalse(result["timed_out"]?.jsonPrimitive?.boolean ?: false)
+                            assertTrue(result.getValue("interrupted").jsonPrimitive.boolean)
                         }
+                        val reason = if (revert) "REVERTED" else "INTERRUPTED"
+                        f.assertConsumed(wait, "delivery_failed", reason = reason)
                         val clock = f.agentValue(agent, "turn_clock")
-                        f.redeliverTimeout(wait, original)
+                        f.replayExpiry(wait, expiry)
+                        f.assertConsumed(wait, "delivery_failed", reason = reason)
                         assertFalse(f.admitted(agent, wait.command))
                         assertEquals(clock, f.agentValue(agent, "turn_clock"))
                         assertEquals(1, peer.calls(prompt))
@@ -580,9 +628,10 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         awaitTool("route-b-ask-park", 120),
                     )
                     f.submit(child, prompt)
-                    val terminal = f.pending(child, call, "spawn_terminal_await", parked = true).text("terminal_id")
-                    val parked = Parked(child, call, f.agentValue(child, "cache_nonce"), "")
-                    val late = f.timeoutPayload(parked)
+                    val spawn = f.pending(child, call, "spawn_terminal_await", parked = true)
+                    val terminal = spawn.text("terminal_id")
+                    val parked = f.builtinWait(child, spawn)
+                    val expiry = f.expiryJob(parked)
                     val ask = json(f.cli("ask", "create", "--agent", "$child", "--stdin", stdin = Question).ok())
                     val pendingAsk = f.askSnapshot(child).single()
                     assertEquals(ask.int("ask_id"), pendingAsk.int("ask_id"))
@@ -600,7 +649,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             it.text("call_id") == call && it.text("type") == "spawn_terminal_await"
                         },
                     )
-                    assertEquals(1, f.outboxCount(child))
+                    f.assertRegistered(parked)
                     val stillPending = f.askSnapshot(child).single()
                     assertTrue(stillPending["cancelled"] == null, "Completing a subagent must not cancel pending AskUser")
                     assertTrue(stillPending["answer"].isAbsent())
@@ -609,16 +658,20 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     Files.createFile(release)
                     f.awaitTerminal(terminal, "exited")
                     f.finished(child, "route-b-terminal-woke")
-                    assertTrue(f.admitted(child, "terminal-exit:$terminal"))
+                    val result = f.toolOutput(child, CommandCommit, call)
+                    assertEquals(terminal, result.text("terminal_id"))
+                    f.assertTerminalExit(child, result, notify = true)
                     assertTrue(f.completed(child))
-                    eventually("settled await timeout removed") { true.takeIf { f.outboxCount(child) == 0 } }
-                    f.redeliverTimeout(parked, late)
-                    assertFalse(f.admitted(child, parked.command))
+                    f.assertConsumed(parked, "occurred", result.text("exited_event_id"))
+                    val clock = f.agentValue(child, "turn_clock")
+                    f.replayExpiry(parked, expiry)
+                    f.assertConsumed(parked, "occurred", result.text("exited_event_id"))
+                    assertEquals(clock, f.agentValue(child, "turn_clock"))
                     assertEquals(2, peer.calls(prompt))
 
                     f.answer(child, ask)
                     f.finished(child, "route-b-ask-woke")
-                    f.pending(child, "route-b-ask-park", "await_event", parked = true)
+                    val askPark = f.builtinWait(child, f.pending(child, "route-b-ask-park", "await_event", parked = true))
                     assertFalse(f.completed(child))
                     assertEquals(1, f.commits(child, "event_ask_user", "blue"))
                     val answered = f.askSnapshot(child).single()
@@ -630,12 +683,14 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.finished(parent, "route-b-second-notice")
                     assertTrue(f.completed(child))
                     assertTrue(f.snapshot(child).records().any { it.text("call_id") == "route-b-ask-park" })
+                    f.assertRegistered(askPark)
 
                     val beforeRevertEpoch = f.agentValue(child, "cache_nonce")
                     f.cli("agent", "clear-pending", "--agent", "$child").ok()
                     eventually("explicit clear-pending clears parked await without reopening") {
                         true.takeIf { f.snapshot(child).records().isEmpty() && !f.hasLease(child) }
                     }
+                    f.assertConsumed(askPark, "delivery_failed")
                     assertTrue(f.completed(child))
                     f.revert(child, f.head(child).int("headIndex") + 1)
                     eventually("completed child processed revert without reopening") {
@@ -694,6 +749,7 @@ private const val Model = "gpt-5.2"
 private const val CommandCommit = "tool_spawn_terminal"
 private const val TerminalEvent = "event_terminal_exited"
 private const val SpawnGate = 210021L
+private const val RelayGate = 210022L
 
 private fun json(text: String) = Json.parseToJsonElement(text).jsonObject
 private fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
@@ -809,7 +865,9 @@ private fun T21bBackendFixture.askSnapshot(id: Int): List<JsonObject> =
 
 private fun T21bBackendFixture.completed(id: Int) = sql("SELECT completion_status IS NOT NULL FROM agents WHERE agent_id = $id") == "t"
 private fun T21bBackendFixture.answer(id: Int, ask: JsonObject) {
-    cli("ask", "answer", "--agent", "$id", ask.int("ask_id").toString(), "--stdin", stdin = Answer).ok()
+    val receipt = json(cli("ask", "answer", "--agent", "$id", ask.int("ask_id").toString(),
+        "--expected-epoch", ask.text("expected_epoch"), "--stdin", stdin = Answer).ok()).getValue("result").jsonObject
+    assertEquals(ask.text("resolved_event_id"), receipt.text("resolved_event_id"))
 }
 
 private fun T21bBackendFixture.snapshot(id: Int): JsonObject {
@@ -887,6 +945,42 @@ private fun T21bBackendFixture.agentValue(id: Int, field: String) =
 private fun T21bBackendFixture.outboxCount(id: Int) =
     sql("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = $id").toInt()
 
+private fun T21bBackendFixture.assertCreatorResolved(id: Int, ask: JsonObject) {
+    val event = ask.text("resolved_event_id")
+    assertEquals("1", sql("""
+        SELECT count(*) FROM event_awaits
+        WHERE mode = 'ask_creator' AND agent_id = $id AND epoch = ${ask.text("expected_epoch")}
+          AND ask_id = ${ask.int("ask_id")} AND result_json::jsonb->>'type' = 'occurred'
+          AND result_json::jsonb->>'event_id' = '$event' AND consumed_at IS NULL AND retain_until IS NOT NULL
+    """.trimIndent()))
+    assertFalse(admitted(id, "event:$event:$id"))
+    assertEquals(0, commits(id, "event_ask_user"))
+}
+
+private fun T21bBackendFixture.assertOwnerCommit(id: Int, event: String, type: String) {
+    assertEquals(type, sql("SELECT type FROM agent_commits WHERE agent_id = $id AND source_event_id = '$event'"))
+    eventually("Owner delivery for $event") { true.takeIf { admitted(id, "event:$event:$id") } }
+}
+
+private fun T21bBackendFixture.assertTerminalExit(id: Int, output: JsonObject, notify: Boolean) {
+    val ref = output.text("terminal_id")
+    val event = output.text("exited_event_id")
+    assertEquals("terminal:$ref:exited", event)
+    eventually("terminal exit $ref acknowledged by PG bridge") {
+        true.takeIf { redis("HEXISTS", "$turnKeyPrefix:env-terminal:terminal-event-outbox", ref) == "0" &&
+            sql("SELECT count(*) FROM dynamic_events WHERE event_id = '$event' AND occurred_at IS NOT NULL") == "1" }
+    }
+    val payload = json(sql("SELECT payload_json FROM dynamic_events WHERE event_id = '$event'"))
+    if (notify) {
+        assertEquals(id, payload.int("owner_agent_id"))
+        assertOwnerCommit(id, event, CommandCommit)
+    } else {
+        assertTrue(payload["owner_agent_id"].isAbsent())
+        assertFalse(admitted(id, "event:$event:$id"))
+    }
+    eventually("terminal outbox drained") { true.takeIf { outboxCount(id) == 0 } }
+}
+
 private fun T21bBackendFixture.terminalStatus(ref: String) =
     json(cli("terminal", "details", "--", ref, timeoutSeconds = 8).ok()).getValue("lifecycle").jsonObject.text("type")
 
@@ -917,58 +1011,158 @@ private fun T21bBackendFixture.gateSpawnReplacement(id: Int, call: String) {
 
 private fun T21bBackendFixture.awaitReplacementBlocked(marker: Path) {
     eventually("spawn executed and replacement blocked on the fixture's advisory lock") {
-        true.takeIf {
-            Files.exists(marker) && sql(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = $SpawnGate AND NOT granted)",
-            ) == "t"
-        }
+        true.takeIf { Files.exists(marker) && blockedOn(SpawnGate) }
     }
 }
 
-private data class Parked(val agent: Int, val call: String, val epoch: Long, val final: String) {
-    val command get() = "await-timeout:$epoch:$call"
+private fun T21bBackendFixture.blockedOn(gate: Long) =
+    sql("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 0 AND objid = $gate AND objsubid = 1 AND NOT granted)") == "t"
+
+private fun T21bBackendFixture.gateRelayClaim(wait: Parked) {
+    sql("""
+        CREATE FUNCTION t21b_gate_claim() RETURNS trigger LANGUAGE plpgsql AS ${'$'}gate${'$'}
+        BEGIN
+            PERFORM pg_advisory_xact_lock($RelayGate);
+            RETURN NEW;
+        END;
+        ${'$'}gate${'$'};
+        CREATE TRIGGER t21b_gate_claim BEFORE UPDATE OF claim_token ON pg_wakeup_outbox
+            FOR EACH ROW WHEN (NEW.agent_id = ${wait.agent} AND NEW.command_id = '${wait.command}' AND NEW.claim_token IS NOT NULL)
+            EXECUTE FUNCTION t21b_gate_claim();
+    """.trimIndent())
 }
 
-private fun T21bBackendFixture.park(peer: ResponsesPeer, id: Int, prompt: String, timeout: Long = 120): Parked {
+private data class Parked(
+    val agent: Int, val call: String, val epoch: Long, val awaitId: Long, val deadline: String,
+    val final: String, val eventId: String?,
+) {
+    val command get() = "wait:$awaitId"
+    val timeoutId get() = "await:$awaitId:timeout"
+    val expiryKey get() = "kind = 'await.expire' AND job_key = '$awaitId'"
+
+    fun assertTimeoutControl(control: JsonObject) {
+        assertEquals("builtin_await_event", control.text("type"))
+        assertEquals(command, control.text("commandId"))
+        assertEquals(epoch.toString(), control.text("targetEpoch"))
+        assertEquals(call, control.text("call_id"))
+        assertEquals(awaitId.toString(), control.text("await_id"))
+        val outcome = control.getValue("outcome").jsonObject
+        assertEquals("timed_out", outcome.text("type"))
+        assertEquals(timeoutId, outcome.text("event_id"))
+    }
+}
+
+private fun T21bBackendFixture.builtinWait(
+    id: Int, record: JsonObject, final: String = "", eventId: String? = null,
+) = Parked(
+    id, record.text("call_id"), agentValue(id, "cache_nonce"), record.text("await_id").toLong(),
+    record.text("timeout_at"), final, record["terminal_id"]?.let { "terminal:${it.jsonPrimitive.content}:exited" } ?: eventId,
+)
+
+private fun T21bBackendFixture.park(
+    peer: ResponsesPeer, id: Int, prompt: String, timeout: Long = 120, eventId: String? = null,
+): Parked {
     val call = "$prompt-call"
     val marker = "$prompt-woke"
-    peer.script(prompt, awaitTool(call, timeout), final(marker))
+    peer.script(prompt, awaitTool(call, timeout, eventId), final(marker))
     submit(id, prompt)
-    pending(id, call, "await_event", parked = true)
-    return Parked(id, call, agentValue(id, "cache_nonce"), marker).also { assertParked(it) }
+    val record = pending(id, call, "await_event", parked = true)
+    return builtinWait(id, record, marker, eventId).also { assertParked(it) }
 }
 
 private fun T21bBackendFixture.assertParked(wait: Parked) {
     assertFalse(hasLease(wait.agent))
     val state = snapshot(wait.agent)
     assertEquals("await_pending", state.text("type"))
-    assertTrue(state.records().any { it.text("call_id") == wait.call })
+    assertEquals(wait.awaitId.toString(), state.records().single { it.text("call_id") == wait.call }.text("await_id"))
     assertEquals(0, toolCommits(wait.agent, "tool_await_event", wait.call).size)
-    val payload = json(timeoutPayload(wait))
-    assertEquals("await_timeout", payload.text("type"))
-    assertEquals(wait.epoch.toString(), payload.text("targetEpoch"))
-    assertEquals(wait.call, payload.text("call_id"))
+    assertRegistered(wait)
 }
 
-private fun T21bBackendFixture.timeoutPayload(wait: Parked) =
-    sql("SELECT payload_json FROM pg_wakeup_outbox WHERE agent_id = ${wait.agent} AND command_id = '${wait.command}'")
-
-private fun T21bBackendFixture.redeliverTimeout(wait: Parked, payload: String) {
-    sql("INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at) " +
-        "VALUES (${wait.agent}, '${wait.command}', '${payload.replace("'", "''")}', now())")
-    eventually("late timeout acknowledged by the worker") { true.takeIf { outbox(wait) == 0 } }
+private fun T21bBackendFixture.assertRegistered(wait: Parked) {
+    assertEquals("1", sql("""
+        SELECT count(*) FROM event_awaits w JOIN scheduled_jobs j ON j.job_key = w.await_id::text
+        WHERE w.await_id = ${wait.awaitId} AND w.mode = 'builtin' AND w.agent_id = ${wait.agent}
+          AND w.call_id = '${wait.call}' AND w.epoch = ${wait.epoch} AND w.result_json IS NULL AND w.consumed_at IS NULL
+          AND w.expires_at = '${wait.deadline}'::timestamptz AND w.expires_at = j.scheduled_at
+          AND j.kind = 'await.expire' AND j.spec_type = 'one_shot' AND j.status = 'scheduled'
+    """.trimIndent()), "missing PG deadline for $wait")
+    val interests = sql("""
+        SELECT i.position || ':' || i.event_id FROM event_interests i JOIN dynamic_events d USING (event_id)
+        WHERE i.await_id = ${wait.awaitId} AND d.occurred_at IS NULL ORDER BY i.position
+    """.trimIndent())
+    assertEquals(listOfNotNull("0:${wait.timeoutId}", wait.eventId?.let { "1:$it" }), interests.lines())
+    assertEquals(0, outboxCount(wait.agent))
 }
 
-private fun T21bBackendFixture.outbox(wait: Parked, due: Boolean = false) =
-    sql("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = ${wait.agent} AND command_id = '${wait.command}'" +
-        if (due) " AND deliver_after <= clock_timestamp()" else "").toInt()
+private fun T21bBackendFixture.assertTimeoutFrozen(wait: Parked) {
+    assertEquals("1", sql("""
+        SELECT count(*) FROM event_awaits w JOIN dynamic_events e ON e.event_id = w.result_json::jsonb->>'event_id'
+        WHERE w.await_id = ${wait.awaitId} AND w.result_json::jsonb->>'type' = 'timed_out'
+          AND e.event_id = '${wait.timeoutId}' AND e.occurred_at >= w.expires_at
+          AND w.consumed_at IS NULL AND w.retain_until IS NULL
+    """.trimIndent()))
+}
+
+private fun T21bBackendFixture.assertTimeoutOutbox(wait: Parked) {
+    assertTimeoutFrozen(wait)
+    val payload = sql("""
+        SELECT payload_json FROM pg_wakeup_outbox WHERE agent_id = ${wait.agent} AND command_id = '${wait.command}'
+          AND event_id IS NULL AND claim_token IS NULL AND attempts = 0 AND not_after_ms IS NULL
+          AND next_attempt_at <= statement_timestamp() AND dead_letter_error IS NULL
+    """.trimIndent())
+    wait.assertTimeoutControl(json(payload))
+}
+
+private fun T21bBackendFixture.expiryJob(wait: Parked) =
+    sql("SELECT to_jsonb(j) FROM scheduled_jobs j WHERE ${wait.expiryKey}").also { check(it.isNotBlank()) }
+
+private fun T21bBackendFixture.replayExpiry(wait: Parked, expiry: String) {
+    // Recreate the cancelled firing at PG time; only the scheduler can decide whether to mint a timeout.
+    sql("""
+        INSERT INTO scheduled_jobs SELECT * FROM jsonb_populate_record(NULL::scheduled_jobs,
+            '${expiry.replace("'", "''")}'::jsonb ||
+            jsonb_build_object('scheduled_at', statement_timestamp(), 'ready_at', statement_timestamp()))
+    """.trimIndent())
+    eventually("scheduler retired the late firing for ${wait.awaitId}") {
+        true.takeIf { sql("SELECT count(*) FROM scheduled_jobs WHERE ${wait.expiryKey}") == "0" }
+    }
+}
+
+private fun T21bBackendFixture.assertConsumed(wait: Parked, type: String, eventId: String? = null, reason: String? = null) {
+    val result = json(sql("""
+        SELECT result_json FROM event_awaits w
+        WHERE await_id = ${wait.awaitId} AND w.consumed_at IS NOT NULL AND w.retain_until > w.consumed_at
+          AND NOT EXISTS (SELECT FROM event_interests i WHERE i.await_id = w.await_id)
+          AND NOT EXISTS (SELECT FROM scheduled_jobs WHERE ${wait.expiryKey})
+          AND NOT EXISTS (SELECT FROM pg_wakeup_outbox WHERE agent_id = w.agent_id
+                          AND (command_id = '${wait.command}' OR command_id LIKE 'wait-retry:${wait.awaitId}:%'))
+    """.trimIndent()))
+    assertEquals(type, result.text("type"))
+    if (eventId != null) assertEquals(eventId, result.text("event_id"))
+    if (reason != null) assertEquals(reason, result.text("reason"))
+    val timeout = sql("SELECT occurred_at IS NOT NULL FROM dynamic_events WHERE event_id = '${wait.timeoutId}'")
+    assertEquals(if (type == "timed_out") "t" else "", timeout)
+}
 
 private fun T21bBackendFixture.woke(wait: Parked, timedOut: Boolean = false) {
     finished(wait.agent, wait.final)
     val out = toolOutput(wait.agent, "tool_await_event", wait.call)
     assertEquals(timedOut, out["timed_out"]?.jsonPrimitive?.boolean ?: false)
-    assertTrue(out["triggered"]?.jsonArray.orEmpty().isEmpty(), "Mailbox wakeups are separate commits")
-    eventually("settled timeout row removed") { true.takeIf { outbox(wait) == 0 } }
+    val event = if (timedOut) wait.timeoutId else wait.eventId
+    if (event != null) {
+        assertEquals(event, out.text("event_id"))
+        assertFalse(out["occurred_at"].isAbsent())
+        if (!timedOut) {
+            val payload = json(sql("SELECT payload_json FROM dynamic_events WHERE event_id = '$event'"))
+            assertEquals(payload, out.getValue("payload"))
+        }
+        assertConsumed(wait, if (timedOut) "timed_out" else "occurred", event)
+    } else {
+        assertTrue(out.getValue("interrupted").jsonPrimitive.boolean)
+        assertTrue(out["event_id"].isAbsent())
+        assertConsumed(wait, "delivery_failed", reason = "INTERRUPTED")
+    }
 }
 
 private fun T21bBackendFixture.toolCommits(id: Int, type: String, call: String) =
@@ -1017,10 +1211,6 @@ private class T21bCliStream(response: HttpResponse<java.io.InputStream>) : AutoC
     private val lines = body.bufferedReader()
     private val reader = Executors.newSingleThreadExecutor()
 
-    fun until(predicate: (String) -> Boolean) = reader.submit(Callable {
-        checkNotNull(lines.lineSequence().firstOrNull(predicate)) { "CLI SSE ended before expected frame" }
-    }).get(35, TimeUnit.SECONDS)
-
     fun result(): JsonObject = json(exit(expectedCode = 0))
 
     fun exit(expectedCode: Int): String = reader.submit(Callable {
@@ -1051,8 +1241,12 @@ private class T21bCliStream(response: HttpResponse<java.io.InputStream>) : AutoC
     }
 }
 
-private fun awaitTool(call: String, seconds: Long) =
-    tool("await_event", call, buildJsonObject { put("message", "Fixture mailbox wait"); put("timeout", seconds) })
+private fun awaitTool(call: String, seconds: Long, eventId: String? = null) =
+    tool("await_event", call, buildJsonObject {
+        put("message", "Fixture mailbox wait")
+        put("timeout", seconds)
+        if (eventId != null) put("event_ids", buildJsonArray { add(JsonPrimitive(eventId)) })
+    })
 
 private fun readTool(call: String) = tool("read_media", call, buildJsonObject { put("path", "fixture-missing.png") })
 

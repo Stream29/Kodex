@@ -3,6 +3,7 @@ package io.github.stream29.kodex.integrationtest
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -35,7 +36,7 @@ internal data class T21bCliResult(val exitCode: Int, val stdout: String, val std
 internal class T21bBackendFixture : AutoCloseable {
     private val root = generateSequence(Path.of("").absolute()) { it.parent }
         .first { it.resolve("settings.gradle.kts").exists() }
-    val protocolVersion = root.resolve("version.txt").readText().trim()
+    val protocolVersion = businessProtocolVersion(root.resolve("version.txt").readText().trim())
     private val jar = artifact("KODEX_T21B_BACKEND_JAR", "app/cloud-backend/build/libs", "-dev.jar")
     val cliBin = artifact("KODEX_T21B_CLI", "app/cli/build/bin/macosArm64/releaseExecutable", ".kexe")
     private val id = "kodex-t21b-${UUID.randomUUID()}"
@@ -93,7 +94,7 @@ internal class T21bBackendFixture : AutoCloseable {
             ).ok()
             signal("start")
             ready()
-            assertEquals("9", sql("SELECT version FROM kodex.schema_version"))
+            assertEquals("10", sql("SELECT version FROM kodex.schema_version"))
             deviceToken = issueToken("frontend")
         } catch (failure: Throwable) {
             runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)
