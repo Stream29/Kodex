@@ -45,7 +45,8 @@ private val smallTextStdin = StdinSpec(64 * 1024, secret = false)
 private val stdin = flag("stdin", "Read the payload from standard input.")
 private val json = opt("json", "JSON", "Inline JSON payload.")
 private val message = opt("message", "TEXT", "Inline UTF-8 message text.")
-private val agent = opt("agent", "ID", "Target Agent ID (defaults to KODEX_AGENT_ID).", "a")
+private val agent = opt("agent", "ID", "Target Agent ID. May be in another session. Does not change the caller.", "a")
+private val agentOrCaller = agent.copy(description = "Target Agent ID, including other sessions. Defaults to the calling Agent.")
 private val env = opt("env", "ENV", "Target environment name or ID.", "e")
 private val id = opt("id", "ID", "ACP client profile ID.")
 private val server = operand("SERVER")
@@ -138,12 +139,12 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         either("--message", "--stdin")
     },
     CliLeaf(AgentStatus, "Read UTC time, Agent state, and remaining context-window budget.", listOf(agent)),
-    CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agent)),
-    CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agent) +
+    CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agentOrCaller)),
+    CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agentOrCaller) +
         spawn.filterNot { it.name == "--request-user-input-mode" } +
         opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)),
     CliLeaf(AgentCommit, "Append a display-only progress note to the Agent's timeline.", listOf(
-        agent, message.copy(aliases = listOf("-m")), stdin,
+        agentOrCaller, message.copy(aliases = listOf("-m")), stdin,
     ), stdin = smallTextStdin) { either("--message", "--stdin") },
     CliLeaf(AgentSubmit, "Submit one text message; return when the backend accepts it.", listOf(agent, message, stdin), stdin = textStdin) {
         required("--agent")
@@ -152,14 +153,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentStop, "Request cancellation of only the currently running turn.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentComplete, "Complete a subagent with a success or failure outcome (use `kodex session archive` for root Sessions).", listOf(
-        agent, flag("success", "Mark the subagent successful."), flag("failure", "Mark the subagent failed."),
+        agentOrCaller, flag("success", "Mark the subagent successful."), flag("failure", "Mark the subagent failed."),
         opt("reason", "TEXT", "Explain why the subagent failed."), stdin,
     ), stdin = textStdin) {
         either("--success", "--failure")
         exclusive("--reason", "--stdin")
         requireSyntax(flag("--failure") || !(flag("--reason") || flag("--stdin"))) { "--reason and --stdin require --failure." }
     },
-    CliLeaf(AgentReopen, "Reopen a completed subagent without starting a turn (use `kodex session unarchive` for root Sessions).", listOf(agent)),
+    CliLeaf(AgentReopen, "Reopen a completed subagent without starting a turn (use `kodex session unarchive` for root Sessions).", listOf(agentOrCaller)),
     CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentCompact, "Enqueue context compaction and return its accepted command receipt.", listOf(agent)) { required("--agent") },
     CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(agent)) {
@@ -170,17 +171,17 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("schema", "Print public relations, functions, and query examples without running a query."),
     ), stdin = smallTextStdin) { either("--stdin", "--schema") },
     CliLeaf(AskCreate, "Create a user-input prompt and return its receipt or wait for its answer.", listOf(
-        agent, json, stdin, flag("wait", "Wait for and print the structured answer."),
+        agentOrCaller, json, stdin, flag("wait", "Return the answer to this CLI instead of steering the target Agent."),
     ), stdin = textStdin) { either("--json", "--stdin") },
-    CliLeaf(AskList, "List all AskUserSnapshot entries for the target Agent.", listOf(agent)),
-    CliLeaf(AskGet, "Get one AskUserSnapshot entry by its local ask-id.", listOf(agent), askId) {
+    CliLeaf(AskList, "List all AskUserSnapshot entries for the target Agent.", listOf(agentOrCaller)),
+    CliLeaf(AskGet, "Get one AskUserSnapshot entry by its local ask-id.", listOf(agentOrCaller), askId) {
         validateAskId(positionals.single())
     },
     CliLeaf(
         AskAnswer,
         "Submit a structured answer to an Agent question.",
         listOf(
-            agent,
+            agentOrCaller,
             opt("expected-epoch", "EPOCH", "Expected Agent revert clock epoch for CAS fencing."),
             json,
             stdin,
@@ -197,7 +198,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         either("--json", "--stdin")
     },
     CliLeaf(AskWait, "Wait for an existing AskUser prompt to be answered.", listOf(
-        agent, opt("ask", "ID", "Existing AskUser ID to wait on."),
+        agentOrCaller, opt("ask", "ID", "Existing AskUser ID to wait on."),
     ), operand("ASK-ID", optional = true)) {
         requireSyntax(positionals.isNotEmpty() != flag("--ask")) { "Specify either ASK-ID or --ask." }
         validateAskId(option("--ask") ?: positionals.single())
@@ -323,9 +324,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
     )) { exclusive("--label", "--relogin") },
     CliLeaf(ScheduleCreate, "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
-        listOf(agent, description) + scheduleTrigger) { either("--delay-seconds", "--at", "--cron") },
+        listOf(agentOrCaller, description) + scheduleTrigger) { either("--delay-seconds", "--at", "--cron") },
     CliLeaf(ScheduleList, "List active persisted schedules for an Agent.", listOf(
-        agent, flag("all", "List the active schedule catalog."),
+        agentOrCaller, flag("all", "List the active schedule catalog."),
     )),
     CliLeaf(ScheduleUpdate, "Update a schedule's description or replace its one-shot/cron trigger by schedule ID.",
         listOf(description.copy(description = "New reminder description.")) + scheduleTrigger, operand("SCHEDULE-ID")) {

@@ -54,45 +54,26 @@ internal class CliContext(
     val agentId: Int? = host?.agentId?.value ?: agentHeader?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
     val invocationId: String? = host?.invocationId ?: invocationHeader?.takeIf { it.isNotBlank() }
 
-    fun requireAgentTarget(agentId: Int) {
-        if (host != null && host.agentId.value != agentId) rejectBusiness(BusinessErrorCode.FORBIDDEN)
-    }
-
     suspend fun <T> withVerifiedCaller(block: suspend () -> T): T = when (identity) {
         is CallerIdentity.OperatorBearer -> block()
         is CallerIdentity.AgentCli -> withAuthenticatedAgentCaller(identity.host.agentId, identity.host.invocationId, block)
     }
 }
 
-/** Shared target resolution for commands that act only on the current execution host. */
-internal fun CliContext.selfOrOperatorTarget(args: CliArguments): AgentId {
-    val id = args.option("--agent")?.let { raw ->
-        raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID.")
-    } ?: agentId ?: cliUsage("Specify --agent or use an Agent execution context.")
-    requireAgentTarget(id)
-    return AgentId(id)
-}
-
-/** Target resolution for commands that accept an explicit `--agent` or default to the verified caller context. */
-internal fun CliContext.agentOrDefaultTarget(args: CliArguments): AgentId {
-    val id = args.option("--agent")?.let { raw ->
-        raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID.")
-    } ?: agentId ?: cliUsage("Specify --agent or use an Agent execution context.")
-    return AgentId(id)
-}
+/** An explicit target changes the resource, never the calling identity. */
+internal fun CliContext.agentOrDefaultTarget(args: CliArguments): AgentId =
+    optionalAgentTarget(args) ?: cliUsage("Specify --agent or use an Agent execution context.")
 
 /** Optional target resolution for commands like `search` that do not require an Agent. */
 internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? =
-    args.option("--agent")?.let { raw ->
-        val id = raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID.")
-        AgentId(id)
-    } ?: agentId?.let(::AgentId)
+    args.explicitAgentId() ?: agentId?.let(::AgentId)
 
 /** Target resolution for commands requiring an explicit `--agent` flag. */
-internal fun CliArguments.requiredAgentId(): AgentId {
-    val raw = option("--agent") ?: cliUsage("Missing required --agent ID.")
-    val id = raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID.")
-    return AgentId(id)
+internal fun CliArguments.requiredAgentId(): AgentId =
+    explicitAgentId() ?: cliUsage("Missing required --agent ID.")
+
+private fun CliArguments.explicitAgentId(): AgentId? = option("--agent")?.let { raw ->
+    AgentId(raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID."))
 }
 
 internal fun Route.installCloudCliRoute(

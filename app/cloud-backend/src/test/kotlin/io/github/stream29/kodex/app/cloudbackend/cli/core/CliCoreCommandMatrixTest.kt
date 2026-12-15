@@ -961,7 +961,22 @@ val cliAgentConfigAndCommitTest by testSuite {
         assertFalse(run("get").body.contains("env-raw-1"))
     }
 
-    test("agent commit validates UTF-8 length and keeps AgentCli writes self-only") {
+    test("invalid or missing targets never write to a fallback Agent") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        val args = listOf("agent", "config", "set", "--model", "gpt-5")
+        assertEquals(2, assertIs<CliResult.Text>(engine.execute(operatorContext(args))).exitCode)
+        for (bad in listOf("oops", "-1", "2147483648")) {
+            val context = agentContext(FakeCliCoreBackend.SampleHost, args + listOf("--agent", bad))
+            assertEquals(2, assertIs<CliResult.Text>(engine.execute(context)).exitCode)
+        }
+        assertNull(fake.lastConfigChange)
+        val accepted = assertIs<CliResult.Text>(engine.execute(agentContext(FakeCliCoreBackend.SampleHost, args)))
+        assertEquals(HttpStatusCode.Accepted, accepted.status)
+        assertEquals(FakeCliCoreBackend.SampleHost.agentId, fake.lastConfigChange?.first)
+    }
+
+    test("agent commit validates UTF-8 length and writes to the explicit or default timeline") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
         val prefix = listOf("agent", "commit")
@@ -980,10 +995,14 @@ val cliAgentConfigAndCommitTest by testSuite {
         assertEquals(42, receipt.getValue("commit_index").jsonPrimitive.int)
         assertEquals(FakeCliCoreBackend.FixedNow.toString(), receipt.getValue("created_at").jsonPrimitive.content)
         assertEquals(AgentId(7) to "first line\nsecond line\n", fake.lastMessageCommit)
-        val rejected = assertIs<CliResult.Text>(engine.execute(agentContext(
-            FakeCliCoreBackend.SampleHost, prefix + listOf("--agent", "8", "-m", "not mine"),
+        val targeted = assertIs<CliResult.Text>(engine.execute(agentContext(
+            FakeCliCoreBackend.SampleHost, prefix + listOf("--agent", "8", "-m", "progress"),
         )))
-        assertEquals(HttpStatusCode.Forbidden, rejected.status)
+        assertEquals(0, targeted.exitCode)
+        assertEquals(AgentId(8) to "progress", fake.lastMessageCommit)
+        val result = Json.parseToJsonElement(targeted.body).jsonObject.getValue("result").jsonObject
+        assertEquals(8, result.getValue("agent_id").jsonPrimitive.int)
+        assertEquals(42, result.getValue("commit_index").jsonPrimitive.int)
         val self = assertIs<CliResult.Text>(engine.execute(agentContext(
             FakeCliCoreBackend.SampleHost, prefix + listOf("-m", "mine"),
         )))

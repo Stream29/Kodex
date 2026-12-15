@@ -291,7 +291,7 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskCreate) { args ->
         args.operands(0)
-        val target = selfOrOperatorTarget(args)
+        val target = agentOrDefaultTarget(args)
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
         val (created, epoch) = backend.createAskUserWithEpoch(target, parsed, AskUserDeliveryMode.SteerTurn)
@@ -606,7 +606,6 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentConfigSet) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
-        requireAgentTarget(target.value)
         val parsed = parseSpawnArguments(args)
         val overrides = buildMap<String, String?> {
             for ((key, value) in parsed.acpConfigOverrides) put(key, value)
@@ -634,7 +633,7 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentCommit) { args ->
         args.operands(0)
-        val target = selfOrOperatorTarget(args)
+        val target = agentOrDefaultTarget(args)
         val message = args.textInput("--message", required = true)!!
         if (message.isBlank()) cliUsage("Message must not be blank.")
         if ('\u0000' in message) cliUsage("Message must not contain NUL bytes.")

@@ -41,7 +41,7 @@ internal fun CliHandlers.registerCliAskWaitCommands(
 ) {
     createAskAndWait = { args ->
         args.operands(0)
-        val target = selfOrOperatorTarget(args)
+        val target = agentOrDefaultTarget(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), requireJsonObject(args), "Invalid AskUser question JSON.")
         if (waits.draining.isCompleted) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         waitRequest {
@@ -63,7 +63,7 @@ internal fun CliHandlers.registerCliAskWaitCommands(
             args.operand(0, "ask-id")
         }
         val ask = AskId(raw.toIntOrNull()?.takeIf { it > 0 } ?: cliUsage("ask-id must be a positive integer."))
-        val target = selfOrOperatorTarget(args)
+        val target = agentOrDefaultTarget(args)
         waitRequest {
             val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, ask)
                 ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)

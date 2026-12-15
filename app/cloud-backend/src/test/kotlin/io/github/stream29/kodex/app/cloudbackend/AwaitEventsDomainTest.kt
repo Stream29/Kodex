@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.*
 import io.github.stream29.kodex.app.cloudbackend.cli.core.*
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.*
@@ -98,7 +99,7 @@ val eventAwaitDomainTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("Ask creator and multiple observers survive handoff, preserve their projection and recover without LISTEN") {
+    test("cross-session Ask creator and observers retain their owner, target and epoch through handoff and rollback") {
         withDualCloudBackend(stack(), adminPool = admin()) { ctx ->
             val agent = createInitializedUnopenedRootAgent(ctx)
             val other = createInitializedUnopenedRootAgent(ctx)
@@ -119,19 +120,32 @@ val eventAwaitDomainTest by testSuite(compartment = { TestCompartment.RealTime }
             }
             val first = engine(true)
             val second = engine(false)
-            suspend fun stream(vararg args: String) = assertIs<CliResult.Stream>(first.execute(operatorContext(args.toList())))
-            suspend fun resume(cursor: CliResumeCursor.EventAwait) = assertIs<CliResult.Stream>(second.execute(operatorContext(CliInvocation.Resume(cursor))))
+            val caller = AgentCliHostKey(other, "ask-source", TurnControlDaemonId, terminalId = FakeCliCoreBackend.SampleTerminalRef)
+            val identity = agentContext(caller, emptyList()).identity
+            suspend fun stream(vararg args: String) = assertIs<CliResult.Stream>(first.execute(agentContext(caller, args.toList())))
+            suspend fun resume(cursor: CliResumeCursor.EventAwait) = assertIs<CliResult.Stream>(
+                second.execute(CliContext(identity, CliInvocation.Resume(cursor))),
+            )
             val questions = """{"questions":[{"id":"q","header":"H","question":"Continue?"}]}"""
             suspend fun create() = stream("ask", "create", "--agent", "${agent.value}", "--wait", "--json", questions)
             val creator = create().cursor()
             val row = checkNotNull(store.readWaitRecord(AwaitId(creator.awaitId)))
             assertEquals(EventWaitMode.AskCreator, row.mode)
+            assertEquals(agent, row.agentId)
+            assertEquals("agent:${other.value}:terminal:${FakeCliCoreBackend.SampleTerminalRef.value}", row.principal)
             val ask = checkNotNull(row.askId)
             val epoch = checkNotNull(row.epoch)
+            assertEquals(AskUserDeliveryMode.SynchronousCli, service.readAskUserAtEpoch(agent, ask, epoch)?.deliveryMode)
+            assertNull(service.readAskUserAtCurrentEpoch(other, ask))
             val target = DynamicEventId.Resolved(agent, epoch, ask).encode()
             suspend fun observe() = stream("ask", "wait", "--agent", "${agent.value}", "${ask.value}")
             val observer = observe().cursor()
             checkNotNull(observe().onDisconnect)(false)
+            val targetIdentity = agentContext(caller.copy(agentId = agent), emptyList()).identity
+            for (cursor in listOf(creator, observer)) {
+                val foreign = assertIs<CliResult.Stream>(second.execute(CliContext(targetIdentity, CliInvocation.Resume(cursor))))
+                assertEquals(CliStreamFrame.Stderr("FORBIDDEN\n"), foreign.framesList().first())
+            }
             val raw = stream("event", "await", "--event", "agent:${other.value}:stopped:1", "--event", target).cursor()
             val pending = listOf(creator, observer, raw).map { resume(it) }
             val results = pending.map { async { it.stdoutJson() } }
@@ -144,6 +158,10 @@ val eventAwaitDomainTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(expected, results[1].await())
             assertEquals(JsonPrimitive(target), results[2].await()["event_id"])
             assertEquals(expected, resume(observer).stdoutJson())
+            assertEquals(expected, assertIs<CliResult.Stream>(first.execute(operatorContext(
+                listOf("ask", "wait", "--agent", "${agent.value}", "--ask", "${ask.value}"),
+            ))).stdoutJson())
+            assertNull(service.readAskUserAtCurrentEpoch(agent, AskId(ask.value + 1)))
             assertEquals(JsonPrimitive("occurred"), resume(raw).stdoutJson()["type"])
             val abandoned = create().cursor()
             val old = checkNotNull(store.readWaitRecord(AwaitId(abandoned.awaitId)))
@@ -172,6 +190,7 @@ val eventAwaitDomainTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(expected, resume(creator).stdoutJson())
             assertEquals(CliStreamFrame.Stderr("ASK_ALREADY_CANCELLED\n"), resume(oldCursor).framesList().first())
             assertTrue(checkNotNull(service.readAskUserAtCurrentEpoch(agent, ask)).first.isPending)
+            checkNotNull(resume(newCursor).onDisconnect)(false)
             val stale = stream("event", "await", "--event", "agent:${agent.value}:ask:${epoch.value}:999:resolved")
             assertEquals(CliStreamFrame.Stderr("STALE_GENERATION\n"), stale.framesList().first())
         }

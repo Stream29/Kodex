@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.cloudbackend.AgentCliCredentialRegistry
@@ -366,20 +367,26 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(HttpStatusCode.OK, askResp.status)
             assertEquals(fixture.host.agentId, fixture.fake.lastAskCreateAgent)
 
-            val foreignTargetCommands = listOf(
-                listOf("ask", "create", "--agent", "999", "--json", """{"questions":[{"id":"q1","header":"H","question":"Q?"}]}"""),
-                listOf("agent", "config", "set", "--agent", "999", "--model", "gpt-5"),
-                listOf("agent", "commit", "--agent", "999", "-m", "not my timeline"),
-            )
-            for (args in foreignTargetCommands) {
-                val response = postAgentCli(args)
-                assertEquals(HttpStatusCode.Forbidden, response.status, "HTTP status for $args")
-                assertEquals("1", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args")
-                assertContains(response.bodyAsText(), "FORBIDDEN")
-            }
-            assertEquals(fixture.host.agentId, fixture.fake.lastAskCreateAgent)
-            assertNull(fixture.fake.lastConfigChange)
-            assertNull(fixture.fake.lastMessageCommit)
+            // Distinguish the explicit target (8) from both the caller (7) and the spoofed header (999).
+            val target = AgentId(8)
+            val question = """{"questions":[{"id":"q2","header":"H","question":"Target?"}]}"""
+            val created = postAgentCli(listOf("ask", "create", "--agent", "8", "--json", question))
+            assertEquals(HttpStatusCode.OK, created.status)
+            assertEquals(setOf(fixture.host.agentId, target), fixture.fake.asksByAgent.keys)
+            val entry = fixture.fake.asksByAgent.getValue(target).single()
+            assertEquals(AskUserDeliveryMode.SteerTurn, entry.deliveryMode)
+            val receipt = created.bodyAsText()
+            assertEquals(receipt, postAgentCli(listOf("ask", "get", "--agent", "8", "1")).bodyAsText())
+            val listed = postAgentCli(listOf("ask", "list", "--agent", "8"))
+            assertEquals(Json.parseToJsonElement("[$receipt]"), Json.parseToJsonElement(listed.bodyAsText()))
+
+            val configured = postAgentCli(listOf("agent", "config", "set", "--agent", "8", "--model", "gpt-5"))
+            assertEquals(HttpStatusCode.Accepted, configured.status)
+            assertEquals("0", configured.headers[CliWireProtocol.ExitCodeHeader])
+            assertEquals(target, fixture.fake.lastConfigChange?.first)
+            val committed = postAgentCli(listOf("agent", "commit", "--agent", "8", "-m", "progress"))
+            assertEquals(HttpStatusCode.OK, committed.status)
+            assertEquals(target to "progress", fixture.fake.lastMessageCommit)
 
             // terminal spawn binds identity.host
             val termResp = postAgentCli(listOf("terminal", "spawn", "echo ok"))
