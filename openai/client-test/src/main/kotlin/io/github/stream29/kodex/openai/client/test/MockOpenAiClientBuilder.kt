@@ -8,9 +8,7 @@ import io.github.stream29.kodex.openai.CodexTokenUsageProfile
 import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageResponse
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResponseResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.ResponsesApiRequest
@@ -31,18 +29,14 @@ import kotlinx.coroutines.flow.Flow
  * Responses handler, allowing tests to configure either level explicitly.
  */
 public interface MockOpenAiClientBuilder {
-    public fun listModels(handler: suspend () -> OpenAiResponseResult<ModelsResponse>)
-
-    public fun listModelsWithTarget(handler: suspend (ProviderTarget?) -> OpenAiResponseResult<ModelsResponse>)
-
     public fun fetchModelCatalog(handler: suspend () -> OpenAiModelCatalogFetchResult)
 
-    public fun fetchModelCatalogWithTarget(handler: suspend (ProviderTarget?) -> OpenAiModelCatalogFetchResult)
+    public fun fetchModelCatalogWithTarget(handler: suspend (ProviderTarget) -> OpenAiModelCatalogFetchResult)
 
     public fun getCodexAccountUsage(handler: suspend () -> OpenAiResponseResult<CodexAccountUsageResponse>)
 
     public fun getCodexAccountUsageWithTarget(
-        handler: suspend (ProviderTarget?) -> OpenAiResponseResult<CodexAccountUsageResponse>,
+        handler: suspend (ProviderTarget) -> OpenAiResponseResult<CodexAccountUsageResponse>,
     )
 
     public fun listCodexRateLimitResetCredits(
@@ -50,28 +44,20 @@ public interface MockOpenAiClientBuilder {
     )
 
     public fun listCodexRateLimitResetCreditsWithTarget(
-        handler: suspend (ProviderTarget?) -> OpenAiResponseResult<CodexRateLimitResetCreditsResponse>,
+        handler: suspend (ProviderTarget) -> OpenAiResponseResult<CodexRateLimitResetCreditsResponse>,
     )
 
     public fun consumeCodexRateLimitResetCredit(
         handler: suspend (
             CodexRateLimitResetConsumeRequest,
-            OpenAiSubscriptionAuthState,
-        ) -> OpenAiResponseResult<CodexRateLimitResetConsumeResponse>,
-    )
-
-    public fun consumeCodexRateLimitResetCreditWithTarget(
-        handler: suspend (
-            CodexRateLimitResetConsumeRequest,
-            OpenAiSubscriptionAuthState,
-            ProviderTarget?,
+            ProviderTarget,
         ) -> OpenAiResponseResult<CodexRateLimitResetConsumeResponse>,
     )
 
     public fun getCodexTokenUsageProfile(handler: suspend () -> OpenAiResponseResult<CodexTokenUsageProfile>)
 
     public fun getCodexTokenUsageProfileWithTarget(
-        handler: suspend (ProviderTarget?) -> OpenAiResponseResult<CodexTokenUsageProfile>,
+        handler: suspend (ProviderTarget) -> OpenAiResponseResult<CodexTokenUsageProfile>,
     )
 
     public fun createResponse(handler: suspend (ResponsesApiRequest) -> Flow<ResponsesStreamEvent>)
@@ -87,7 +73,7 @@ public interface MockOpenAiClientBuilder {
         handler: suspend (
             ResponsesApiRequest,
             suspend (OpenAiResponseHeaders) -> Unit,
-            ProviderTarget?,
+            ProviderTarget,
         ) -> Flow<ResponsesStreamEvent>,
     )
 
@@ -96,25 +82,25 @@ public interface MockOpenAiClientBuilder {
     )
 
     public fun createRemoteCompactionV2ResponseWithTarget(
-        handler: suspend (ResponsesApiRequest, ProviderTarget?) -> RemoteCompactionV2Response,
+        handler: suspend (ResponsesApiRequest, ProviderTarget) -> RemoteCompactionV2Response,
     )
 
     public fun generateImage(handler: suspend (ImageGenerationRequest) -> OpenAiResponseResult<ImageResponse>)
 
     public fun generateImageWithTarget(
-        handler: suspend (ImageGenerationRequest, ProviderTarget?) -> OpenAiResponseResult<ImageResponse>,
+        handler: suspend (ImageGenerationRequest, ProviderTarget) -> OpenAiResponseResult<ImageResponse>,
     )
 
     public fun editImage(handler: suspend (ImageEditRequest) -> OpenAiResponseResult<ImageResponse>)
 
     public fun editImageWithTarget(
-        handler: suspend (ImageEditRequest, ProviderTarget?) -> OpenAiResponseResult<ImageResponse>,
+        handler: suspend (ImageEditRequest, ProviderTarget) -> OpenAiResponseResult<ImageResponse>,
     )
 
     public fun search(handler: suspend (SearchRequest) -> OpenAiResponseResult<SearchResponse>)
 
     public fun searchWithTarget(
-        handler: suspend (SearchRequest, ProviderTarget?) -> OpenAiResponseResult<SearchResponse>,
+        handler: suspend (SearchRequest, ProviderTarget) -> OpenAiResponseResult<SearchResponse>,
     )
 
     /** Builds an independent client double from the currently configured handlers. */

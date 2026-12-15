@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -254,7 +255,7 @@ private class AgentHttpFixture(
 private suspend fun withRealAgentHttp(
     adminPool: CloudPostgresAdminPool? = null,
     sharedRedis: CloudSharedRedisFixture? = null,
-    createClient: () -> OpenAiClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+    createClient: () -> OpenAiClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
     run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
 ) = withTimeout(75.seconds) {
     withIsolatedCloudStorage(
@@ -486,7 +487,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
     suspend fun withAgentHttp(
-        createClient: () -> OpenAiClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+        createClient: () -> OpenAiClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
         run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
     ) = withRealAgentHttp(adminPool(), sharedRedis(), createClient, run)
 
@@ -625,7 +626,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val calls = AtomicInteger()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse { request ->
                     val call = calls.incrementAndGet()
                     entered.complete(
@@ -724,7 +725,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val stopped = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     flow {
                         entered.complete(Unit)
@@ -1011,7 +1012,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val reopenedStopped = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     flow {
                         if (entered.complete(Unit)) {
@@ -1101,7 +1102,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val releaseSteer = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createRemoteCompactionV2Response {
                     entered.complete(Unit)
                     release.await()
@@ -1153,7 +1154,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val secret = "provider-detail-must-not-cross-http"
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 search { request ->
                     providerModel.set(request.model)
                     when (calls.incrementAndGet()) {
@@ -1194,7 +1195,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val calls = AtomicInteger()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     if (calls.incrementAndGet() == 1) finalResponse("normal")
                     else flowOf(ResponsesStreamEvent.Failed(FailedResponse(

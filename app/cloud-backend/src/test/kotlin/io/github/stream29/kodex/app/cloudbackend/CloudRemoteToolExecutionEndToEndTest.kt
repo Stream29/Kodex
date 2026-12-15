@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -39,7 +40,6 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -191,7 +191,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                 val readyForReconfigure = CompletableDeferred<Unit>()
 
                     val openAiClient: OpenAiClient = mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse { request ->
                             val serializedInput = request.input.toString()
                             if (serializedInput.contains("SUBAGENT_BOOTSTRAP_PROMPT")) {

@@ -12,10 +12,7 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
-import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiResponseResult
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -30,14 +27,9 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2ProtocolException
-import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
-import io.github.stream29.kodex.openai.client.modelCatalogTransportFailure
-import io.github.stream29.kodex.openai.client.reportModelCatalogDecodeFailure
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamFailureException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamIncompleteException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -50,20 +42,14 @@ public sealed interface OpenAiRetryAfter {
 /** Structured `/models` transport outcome that preserves HTTP status and separates decode failures. */
 public sealed interface OpenAiModelCatalogFetchResult {
     public data class Success(public val response: ModelsResponse) : OpenAiModelCatalogFetchResult
-    public data object AuthUnavailable : OpenAiModelCatalogFetchResult
     public data class HttpFailure(
         public val statusCode: Int,
         public val retryAfter: OpenAiRetryAfter? = null,
         public val diagnostic: OpenAiFailureDiagnostic? = null,
     ) : OpenAiModelCatalogFetchResult
-    /**
-     * No usable HTTP status was available. The default [OpenAiClient.fetchModelCatalog]
-     * adapter can also receive a provider error from `listModels` without its HTTP status.
-     */
     public data class TransportFailure(
         public val timedOut: Boolean,
         public val detail: String? = null,
-        public val providerError: OpenAiFailureDiagnostic? = null,
     ) : OpenAiModelCatalogFetchResult
     /** Decode details are reported at the client boundary; this marker preserves existing consumers. */
     public data object DecodeFailure : OpenAiModelCatalogFetchResult
@@ -187,7 +173,7 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
         turnTrigger: String? = null,
         turnState: String? = null,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
         protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)? = null,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit = {},
@@ -198,9 +184,9 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
 }
 
 /**
- * Bearer-authenticated OpenAI transport for one currently selected account.
+ * Bearer-authenticated transport using a fixed [ProviderTarget] per operation.
  *
- * Every request observes the authentication store at submission time. JSON
+ * JSON
  * operations return a structured [OpenAiResponseResult] for provider error
  * responses; authentication, transport, decoding, and cancellation failures
  * propagate instead of becoming a successful payload. Responses operations
@@ -216,87 +202,25 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
  * path does not add the API-specific `OpenAI-Service-Tier` header.
  */
 public interface OpenAiClient : AutoCloseable {
-    /**
-     * Lists available model metadata from the selected account or [target].
-     *
-     * @throws IllegalStateException if authentication is unavailable.
-     */
-    public suspend fun listModels(
-        target: ProviderTarget? = null,
-    ): OpenAiResponseResult<ModelsResponse>
+    /** Fetches `/models` for [target], preserving HTTP status and `Retry-After`. */
+    public suspend fun fetchModelCatalog(target: ProviderTarget): OpenAiModelCatalogFetchResult
 
-    /**
-     * Fetches `/models` for the currently selected account or [target] with explicit
-     * status-first error classification (auth unavailable, HTTP status + optional
-     * `Retry-After`, transport/timeout, or decode failure).
-     */
-    public suspend fun fetchModelCatalog(
-        target: ProviderTarget? = null,
-    ): OpenAiModelCatalogFetchResult {
-        val text = OpenAiDiagnosticText(target?.bearerToken)
-        return try {
-            when (val result = listModels(target)) {
-                is OpenAiResult.Success -> OpenAiModelCatalogFetchResult.Success(result.value)
-                is OpenAiResult.Failure -> OpenAiModelCatalogFetchResult.TransportFailure(
-                    timedOut = false,
-                    detail = "listModels returned a provider error without an HTTP status.",
-                    providerError = OpenAiFailureDiagnostic(
-                        termination = OpenAiFailureTermination.HttpError,
-                        errorCode = (result.error.error?.code ?: result.error.code)?.let(text::clean),
-                        errorType = (result.error.error?.type ?: result.error.type)?.let(text::clean),
-                        errorMessage = result.error.messageText?.let(text::clean),
-                    ),
-                )
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: OpenAiAuthenticationUnavailable) {
-            OpenAiModelCatalogFetchResult.AuthUnavailable
-        } catch (failure: SerializationException) {
-            reportModelCatalogDecodeFailure(text.summary(failure))
-        } catch (failure: Exception) {
-            modelCatalogTransportFailure(failure, text)
-        }
-    }
-
-    /**
-     * Reads rate-limit usage for the selected Codex account or [target].
-     *
-     * @throws IllegalStateException if authentication is unavailable.
-     */
     public suspend fun getCodexAccountUsage(
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexAccountUsageResponse>
 
-    /**
-     * Lists the selected account's rate-limit reset credits for the active account or [target].
-     *
-     * @throws IllegalStateException if authentication is unavailable.
-     */
     public suspend fun listCodexRateLimitResetCredits(
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexRateLimitResetCreditsResponse>
 
-    /**
-     * Consumes one reset for [expectedAccount], failing before submission if
-     * authentication changed.
-     *
-     * @throws IllegalStateException if authentication is unavailable or
-     * differs from [expectedAccount] before the request starts.
-     */
+    /** Consumes one reset for the account bound to [target]. */
     public suspend fun consumeCodexRateLimitResetCredit(
         request: CodexRateLimitResetConsumeRequest,
-        expectedAccount: OpenAiSubscriptionAuthState,
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse>
 
-    /**
-     * Reads token activity for the selected Codex account or [target].
-     *
-     * @throws IllegalStateException if authentication is unavailable.
-     */
     public suspend fun getCodexTokenUsageProfile(
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexTokenUsageProfile>
 
     /**
@@ -356,7 +280,6 @@ public interface OpenAiClient : AutoCloseable {
      * @param onResponseHeaders Observer invoked before stream body events; on
      * retryable transport failure it also receives a safe failure projection.
      *
-     * @throws IllegalStateException if authentication is unavailable.
      * @throws IllegalArgumentException if only part of the Codex request
      * identity is supplied; `threadId` and `windowId` are required together
      * whenever Codex metadata or `turnState` is used.
@@ -384,7 +307,7 @@ public interface OpenAiClient : AutoCloseable {
         turnTrigger: String? = null,
         turnState: String? = null,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): Flow<ResponsesStreamEvent>
 
     /**
@@ -397,7 +320,6 @@ public interface OpenAiClient : AutoCloseable {
      * generation; neither is reread from live settings. The remote-compaction
      * beta header remains owned by the client implementation.
      *
-     * @throws IllegalStateException if authentication is unavailable.
      * @throws OpenAiRemoteCompactionV2ProtocolException if the stream contains
      * an invalid compaction protocol event or output.
      * @throws OpenAiRemoteCompactionV2StreamIncompleteException if the stream
@@ -407,37 +329,31 @@ public interface OpenAiClient : AutoCloseable {
      */
     public suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): RemoteCompactionV2Response
 
     /**
      * Generates an image and returns its structured provider result.
-     *
-     * @throws IllegalStateException if authentication is unavailable.
      */
     public suspend fun generateImage(
         request: ImageGenerationRequest,
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<ImageResponse>
 
     /**
      * Edits an image and returns its structured provider result.
-     *
-     * @throws IllegalStateException if authentication is unavailable.
      */
     public suspend fun editImage(
         request: ImageEditRequest,
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<ImageResponse>
 
     /**
-     * Searches using the selected account or [target] and returns its structured result.
-     *
-     * @throws IllegalStateException if authentication is unavailable.
+     * Searches using [target] and returns its structured result.
      */
     public suspend fun search(
         request: SearchRequest,
-        target: ProviderTarget? = null,
+        target: ProviderTarget,
     ): OpenAiResponseResult<SearchResponse>
 
     /**

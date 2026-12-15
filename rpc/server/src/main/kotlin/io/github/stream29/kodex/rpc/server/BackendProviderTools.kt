@@ -44,7 +44,7 @@ internal suspend fun OpenAiClient.searchForCli(
 internal suspend fun OpenAiClient.generateImageForCli(
     arguments: ImageGenToolArguments,
     imageModel: String? = null,
-    target: ProviderTarget? = null,
+    target: ProviderTarget,
 ): GeneratedImagePayload =
     try {
         val resolvedModel = imageModel?.trim()?.takeIf(String::isNotBlank)?.let(::OpenAiModelId)

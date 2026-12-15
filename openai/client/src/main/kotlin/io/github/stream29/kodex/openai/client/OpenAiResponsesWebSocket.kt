@@ -471,14 +471,14 @@ internal class OpenAiResponsesTurnSessionImpl(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
     ): Flow<ResponsesStreamEvent> {
-        val effectiveProtocol = target?.protocol?.takeUnless { it == OpenAiResponsesProtocol.Unknown } ?: protocol
+        val effectiveProtocol = target.protocol.takeUnless { it == OpenAiResponsesProtocol.Unknown } ?: protocol
         require(effectiveProtocol != OpenAiResponsesProtocol.DeepSeekResponses ||
-            target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) { "DeepSeek requires an explicit target." }
+            target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) { "DeepSeek requires an explicit target." }
         val fullRequest = projectResponsesApiRequest(
             protocol = effectiveProtocol,
             model = model,
@@ -522,7 +522,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         fullRequest: ResponsesApiRequest,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
@@ -537,9 +537,9 @@ internal class OpenAiResponsesTurnSessionImpl(
             hasTurnState = turnState != null,
         )
         var finalFailure: Throwable? = null
-        var diagnosticText = OpenAiDiagnosticText(target?.bearerToken)
+        val diagnosticText = OpenAiDiagnosticText(target.bearerToken)
         try {
-            val rawBaseUrl = target?.baseUrl ?: client.clientConfig.baseUrl
+            val rawBaseUrl = target.baseUrl
             val policy = selectResponsesWebSocketPolicy(
                 configEnabled = client.clientConfig.responsesWebSocketEnabled,
                 overrides = client.wsEndpointOverridesSnapshot,
@@ -567,18 +567,16 @@ internal class OpenAiResponsesTurnSessionImpl(
                 }
                 is WebSocketPolicyDecision.Enabled -> policy
             }
-            val auth = client.resolveAuth(target)
-            diagnosticText = OpenAiDiagnosticText(auth.bearerToken)
             val connectionKey = WebSocketConnectionKey(
                 wsUrl = enabledPolicy.wsUrl,
-                accountId = auth.chatGptAccountId,
-                tokenDigestHex = sha256Hex(auth.bearerToken),
+                accountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
+                tokenDigestHex = sha256Hex(target.bearerToken),
             )
 
             val wsResult = executeWebSocketOrDetermineFallback(
                 wsUrl = enabledPolicy.wsUrl,
                 connectionKey = connectionKey,
-                auth = auth,
+                auth = target,
                 diagnosticText = diagnosticText,
                 fullRequest = fullRequest,
                 turnState = turnState,
@@ -623,7 +621,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         fullRequest: ResponsesApiRequest,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         telemetry: ObservedOpenAiCall?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
     ): Flow<ObservedResponseEvent> {
@@ -653,7 +651,7 @@ internal class OpenAiResponsesTurnSessionImpl(
     private suspend fun executeWebSocketOrDetermineFallback(
         wsUrl: String,
         connectionKey: WebSocketConnectionKey,
-        auth: OpenAiResolvedAuth,
+        auth: ProviderTarget,
         diagnosticText: OpenAiDiagnosticText,
         fullRequest: ResponsesApiRequest,
         turnState: String?,
@@ -823,7 +821,7 @@ internal class OpenAiResponsesTurnSessionImpl(
     private suspend fun establishWebSocketConnection(
         wsUrl: String,
         connectionKey: WebSocketConnectionKey,
-        auth: OpenAiResolvedAuth,
+        auth: ProviderTarget,
         diagnosticText: OpenAiDiagnosticText,
         fullRequest: ResponsesApiRequest,
         turnState: String?,
@@ -1285,7 +1283,7 @@ private fun JsonObject.extractRetryAfterHeader(): OpenAiRetryAfter? {
 
 private fun buildWebSocketHandshakeRequest(
     wsUrl: String,
-    auth: OpenAiResolvedAuth,
+    auth: ProviderTarget,
     config: OpenAiClientConfig,
     fullRequest: ResponsesApiRequest,
     turnState: String?,

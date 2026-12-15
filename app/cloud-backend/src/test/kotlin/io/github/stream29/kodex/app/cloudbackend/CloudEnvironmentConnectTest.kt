@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -25,7 +26,6 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
@@ -312,7 +312,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                     providerRepository = cloudTestProviderRepository(),
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turnStore,
-                    createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+                    createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
                     openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(

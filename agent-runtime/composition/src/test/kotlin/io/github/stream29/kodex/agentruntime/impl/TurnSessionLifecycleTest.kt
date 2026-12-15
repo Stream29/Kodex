@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -41,8 +43,6 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ResponseItem
@@ -53,10 +53,9 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiClientRetryConfig
 import io.github.stream29.kodex.openai.client.OpenAiCompressionEndpoint
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.plan.updatePlanTool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -387,15 +386,14 @@ val turnSessionLifecycleTest by testSuite(compartment = { TestCompartment.RealTi
                 )
             }
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(RuntimeWsToken, RuntimeWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noRuntimeWsRetry,
                     responsesWebSocketEndpointOverrides = mapOf(endpoint to true),
                 ),
             ).use { sharedClient ->
-                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { catalogClient ->
-                    ownedOpenAiModelCatalog(catalogClient).use { catalog ->
+                mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { catalogClient ->
+                    ownedProviderModelCatalog(catalogClient, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                     InMemoryTurnStore(leaseTtlMs = 10_000L).use { turnStore ->
                         updatePlanTool().use { planTool ->
                             fun buildRuntimeFor(agentId: AgentId, storage: InMemoryKodexAgentStorage) =

@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.auth
 
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -108,7 +110,6 @@ public class BackendProviderStore(
     private val clock: Clock = Clock.System,
     private val defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
     private val defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
-    private val fallbackAuthStateSink: MutableStateFlow<OpenAiAuthState>? = null,
     private val waitMaintenance: suspend () -> Unit = { delay(1.minutes) },
 ) : AutoCloseable {
     private val childScope = owner.supervisorChildScope()
@@ -132,7 +133,7 @@ public class BackendProviderStore(
         childScope.ownedMultiProviderModelCatalogManager(openAiClient)
 
     private class ManagedUsage(
-        val targetFlow: MutableStateFlow<ProviderTarget?>,
+        val targetFlow: MutableStateFlow<ProviderTarget>,
         val store: CodexAccountUsageStore,
     )
 
@@ -478,13 +479,6 @@ public class BackendProviderStore(
                     message = "Connected (${result.response.models.size} models).",
                 )
             }
-            OpenAiModelCatalogFetchResult.AuthUnavailable -> {
-                TestProviderConnectionResult(
-                    ok = false,
-                    latencyMs = started.elapsedNow().inWholeMilliseconds,
-                    message = "Authentication credentials are unavailable.",
-                )
-            }
             is OpenAiModelCatalogFetchResult.HttpFailure -> {
                 TestProviderConnectionResult(
                     ok = false,
@@ -501,7 +495,7 @@ public class BackendProviderStore(
                     latencyMs = started.elapsedNow().inWholeMilliseconds,
                     message = requireNotNull(providerDenial(
                         if (result.timedOut) "Connection timed out." else "Transport error contacting provider.",
-                        result.providerError?.httpStatus, result.providerError?.errorCode, result.providerError?.errorMessage, result.detail,
+                        null, null, null, result.detail,
                     ).message),
                 )
             }
@@ -517,16 +511,11 @@ public class BackendProviderStore(
 
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult {
         childScope.ensureActive()
-        val record = writes.withLock { loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
-        if (ProviderCapability.Llm !in record.capabilities) {
-            return ModelCatalogRefreshResult(
-                outcome = ModelCatalogRefreshOutcome.Unavailable,
-                status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0),
-            )
+        return catalogManager.refresh(providerId) ?: writes.withLock {
+            val entry = mutableProviderCatalogs.value.firstOrNull { it.provider.id == providerId }
+                ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+            ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Unavailable, status = entry.catalogStatus)
         }
-        return catalogManager.refresh(providerId)
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
     }
 
     // --- Per-Provider Account Usage ---
@@ -539,10 +528,11 @@ public class BackendProviderStore(
             ?: SettingsAccountUsageState.Unavailable
     }
 
-    public fun getAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> {
-        val managed = usageStores[providerId] ?: return flowOf(SettingsAccountUsageState.Unavailable)
-        return managed.store.state.map { it.toSettingsUsageState() }
-    }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    public fun getAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        providers.map { usageStores[providerId]?.store }.distinctUntilChanged().flatMapLatest { store ->
+            store?.state?.map { it.toSettingsUsageState() } ?: flowOf(SettingsAccountUsageState.Unavailable)
+        }
 
     public suspend fun refreshAccountUsage(providerId: String) {
         val record = writes.withLock { loadedRecords[providerId] }
@@ -577,15 +567,17 @@ public class BackendProviderStore(
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
 
-            val activeIds = rows.mapTo(HashSet()) { it.id }
+            val targets = rows.associate { record ->
+                record.id to record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+            }
             for (existingId in usageStores.keys.toList()) {
-                if (existingId !in activeIds || loadedRecords[existingId]?.protocol != ProviderProtocol.ChatGptOAuth) {
+                if (targets[existingId] == null || loadedRecords[existingId]?.protocol != ProviderProtocol.ChatGptOAuth) {
                     usageStores.remove(existingId)?.store?.let(removedUsageStores::add)
                 }
             }
 
             for (record in rows) {
-                val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+                val target = targets[record.id] ?: continue
                 if (ProviderCapability.Llm in record.capabilities) {
                     catalogConfigs += ProviderCatalogConfig(
                         providerId = record.id,
@@ -611,7 +603,6 @@ public class BackendProviderStore(
                 ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
             val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
             mutableDefaultAuthState.value = nextAuthState
-            fallbackAuthStateSink?.value = nextAuthState
             // Publish provider summaries only after usageStores and defaultAuthState are synchronized,
             // so eager collectors (e.g. providers.flatMapLatest { getAccountUsageFlow(...) }) never
             // observe a newly added OAuth provider before its usage store exists.
@@ -778,7 +769,6 @@ public class BackendProviderStore(
 }
 
 private fun CodexAccountUsageState.toSettingsUsageState(): SettingsAccountUsageState = when (this) {
-    CodexAccountUsageState.Unavailable -> SettingsAccountUsageState.Unavailable
     is CodexAccountUsageState.Loading -> SettingsAccountUsageState.Loading(previous)
     is CodexAccountUsageState.Available -> SettingsAccountUsageState.Available(snapshot)
     is CodexAccountUsageState.Failed -> SettingsAccountUsageState.Failed(message, previous)

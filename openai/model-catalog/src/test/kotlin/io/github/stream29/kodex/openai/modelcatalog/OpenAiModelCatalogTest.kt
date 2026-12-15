@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testScope
@@ -8,7 +10,6 @@ import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.ServiceTier
@@ -27,7 +28,7 @@ import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.seconds
 
 private fun testCatalog(client: OpenAiClient): OpenAiModelCatalogStore =
-    CoroutineScope(SupervisorJob() + Dispatchers.Default).ownedOpenAiModelCatalog(client = client)
+    CoroutineScope(SupervisorJob() + Dispatchers.Default).ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")))
 
 private fun model(
     slug: String,
@@ -47,7 +48,7 @@ private fun model(
 
 val gpt62ModelCatalogTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("GPT 6.3 and 6.2 fallback preserve distinct windows, service tiers, and single-agent reasoning") {
-        val catalog = testCatalog(client = mockOpenAiClient { listModels { awaitCancellation() } })
+        val catalog = testCatalog(client = mockOpenAiClient { fetchModelCatalog { awaitCancellation() } })
         try {
             assertEquals(
                 listOf("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"),
@@ -104,7 +105,7 @@ val ultrafastModelCatalogTest by testSuite(compartment = { TestCompartment.RealT
         )
         val remote = model("gpt-6.2-astra")
         val catalog = testCatalog(
-            client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(listOf(remote))) } },
+            client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(remote))) } },
         )
         try {
             val refreshed = withTimeout(10.seconds) { catalog.models.first { it == listOf(remote) } }
@@ -119,7 +120,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
     test("starts with the bundled Codex model catalog") {
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(BuiltInModelCatalog)) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(BuiltInModelCatalog)) }
             },
         )
         try {
@@ -159,7 +160,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
     test("resolves the longest matching model prefix and keeps the requested slug") {
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(BuiltInModelCatalog)) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(BuiltInModelCatalog)) }
             },
         )
         try {
@@ -175,7 +176,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
     test("resolves one provider namespace segment but not multiple segments") {
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(BuiltInModelCatalog)) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(BuiltInModelCatalog)) }
             },
         )
         try {
@@ -197,10 +198,10 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
         val continueRemote = CompletableDeferred<Unit>()
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels {
+                fetchModelCatalog {
                     remoteStarted.complete(Unit)
                     continueRemote.await()
-                    OpenAiResult.Success(ModelsResponse())
+                    OpenAiModelCatalogFetchResult.Success(ModelsResponse())
                 }
             },
         )
@@ -222,7 +223,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
         val freshModel = model("fresh-model")
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(listOf(freshModel))) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(freshModel))) }
             },
         )
         try {
@@ -248,7 +249,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
         )
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(listOf(remoteModel))) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(remoteModel))) }
             },
         )
         try {
@@ -269,7 +270,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
         val remoteCancelled = CompletableDeferred<Unit>()
         val catalog = testCatalog(
             client = mockOpenAiClient {
-                listModels {
+                fetchModelCatalog {
                     remoteStarted.complete(Unit)
                     try {
                         awaitCancellation()

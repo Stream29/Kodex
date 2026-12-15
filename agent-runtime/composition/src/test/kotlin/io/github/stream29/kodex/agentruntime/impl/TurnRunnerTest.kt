@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
@@ -72,13 +75,12 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -994,8 +996,8 @@ val turnRunnerTest by testSuite {
                 }
 
                 InMemoryTurnStore().use { rawStore ->
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             val awaitRecord = pendingAwait("await-keep-on-error-publish-fail")
                             val parkedIdx = storage.append(UnstableSnapshot(listOf(awaitRecord)))

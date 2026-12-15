@@ -71,7 +71,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                 createLoginClient = { JvmTestLoginClient },
                 createClient = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         searchWithTarget { request, target ->
                             assertEquals("global", request.id)
                             assertEquals(OpenAiResponsesProtocol.ChatGptOAuth, target?.protocol)
@@ -237,7 +237,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     createLoginClient = { loginClient },
                     createClient = {
                         mockOpenAiClient {
-                            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
                     openOAuthListener = { _, _, _ -> error("Device code flow does not open HTTP callback listeners") },

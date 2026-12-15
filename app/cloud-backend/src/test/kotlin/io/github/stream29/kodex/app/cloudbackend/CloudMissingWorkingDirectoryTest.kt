@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -14,7 +15,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -67,7 +67,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                     stack,
                     clientB = {
                         mockOpenAiClient {
-                            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                             createResponse { request ->
                                 prompts.send(request.input.filterIsInstance<ResponseItem.Message>()
                                     .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }

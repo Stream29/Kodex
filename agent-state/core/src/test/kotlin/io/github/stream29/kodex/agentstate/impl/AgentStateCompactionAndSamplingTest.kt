@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.*
@@ -486,7 +489,7 @@ val responsesDefaultRetryScheduleTest by testSuite {
                 else flowOf(ResponsesStreamEvent.Completed(Response(id = "ok", endTurn = true)))
             }
         }.use { client ->
-            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
+            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
         }
         assertEquals(3, attempts)
         assertEquals(listOf(1, 2), storage.recordsOf(AgentCommitType.Retry).filterIsInstance<StableRetry>().map { it.attempt })

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -81,7 +82,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -179,10 +179,10 @@ internal suspend fun withDualCloudBackend(
     stack: ManagedTwoPieceStack,
     adminPool: CloudPostgresAdminPool? = null,
     clientA: () -> OpenAiClient = {
-        mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
+        mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
     },
     clientB: () -> OpenAiClient = {
-        mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
+        mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
     },
     turnLeaseTtlMs: Long = 5_000L,
     turnClaimTtlMs: Long = 10_000L,
@@ -870,7 +870,7 @@ internal fun assistantFinalFlow(text: String) = flow {
 
 private fun wakeupTestClient(respond: suspend FlowCollector<ResponsesStreamEvent>.(String) -> Unit): OpenAiClient =
     mockOpenAiClient {
-        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
         createResponse { request ->
             val prompt = request.input.filterIsInstance<ResponseItem.Message>()
                 .last { it.role == MessageRole.User }
@@ -1237,7 +1237,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse {
                             flow {
                                 llmCallsB.incrementAndGet()
@@ -1327,7 +1327,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse { request ->
                             val attempt = callCount.incrementAndGet()
                             if (attempt == 1) {
@@ -1434,7 +1434,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse {
                             flow {
                                 if (llmCalls.incrementAndGet() > 1) {
@@ -1517,7 +1517,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 turnClaimTtlMs = 2_000L,
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse {
                             llmCalls.incrementAndGet()
                             flow {
@@ -1598,7 +1598,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 adminPool = adminPool(),
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         createResponse {
                             flow {
                                 val msg = ResponseItem.Message(

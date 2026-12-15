@@ -147,6 +147,7 @@ val agentRuntimeRunningTurnTest by testSuite {
         val clientFailure = IllegalStateException("client close")
         testKodexAgentDependencies().use { base ->
             val dependencies = KodexAgentDependencies(
+                providerResolver = base.providerResolver,
                 client = object : OpenAiClient by base.client {
                     override fun close() { order += "client"; throw clientFailure }
                 },

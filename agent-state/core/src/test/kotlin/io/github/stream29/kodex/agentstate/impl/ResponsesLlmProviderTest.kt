@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
@@ -21,7 +24,6 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiClientRetryConfig
 import io.github.stream29.kodex.openai.client.contract.*
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.ktor.http.ContentType
@@ -694,8 +696,8 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                 }
             },
             onExit = { releaseStalledBody.complete(Unit); successPreview.complete(Unit) },
-        ) { client, attempts ->
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
+        ) { client, attempts, target ->
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2) }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             assertEquals(2, attempts.get())
         }
         assertEquals(2, requests.size)
@@ -728,8 +730,8 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             sentCursor.complete(OpenAiJsonCodec.decodeFromString(ResponsesApiRequest.serializer(), receiveText()).previousResponseId)
             response.header("x-request-id", "req-quota")
             respondText("""{"error":{"code":"previous_response_not_found","type":"usage_limit_reached","message":"Monthly quota exhausted"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
-        }) { client, attempts ->
-            val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
+        }) { client, attempts, target ->
+            val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2) }, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
             val diagnostic = assertNotNull((failure as OpenAiFailureDiagnosticCarrier).failureDiagnostic)
             assertEquals(429, diagnostic.httpStatus)
             assertEquals(OpenAiFailureReason.InsufficientQuota, diagnostic.reason)
@@ -749,8 +751,8 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             host.appendCommits(providerUser)
             withResponsesEndpoint(respond = {
                 respondText("""{"error":{"type":"insufficient_quota","code":"api_key_spend_limit_exceeded","message":"Spend limit reached"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
-            }) { client, attempts ->
-                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
+            }) { client, attempts, target ->
+                val failure = assertFailsWith<IllegalStateException> { testResponsesProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2) }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                 assertEquals(OpenAiFailureReason.SpendLimitExceeded, assertNotNull((failure as OpenAiFailureDiagnosticCarrier).failureDiagnostic).reason)
                 assertEquals(1, attempts.get())
             }
@@ -790,8 +792,8 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
         withResponsesEndpoint(respond = { attempt ->
             if (attempt <= 2) respondText("""{"error":{"code":"vendor_throttle","message":"Slow down"}}""", ContentType.Application.Json, HttpStatusCode.TooManyRequests)
             else respondText(sseFrame(ResponsesStreamEvent.Completed(Response(id = "ok", output = listOf(providerAnswer)))), ContentType.Text.EventStream)
-        }) { client, attempts ->
-            assertEquals(RequestFinish.Finish, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
+        }) { client, attempts, target ->
+            assertEquals(RequestFinish.Finish, testResponsesProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2) }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             assertEquals(3, attempts.get())
         }
         assertEquals(2, host.streams.size, "Two sends share the first provider attempt")
@@ -855,8 +857,8 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             } else {
                 respondText(sseFrame(summaryCompletion("Compaction fallback summary.")), ContentType.Text.EventStream)
             }
-        }) { client, attempts ->
-            testResponsesProvider(client).compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+        }) { client, attempts, target ->
+            testResponsesProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2) }).compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
             assertEquals(2, attempts.get())
         }
         assertEquals(2, bodies.size)
@@ -885,7 +887,7 @@ private fun sseFrame(event: ResponsesStreamEvent): String =
 private suspend fun withResponsesEndpoint(
     respond: suspend ApplicationCall.(Int) -> Unit,
     onExit: () -> Unit = {},
-    block: suspend (OpenAiClient, AtomicInteger) -> Unit,
+    block: suspend (OpenAiClient, AtomicInteger, ProviderTarget) -> Unit,
 ) {
     val attempts = AtomicInteger()
     val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) { routing { post("/responses") { respond(call, attempts.incrementAndGet()) } } }
@@ -893,12 +895,11 @@ private suspend fun withResponsesEndpoint(
         server.startSuspend()
         val port = server.engine.resolvedConnectors().single().port
         OpenAiClient(
-            authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(accessToken = "test-token", accountId = null)),
             config = OpenAiClientConfig(
                 baseUrl = "http://127.0.0.1:$port", sseSocketTimeoutMillis = 30_000, sseIdleTimeoutMillis = 1_000,
                 retry = OpenAiClientRetryConfig(maxRetries = 1, baseDelayMillis = 1, maxDelayMillis = 1, randomizationMillis = 0),
             ),
-        ).use { client -> withTimeout(10_000) { block(client, attempts) } }
+        ).use { client -> withTimeout(10_000) { block(client, attempts, ProviderTarget("http://127.0.0.1:$port", "test-token")) } }
     } finally {
         onExit()
         withContext(NonCancellable) { server.stopSuspend() }

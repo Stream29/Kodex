@@ -190,7 +190,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 chatGptAccountId = null,
             )
             val relayCancelled = CompletableDeferred<Unit>()
-            val fetchTargets = mutableListOf<ProviderTarget?>()
+            val fetchTargets = mutableListOf<ProviderTarget>()
             var blockRelayFetch = false
 
             val client = mockOpenAiClient {
@@ -255,19 +255,14 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                             ),
                             fallbackModels = emptyList(),
                         ),
-                        ProviderCatalogConfig(
-                            providerId = "p-unavailable",
-                            target = null,
-                            fallbackModels = emptyList(),
-                        ),
                     ),
                 )
 
                 runCurrent()
 
                 // Verify isolated targets were used
-                assertEquals(listOf<ProviderTarget?>(oauthTarget, relayTarget), fetchTargets)
-                assertEquals(setOf("p-oauth", "p-relay", "p-unavailable"), manager.snapshots.value.keys)
+                assertEquals(listOf<ProviderTarget>(oauthTarget, relayTarget), fetchTargets)
+                assertEquals(setOf("p-oauth", "p-relay"), manager.snapshots.value.keys)
 
                 // OAuth provider catalog
                 val oauthSnapshot = assertNotNull(manager.snapshots.value["p-oauth"])
@@ -285,9 +280,9 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 assertNull(manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
                 assertNull(manager.resolve("p-relay", OpenAiModelId("relay-custom-only")).contextWindow)
 
-                // Unavailable provider did not fetch and returns Unavailable on manual refresh
+                // Providers without a target have no live catalog
                 val unavailableResult = manager.refresh("p-unavailable")
-                assertEquals(ModelCatalogRefreshOutcome.Unavailable, unavailableResult?.outcome)
+                assertNull(unavailableResult)
                 assertNull(manager.refresh("non-existent"))
 
                 // Updating only extraModelIds updates the snapshot immediately without losing remote source or re-fetching

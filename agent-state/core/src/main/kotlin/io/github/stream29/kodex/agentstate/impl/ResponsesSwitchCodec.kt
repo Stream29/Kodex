@@ -186,7 +186,7 @@ internal class ResponsesSwitchCodec(
                 SwitchReplayFailure.IncompatibleHistory,
                 "A Responses replay requires a Responses target.",
             )
-        val resolved = providerResolver?.let { it(config.providerId) ?: throw ProviderUnavailableException(config.providerId) }
+        val resolved = providerResolver?.invoke(config.providerId) ?: throw ProviderUnavailableException(config.providerId)
         return select(replay, targetSettings, nativeCheckpointProviderId, resolved, null)
     }
 
@@ -194,11 +194,11 @@ internal class ResponsesSwitchCodec(
         replay: SwitchReplayInput,
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
-        resolved: ProviderExecutionTarget?,
+        resolved: ProviderExecutionTarget,
         recovery: SwitchRecovery?,
     ): SwitchReplayDecision {
         val config = targetSettings.runner.providerConfig as AgentProviderConfig.Responses
-        val protocol = resolved?.protocol ?: defaultProtocol
+        val protocol = resolved.protocol
         val budget = resolved.executionBudget(config, targetSettings.autoCompactionTokenLimit, contextBudgetTokens)
         val source = replay.source
         val prior = recovery?.handoff
@@ -266,7 +266,7 @@ internal class ResponsesSwitchCodec(
         val checkpoints = replay.window.filterIsInstance<StableContextCompaction>()
         val readable = checkpoints.isEmpty() || (protocol.supportsContinuation &&
             checkpoints.all { it.encryptedContent.isNotBlank() } &&
-            canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved?.target))
+            canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved.target))
         val full = if (!readable) {
             failure = SwitchReplayFailure.UnreadableNativeCheckpoint
             reasons += "Provider '${config.providerId}' cannot replay the encrypted native checkpoint"
@@ -328,7 +328,7 @@ internal class ResponsesSwitchCodec(
             reasons += "No sufficient closed-tool reduction"
         }
         if (source == null) return reject()
-        val mode = resolved?.compactionMode ?: ResponsesCompactionMode.Disabled
+        val mode = resolved.compactionMode
         if (tryIntermediate && !compressionUsed && mode != ResponsesCompactionMode.Disabled &&
             (prior == null || prior.mode < SwitchMode.Compact)
         ) {
@@ -343,7 +343,7 @@ internal class ResponsesSwitchCodec(
                     val model = mode.summaryModel ?: config.model
                     val deepSeek = protocol == OpenAiResponsesProtocol.DeepSeekResponses
                     val row = if (deepSeek) exactModelOrNull(
-                        resolved?.baseModels ?: protocol.builtInCatalog, model, resolved?.modelOverrides.orEmpty(),
+                        resolved.baseModels ?: protocol.builtInCatalog, model, resolved.modelOverrides,
                     ) else null
                     val effort = if (deepSeek) row?.defaultReasoningLevel?.takeIf {
                         it in row.availableReasoningEfforts(protocol)
@@ -366,7 +366,7 @@ internal class ResponsesSwitchCodec(
                         null
                     } else suspend {
                         StableSummaryCompaction(
-                            requestLocalCompactionSummary(client, resolved?.target, model, items, effort),
+                            requestLocalCompactionSummary(client, resolved.target, model, items, effort),
                             retained, boundary,
                         )
                     }
@@ -391,7 +391,7 @@ internal class ResponsesSwitchCodec(
                             input + ResponseItem.CompactionTrigger, metadata.toCodexClientMetadata(), tools,
                             previousResponseId = null,
                         )
-                        val result = client.createRemoteCompactionV2Response(request, resolved?.target).compactionOutput
+                        val result = client.createRemoteCompactionV2Response(request, resolved.target).compactionOutput
                         require(result.encryptedContent.isNotBlank()) { "Missing encrypted checkpoint." }
                         StableContextCompaction(result.id, result.encryptedContent, retained, boundary)
                     }
@@ -443,10 +443,10 @@ internal class ResponsesSwitchCodec(
     private suspend fun canReadNativeCheckpoint(
         originProviderId: String?,
         targetProviderId: String,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): Boolean {
         if (originProviderId == targetProviderId) return true
-        if (originProviderId == null || target == null) return false
+        if (originProviderId == null) return false
         val origin = providerResolver?.invoke(originProviderId)?.target ?: return false
         // A second provider alias may use the same upstream and encryption scope, even
         // though it must not inherit the original binding's continuation cursor.

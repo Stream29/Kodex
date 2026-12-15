@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
@@ -19,11 +24,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -205,10 +207,10 @@ private suspend fun CoroutineScope.withTestDependencies(
     clock: Clock,
     block: suspend CoroutineScope.(KodexAgentDependencies) -> Unit,
 ) {
-    val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
-    val catalog = ownedOpenAiModelCatalog(
+    val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
+    val catalog = ownedProviderModelCatalog(
         client = client,
-        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+        config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")),
     )
     val contextSettings = MutableStateFlow<AgentContextSettings>(
         object : AgentContextSettings {
@@ -219,6 +221,7 @@ private suspend fun CoroutineScope.withTestDependencies(
         },
     )
     KodexAgentDependencies(
+        providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
         client = client,
         modelCatalog = catalog,
         contextSettings = contextSettings,

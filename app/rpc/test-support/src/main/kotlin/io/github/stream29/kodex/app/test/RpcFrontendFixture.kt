@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -35,7 +36,6 @@ import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.Response
@@ -150,8 +150,8 @@ public suspend fun startRpcFrontendFixture(
     val job = scope.async(Dispatchers.Default) {
         val root = Path(SystemTemporaryDirectory, "kodex-rpc-ui-test-${Random.nextLong()}")
         val client = mockOpenAiClient {
-            listModels {
-                OpenAiResult.Success(
+            fetchModelCatalog {
+                OpenAiModelCatalogFetchResult.Success(
                     ModelsResponse(
                         listOf("test-model", "from-settings", "selected", "shared-model").map { id ->
                             ModelInfo(

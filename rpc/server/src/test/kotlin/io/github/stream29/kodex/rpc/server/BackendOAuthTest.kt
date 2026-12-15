@@ -377,7 +377,7 @@ private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Un
                 repository = repository,
                 settingsStore = unified.backendStore,
                 loginClient = login,
-                openAiClient = mockOpenAiClient { listModels { awaitCancellation() } },
+                openAiClient = mockOpenAiClient { fetchModelCatalog { awaitCancellation() } },
                 clock = Clock.System,
                 waitMaintenance = { awaitCancellation() },
             )

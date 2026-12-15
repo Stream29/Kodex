@@ -245,7 +245,7 @@ public class ResponsesLlmProvider(
             while (true) {
                 if (isPreempted()) return preemptedFinish()
                 val target = resolveTarget(runner.providerConfig.providerId)
-                val protocol = target?.protocol ?: defaultProtocol
+                val protocol = target.protocol
                 val canContinue = protocol.supportsContinuation
                 val store = storeResponses && canContinue
                 val view = storage.switchHandoffAt(frontier.mainTrackIndex, frontier.revertClock)
@@ -254,7 +254,7 @@ public class ResponsesLlmProvider(
                 val usageStart = view?.through?.index?.plus(1) ?: 0
                 val knownUsage = if (handoff == null) storage.usageAt(frontier, runner.providerConfig, usageStart) else null
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
-                val canAutoCompact = handoff == null && !compacted && target?.compactionMode != ResponsesCompactionMode.Disabled
+                val canAutoCompact = handoff == null && !compacted && target.compactionMode != ResponsesCompactionMode.Disabled
                 val renderedPrefix = projectPrefix(prefix, settings)
                 val headIndex = storage.contentHeadAt(frontier)
                 // Sampling only: a stored upstream response may retain this input in its response chain.
@@ -579,7 +579,7 @@ public class ResponsesLlmProvider(
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
         runner: AgentRunnerSettings.Responses,
-        executionTarget: ProviderExecutionTarget?,
+        executionTarget: ProviderExecutionTarget,
         cursor: ContinuationCursor.Responses?,
         request: ResponsesRequestInput,
         turnSession: ResponsesTurnSession?,
@@ -589,12 +589,12 @@ public class ResponsesLlmProvider(
         val mapper = ResponsesStreamEventMapper()
         val outputEstimate = ResponseOutputEstimate()
         val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
-        val target = executionTarget?.target
-        val protocol = executionTarget?.protocol ?: defaultProtocol
+        val target = executionTarget.target
+        val protocol = executionTarget.protocol
         val scopeIdentity = ResponsesTurnScopeIdentity(
-            endpoint = (target?.baseUrl ?: "").trim().trimEnd('/'),
+            endpoint = target.baseUrl.trim().trimEnd('/'),
             providerId = runner.providerConfig.providerId,
-            accountId = target?.chatGptAccountId?.takeIf(String::isNotBlank),
+            accountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
             protocol = protocol,
             windowId = settings.windowId,
             cwd = settings.cwd,
@@ -893,7 +893,7 @@ public class ResponsesLlmProvider(
         host: ProviderHost,
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
@@ -910,7 +910,7 @@ public class ResponsesLlmProvider(
         val headIndex = storage.contentHeadAt(frontier)
         val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
         val checkpoint = runRemote {
-            when (val mode = target?.compactionMode ?: ResponsesCompactionMode.RemoteV2) {
+            when (val mode = target.compactionMode) {
                 ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
                 is ResponsesCompactionMode.LocalSummary -> {
                     buildPlaintextSummaryCompaction(
@@ -919,7 +919,7 @@ public class ResponsesLlmProvider(
                     )
                 }
                 ResponsesCompactionMode.RemoteV2 -> {
-                    check(target?.protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
+                    check(target.protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
                         "DeepSeek does not support native compaction."
                     }
                     val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock)
@@ -935,7 +935,7 @@ public class ResponsesLlmProvider(
                     )
                     host.requireActiveTurn()
                     try {
-                        val result = client.createRemoteCompactionV2Response(request, target?.target)
+                        val result = client.createRemoteCompactionV2Response(request, target.target)
                         StableContextCompaction(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -965,7 +965,7 @@ public class ResponsesLlmProvider(
         host: ProviderHost,
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         runRemote: suspend (suspend () -> StableSummaryCompaction) -> StableSummaryCompaction = { it() },
     ): Int {
         val storage = host.storage
@@ -988,15 +988,15 @@ public class ResponsesLlmProvider(
         headIndex: Int,
         frontier: MainTrackFrontier,
         runner: AgentRunnerSettings.Responses,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         retained: List<CompactionRetainedItem>,
-        summaryModelOverride: OpenAiModelId? = (target?.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
+        summaryModelOverride: OpenAiModelId? = (target.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
     ): StableSummaryCompaction {
         val history = readPlaintextCommitsForHandoff(storage, headIndex, frontier.revertClock)
         val model = summaryModelOverride ?: runner.providerConfig.model
-        val deepSeek = target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses
+        val deepSeek = target.protocol == OpenAiResponsesProtocol.DeepSeekResponses
         val effort = if (deepSeek) {
-            val resolved = checkNotNull(target)
+            val resolved = target
             val row = exactModelOrNull(
                 resolved.baseModels ?: resolved.protocol.builtInCatalog, model, resolved.modelOverrides,
             ) ?: throw ProviderUnavailableException(resolved.providerId, "Summary model '$model' is unavailable.")
@@ -1009,7 +1009,7 @@ public class ResponsesLlmProvider(
         return StableSummaryCompaction(
             requestLocalCompactionSummary(
                 client,
-                target?.target,
+                target.target,
                 model, input, effort,
             ),
             retained,
@@ -1051,8 +1051,8 @@ public class ResponsesLlmProvider(
     private fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
         ModelHistoryProjection().project(commits)
 
-    private suspend fun resolveTarget(providerId: String): ProviderExecutionTarget? =
-        providerResolver?.let { it(providerId) ?: throw ProviderUnavailableException(providerId) }
+    private suspend fun resolveTarget(providerId: String): ProviderExecutionTarget =
+        providerResolver?.invoke(providerId) ?: throw ProviderUnavailableException(providerId)
 }
 
 internal const val MAX_RETRIES = 6

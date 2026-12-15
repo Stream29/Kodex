@@ -18,7 +18,6 @@ import kotlin.time.Duration.Companion.seconds
 val openAiClientImageGenerationTest by testSuite {
     testFixture {
         OpenAiClient(
-            authStore = kodexAuthStore(),
         )
     } closeWith { close() } asParameterForEach {
         test(
@@ -27,7 +26,8 @@ val openAiClientImageGenerationTest by testSuite {
         ) { client ->
             val response = withContext(Dispatchers.Default) {
                 client.generateImage(
-                    ImageGenerationRequest(
+                    target = kodexTarget(),
+                    request = ImageGenerationRequest(
                         prompt = "A tiny black square on a plain white background.",
                         model = ImageGenerationTestModel,
                         background = ImageBackground.Auto,
@@ -48,7 +48,8 @@ val openAiClientImageGenerationTest by testSuite {
         ) { client ->
             val response = withContext(Dispatchers.Default) {
                 client.editImage(
-                    ImageEditRequest(
+                    target = kodexTarget(),
+                    request = ImageEditRequest(
                         images = listOf(ImageUrl(png64x32DataUrl)),
                         prompt = "Keep the image simple and make the rectangle slightly brighter.",
                         model = ImageGenerationTestModel,

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -102,7 +103,7 @@ internal class ApplicationFixtureChild(
 internal fun applicationClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
 ): OpenAiClient = mockOpenAiClient {
-    listModels { OpenAiResult.Success(ModelsResponse(listOf("test-model", "from-settings", "from-singleton").map { id ->
+    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf("test-model", "from-settings", "from-singleton").map { id ->
         ModelInfo(
             OpenAiModelId(id), id, contextWindow = 100_000, maxContextWindow = 100_000,
             defaultReasoningLevel = ReasoningEffort.Medium,

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -15,7 +16,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
@@ -110,7 +110,7 @@ private suspend fun withCloudTlsE2eServer(
             turnStore = InMemoryTurnStore(),
             createClient = {
                 mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 }
             },
             openOAuthListener = { scope, target, candidates ->
@@ -757,7 +757,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = InMemoryTurnStore(),
                     createClient = {
-                        mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
+                        mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
                     },
                     openOAuthListener = { scope, target, candidates ->
                         oauthHub.openListener(scope, target, candidates)

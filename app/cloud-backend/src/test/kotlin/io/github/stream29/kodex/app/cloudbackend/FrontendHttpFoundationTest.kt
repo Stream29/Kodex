@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -21,7 +22,6 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -533,7 +533,7 @@ val frontendHttpFoundationTest by testSuite(
                         agentsHome = Path(f.root.toString(), "schedule-agents"),
                         clock = Clock.System,
                         turnStore = turns,
-                        createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+                        createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
                         openOAuthListener = { _, _, _ -> error("OAuth not used in the schedule test") },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }

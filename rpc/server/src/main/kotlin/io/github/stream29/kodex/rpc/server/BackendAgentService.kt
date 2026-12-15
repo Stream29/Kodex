@@ -344,10 +344,9 @@ public class BackendAgentService internal constructor(
     public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload {
         access.record(agentId)
         val openAi = client ?: throw AgentProviderUnavailable("Image Generation is not configured.")
-        val route = providerStore?.let {
-            it.resolveImageTarget() ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
-        }
-        return openAi.generateImageForCli(arguments, imageModel = route?.second, target = route?.first)
+        val (target, model) = providerStore?.resolveImageTarget()
+            ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
+        return openAi.generateImageForCli(arguments, imageModel = model, target = target)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

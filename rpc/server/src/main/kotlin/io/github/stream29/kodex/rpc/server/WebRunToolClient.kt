@@ -19,7 +19,7 @@ public class WebRunToolClient(
     private val sessionId: String,
     private val model: OpenAiModelId,
     private val effort: ReasoningEffort.Known = ReasoningEffort.Medium,
-    private val target: ProviderTarget? = null,
+    private val target: ProviderTarget,
     private val settings: SearchSettings = SearchSettings(),
     private val maxOutputTokens: Long = WebRunDefaultMaxOutputTokens,
 ) {

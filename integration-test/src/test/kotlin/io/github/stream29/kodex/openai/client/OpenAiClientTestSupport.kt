@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -26,8 +26,10 @@ internal fun <T> OpenAiResult<T, OpenAiErrorResponse>.successOrFail(): T =
         is OpenAiResult.Failure -> fail("OpenAI request failed: ${error.messageText ?: error}")
     }
 
-internal suspend fun kodexAuthStore(): OpenAiAuthStore =
-    InMemoryOpenAiAuthStore(requireCodexSubscriptionAuth())
+internal suspend fun kodexTarget(): ProviderTarget = requireCodexSubscriptionAuth().let { credentials ->
+    ProviderTarget(OpenAiClientConfig().baseUrl, credentials.accessToken, credentials.accountId,
+        protocol = OpenAiResponsesProtocol.ChatGptOAuth)
+}
 
 private suspend fun readTestCodexTokens(): OpenAiSubscriptionTokens? {
     val authPath = Path(testCodexDirectory(), "auth.json")

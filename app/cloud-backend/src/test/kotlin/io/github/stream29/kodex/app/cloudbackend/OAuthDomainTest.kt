@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -726,7 +727,7 @@ private suspend fun withOAuthServerOnFixture(
             agentsHome = Path(File(serverDir, "agents").absolutePath),
             defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings()),
             createLoginClient = { login },
-            createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+            createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
             turnStore = InMemoryTurnStore(),
             clock = clock,
             oauthCandidates = { target -> oauthHub.candidateRedirectUris(liveBaseUrl, target) },

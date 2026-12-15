@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -29,9 +32,8 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -147,8 +149,8 @@ val turnStreamAndHeartbeatTest by testSuite(testConfig = TestConfig.testScope(is
                             return backingStore.getTurnState(agentId)
                         }
                     }
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             val runtime = runtimeForTest(storage, countingStore, catalog, client, ScriptedProvider())
                             runtime.drainControls(onLeaseAcquired = { acquired.complete(Unit) })
@@ -167,8 +169,8 @@ val turnStreamAndHeartbeatTest by testSuite(testConfig = TestConfig.testScope(is
                                 assertEquals(StopResult.Requested, backingStore.signalCancel(agentId, leaseId))
                             }
                     }
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             val runtime = runtimeForTest(storage, racingStore, catalog, client, ScriptedProvider())
                             assertFailsWith<TurnStopRequested> { runtime.drainControls() }
@@ -223,8 +225,8 @@ val turnStreamAndHeartbeatTest by testSuite(testConfig = TestConfig.testScope(is
                             return rawStore.heartbeatTurn(agentId, leaseId)
                         }
                     }
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             val provider = ScriptedProvider {
                                 withStreamingOutput {
@@ -311,8 +313,8 @@ val turnStreamAndHeartbeatTest by testSuite(testConfig = TestConfig.testScope(is
                             return rawStore.finishTurnIfIdle(agentId, leaseId)
                         }
                     }
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             var sampleCount = 0
                             val provider = ScriptedProvider {

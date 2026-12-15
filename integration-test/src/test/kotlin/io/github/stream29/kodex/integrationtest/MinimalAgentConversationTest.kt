@@ -3,6 +3,10 @@
 package io.github.stream29.kodex.integrationtest
 
 
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -38,7 +42,6 @@ import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
 import io.github.stream29.kodex.openai.ImageDetail
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
@@ -56,11 +59,11 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.client.ResponsesTestModel
-import io.github.stream29.kodex.openai.client.kodexAuthStore
+import io.github.stream29.kodex.openai.client.kodexTarget
 import io.github.stream29.kodex.openai.client.OpenAiClient as RealOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolClient
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
@@ -118,7 +121,7 @@ private class RecordingOpenAiClient(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): Flow<ResponsesStreamEvent> {
         requests += RecordedCodexResponse(
             ResponsesApiRequest(
@@ -166,7 +169,7 @@ private class RecordingOpenAiClient(
 
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): RemoteCompactionV2Response {
         remoteCompactionV2Requests += RecordedCodexResponse(request)
         return delegate.createRemoteCompactionV2Response(request, target)
@@ -186,6 +189,7 @@ private fun integrationRuntime(
 ): AgentRuntime =
     KodexAgentState(storage, { _, _ -> error("Unexpected AskUser answer in conversation probe") }).buildMasterAgentRuntime(
         dependencies = KodexAgentDependencies(
+            providerResolver = { id -> ProviderExecutionTarget(id, kodexTarget(), ResponsesCompactionMode.RemoteV2) },
             client = client,
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
@@ -222,7 +226,7 @@ private suspend fun OpenAiClient.collectResponseProbe(input: List<ResponseItem>)
     ).toList()
 
 internal suspend fun realOpenAiClient(): RealOpenAiClient =
-    RealOpenAiClient(authStore = kodexAuthStore())
+    RealOpenAiClient()
 
 private fun List<ResponsesStreamEvent>.completedResponseOrFail(probeName: String): Response {
     filterIsInstance<ResponsesStreamEvent.Failed>().firstOrNull()?.let { event ->
@@ -324,9 +328,10 @@ private fun userMessage(text: String): ResponseItem.Message =
     )
 
 internal fun testModelCatalog(): OpenAiModelCatalogStore =
-    CoroutineScope(SupervisorJob() + Dispatchers.Default).ownedOpenAiModelCatalog(
+    CoroutineScope(SupervisorJob() + Dispatchers.Default).ownedProviderModelCatalog(
+        config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")),
         client = mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse()) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
         },
     )
 

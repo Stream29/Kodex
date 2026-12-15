@@ -31,10 +31,10 @@ import kotlin.time.TimeSource
  */
 public data class ProviderCatalogConfig(
     public val providerId: String,
-    public val target: ProviderTarget?,
+    public val target: ProviderTarget,
     public val extraModelIds: List<OpenAiModelId> = emptyList(),
-    public val enrichWithBuiltIn: Boolean = target?.protocol != OpenAiResponsesProtocol.DeepSeekResponses,
-    public val fallbackModels: List<ModelInfo> = if (target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+    public val enrichWithBuiltIn: Boolean = target.protocol != OpenAiResponsesProtocol.DeepSeekResponses,
+    public val fallbackModels: List<ModelInfo> = if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
         target.protocol.builtInCatalog
     } else BuiltInModelCatalog,
 ) {
@@ -274,8 +274,8 @@ public class MultiProviderModelCatalogManager(
 
 /** ManagedEntry identity is the connection generation. Never publish credentials or their hashes as keys. */
 internal fun ProviderCatalogConfig.sameConnection(next: ProviderCatalogConfig): Boolean {
-    val before = target ?: return next.target == null
-    val after = next.target ?: return false
+    val before = target
+    val after = next.target
     if (before.protocol != after.protocol || before.baseUrl.trimEnd('/') != after.baseUrl.trimEnd('/') ||
         before.chatGptAccountId != after.chatGptAccountId
     ) return false

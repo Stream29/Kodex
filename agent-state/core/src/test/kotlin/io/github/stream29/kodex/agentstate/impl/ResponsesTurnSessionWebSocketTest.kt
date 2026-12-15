@@ -37,7 +37,6 @@ import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiVerbosity
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -66,7 +65,6 @@ import io.github.stream29.kodex.openai.client.OpenAiCompressionEndpoint
 import io.github.stream29.kodex.openai.client.OpenAiRequestShape
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -309,7 +307,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             val observer = StateRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -418,7 +415,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -526,7 +522,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -590,7 +585,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -654,7 +648,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -708,7 +701,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -769,7 +761,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -809,7 +800,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${relayServer.baseUrl}/v1"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = null,
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -860,7 +850,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -932,7 +921,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,

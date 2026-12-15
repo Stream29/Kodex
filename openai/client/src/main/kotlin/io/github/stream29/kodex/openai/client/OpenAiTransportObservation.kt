@@ -131,12 +131,12 @@ public interface OpenAiAttemptObservation {
 
 internal fun OpenAiTransportObserver.begin(
     request: ResponsesApiRequest,
-    target: ProviderTarget?,
+    target: ProviderTarget,
     operation: OpenAiOperation,
     hasTurnState: Boolean,
 ): ObservedOpenAiCall {
-    val provider = if (target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) "deepseek"
-    else if (target == null) "openai" else when (runCatching { URI(target.baseUrl).host?.lowercase() }.getOrNull()) {
+    val provider = if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) "deepseek"
+    else when (runCatching { URI(target.baseUrl).host?.lowercase() }.getOrNull()) {
         "api.openai.com", "chatgpt.com" -> "openai"
         "code4ai.top", "api.code4ai.top" -> "code4ai"
         else -> "other"
@@ -148,7 +148,7 @@ internal fun OpenAiTransportObserver.begin(
         tools.count { it is FreeformTool },
         hasTurnState || request.previousResponseId != null || request.clientMetadata != null,
         request.store, request.parallelToolCalls,
-    )), target?.protocol ?: OpenAiResponsesProtocol.Unknown)
+    )), target.protocol)
 }
 
 internal val ObservedOpenAiCallKey = AttributeKey<ObservedOpenAiCall>("ObservedOpenAiCall")

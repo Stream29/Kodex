@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -32,7 +33,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             }
         }.use { client ->
             assertEquals(summary, requestLocalCompactionSummary(
-                client, target = null, model = OpenAiModelId("fixture-model"),
+                client, target = ProviderTarget("https://example.invalid", "test"), model = OpenAiModelId("fixture-model"),
                 historyInput = listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("保留用户要求。")))),
             ))
         }

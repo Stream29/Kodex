@@ -86,7 +86,6 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -1335,7 +1334,7 @@ internal suspend fun <R> withInMemoryBackendServices(
     agentsHome: Path,
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     createTitleGenerator: ((Client) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,

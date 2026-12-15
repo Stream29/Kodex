@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.contextwindow
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
@@ -9,7 +12,7 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.NonCancellable
@@ -21,10 +24,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 private suspend fun withTestCatalog(block: suspend (OpenAiModelCatalogStore) -> Unit) = coroutineScope {
-    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
+    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
         val scope = supervisorChildScope()
         try {
-            block(scope.ownedOpenAiModelCatalog(client = client))
+            block(scope.ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))))
         } finally {
             withContext(NonCancellable) { scope.cancelAndJoin() }
         }

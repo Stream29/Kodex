@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -229,7 +230,7 @@ private suspend fun sessionFrontend(
     val home = Path(SystemTemporaryDirectory, "kodex-session-ownership-${Random.nextLong()}")
     io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem.createDirectories(home)
     val client = mockOpenAiClient {
-        listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
+        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(ModelInfo(
             OpenAiModelId("test-model"), "Test Model", contextWindow = 100_000, maxContextWindow = 100_000,
         )))) }
         createResponse { flow { answer() } }

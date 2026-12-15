@@ -14,7 +14,6 @@ import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.normalizeEffort
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiError
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
@@ -27,7 +26,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiResultSerializer
 import io.github.stream29.kodex.openai.OpenAiResponseResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.Reasoning
@@ -42,9 +40,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.openai.unavailableMessage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as OpenAiClientContract
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -348,7 +344,6 @@ internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfi
 }
 
 public class OpenAiClient internal constructor(
-    private val authStore: OpenAiAuthStore?,
     private val config: OpenAiClientConfig,
     private val transportObserver: OpenAiTransportObserver?,
     private val zstdSupport: OpenAiZstdSupport,
@@ -357,11 +352,9 @@ public class OpenAiClient internal constructor(
     configureOkHttp: OkHttpClient.Builder.() -> Unit = {},
 ) : OpenAiClientContract {
     public constructor(
-        authStore: OpenAiAuthStore? = null,
         config: OpenAiClientConfig = OpenAiClientConfig(),
         transportObserver: OpenAiTransportObserver? = null,
     ) : this(
-        authStore = authStore,
         config = config,
         transportObserver = transportObserver,
         zstdSupport = ProcessOpenAiZstdSupport,
@@ -403,20 +396,8 @@ public class OpenAiClient internal constructor(
 
     internal fun webSocketCloseScheduler(): ScheduledExecutorService = closeSchedulerLazy.value
 
-    override suspend fun listModels(target: ProviderTarget?): OpenAiResponseResult<ModelsResponse> {
-        return httpClient.prepareGet(endpoint(target, "models")) {
-            authenticate(target, endpoint = ResponsesEndpoint.Models)
-            accept(ContentType.Application.Json)
-            if (shouldSendCodexClientVersion(target)) {
-                parameter("client_version", config.clientVersion)
-            }
-        }.execute { response ->
-            response.modelsResponseResult(target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth)
-        }
-    }
-
-    override suspend fun fetchModelCatalog(target: ProviderTarget?): OpenAiModelCatalogFetchResult {
-        var text = OpenAiDiagnosticText(target?.bearerToken)
+    override suspend fun fetchModelCatalog(target: ProviderTarget): OpenAiModelCatalogFetchResult {
+        var text = OpenAiDiagnosticText(target.bearerToken)
         return try {
             httpClient.prepareGet(endpoint(target, "models")) {
                 authenticate(target, endpoint = ResponsesEndpoint.Models)
@@ -428,7 +409,7 @@ public class OpenAiClient internal constructor(
             }.execute { response ->
                 if (response.status.value in 200..299) {
                     decodeModelCatalogSuccessBody(
-                        response.bodyAsText(), text, target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth,
+                        response.bodyAsText(), text, target.protocol,
                     )
                 } else {
                     val failure = response.request.attributes[JsonHttpFailureKey]
@@ -443,14 +424,12 @@ public class OpenAiClient internal constructor(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: OpenAiAuthenticationUnavailable) {
-            OpenAiModelCatalogFetchResult.AuthUnavailable
         } catch (failure: Exception) {
             modelCatalogTransportFailure(failure, text)
         }
     }
 
-    override suspend fun getCodexAccountUsage(target: ProviderTarget?): OpenAiResponseResult<CodexAccountUsageResponse> {
+    override suspend fun getCodexAccountUsage(target: ProviderTarget): OpenAiResponseResult<CodexAccountUsageResponse> {
         val response = httpClient.get(accountEndpoint(target, "wham/usage")) {
             authenticate(target)
             accept(ContentType.Application.Json)
@@ -459,7 +438,7 @@ public class OpenAiClient internal constructor(
     }
 
     override suspend fun listCodexRateLimitResetCredits(
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexRateLimitResetCreditsResponse> {
         val response = httpClient.get(accountEndpoint(target, "wham/rate-limit-reset-credits")) {
             authenticate(target)
@@ -470,11 +449,10 @@ public class OpenAiClient internal constructor(
 
     override suspend fun consumeCodexRateLimitResetCredit(
         request: CodexRateLimitResetConsumeRequest,
-        expectedAccount: OpenAiSubscriptionAuthState,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse> {
         val response = httpClient.post(accountEndpoint(target, "wham/rate-limit-reset-credits/consume")) {
-            authenticate(target = target, expectedAccount = expectedAccount)
+            authenticate(target)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             setBody(request)
@@ -482,7 +460,7 @@ public class OpenAiClient internal constructor(
         return response.httpStatusResponseResult(CodexRateLimitResetConsumeResponse.serializer())
     }
 
-    override suspend fun getCodexTokenUsageProfile(target: ProviderTarget?): OpenAiResponseResult<CodexTokenUsageProfile> {
+    override suspend fun getCodexTokenUsageProfile(target: ProviderTarget): OpenAiResponseResult<CodexTokenUsageProfile> {
         val response = httpClient.get(accountEndpoint(target, "wham/profiles/me")) {
             authenticate(target)
             accept(ContentType.Application.Json)
@@ -528,10 +506,10 @@ public class OpenAiClient internal constructor(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): Flow<ResponsesStreamEvent> {
         val request = projectResponsesApiRequest(
-            protocol = target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth,
+            protocol = target.protocol,
             model = model,
             input = input,
             instructions = instructions,
@@ -556,7 +534,7 @@ public class OpenAiClient internal constructor(
         )
         val observed = streamResponsesOverHttpSse(
             request = request,
-            turnState = turnState.takeUnless { target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses },
+            turnState = turnState.takeUnless { target.protocol == OpenAiResponsesProtocol.DeepSeekResponses },
             onResponseHeaders = onResponseHeaders,
             target = target,
             existingObservation = null,
@@ -569,7 +547,7 @@ public class OpenAiClient internal constructor(
 
     internal suspend fun beginResponsesObservation(
         request: ResponsesApiRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         hasTurnState: Boolean,
     ): ObservedOpenAiCall? = transportObserver?.let { observer ->
         val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
@@ -580,7 +558,7 @@ public class OpenAiClient internal constructor(
         request: ResponsesApiRequest,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         existingObservation: ObservedOpenAiCall? = null,
     ): Flow<ObservedResponseEvent> {
         val requestMode = if (request.previousResponseId.isNullOrBlank()) {
@@ -624,9 +602,9 @@ public class OpenAiClient internal constructor(
 
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): RemoteCompactionV2Response {
-        val protocol = target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth
+        val protocol = target.protocol
         require(protocol != OpenAiResponsesProtocol.DeepSeekResponses) { "DeepSeek does not support remote compaction." }
         val wireRequest = request.copy(reasoning = protocol.wireReasoning(request.reasoning))
         val prepared = prepareResponsesRequest(wireRequest, target)
@@ -670,7 +648,7 @@ public class OpenAiClient internal constructor(
 
     override suspend fun generateImage(
         request: ImageGenerationRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): OpenAiResponseResult<ImageResponse> {
         val response = httpClient.post(endpoint(target, "images", "generations")) {
             imageRequestTimeout()
@@ -684,7 +662,7 @@ public class OpenAiClient internal constructor(
 
     override suspend fun editImage(
         request: ImageEditRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): OpenAiResponseResult<ImageResponse> {
         val response = httpClient.post(endpoint(target, "images", "edits")) {
             imageRequestTimeout()
@@ -698,9 +676,9 @@ public class OpenAiClient internal constructor(
 
     override suspend fun search(
         request: SearchRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): OpenAiResponseResult<SearchResponse> {
-        val protocol = target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth
+        val protocol = target.protocol
         return httpClient.preparePost(endpoint(target, "alpha", "search")) {
             authenticate(target, endpoint = ResponsesEndpoint.Search)
             accept(ContentType.Application.Json)
@@ -742,16 +720,11 @@ public class OpenAiClient internal constructor(
 
     private fun prepareResponsesRequest(
         request: ResponsesApiRequest,
-        target: ProviderTarget?,
+        target: ProviderTarget,
     ): PreparedResponsesRequestBody {
-        val rawBaseUrl = target?.baseUrl ?: config.baseUrl
-        val hasAuthenticatedSubscriptionAuthStore =
-            target == null && authStore?.state?.value is OpenAiAuthState.Authenticated
         return prepareResponsesRequestBodyBytes(
-            rawBytes = request.encodeResponsesBody(target?.protocol),
-            rawBaseUrl = rawBaseUrl,
+            rawBytes = request.encodeResponsesBody(target.protocol),
             target = target,
-            hasAuthenticatedSubscriptionAuthStore = hasAuthenticatedSubscriptionAuthStore,
             overrides = requestCompressionOverrides,
             rejectedEndpoints = rejectedCompressionEndpoints,
             zstdSupport = zstdSupport,
@@ -782,19 +755,19 @@ public class OpenAiClient internal constructor(
         )
     }
 
-    private fun endpoint(target: ProviderTarget?, vararg pathSegments: String): String {
-        val base = (target?.baseUrl ?: config.baseUrl).trimEnd('/')
+    private fun endpoint(target: ProviderTarget, vararg pathSegments: String): String {
+        val base = target.baseUrl.trimEnd('/')
         val suffix = pathSegments.joinToString("/") { it.trim('/') }.trimStart('/')
         return if (suffix.isEmpty()) base else "$base/$suffix"
     }
 
-    private fun accountEndpoint(target: ProviderTarget?, path: String): String {
-        val base = (target?.accountBaseUrl ?: config.accountBaseUrl).trimEnd('/')
+    private fun accountEndpoint(target: ProviderTarget, path: String): String {
+        val base = (target.accountBaseUrl ?: config.accountBaseUrl).trimEnd('/')
         return "$base/${path.trimStart('/')}"
     }
 
-    private fun shouldSendCodexClientVersion(target: ProviderTarget?): Boolean =
-        target == null || (target.protocol != OpenAiResponsesProtocol.DeepSeekResponses && !target.chatGptAccountId.isNullOrBlank())
+    private fun shouldSendCodexClientVersion(target: ProviderTarget): Boolean =
+        target.protocol != OpenAiResponsesProtocol.DeepSeekResponses && !target.chatGptAccountId.isNullOrBlank()
 
     private fun HttpRequestBuilder.imageRequestTimeout() {
         timeout {
@@ -803,65 +776,23 @@ public class OpenAiClient internal constructor(
         }
     }
 
-    internal fun resolveAuth(
-        target: ProviderTarget? = null,
-        expectedAccount: OpenAiSubscriptionAuthState? = null,
-    ): OpenAiResolvedAuth {
-        if (target != null) {
-            if (expectedAccount != null) {
-                check(
-                    target.bearerToken == expectedAccount.accessToken &&
-                        target.chatGptAccountId?.takeIf(String::isNotBlank) ==
-                        expectedAccount.accountId?.takeIf(String::isNotBlank),
-                ) {
-                    "The authenticated OpenAI account changed before the request started."
-                }
-            }
-            return OpenAiResolvedAuth(
-                bearerToken = target.bearerToken,
-                chatGptAccountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
-            )
-        }
-        val state = authStore?.state?.value ?: OpenAiAuthState.Unavailable.NotSelected
-        val account = when (state) {
-            is OpenAiAuthState.Authenticated -> state.credentials
-            is OpenAiAuthState.Unavailable -> {
-                throw OpenAiAuthenticationUnavailable(state.unavailableMessage())
-            }
-        }
-        check(expectedAccount == null || account == expectedAccount) {
-            "The authenticated OpenAI account changed before the request started."
-        }
-        return OpenAiResolvedAuth(
-            bearerToken = account.accessToken,
-            chatGptAccountId = account.accountId?.takeIf(String::isNotBlank),
-        )
-    }
-
     private fun HttpRequestBuilder.authenticate(
-        target: ProviderTarget? = null,
-        expectedAccount: OpenAiSubscriptionAuthState? = null,
+        target: ProviderTarget,
         endpoint: ResponsesEndpoint? = null,
     ) {
         if (endpoint != null) attributes.put(EndpointKey, endpoint)
-        attributes.put(ProtocolKey, target?.protocol ?: OpenAiResponsesProtocol.ChatGptOAuth)
-        val resolved = resolveAuth(target = target, expectedAccount = expectedAccount)
-        bearerAuth(resolved.bearerToken)
-        if (target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        attributes.put(ProtocolKey, target.protocol)
+        bearerAuth(target.bearerToken)
+        if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
             headers[HttpHeaders.UserAgent] = "Kodex"
             return
         }
         headers[HttpHeaders.CodexOriginator] = config.originator
-        resolved.chatGptAccountId?.let { accountId ->
+        target.chatGptAccountId?.takeIf(String::isNotBlank)?.let { accountId ->
             headers[HttpHeaders.ChatGptAccountId] = accountId
         }
     }
 }
-
-internal data class OpenAiResolvedAuth(
-    val bearerToken: String,
-    val chatGptAccountId: String?,
-)
 
 internal fun projectResponsesApiRequest(
     model: OpenAiModelId,
@@ -912,9 +843,6 @@ internal fun projectResponsesApiRequest(
         turnState = turnState,
     ),
 )
-
-/** Authentication was unavailable before a request could be sent to the provider. */
-public class OpenAiAuthenticationUnavailable(message: String) : IllegalStateException(message)
 
 private const val RemoteCompactionV2Feature: String = "remote_compaction_v2"
 /** Request-local routing from the exact body snapshot, never from live settings. */
@@ -1531,21 +1459,6 @@ internal suspend fun Flow<RemoteCompactionStreamEvent>.collectRemoteCompactionV2
     return RemoteCompactionV2Response(
         compactionOutput = checkNotNull(compactionOutput),
         completedResponse = completedResponse,
-    )
-}
-
-private suspend fun HttpResponse.modelsResponseResult(protocol: OpenAiResponsesProtocol): OpenAiResponseResult<ModelsResponse> {
-    if (status.value !in 200..299) return jsonHttpFailure()
-    val payload = body<JsonElement>()
-    if (!(payload is JsonObject && "error" in payload)) {
-        val decoded = (payload as? JsonObject)?.let { decodeModelsResponseOrNull(it, protocol) }
-            ?: throw SerializationException("Invalid /models response.")
-        return OpenAiResult.Success(decoded)
-    }
-    return decodeOpenAiResponseResult(
-        status = status,
-        payload = payload,
-        successSerializer = ModelsResponse.serializer(),
     )
 }
 

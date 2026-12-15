@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -143,7 +142,7 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
  */
 public suspend fun requestLocalCompactionSummary(
     client: OpenAiClient,
-    target: ProviderTarget?,
+    target: ProviderTarget,
     model: OpenAiModelId,
     historyInput: List<ResponseItem.HistoryItem>,
     reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
@@ -159,7 +158,7 @@ public suspend fun requestLocalCompactionSummary(
             tools = emptyList(),
             reasoning = Reasoning(effort = reasoningEffort),
             target = target,
-        ).collectResponseEvents(target?.protocol ?: OpenAiResponsesProtocol.Unknown) { observed ->
+        ).collectResponseEvents(target.protocol) { observed ->
             when (val event = observed.event) {
                 is ResponsesStreamEvent.Completed -> {
                     check(observed.outputAligned) { "Conflicting local summary output." }

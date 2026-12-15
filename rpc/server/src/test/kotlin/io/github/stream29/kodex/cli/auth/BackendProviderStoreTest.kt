@@ -380,7 +380,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 repository = repo,
                 settingsStore = unified.backendStore,
                 loginClient = ControlledRefreshLoginClient(),
-                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(OpenAiResponsesProtocol.ChatGptOAuth.builtInCatalog)) } },
+                openAiClient = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(OpenAiResponsesProtocol.ChatGptOAuth.builtInCatalog)) } },
                 clock = clock,
                 waitMaintenance = { awaitCancellation() },
             )
@@ -503,7 +503,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 repository = repo,
                 settingsStore = unified.backendStore,
                 loginClient = login,
-                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } },
+                openAiClient = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } },
                 clock = clock,
                 waitMaintenance = {
                     initialSweepFinished.complete(Unit)
@@ -695,7 +695,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 settingsStore = unified.backendStore,
                 loginClient = ControlledRefreshLoginClient(),
                 openAiClient = mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse()) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                     getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
                     listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
                     getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }

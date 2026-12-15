@@ -6,7 +6,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.client.OpenAiClient as RealOpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.decodePng64x32
-import io.github.stream29.kodex.openai.client.kodexAuthStore
+import io.github.stream29.kodex.openai.client.kodexTarget
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.Dispatchers
@@ -18,7 +18,6 @@ import kotlin.time.Duration.Companion.seconds
 
 private suspend fun realOpenAiClient(): OpenAiClient =
     RealOpenAiClient(
-        authStore = kodexAuthStore(),
     )
 
 private suspend fun temporaryRoot(): Path {
@@ -64,7 +63,7 @@ val imageGenerationToolIntegrationTest by testSuite {
             "generateToFile generates image against real endpoint",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 300.seconds),
         ) {
-            val toolClient = ImageGenerationToolClient(client = client)
+            val toolClient = ImageGenerationToolClient(client = client, target = kodexTarget())
             val artifact = withContext(Dispatchers.Default) {
                 toolClient.generateToFile(
                     ImageGenToolArguments(prompt = "A tiny black square on a plain white background."),
@@ -85,6 +84,7 @@ val imageGenerationToolIntegrationTest by testSuite {
             val imagePath = Path(root, "image.png")
             SystemCoroutineFileSystem.writeBytes(imagePath, png64x32)
             val toolClient = ImageGenerationToolClient(
+                target = kodexTarget(),
                 client = client,
                 workingDirectoryProvider = { root },
             )

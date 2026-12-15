@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
@@ -35,7 +36,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
-import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -819,8 +819,8 @@ internal suspend fun withServices(
     val login = ServicesTestLogin()
     var clientClosed = false
     val mock = mockOpenAiClient {
-        listModels {
-            OpenAiResult.Success(
+        fetchModelCatalog {
+            OpenAiModelCatalogFetchResult.Success(
                 ModelsResponse(
                     BuiltInModelCatalog + listOf(
                         ModelInfo(
@@ -886,7 +886,7 @@ internal suspend fun withServices(
             ),
             createLoginClient = { login },
             createClient = { client },
-            createTitleGenerator = { titleGenerator ?: OpenAiSessionTitleGenerator(it) },
+            createTitleGenerator = titleGenerator?.let { generator -> { generator } },
             checkAdmission = checkAdmission,
             providerRepository = providerRepo,
             openOAuthListener = openOAuthListener,

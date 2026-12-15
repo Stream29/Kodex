@@ -21,7 +21,6 @@ private const val StreamingProbePrompt: String =
 val openAiResponseStreamingTest by testSuite {
     testFixture {
         OpenAiClient(
-            authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
     } closeWith { close() } asParameterForEach {
@@ -34,6 +33,7 @@ val openAiResponseStreamingTest by testSuite {
 
             withContext(Dispatchers.Default) {
                 val stream = client.createResponse(
+                    target = kodexTarget(),
                     model = ResponsesTestModel,
                     input = listOf(
                         ResponseItem.Message(

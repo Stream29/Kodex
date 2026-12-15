@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
 import io.github.stream29.kodex.openai.CodexResponsesRequestKind
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ResponsesApiRequest
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.ktor.server.request.receiveText
 import kotlinx.serialization.json.jsonObject
@@ -80,7 +79,6 @@ val openAiNativeCioTransportTest by testSuite(compartment = { TestCompartment.Re
             server.startSuspend()
             val endpoint = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
             OpenAiClient(
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(accessToken = syntheticToken, accountId = null)),
                 OpenAiClientConfig(baseUrl = endpoint, retry = retry),
             ).use { client ->
                 for (attribution in listOf("user" to null, null to "user")) {
@@ -88,6 +86,7 @@ val openAiNativeCioTransportTest by testSuite(compartment = { TestCompartment.Re
                         client.createResponse(
                             model = OpenAiModelId("test"), input = emptyList(),
                             threadSource = attribution.first, turnTrigger = attribution.second,
+                            target = ProviderTarget(endpoint, syntheticToken),
                         )
                     }
                 }
@@ -96,6 +95,7 @@ val openAiNativeCioTransportTest by testSuite(compartment = { TestCompartment.Re
                         model = OpenAiModelId("test"), input = emptyList(),
                         threadId = "thread", turnId = "turn", windowId = "thread:0",
                         threadSource = "user", turnTrigger = "user",
+                        target = ProviderTarget(endpoint, syntheticToken),
                     ).toList()
                     val body = captured.await()
                     val request = OpenAiJsonCodec.decodeFromString(ResponsesApiRequest.serializer(), body)

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 
@@ -45,14 +48,13 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -163,8 +165,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             ))
             val leaseTtlMs = 500L
             val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
-            val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
-            val modelCatalog = ownedOpenAiModelCatalog(client = client)
+            val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
+            val modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")))
             val state = KodexAgentState(
                 storage = storage,
                 answerAskUser = { _, _ -> error("Unused in ACP recovery") },
@@ -317,7 +319,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             val leaseTtlMs = 500L
             val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
             val client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse()) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                 createResponse { request ->
                     responsesRequests += request
                     val message = ResponseItem.Message(
@@ -343,7 +345,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             )
             val dependencies = KodexAgentDependencies(
                 client = client,
-                modelCatalog = ownedOpenAiModelCatalog(client = client),
+                modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                 contextSettings = TestAgentContextSettings,
                 turnStore = turnStore,
                 clock = object : Clock {
@@ -464,7 +466,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val leaseTtlMs = 500L
                 val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -475,7 +477,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {
@@ -584,7 +586,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
                 val leaseTtlMs = 5_000L
                 val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -595,7 +597,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {
@@ -698,7 +700,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
                 val turnStore = InMemoryTurnStore(leaseTtlMs = 5_000L, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -709,7 +711,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {
@@ -802,7 +804,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val storage = InMemoryKodexAgentStorage(settings, agentId = agentId)
                 val turnStore = InMemoryTurnStore(leaseTtlMs = 5_000L, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -813,7 +815,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {
@@ -905,7 +907,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 val storage = InMemoryKodexAgentStorage(settings, agentId = agentId)
                 val leaseTtlMs = 500L
                 val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -916,7 +918,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {
@@ -1053,7 +1055,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 val storage = InMemoryKodexAgentStorage(settings, agentId = agentId)
                 val leaseTtlMs = 5_000L
                 val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
-                val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
+                val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }
                 val bridges = DefaultAcpBridgeRegistry(
                     scope = backgroundScope,
                     configService = configService,
@@ -1064,7 +1066,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 )
                 val dependencies = KodexAgentDependencies(
                     client = client,
-                    modelCatalog = ownedOpenAiModelCatalog(client = client),
+                    modelCatalog = ownedProviderModelCatalog(client = client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))),
                     contextSettings = TestAgentContextSettings,
                     turnStore = turnStore,
                     clock = object : Clock {

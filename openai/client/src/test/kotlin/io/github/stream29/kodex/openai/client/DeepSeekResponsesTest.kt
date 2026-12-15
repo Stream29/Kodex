@@ -205,7 +205,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             retry = OpenAiClientRetryConfig(maxRetries = 1, baseDelayMillis = 1, maxDelayMillis = 1, randomizationMillis = 0),
             requestCompressionOverrides = mapOf(OpenAiCompressionEndpoint.parse(gateway.baseUrl) to OpenAiRequestCompression.Gzip),
         )
-        OpenAiClient(null, config, observer, ProcessOpenAiZstdSupport, configureOkHttp = {
+        OpenAiClient(config, observer, ProcessOpenAiZstdSupport, configureOkHttp = {
             addInterceptor { chain ->
                 val request = chain.request()
                 requests += request
@@ -250,9 +250,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             payload = ""
             val catalog = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(gateway))
             assertEquals(OpenAiFailureReason.InsufficientQuota, catalog.diagnostic?.reason)
-            val models = client.listModels(gateway)
-            assertTrue(models is OpenAiResult.Failure)
-            assertEquals(402, models.error.diagnostic?.httpStatus)
+            assertEquals(402, catalog.statusCode)
             status = 422
             payload = "{invalid"
             val invalid = assertFailsWith<OpenAiHttpStreamException> {

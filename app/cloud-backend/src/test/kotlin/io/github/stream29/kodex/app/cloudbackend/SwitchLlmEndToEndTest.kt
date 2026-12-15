@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
@@ -40,7 +41,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponseItem
@@ -258,7 +258,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         withTimeout(60.seconds) {
             withDualCloudBackend(fixture, adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
                         responsesDone.complete(Unit)
                         val message = ResponseItem.Message(
@@ -391,7 +391,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         withTimeout(60.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
                         summaries.incrementAndGet()
                         flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "Responses target summary"))
@@ -453,7 +453,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                     createResponse {
                         responsesCalls.incrementAndGet()
                         error("An execution switch must not sample Responses")
@@ -942,7 +942,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         withTimeout(50.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
                 mockOpenAiClient {
-                    listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                     createResponse { request ->
                         responsesRequests.send(request)
                         val message = ResponseItem.Message(

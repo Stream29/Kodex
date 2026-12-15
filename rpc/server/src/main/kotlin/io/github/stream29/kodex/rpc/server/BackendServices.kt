@@ -31,14 +31,12 @@ import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.impl.PreparedMcpOAuthLogin
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -85,7 +83,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     agentsHome: Path = Path("/.agents"),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
@@ -138,7 +136,7 @@ internal suspend fun <R> withBackendServicesCore(
     agentsHome: Path = Path("/.agents"),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     createTitleGenerator: ((Client, BackendProviderStore) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
@@ -186,11 +184,7 @@ internal suspend fun <R> withBackendServicesCore(
                 return result
             }
         }
-        val fallbackAuthState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
-        val fallbackAuthStore = object : OpenAiAuthStore {
-            override val state: StateFlow<OpenAiAuthState> = fallbackAuthState.asStateFlow()
-        }
-        val api = createClient(fallbackAuthStore).also { client = it }
+        val api = createClient().also { client = it }
         val activeRepository = providerRepository ?: InMemoryProviderRepository()
         val providerStore = BackendProviderStore(
             owner = owner,
@@ -199,7 +193,6 @@ internal suspend fun <R> withBackendServicesCore(
             loginClient = loginClient,
             openAiClient = api,
             clock = clock,
-            fallbackAuthStateSink = fallbackAuthState,
         ).also {
             providers = it
             it.start()

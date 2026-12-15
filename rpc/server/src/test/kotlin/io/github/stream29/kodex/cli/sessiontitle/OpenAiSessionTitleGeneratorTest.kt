@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.sessiontitle
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.serialization.json.JsonPrimitive
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -77,7 +78,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
                     flowOf(ResponsesStreamEvent.Completed(Response(id = "title")))
                 }
             }
-            OpenAiSessionTitleGenerator(client).generateTitle("Title this.", OpenAiModelId("test"), effort)
+            titleGenerator(client, OpenAiModelId("test"), effort).generateTitle("Title this.", OpenAiModelId("test"), effort)
             val encoded = io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
                 .encodeToJsonElement(ResponsesApiRequest.serializer(), captured)
             assertEquals(
@@ -106,7 +107,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
             }
         }
 
-        val result = OpenAiSessionTitleGenerator(client).generateTitle(
+        val result = titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.High).generateTitle(
             userText = "Please add automatic session titles.",
             model = OpenAiModelId("title-model"),
             reasoningEffort = ReasoningEffort.High,
@@ -150,7 +151,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         assertFalse("maxLength" in titleSchema)
         assertEquals("session_title", captured.text.format?.name)
         assertTrue(captured.instructions.contains("Write the title in the user's locale."))
-        OpenAiSessionTitleGenerator(client).generateTitle(
+        titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.High).generateTitle(
             "Another title", OpenAiModelId("title-model"), ReasoningEffort.High,
         )
         assertNotEquals(clientMetadata.threadId, captured.clientMetadata?.threadId)
@@ -171,7 +172,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         }
         val input = "😀".repeat(SessionTitleInputLimit + 1)
 
-        OpenAiSessionTitleGenerator(client).generateTitle(
+        titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
             input,
             OpenAiModelId("title-model"),
             ReasoningEffort.Low,
@@ -201,7 +202,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
 
         assertEquals(
             SessionTitleGenerationResult.Generated("Locate foo_bar creation"),
-            OpenAiSessionTitleGenerator(client).generateTitle(
+            titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
                 "Where is foo_bar?",
                 OpenAiModelId("title-model"),
                 ReasoningEffort.Low,
@@ -224,7 +225,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         }
 
         assertIs<SessionTitleGenerationResult.Rejected>(
-            OpenAiSessionTitleGenerator(client).generateTitle(
+            titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
                 "Prompt",
                 OpenAiModelId("title-model"),
                 ReasoningEffort.Low,
@@ -246,3 +247,9 @@ val openAiSessionTitleGeneratorTest by testSuite {
         )
     }
 }
+
+private fun titleGenerator(client: OpenAiClient, model: OpenAiModelId, effort: ReasoningEffort.Known) =
+    OpenAiSessionTitleGenerator(client) {
+        SessionTitleTarget(ProviderTarget("https://example.invalid", "test"),
+            AgentProviderSelection.Responses("test", model, effort))
+    }

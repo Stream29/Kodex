@@ -231,17 +231,15 @@ internal data class CompressionPolicyDecision(
 )
 
 internal fun selectResponsesRequestCompression(
-    rawBaseUrl: String,
-    target: ProviderTarget?,
-    hasAuthenticatedSubscriptionAuthStore: Boolean,
+    target: ProviderTarget,
     overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression>,
     rejectedEndpoints: Set<OpenAiCompressionEndpoint>,
     zstdSupport: OpenAiZstdSupport,
 ): CompressionPolicyDecision {
-    if (target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+    if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
         return CompressionPolicyDecision(OpenAiRequestCompression.Identity, downgradeReason = null)
     }
-    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(rawBaseUrl)
+    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(target.baseUrl)
         ?: return CompressionPolicyDecision(OpenAiRequestCompression.Identity, downgradeReason = null)
 
     if (endpoint in rejectedEndpoints) {
@@ -267,11 +265,7 @@ internal fun selectResponsesRequestCompression(
         }
     }
 
-    val hasSubscriptionEvidence = if (target == null) {
-        hasAuthenticatedSubscriptionAuthStore
-    } else {
-        !target.chatGptAccountId.isNullOrBlank()
-    }
+    val hasSubscriptionEvidence = !target.chatGptAccountId.isNullOrBlank()
     if (endpoint == DefaultCodexResponsesEndpoint && hasSubscriptionEvidence) {
         return if (zstdSupport.isAvailable()) {
             CompressionPolicyDecision(OpenAiRequestCompression.Zstd, null)
@@ -302,18 +296,14 @@ internal class PreparedResponsesRequestBody internal constructor(
 
 internal fun prepareResponsesRequestBodyBytes(
     rawBytes: ByteArray,
-    rawBaseUrl: String,
-    target: ProviderTarget?,
-    hasAuthenticatedSubscriptionAuthStore: Boolean,
+    target: ProviderTarget,
     overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression>,
     rejectedEndpoints: Set<OpenAiCompressionEndpoint>,
     zstdSupport: OpenAiZstdSupport,
 ): PreparedResponsesRequestBody {
-    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(rawBaseUrl)
+    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(target.baseUrl)
     val decision = selectResponsesRequestCompression(
-        rawBaseUrl = rawBaseUrl,
         target = target,
-        hasAuthenticatedSubscriptionAuthStore = hasAuthenticatedSubscriptionAuthStore,
         overrides = overrides,
         rejectedEndpoints = rejectedEndpoints,
         zstdSupport = zstdSupport,

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -69,7 +70,6 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
@@ -218,10 +218,10 @@ private suspend fun withLiveTlsCloudBackend(
                     },
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turns,
-                    createClient = { auth ->
-                        if (responsesBaseUrl != null) OpenAiClient(auth)
+                    createClient = {
+                        if (responsesBaseUrl != null) OpenAiClient()
                         else mockOpenAiClient {
-                            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
                     openOAuthListener = { scope, target, candidates ->

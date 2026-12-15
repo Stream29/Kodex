@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.openai.modelcatalog
 
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.CoroutineScope
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -11,10 +16,7 @@ import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -40,12 +42,12 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
-private class MutableCatalogAuth(initial: OpenAiAuthState) : OpenAiAuthStore {
-    override val state = MutableStateFlow(initial)
-}
 
-private fun acct(id: String, token: String = id): OpenAiAuthState.Authenticated =
-    OpenAiAuthState.Authenticated(OpenAiSubscriptionAuthState(accessToken = token, accountId = id))
+
+private fun acct(id: String, token: String = id): ProviderCatalogConfig = ProviderCatalogConfig(
+    "test", ProviderTarget("https://example.invalid", token, id, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
+    enrichWithBuiltIn = false,
+)
 
 private fun remoteEntry(slug: String): ModelInfo =
     ModelInfo(slug = OpenAiModelId(slug), displayName = slug, contextWindow = 500_000L, maxContextWindow = 872_000L)
@@ -55,7 +57,7 @@ private val BaseInstant = Instant.parse("2026-12-07T00:00:00Z")
 val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     test("transient failures back off 30s, 1m, 2m, 4m, 5m with jitter, recover, and then refresh every 15m") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a"))
+            val auth = MutableStateFlow(acct("a"))
             var attempts = 0
             val responses = ArrayDeque<OpenAiModelCatalogFetchResult>(
                 listOf(
@@ -75,9 +77,10 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                     responses.removeFirst()
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
                 jitterFraction = { 0.1 },
@@ -133,7 +136,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
 
     test("429 Retry-After governs auto and manual refresh and survives same-account credential renewal") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a", "tok-1"))
+            val auth = MutableStateFlow(acct("a", "tok-1"))
             var attempts = 0
             val responses = ArrayDeque<OpenAiModelCatalogFetchResult>(
                 listOf(
@@ -147,9 +150,10 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                     responses.removeFirst()
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
                 jitterFraction = { 0.0 },
@@ -167,7 +171,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                 assertEquals(1, attempts)
 
                 // Same-account token renewal MUST NOT clear Retry-After
-                auth.state.value = acct("a", "tok-2")
+                auth.value = acct("a", "tok-2")
                 runCurrent()
                 assertEquals(1, attempts)
                 val stillBlocked = catalog.refresh()
@@ -186,7 +190,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
 
     test("401/403 and decode failures keep last snapshot, use 15m interval instead of short backoff, and retry on auth change") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a", "tok-1"))
+            val auth = MutableStateFlow(acct("a", "tok-1"))
             var attempts = 0
             val responses = ArrayDeque<OpenAiModelCatalogFetchResult>(
                 listOf(
@@ -202,11 +206,13 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                     responses.removeFirst()
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
+                jitterFraction = { 0.0 },
             )
             try {
                 runCurrent()
@@ -232,7 +238,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                 assertEquals(ModelCatalogSource.Remote, failedDecode.status.source)
 
                 // Same-account auth credential update triggers immediate retry
-                auth.state.value = acct("a", "tok-2")
+                auth.value = acct("a", "tok-2")
                 runCurrent()
                 assertEquals(4, attempts)
                 assertEquals(listOf(OpenAiModelId("gpt-6.2-sol")), catalog.models.value.map { it.slug })
@@ -244,7 +250,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
 
     test("coalesces concurrent refreshes, enforces 10s manual cooldown, marks equal-to-builtin as remote, and isolates caller disconnect") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a"))
+            val auth = MutableStateFlow(acct("a"))
             var attempts = 0
             val gate1 = CompletableDeferred<Unit>()
             val gate2 = CompletableDeferred<Unit>()
@@ -264,11 +270,13 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                     }
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
+                jitterFraction = { 0.0 },
             )
             try {
                 runCurrent()
@@ -319,7 +327,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
 
     test("A -> B -> A prevents late first-A response from overwriting second-A and discards previous snapshot/diagnostics on switch") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a", "a-1"))
+            val auth = MutableStateFlow(acct("a", "a-1"))
             val releaseFirstA = CompletableDeferred<Unit>()
             val firstACancelled = CompletableDeferred<Unit>()
             var attempts = 0
@@ -341,11 +349,13 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                     }
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
+                jitterFraction = { 0.0 },
             )
             try {
                 runCurrent()
@@ -353,14 +363,14 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                 runCurrent()
 
                 // Switch A -> B: supersedes waitingA, cancels firstA, loads account-b
-                auth.state.value = acct("b", "b-1")
+                auth.value = acct("b", "b-1")
                 runCurrent()
                 assertTrue(firstACancelled.isCompleted)
                 assertEquals(ModelCatalogRefreshOutcome.Superseded, waitingA.await().outcome)
                 assertEquals(listOf(OpenAiModelId("account-b")), catalog.models.value.map { it.slug })
 
                 // Switch B -> A: discards account-b immediately and re-fetches fresh-a
-                auth.state.value = acct("a", "a-2")
+                auth.value = acct("a", "a-2")
                 runCurrent()
                 assertEquals(listOf(OpenAiModelId("fresh-a")), catalog.models.value.map { it.slug })
 
@@ -369,13 +379,7 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
                 runCurrent()
                 assertEquals(listOf(OpenAiModelId("fresh-a")), catalog.models.value.map { it.slug })
 
-                // Logout clears snapshot, diagnostics, and makes manual refresh Unavailable
-                auth.state.value = OpenAiAuthState.Unavailable.CredentialsNotFound
-                runCurrent()
-                assertEquals(BuiltInModelCatalog, catalog.models.value)
-                assertEquals(ModelCatalogSource.BuiltIn, catalog.status.value.source)
-                assertNull(catalog.status.value.lastSucceededAt)
-                assertNull(catalog.status.value.lastAttempt)
+                catalog.close()
                 assertEquals(ModelCatalogRefreshOutcome.Unavailable, catalog.refresh().outcome)
             } finally {
                 releaseFirstA.complete(Unit)
@@ -386,15 +390,17 @@ val modelCatalogRefreshAndScheduleTest by testSuite(testConfig = TestConfig.test
 
     test("20s refresh budget enforces timeout and close cancels without recording upstream failure") {
         runTest {
-            val auth = MutableCatalogAuth(acct("a"))
+            val auth = MutableStateFlow(acct("a"))
             val client = mockOpenAiClient {
                 fetchModelCatalog { awaitCancellation() }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalogForTest(
+            val catalog = OpenAiModelCatalogStoreImpl(
+                scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext[Job])),
                 client = client,
-                authStore = auth,
+                providerConfigFlow = auth,
                 wallClock = { BaseInstant + testScheduler.currentTime.milliseconds },
                 timeSource = testScheduler.timeSource,
+                jitterFraction = { 0.0 },
             )
             try {
                 runCurrent()
