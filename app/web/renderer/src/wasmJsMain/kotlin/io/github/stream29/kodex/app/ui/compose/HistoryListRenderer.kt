@@ -5,6 +5,9 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
@@ -29,6 +33,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
@@ -149,6 +154,8 @@ private class ComposeHistoryListRenderer(
         val currentLatestKey by rememberUpdatedState(effectiveLatestKey)
         var pendingLatestReturn by remember(model, state, window.generation) { mutableStateOf(false) }
         val reading = remember(model, state, window.generation) { HistoryReadingPosition() }
+        val focus = remember(model, state, window.generation) { HistoryViewportFocus() }
+        val scene = LocalSceneFocusScope.current
         var clampedTargetItem by remember(model, state, window.generation) { mutableStateOf<HistoryItemViewModel?>(null) }
         LaunchedEffect(state, model, window.generation) {
             state.markdownModes.retainGeneration(window.generation)
@@ -316,6 +323,32 @@ private class ComposeHistoryListRenderer(
                 }
             }
         }
+        fun focusVisibleEdge(forward: Boolean) {
+            if (focus.pressed || scene?.isTop == false || scene?.host?.browser?.allowsRecovery == false ||
+                model.pendingScrollEffect.value != null || model.currentWindow() !== currentWindow
+            ) return
+            val layout = list.layoutInfo
+            // Reverse layout: increasing offsets lead towards the visual top.
+            val visible = layout.visibleItemsInfo
+            for (info in if (forward) visible.asReversed() else visible) {
+                if (info.offset < layout.viewportStartOffset || info.offset + info.size > layout.viewportEndOffset) continue
+                val item = committedItemFor(info, currentWindow, currentFirstCommittedIndex) ?: continue
+                if (item !is WorkGroupHistoryItemViewModel && entryFocus[item]?.requestFocus() == true) return
+            }
+        }
+        LaunchedEffect(model, state, focus, effect, scene) {
+            if (effect != null) return@LaunchedEffect
+            snapshotFlow { if (focus.pressed) null else list.layoutInfo }
+                .collect { layout ->
+                    // A focused lazy item stays pinned even after all of its pixels leave the viewport.
+                    val key = focus.row ?: return@collect
+                    if (layout != null && layout === list.layoutInfo && focus.page?.isActive != true &&
+                        layout.visibleItemsInfo.none { it.key == key }
+                    ) {
+                        focusVisibleEdge(list.lastScrolledForward)
+                    }
+                }
+        }
         CompositionLocalProvider(
             LocalHistoryEntryFocus provides entryFocus,
             LocalAssistantMarkdownCache provides state.markdownCache,
@@ -326,6 +359,18 @@ private class ComposeHistoryListRenderer(
                 reverseLayout = true,
                 verticalArrangement = Arrangement.Top,
                 modifier = Modifier.fillMaxSize().nestedScroll(gesture)
+                .pointerInput(focus) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                focus.pressed = event.changes.any { it.pressed }
+                            }
+                        }
+                    } finally {
+                        focus.pressed = false
+                    }
+                }
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown || event.isShiftPressed || event.isCtrlPressed ||
                         event.isAltPressed || event.isMetaPressed) return@onPreviewKeyEvent false
@@ -337,7 +382,9 @@ private class ComposeHistoryListRenderer(
                     if (if (direction > 0) !list.canScrollForward else !list.canScrollBackward)
                         return@onPreviewKeyEvent false
                     val generation = currentWindow.generation
+                    focus.page?.cancel()
                     scope.launch {
+                        focus.page = coroutineContext.job
                         val viewport = list.layoutInfo.viewportEndOffset - list.layoutInfo.viewportStartOffset
                         val consumed = list.scrollBy(direction * (viewport / 2f).coerceAtLeast(1f))
                         if (consumed == 0f || state.owner !== model || model.currentWindow().generation != generation)
@@ -347,20 +394,11 @@ private class ComposeHistoryListRenderer(
                             model.pendingScrollEffect.value == null
                         model.setFollowsLatest(currentWindow, !currentWindow.hasNewer && isAtLatest(list, currentLatestKey))
                         withFrameNanos { }
-                        val layout = list.layoutInfo
-                        val candidates = layout.visibleItemsInfo.mapNotNull { info ->
-                            val item = committedItemFor(info, currentWindow, currentFirstCommittedIndex)
-                            if (item != null && item !is WorkGroupHistoryItemViewModel &&
-                                info.offset >= layout.viewportStartOffset && info.offset + info.size <= layout.viewportEndOffset
-                            ) info to item else null
-                        }
-                        val target = if (direction > 0) candidates.maxByOrNull { it.first.offset + it.first.size }
-                            else candidates.minByOrNull { it.first.offset }
-                        target?.second?.let { entryFocus[it]?.requestFocus() }
+                        if (focus.row != null && currentWindow.generation == generation) focusVisibleEdge(direction > 0)
                     }
                     true
                 }) {
-                content(ComposeHistoryListScope(this))
+                content(ComposeHistoryListScope(this, focus))
             }
         }
     }
@@ -482,6 +520,12 @@ private class ComposeHistoryListRenderer(
 
 private data class CommittedRowKey(val generation: Long, val rowKey: Any)
 
+private class HistoryViewportFocus {
+    var row: CommittedRowKey? = null
+    var pressed by mutableStateOf(false)
+    var page: Job? = null
+}
+
 private data class HistoryReadingAnchor(val key: CommittedRowKey, val index: Int, val offset: Int)
 
 private class HistoryReadingPosition {
@@ -515,7 +559,10 @@ private fun committedItemFor(
     return if (info.key == expected) window.peek(pos) else null
 }
 
-private class ComposeHistoryListScope(private val original: androidx.compose.foundation.lazy.LazyListScope) : HistoryListScope {
+private class ComposeHistoryListScope(
+    private val original: androidx.compose.foundation.lazy.LazyListScope,
+    private val focus: HistoryViewportFocus,
+) : HistoryListScope {
     override fun Row(key: Any, contentType: Any, content: @Composable () -> Unit) {
         original.item(key, contentType) { content() }
     }
@@ -538,7 +585,13 @@ private class ComposeHistoryListScope(private val original: androidx.compose.fou
                 LocalHistoryNestingDepth provides depth,
                 LocalHistoryOpenCommitRow provides (depth > 0),
             ) {
-                content(current)
+                val key = CommittedRowKey(window.generation, window.keyAt(pos))
+                Box(Modifier.onFocusChanged {
+                    if (it.hasFocus) focus.row = key
+                    else if (focus.row == key) focus.row = null
+                }.focusGroup()) {
+                    content(current)
+                }
             }
         }
     }

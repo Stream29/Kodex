@@ -1356,6 +1356,13 @@ function hideBfCacheVeil() {
         veilRetry.onclick = null;
     }
     projectRendererRecovery();
+    signalAppAdmission();
+}
+
+function signalAppAdmission() {
+    if (appMounted && !app.hidden && !moduleFailure) {
+        globalThis.dispatchEvent?.(new Event("kodex-app-admitted"));
+    }
 }
 
 function removeGate() {
@@ -1445,6 +1452,7 @@ function surfaceModuleFailure(error) {
 
 function onAppMountedSuccessfully() {
     bootGuard?.markAppMounted?.();
+    signalAppAdmission();
     if (isRecoveringEntry && !recoveredFromRecoveryUrl) {
         recoveredFromRecoveryUrl = true;
         try {

@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -157,7 +156,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
-        SelectionContainer {
+        KodexSelectionContainer {
             if (raw || frame == null) {
                 Text(
                     value,

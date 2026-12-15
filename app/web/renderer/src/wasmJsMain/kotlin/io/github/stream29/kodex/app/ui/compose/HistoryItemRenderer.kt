@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -364,7 +363,7 @@ private class ComposeHistoryItemRenderer(
                     ) {
                         Box(Modifier.size(6.dp).background(colors.outline, CircleShape))
                     }
-                    SelectionContainer(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
+                    KodexSelectionContainer(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
                         Text(item.message, color = colors.onSurface, fontWeight = FontWeight.Bold, style = messageStyle)
                     }
                 }
@@ -561,7 +560,7 @@ internal fun UserMessageBubble(
                         .widthIn(max = maxBubbleWidth)
                         .testTag(if (author == null) "history-user-bubble" else "history-subagent-bubble"),
                 ) {
-                    SelectionContainer {
+                    KodexSelectionContainer(shape = UserBubbleShape) {
                         Column(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),

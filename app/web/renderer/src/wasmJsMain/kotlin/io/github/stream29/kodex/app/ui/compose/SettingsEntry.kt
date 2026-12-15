@@ -58,13 +58,17 @@ internal class SettingsEntryFocus {
     @Composable
     fun RestoreOnClose(popup: ApplicationPopupState) {
         val current = opening
-        LaunchedEffect(popup, current) {
+        val scene = LocalSceneFocusScope.current
+        LaunchedEffect(popup, current, scene) {
             if (current == null || popup === current.popup ||
                 popup is ApplicationPopupState.Login && popup.returnTo === current.popup
             ) return@LaunchedEffect
             if (popup == ApplicationPopupState.Closed) {
+                val generation = scene?.generation
                 withFrameNanos { } // Wait for the dialog layer to relinquish focus.
-                if (opening === current && current.entry.placed) current.entry.requester.requestFocus()
+                if (opening === current && current.entry.placed &&
+                    (scene == null || scene.isTop && scene.generation == generation)
+                ) current.entry.requester.requestFocus()
             }
             if (opening === current) opening = null
         }

@@ -180,8 +180,17 @@ val browserEditorTest by testSuite {
                         }
                     }
                 }
-                withTimeout(10_000) {
-                    while (!requested || !mountEditorFocused(host)) delay(20)
+                try {
+                    withTimeout(10_000) {
+                        while (!requested || !mountEditorFocused(host)) delay(20)
+                    }
+                } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
+                    val input = editorInHost(host, "Mount focus regression")
+                    throw AssertionError(
+                        "Mount focus: requested=$requested connected=${input?.isConnected} " +
+                            "disabled=${input?.disabled} active=${deepActiveElement()?.tagName} " +
+                            "windowFocused=${document.hasFocus()}", timeout,
+                    )
                 }
                 assertTrue(requested)
                 assertTrue(mountEditorFocused(host))

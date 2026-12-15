@@ -8,7 +8,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -110,7 +109,7 @@ internal fun ComposeTerminalOutput(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    SelectionContainer {
+                    KodexSelectionContainer {
                         Text(command, maxLines = 2, overflow = TextOverflow.Ellipsis, fontFamily = mono,
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -120,7 +119,7 @@ internal fun ComposeTerminalOutput(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     ComposeTerminalReadDiagnostic(state)
-                    SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
+                    KodexSelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize().onSizeChanged { viewport = it.height.coerceAtLeast(1) }.nestedScroll(gestures),
                             state = list,
@@ -138,7 +137,7 @@ internal fun ComposeTerminalOutput(
                         try { back.requestFocus() } catch (_: IllegalStateException) { }
                         follows = true
                     }
-                    CompactTextButton(onBack, Modifier.focusRequester(back)) { Text(dismissLabel) }
+                    CompactTextButton(onBack, Modifier.focusRequester(back).sceneFocusAnchor()) { Text(dismissLabel) }
                 }
             }
         }
@@ -154,8 +153,9 @@ internal fun ComposeTerminalOutput(
 @Composable
 internal fun ComposeTerminalReadDiagnostic(state: TerminalOutputState) {
     val detail = remember(state.failure) { terminalOutputDiagnostic(state) } ?: return
-    SelectionContainer(Modifier.fillMaxWidth().heightIn(max = 84.dp).verticalScroll(rememberScrollState())) {
-        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    KodexSelectionContainer(Modifier.fillMaxWidth().heightIn(max = 84.dp)) {
+        Text(detail, Modifier.verticalScroll(rememberScrollState()),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
 }
 

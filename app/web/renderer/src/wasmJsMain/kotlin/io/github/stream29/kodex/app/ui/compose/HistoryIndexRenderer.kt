@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -51,6 +50,7 @@ private class ComposeIndexRowOrigin(
 private class ComposeIndexMenuOrigin(
     private val row: ComposeIndexRowOrigin, override val point: Offset?,
 ) : HistoryIndexInteraction, ComposeSidebarMenuPlacement {
+    val rowFocus get() = row.rowFocus
     override val target: HistoryIndexTarget get() = row.target
     override val preferAfter: Boolean get() = row.preferAfter
     override val bounds: Rect? get() = row.bounds
@@ -213,13 +213,14 @@ private class ComposeHistoryIndexRenderer(
     @Composable override fun Menu(
         opening: HistoryIndexMenuOpening, timestamp: String?, actions: List<HistoryIndexMenuAction>, onDismiss: () -> Unit,
     ) {
-        val origin = opening.interaction as ComposeSidebarMenuPlacement
+        val origin = opening.interaction as ComposeIndexMenuOrigin
         val target = opening.interaction.target
         val goTo = actions.first()
         SidebarMenuPopup(
             opening = opening,
             origin = origin,
             restoration = restoration,
+            rowFocus = origin.rowFocus,
             isOriginValid = {
                 origin.isPlaced && target.isCurrent() && target.viewModel.window.value.revision == target.revision
             },
@@ -261,7 +262,7 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
             questions.forEach { renderer.Row(it) }
         }
         plan != null -> ComposeHistoryPlanBody(plan, showGuideLine = false)
-        else -> SelectionContainer { Text(detail.content) }
+        else -> KodexSelectionContainer { Text(detail.content) }
     }
 }
 

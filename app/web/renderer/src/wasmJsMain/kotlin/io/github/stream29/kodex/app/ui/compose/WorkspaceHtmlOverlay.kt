@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
+import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
 import kotlinx.browser.document
@@ -72,6 +73,7 @@ internal fun WorkspaceHtmlOverlay(
     visible: Boolean,
 ) {
     val density = LocalDensity.current
+    val host = LocalBrowserFocusHost.current
     val bounds = placement.bounds().takeIf { visible }
     val source = remember(srcdoc) { "data:text/html;charset=utf-8;base64,${Base64.encode(srcdoc.encodeToByteArray())}" }
     val modifier = if (bounds == null) {
@@ -94,11 +96,13 @@ internal fun WorkspaceHtmlOverlay(
         },
         modifier = modifier,
         update = { frame ->
+            if (bounds == null) host?.relinquishFrame(frame)
             frame.title = title
             // Do not reassign src on geometry, title or visibility updates: it reloads the page.
             if (frame.getAttribute("src") != source) frame.src = source
             frame.style.visibility = if (bounds != null) "visible" else "hidden"
             frame.tabIndex = if (bounds != null) 0 else -1
         },
+        onRelease = { frame -> host?.relinquishFrame(frame) },
     )
 }

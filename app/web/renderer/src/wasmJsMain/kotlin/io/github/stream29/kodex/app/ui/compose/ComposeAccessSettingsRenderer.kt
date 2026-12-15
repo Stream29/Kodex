@@ -5,7 +5,8 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -64,6 +65,10 @@ internal fun BrowserPasswordField(
         label = { UiText(label) }, singleLine = true, readOnly = readOnly,
         shape = RoundedCornerShape(6.dp), visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = if (allowsFocusProjection()) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.outline,
+        ),
     )
 }
 
@@ -77,7 +82,7 @@ internal fun ComposeCopyableText(
         val scope = rememberCoroutineScope()
         var copyJob by remember { mutableStateOf<Job?>(null) }
         var copied by remember { mutableStateOf<Boolean?>(null) }
-        SelectionContainer { UiText(value) }
+        KodexSelectionContainer { UiText(value) }
         fields.Action(copyLabel, {
             copyJob?.cancel()
             copyJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {

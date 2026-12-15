@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -14,6 +15,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.milliseconds
@@ -35,22 +37,32 @@ internal class RowMenuFocusRestoration(private val scope: CoroutineScope) {
     ) {
         val valid = rememberUpdatedState(isValid)
         val allowed = rememberUpdatedState(mayRestore)
-        DisposableEffect(opening, fallback, rowFocus) {
+        val scene = LocalSceneFocusScope.current
+        DisposableEffect(opening, fallback, rowFocus, scene) {
             active = opening
             onDispose {
                 if (active === opening) {
                     active = null
+                    val generation = scene?.generation
                     if (fallback != null || rowFocus != null) scope.launch {
                         val started = TimeSource.Monotonic.markNow()
                         val frameArrived = withTimeoutOrNull(500.milliseconds) {
                             withFrameNanos { }
+                            // A separate popup composition can detach after the owner's frame.
+                            if (scene != null && !scene.isTop && scene.generation == generation) {
+                                snapshotFlow { scene.isTop }.first { it }
+                            }
                             true
                         } == true
                         if (frameArrived && started.elapsedNow() <= 500.milliseconds &&
-                            active == null && allowed.value()
+                            active == null && allowed.value() &&
+                            (scene == null || scene.isTop && scene.generation == generation)
                         ) {
-                            val requester = if (valid.value()) rowFocus else fallback
-                            try { requester?.requestFocus() } catch (_: IllegalStateException) { }
+                            if (valid.value()) {
+                                if (rowFocus != null && !rowFocus.requestMenuFocus() &&
+                                    (scene == null || scene.isTop && scene.generation == generation)
+                                ) fallback?.requestMenuFocus()
+                            } else fallback?.requestMenuFocus()
                         }
                     }
                 }

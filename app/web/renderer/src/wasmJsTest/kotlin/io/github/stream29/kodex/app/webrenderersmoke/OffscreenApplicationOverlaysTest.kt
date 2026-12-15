@@ -52,6 +52,47 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenApplicationOverlaysTest by testSuite {
+    test("only the top scene restores a safe button after a real focus gap") { offscreenTest {
+        var open by mutableStateOf(false)
+        lateinit var root: SceneFocusScope
+        lateinit var dialog: SceneFocusScope
+        lateinit var clearRoot: () -> Unit
+        lateinit var clearDialog: () -> Unit
+        val scene = OffscreenScene.create {
+            root = checkNotNull(LocalSceneFocusScope.current)
+            val manager = LocalFocusManager.current
+            clearRoot = { manager.clearFocus() }
+            CompactTextButton({}) { Text("First") }
+            CompactTextButton({}, Modifier.sceneFocusAnchor()) { Text("Safe") }
+            if (open) EditorDialog({ open = false }) {
+                dialog = checkNotNull(LocalSceneFocusScope.current)
+                val popupManager = LocalFocusManager.current
+                clearDialog = { popupManager.clearFocus() }
+                Column {
+                    CompactTextButton({}) { Text("Other") }
+                    CompactTextButton({}, Modifier.sceneFocusAnchor()) { Text("Cancel") }
+                }
+            }
+        }
+        try {
+            scene.settle { scene.overlayTextFocused("Safe") }
+            clearRoot()
+            assertFalse(root.hasFocus)
+            scene.advance()
+            assertFalse(root.hasFocus)
+            scene.settle { scene.overlayTextFocused("Safe") }
+            open = true
+            scene.settle { scene.overlayTextFocused("Cancel") }
+            assertTrue(dialog.isTop && !root.isTop)
+            clearRoot()
+            clearDialog()
+            scene.settle { scene.overlayTextFocused("Cancel") }
+            assertFalse(root.hasFocus)
+            open = false
+            scene.settle { root.isTop && scene.overlayTextFocused("Safe") }
+        } finally { scene.close() }
+    } }
+
     for (kind in FocusOverlayKind.entries) {
         test("$kind hides only the underlying independent scene's focus ring") { offscreenTest {
             var open by mutableStateOf(false)
@@ -78,7 +119,7 @@ val offscreenApplicationOverlaysTest by testSuite {
                                     { open = false }, DialogProperties(scrimColor = Color.Transparent), content = layer,
                                 )
                                 FocusOverlayKind.Popup -> if (open) EditorPopup(
-                                    position, { open = false }, PopupProperties(focusable = true), layer,
+                                    position, { open = false }, PopupProperties(focusable = true), content = layer,
                                 )
                                 FocusOverlayKind.Dropdown -> EditorDropdownMenu(open, { open = false }) { layer() }
                                 FocusOverlayKind.PassivePopup -> if (open) EditorPopup(position, content = { Text("Overlay") })
