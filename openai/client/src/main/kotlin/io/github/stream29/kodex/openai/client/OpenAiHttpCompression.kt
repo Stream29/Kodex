@@ -558,7 +558,7 @@ internal class OpenAiResponsesCompressionInterceptor(
 
         val response = chain.proceed(outboundRequest)
         val oaiRequestId = response.headers("x-oai-request-id").firstOrNull(String::isNotBlank)
-        val preferred = if (attemptToken?.startsWith("ds:") == true) {
+        val preferred = if (attemptToken.startsWith("ds:")) {
             response.headers("x-ds-trace-id").firstOrNull(String::isNotBlank)
         } else oaiRequestId
         val requestId = preferred ?: response.headers("x-request-id").firstOrNull(String::isNotBlank)
