@@ -131,6 +131,7 @@ function buildRelease({
     monoBoldBytes = Buffer.from("JB-MONO-BOLD-FONT-BYTES-v1".repeat(32)),
     mathBytes = Buffer.from("NOTO-MATH-FONT-BYTES-v1".repeat(32)),
     katexAmsBytes = Buffer.from(`KATEX-AMS-${tag}`.repeat(32)),
+    engineBytes = Buffer.from("globalThis.engineExecuted = true;"),
     appWasmTag = `app-wasm-${tag}`,
     skikoWasmTag = `skiko-wasm-${tag}`,
     customAppScript = null,
@@ -166,6 +167,7 @@ function buildRelease({
         { role: "gate-script", path: "browser-auth.js", bytes: rawGateJs, mime: "text/javascript", policy: "immutable-sw-startup", queryHash: true },
         { role: "gate-style", path: "browser-auth.css", bytes: rawGateCss, mime: "text/css", policy: "immutable-sw-startup", queryHash: true },
         { role: "app-script", path: "kodex-web.js", bytes: appJsBuf, mime: "text/javascript", policy: "immutable-sw-startup", queryHash: true },
+        { role: "mermaid-engine", path: "kodex-mermaid.js", bytes: engineBytes, mime: "text/javascript", policy: "immutable-sw-startup", queryHash: true },
         { role: "app-wasm", path: appWasmPath, bytes: appWasmBuf, mime: "application/wasm", policy: "immutable-sw-startup", queryHash: false },
         { role: "skiko-wasm", path: skikoWasmPath, bytes: skikoWasmBuf, mime: "application/wasm", policy: "immutable-sw-startup", queryHash: false },
         { role: "startup-font-sc", path: `${themeFontBase}/noto_sans_sc.ttf`, bytes: sharedScBytes, mime: "font/ttf", policy: "immutable-sw-startup", queryHash: true },
@@ -211,6 +213,7 @@ function buildRelease({
 
     const embedded = JSON.stringify({ release, model });
     let indexHtml = rawIndexHtml
+        .replace('data-asset-mode="development"', 'data-asset-mode="production"')
         .replace(
             '<link rel="stylesheet" href="./browser-auth.css">',
             `<link rel="stylesheet" href="./${byRole("gate-style").url}" integrity="${sriSha256(rawGateCss)}" crossorigin="anonymous">`,
@@ -257,11 +260,14 @@ async function createShellSite(t, initialRelease, {
     let signedInCookieActive = authenticatedInitially;
     let currentFailAssetPath = failAssetPath;
     let currentSessionOverride = sessionStatusOverride;
+    let originOffline = false;
+    let rollbackOnProof = null;
     const requests = [];
     let origin;
     let serverError;
 
     const server = createServer(async (req, res) => {
+        if (originOffline) return req.socket.destroy();
         const url = new URL(req.url, "http://localhost");
         const relPath = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : null;
         requests.push({
@@ -275,6 +281,7 @@ async function createShellSite(t, initialRelease, {
 
         try {
             if (relPath === null) return res.writeHead(404, { "Cache-Control": "no-store" }).end();
+            if (relPath === "unrelated.html") return res.writeHead(200, { "Content-Type": "text/html" }).end("<title>Other</title>");
             const hasCookie = req.headers.cookie?.includes("shell_session=1") === true;
             const signedIn = signedInCookieActive || hasCookie;
 
@@ -330,6 +337,10 @@ async function createShellSite(t, initialRelease, {
             }
 
             if (relPath === "asset-manifest.json") {
+                if (rollbackOnProof && ++rollbackOnProof.reads === 2) {
+                    activeRelease = rollbackOnProof.previous;
+                    rollbackOnProof = null;
+                }
                 return res.writeHead(200, {
                     "Content-Type": "application/json; charset=utf-8",
                     "Cache-Control": "no-cache",
@@ -397,6 +408,11 @@ async function createShellSite(t, initialRelease, {
         setFailAssetPath: (p) => { currentFailAssetPath = p; },
         setSessionOverride: (fn) => { currentSessionOverride = fn; },
         setAuthenticated: (value) => { signedInCookieActive = value; },
+        setOriginOffline: (value) => { originOffline = value; },
+        stageThenRollback: (next) => {
+            rollbackOnProof = { reads: 0, previous: activeRelease };
+            activeRelease = next;
+        },
     };
 }
 
@@ -440,23 +456,64 @@ async function waitForCommittedRelease(page, expectedRelease) {
     }, expectedRelease);
 }
 
+// Observe the original warm operation even if the caller's reply deadline expires.
+async function observeWarm(page) {
+    await page.addInitScript(() => {
+        globalThis.warmResults = [];
+        const send = ServiceWorker.prototype.postMessage;
+        ServiceWorker.prototype.postMessage = function (msg, ports) {
+            if (msg.type !== "warm-release" || !ports?.length) return send.apply(this, arguments);
+            const channel = new MessageChannel();
+            const start = performance.now();
+            channel.port1.onmessage = ({ data }) => {
+                globalThis.warmResults.push({ ...data, elapsed: performance.now() - start });
+                ports[0].postMessage(data);
+                ports[0].close();
+                channel.port1.close();
+            };
+            send.call(this, msg, [channel.port2]);
+        };
+    });
+}
+
+async function runGc(page) {
+    return page.evaluate(async () => {
+        const { active } = await navigator.serviceWorker.ready;
+        return new Promise((resolve, reject) => {
+            const ch = new MessageChannel();
+            const timeout = setTimeout(() => { ch.port1.close(); reject(new Error("GC did not reply")); }, 10_000);
+            ch.port1.onmessage = (e) => { clearTimeout(timeout); ch.port1.close(); resolve(e.data); };
+            active.postMessage({ type: "run-gc" }, [ch.port2]);
+        });
+    });
+}
+
 test("uncontrolled first visit avoids duplicate big-asset downloads, commits via controlled visit, and hot open serves K_r with zero origin fetches", async (t) => {
-    const releaseA = buildRelease({ tag: "A" });
+    const releaseA = buildRelease({ tag: "A", engineBytes: Buffer.from("globalThis.engineExecuted = 'cold-start';") });
     const site = await createShellSite(t, releaseA);
     const { page } = site;
 
     // 1. Cold uncontrolled first visit.
+    await observeWarm(page);
     await page.goto(site.url);
     await page.locator("#password-login").waitFor();
     assert.equal(await page.evaluate(() => globalThis.kodexBrowserAuth.isControlledByShellSw()), false);
+    assert.equal((await readShellCacheState(page)).hasObj, false);
     assert.equal(site.requests.filter((r) => r.path === "kodex-web.js").length, 0);
 
     await signIn(page);
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
     await page.evaluate(() => globalThis.testMountDone);
-    await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready)?.active));
-    // Give uncontrolled background warm-up time to settle.
-    await page.waitForTimeout(300);
+    await page.waitForFunction(() => warmResults.some((r) => r.ok));
+    await runGc(page);
+    await page.waitForFunction(async ([font, engine]) => {
+        const cacheName = kodexBrowserAuth.shellCacheNames.objects;
+        return !!(await caches.match(engine, { cacheName })) && !!(await caches.match(font, { cacheName }));
+    }, ["startup-font-sc", "mermaid-engine"].map((role) => new URL(releaseA.byRole(role).url, site.url).href));
+    const engine = releaseA.byRole("mermaid-engine");
+    assert.deepEqual(site.requests.filter((r) => r.path === engine.path).map((r) => r.full), [engine.url]);
+    t.diagnostic(`Uncontrolled warm: ${JSON.stringify(await page.evaluate(() => warmResults[0]))}`);
+    assert.equal(await page.evaluate(() => globalThis.engineExecuted), undefined);
 
     // Uncontrolled first visit MUST NOT trigger duplicate network downloads of app JS, Wasms, or fonts.
     assert.equal(site.requests.filter((r) => r.path === "kodex-web.js").length, 1);
@@ -487,6 +544,8 @@ test("uncontrolled first visit avoids duplicate big-asset downloads, commits via
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
     await page.evaluate(() => globalThis.testMountDone);
     await waitForCommittedRelease(page, releaseA.release);
+    await page.waitForFunction(() => warmResults.some((result) => result.committed));
+    t.diagnostic(`Controlled warm: ${JSON.stringify(await page.evaluate(() => warmResults[0]))}`);
     assert.equal(await page.evaluate(() => globalThis.kodexBrowserAuth.isControlledByShellSw()), true);
 
     // 3. Hot open: clear server request log and verify ZERO origin hits for all K_r + HTML, 1 auth GET.
@@ -495,6 +554,7 @@ test("uncontrolled first visit avoids duplicate big-asset downloads, commits via
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
     await page.evaluate(() => globalThis.testMountDone);
     assert.equal(await page.evaluate(() => globalThis.testUsedSpeculativeFonts), true);
+    assert.equal(await page.evaluate(() => globalThis.engineExecuted), undefined);
 
     const startupPaths = new Set([
         "",
@@ -510,6 +570,105 @@ test("uncontrolled first visit avoids duplicate big-asset downloads, commits via
     for (const expectedUrl of releaseA.startupUrls(site.url)) {
         assert.ok(cacheState.objectKeys.includes(expectedUrl), `Missing K_r key in O[u]: ${expectedUrl}`);
     }
+});
+
+test("Mermaid staged without other startup objects survives GC and is readable offline in the first uncontrolled tab", async (t) => {
+    const release = buildRelease({
+        customAppScript: "kodexBrowserAuth.registerAppMount(() => { globalThis.testAppMounts = 1; });",
+    });
+    const site = await createShellSite(t, release, { authenticatedInitially: true });
+    const { page, context } = site;
+    const unrelated = await context.newPage();
+    await unrelated.goto(`${site.url}unrelated.html`);
+    // Keep the page's own Wasm preload out of the SW-only network assertion below.
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, "connection", { value: { saveData: true } });
+    });
+    await observeWarm(page);
+    await page.goto(site.url);
+    await page.waitForFunction(() => warmResults.length > 0);
+    const [warm] = await page.evaluate(() => warmResults);
+    assert.equal(warm.staged, true);
+    assert.equal(warm.committed, false);
+    const engine = release.byRole("mermaid-engine");
+    const gc = await runGc(page);
+    assert.equal(gc.retainAllConservatively, false);
+    assert.ok(gc.pinnedReleases.includes(release.release));
+    const state = await readShellCacheState(page);
+    assert.equal(state.current, null);
+    assert.ok(state.objectKeys.includes(new URL(engine.url, site.url).href));
+    assert.equal(site.requests.filter((r) => r.path === release.byRole("app-wasm").path).length, 0);
+    await context.setOffline(true);
+    const result = await page.evaluate(async () => {
+        const api = kodexBrowserAuth;
+        const [one, two] = await Promise.all([api.loadMermaidEngine(), api.loadMermaidEngine()]);
+        structuredClone(one, { transfer: [one] });
+        const again = await api.loadMermaidEngine();
+        return [api.isControlledByShellSw(), one.byteLength, two.byteLength, again.byteLength, !!globalThis.engineExecuted];
+    });
+    assert.deepEqual(result, [false, 0, engine.bytes, engine.bytes, false]);
+    t.diagnostic(`Staged warm: ${JSON.stringify(warm)}`);
+});
+
+test("Mermaid overlaps warm on a cold visit, repairs a damaged object through ready.active, then reloads once on exhausted repair", async (t) => {
+    const release = buildRelease({
+        customAppScript: "kodexBrowserAuth.registerAppMount(() => { globalThis.firstDiagram = kodexBrowserAuth.loadMermaidEngine(); });",
+    });
+    const site = await createShellSite(t, release, { authenticatedInitially: true });
+    const { page } = site;
+    await observeWarm(page);
+    await page.goto(site.url);
+    await page.waitForFunction(() => warmResults.length > 0 && globalThis.firstDiagram);
+    const engine = release.byRole("mermaid-engine");
+    assert.equal(await page.evaluate(async () => (await firstDiagram).byteLength), engine.bytes);
+    assert.equal(site.requests.filter((r) => r.full === engine.url).length, 1);
+    const result = await page.evaluate(async () => {
+        const api = kodexBrowserAuth;
+        const { url, bytes } = api.resolveAssetMeta("kodex-mermaid.js");
+        const objects = await caches.open(api.shellCacheNames.objects);
+        const damage = () => objects.put(url, new Response(new Uint8Array(bytes)));
+        const reads = [];
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = (input, options) => {
+            if (input === url) reads.push(options.cache);
+            return originalFetch(input, options);
+        };
+        await damage();
+        const restored = await api.loadMermaidEngine();
+        const cached = await (await objects.match(url)).text();
+        await damage();
+        const reloaded = await api.loadMermaidEngine();
+        return [api.isControlledByShellSw(), restored.byteLength, cached, reloaded.byteLength, reads];
+    });
+    assert.deepEqual(result, [false, engine.bytes, release.filesByPath.get(engine.path).buffer.toString(), engine.bytes, ["reload"]]);
+});
+
+test("Mermaid warm cannot commit a complete snapshot after the authoritative release changed", async (t) => {
+    const release = buildRelease({ tag: "A" });
+    const next = buildRelease({ tag: "B" });
+    const site = await createShellSite(t, release, { authenticatedInitially: true });
+    const { page } = site;
+    await page.goto(site.url);
+    await page.waitForFunction(() => !!globalThis.testMountDone);
+    await page.evaluate(() => globalThis.testMountDone);
+    await page.goto(site.url);
+    await page.waitForFunction(() => globalThis.testAppMounts === 1);
+    await page.evaluate(() => globalThis.testMountDone);
+    await waitForCommittedRelease(page, release.release);
+    await runGc(page);
+    // For the new release, serve its manifest once, then revert before the commit-time proof.
+    site.stageThenRollback(next);
+    const result = await page.evaluate(({ release, protocol }) => new Promise((resolve) => {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = ({ data }) => { ch.port1.close(); resolve(data); };
+        navigator.serviceWorker.controller.postMessage({ type: "warm-release", release, protocol }, [ch.port2]);
+    }), { release: next.release, protocol });
+    assert.equal(result.staged, true, JSON.stringify(result));
+    assert.equal(site.getRelease().release, release.release);
+    assert.equal(result.committed, false);
+    const state = await readShellCacheState(page);
+    assert.equal(state.current.release, release.release);
+    for (const url of next.startupUrls(site.url)) assert.ok(state.objectKeys.includes(url), url);
 });
 
 test("Shift-Reload and uncontrolled residual cache never speculate or fetch app assets while unauthenticated", async (t) => {
@@ -656,6 +815,7 @@ test("multi-tab A->B->A: anonymous revalidate-release revokes stale current, sha
     );
 
     // Tab 1 (still on release A) requests uncached release-A lazy KaTeX font -> must receive real 404 (no cross-release substitution).
+    assert.equal(site.requests.filter((r) => r.path === releaseB.byRole("mermaid-engine").path).length, 0);
     const oldKatexStatus = await tab1.evaluate(async (oldKatexUrl) => {
         const resp = await fetch(oldKatexUrl);
         return resp.status;
@@ -667,6 +827,7 @@ test("multi-tab A->B->A: anonymous revalidate-release revokes stale current, sha
     await tab2.goto(site.url);
     await tab2.waitForFunction(() => globalThis.testReleaseTag === "A" && globalThis.testAppMounts === 1);
     await waitForCommittedRelease(tab2, releaseA.release);
+    assert.equal(site.requests.filter((r) => r.path === releaseA.byRole("mermaid-engine").path).length, 0);
     await tab2.close();
 });
 
@@ -893,6 +1054,7 @@ test("interrupted commit never advances current, and GC conservatively retains s
     assert.equal(warmReply.reason, "quota-tight");
     const quotaCacheState = await readShellCacheState(quotaSite.page);
     assert.equal(quotaCacheState.current, null);
+    assert.equal(quotaSite.requests.filter((r) => r.path === "kodex-mermaid.js").length, 0);
 });
 
 test("missing WebCrypto degrades cleanly to HTTP, and installed SW with no valid snapshot serves minimal business-data-free offline retry page", async (t) => {
@@ -911,11 +1073,15 @@ test("missing WebCrypto degrades cleanly to HTTP, and installed SW with no valid
     await noCryptoPage.close();
 
     // 2. Installed SW controlling scope, but with no valid snapshot -> offline returns minimal business-data-free retry page.
+    await observeWarm(page);
     await page.goto(site.url);
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
     await page.waitForFunction(async () => Boolean((await navigator.serviceWorker.ready)?.active));
     await page.goto(site.url);
     await page.waitForFunction(() => globalThis.kodexBrowserAuth.isControlledByShellSw() === true);
+    await page.waitForFunction(() => warmResults.some((r) => r.committed));
+    await page.evaluate(() => globalThis.testMountDone);
+    await runGc(page); // Drain prior serialized SW writes before removing the snapshot.
 
     // Clear all shell caches so SW has NO valid snapshot.
     await page.evaluate(async () => {
@@ -924,8 +1090,14 @@ test("missing WebCrypto degrades cleanly to HTTP, and installed SW with no valid
         await caches.delete(names.objects);
     });
 
+    const cleared = await readShellCacheState(page);
+    assert.equal(cleared.hasMeta || cleared.hasObj, false);
+    // Playwright's page offline emulation does not consistently cover a separate worker target.
+    site.setOriginOffline(true);
     await context.setOffline(true);
-    await page.goto(site.url, { waitUntil: "domcontentloaded" });
+    const offline = await page.goto(site.url, { waitUntil: "domcontentloaded" });
+    assert.equal(offline.status(), 503);
+    assert.equal(offline.headers()["x-kodex-shell-offline"], "1");
     await page.getByRole("heading", { name: "Kodex Web is offline" }).waitFor();
     await page.locator("#offline-retry").waitFor();
     const offlineBody = await page.textContent("body");
@@ -939,6 +1111,7 @@ test("missing WebCrypto degrades cleanly to HTTP, and installed SW with no valid
     await page.getByRole("heading", { name: "Kodex Web is offline" }).waitFor();
 
     // Come back online -> the offline page auto-reloads on the browser `online` event and mounts the real app.
+    site.setOriginOffline(false);
     await context.setOffline(false);
     await page.waitForFunction(() => globalThis.testAppMounts === 1);
 });
@@ -974,9 +1147,30 @@ globalThis.kodexBrowserAuth.registerAppMount(() => {
     await page.goto(site.url);
     await page.waitForFunction(() => globalThis.stepFMounts === 1);
     await waitForCommittedRelease(page, releaseA.release);
+    await runGc(page);
+    const committed = await readShellCacheState(page);
+    for (const key of releaseA.startupUrls(site.url)) assert.ok(committed.objectKeys.includes(key), key);
 
-    // 2. Delay auth1 slightly so hot speculative CacheStorage read resolves BEFORE mount,
-    // verifying synchronous ready handoff (ready === true) and single-use slot clearing.
+    // 2. Hold the real auth response until all three speculative font reads complete.
+    // A fast loopback response can otherwise mount before even the current snapshot is read.
+    await page.addInitScript(() => {
+        const originalFetch = globalThis.fetch;
+        const fonts = Promise.withResolvers();
+        const read = Response.prototype.arrayBuffer;
+        let count = 0;
+        Response.prototype.arrayBuffer = async function () {
+            const bytes = await read.call(this);
+            if (this.headers.get("Content-Type") === "font/ttf" && ++count === 3) fonts.resolve();
+            return bytes;
+        };
+        globalThis.fetch = async (...args) => {
+            const response = await originalFetch(...args);
+            if (response.url.endsWith("/api/v1/auth/session") && !globalThis.stepFSimulateFontFailure) {
+                await fonts.promise;
+            }
+            return response;
+        };
+    });
     site.setSessionOverride(({ activeRelease }) => ({
         status: 200,
         headers: { "X-Kodex-Web-Release": activeRelease.release },
@@ -998,6 +1192,7 @@ globalThis.kodexBrowserAuth.registerAppMount(() => {
             hasMeta: Boolean(meta && meta.sha256 && meta.bytes > 0 && meta.url),
             metaBytes: meta?.bytes ?? 0,
             firstPresent: Boolean(first),
+            ready: first?.ready,
             secondIsNull: globalThis.stepFSpecStateSecond === null,
             bufferKeys: buffers ? Object.keys(buffers).sort() : [],
             handoffAuthenticated: globalThis.stepFHandoffNormal?.authenticated === true,
@@ -1006,6 +1201,7 @@ globalThis.kodexBrowserAuth.registerAppMount(() => {
     assert.equal(hotCheck.hasMeta, true);
     assert.equal(hotCheck.metaBytes, releaseA.byRole("startup-font-sc").bytes);
     assert.equal(hotCheck.firstPresent, true);
+    assert.equal(hotCheck.ready, true);
     assert.equal(hotCheck.secondIsNull, true);
     assert.equal(hotCheck.bufferKeys.length, 3);
     assert.equal(hotCheck.handoffAuthenticated, true);
@@ -1126,6 +1322,11 @@ test("Step F real optimized production bundle verifies single Skiko instance, du
     assert.ok(assetPaths.has("third-party/compose-ui/NOTICE.md"));
     assert.ok(assetPaths.has("third-party/compose-ui-text/LICENSE.txt"));
     assert.ok(assetPaths.has("third-party/compose-ui-text/NOTICE.md"));
+    assert.ok(assetPaths.has("third-party/mermaid/mermaid-LICENSE.txt"));
+    assert.ok(assetPaths.has("third-party/mermaid/dompurify-LICENSE.txt"));
+    const engine = manifest.model.assets.find((a) => a.role === "mermaid-engine");
+    assert.equal(engine?.bytes, 2_780_292);
+    assert.equal(engine.sha256, "2414f23911f25527109f3a0282b9c2fa0704a909d99048fcd5e830ea19f4c430");
 
     const skikoWasmPath = manifest.model.assets.find((a) => a.role === "skiko-wasm")?.path;
     const appWasmPath = manifest.model.assets.find((a) => a.role === "app-wasm")?.path;
@@ -1188,6 +1389,8 @@ test("Step F real optimized production bundle verifies single Skiko instance, du
         await site.page.waitForFunction(() => Array.isArray(globalThis.__domFontEvents) && globalThis.__domFontEvents.includes("Kodex Browser SC"), null, { timeout: 20_000 });
 
         const skikoFetches = site.requests.filter((r) => r.path === skikoWasmPath);
+        assert.equal(site.requests.filter((r) => r.path === engine.path).length, 0);
+        assert.equal(await site.page.evaluate(() => Boolean(globalThis.mermaid || globalThis.DOMPurify)), false);
         assert.equal(skikoFetches.length, 1, `Expected a single shared Skiko Wasm fetch, got ${skikoFetches.length}`);
         const appFetches = site.requests.filter((r) => r.path === appWasmPath);
         assert.equal(appFetches.length, 1, `Expected a single App Wasm fetch, got ${appFetches.length}`);

@@ -80,18 +80,13 @@ function loadEmbeddedShellManifest() {
 }
 
 const shellManifest = loadEmbeddedShellManifest();
+const assetMode = document.documentElement?.dataset?.assetMode;
 const isProductionManifest = shellManifest.isProduction;
 const docRelease = shellManifest.release;
 const docProtocol = shellManifest.protocol;
 
 function resolveAssetUrl(path) {
-    if (!isProductionManifest || typeof path !== "string") return null;
-    const normalized = path.replace(/^\.\//, "").replace(/^\/+/, "");
-    const asset = shellManifest.assetsByPath.get(normalized);
-    if (!asset) return null;
-    const resolved = new URL(asset.url, base);
-    if (resolved.origin !== base.origin) return null;
-    return resolved.href;
+    return resolveAssetMeta(path)?.url ?? null;
 }
 
 function resolveAssetMeta(path) {
@@ -100,7 +95,7 @@ function resolveAssetMeta(path) {
     const asset = shellManifest.assetsByPath.get(normalized);
     if (!asset) return null;
     const resolved = new URL(asset.url, base);
-    if (resolved.origin !== base.origin) return null;
+    if (resolved.origin !== base.origin || !resolved.href.startsWith(base.href)) return null;
     return Object.freeze({
         path: asset.path,
         url: resolved.href,
@@ -150,7 +145,8 @@ let appMounted = false;
 let moduleFailure = null;
 let wasmPreloaded = false;
 let swRegistrationPromise = null;
-let swWarmScheduled = false;
+let swWarmPromise = null;
+let mermaidLoad = null;
 let swClientRegistered = false;
 let recoveredFromRecoveryUrl = false;
 const submittedFontBuffers = new Map(); // canonicalUrl -> ArrayBuffer
@@ -363,15 +359,17 @@ function postSwMessageWithReply(target, message, timeoutMs = 2_000) {
     }
     return new Promise((resolve) => {
         let settled = false;
+        let channel;
         const finish = (value) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            channel?.port1.close?.();
             resolve(value);
         };
         const timer = setTimeout(() => finish(null), timeoutMs);
         try {
-            const channel = new MessageChannel();
+            channel = new MessageChannel();
             channel.port1.onmessage = (event) => finish(event?.data ?? null);
             target.postMessage(message, [channel.port2]);
         } catch {
@@ -425,10 +423,9 @@ function collectSubmittedFontBuffersObject() {
 
 function schedulePostAuthWarmUp(forceUpdate = false) {
     if (!canUseShellSw() || hasDeviceParam || deviceCode) return;
-    if (swWarmScheduled && !forceUpdate) return;
-    swWarmScheduled = true;
+    if (swWarmPromise && !forceUpdate) return swWarmPromise;
     const regPromise = ensureSwRegistration();
-    void (async () => {
+    swWarmPromise = (async () => {
         try {
             const registration = (await regPromise) ?? (await navigator.serviceWorker.ready);
             if (forceUpdate && typeof registration?.update === "function") {
@@ -436,7 +433,7 @@ function schedulePostAuthWarmUp(forceUpdate = false) {
             }
             const readyReg = await navigator.serviceWorker.ready;
             const active = readyReg?.active;
-            if (!active) return;
+            if (!active || active.scriptURL !== swScriptUrl || readyReg.scope !== base.href) return;
             const donatedBuffers = collectSubmittedFontBuffersObject();
             const reply = await postSwMessageWithReply(active, {
                 type: "warm-release",
@@ -450,10 +447,12 @@ function schedulePostAuthWarmUp(forceUpdate = false) {
                     submittedFontBuffers.delete(url);
                 }
             }
+            return reply;
         } catch {
             // SW warm-up is strictly best-effort and never blocks the app.
         }
     })();
+    return swWarmPromise;
 }
 
 function submitStartupFontBuffer(pathOrUrl, buffer) {
@@ -609,14 +608,38 @@ function startHotSpeculation(gen) {
 
 async function repairAsset(pathOrUrl) {
     invalidateHandoff();
+    return requestAssetRepair(pathOrUrl);
+}
+
+async function waitBriefly(promise) {
+    let timer;
+    try {
+        return await Promise.race([promise, new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), 350);
+        })]);
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function requestAssetRepair(pathOrUrl) {
     const canonicalUrl = resolveCanonicalAssetUrl(pathOrUrl);
     if (!canonicalUrl) return { ok: false, repaired: false, reason: "unknown-asset" };
     if (repairedAssetUrls.has(canonicalUrl)) {
         return { ok: false, repaired: false, reason: "repair-budget-exhausted" };
     }
     repairedAssetUrls.add(canonicalUrl);
-    if (isControlledByOwnScope()) {
-        const result = await postSwMessageWithReply(navigator.serviceWorker.controller, {
+    let worker = isControlledByOwnScope() ? navigator.serviceWorker.controller : null;
+    if (!worker && navigator.serviceWorker) {
+        const registration = await waitBriefly(navigator.serviceWorker.ready);
+        if (registration?.scope === base.href && registration.active?.scriptURL === swScriptUrl) {
+            worker = registration.active;
+        }
+    }
+    if (worker) {
+        const result = await postSwMessageWithReply(worker, {
             type: "repair-asset",
             url: canonicalUrl,
             release: docRelease,
@@ -624,6 +647,85 @@ async function repairAsset(pathOrUrl) {
         return result ?? { ok: false, repaired: false, reason: "sw-no-reply" };
     }
     return { ok: true, repaired: false, reloadDirect: true, url: canonicalUrl };
+}
+
+const mermaidPath = "kodex-mermaid.js";
+const staticFetchOptions = { mode: "same-origin", credentials: "omit", redirect: "error" };
+
+async function sha256Hex(bytes) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return Array.from(digest, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+async function mermaidAsset() {
+    if (!globalThis.crypto?.subtle?.digest) return null;
+    if (assetMode === "development" && !isProductionManifest && !shellManifest.corrupted) {
+        const response = await fetch(new URL("kodex-mermaid.dev.json", base), { ...staticFetchOptions, cache: "no-store" });
+        if (!response.ok) return null;
+        const { bytes, sha256 } = await response.json();
+        if (!Number.isSafeInteger(bytes) || bytes <= 0 || !hex64Pattern.test(sha256)) return null;
+        return { url: new URL(mermaidPath, base).href, bytes, sha256 };
+    }
+    if (assetMode !== "production" || !isProductionManifest) return null;
+    const entry = shellManifest.assetsByPath.get(mermaidPath);
+    if (entry?.role !== "mermaid-engine" || shellManifest.assetsByRole.get(entry.role)?.length !== 1 ||
+        entry.policy !== "immutable-sw-startup" || entry.mime !== "text/javascript" ||
+        !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !hex64Pattern.test(entry.sha256) ||
+        entry.url !== `${mermaidPath}?h=${entry.sha256}` ||
+        shellManifest.model.assets.length !== shellManifest.assetsByPath.size ||
+        await sha256Hex(new TextEncoder().encode(JSON.stringify(shellManifest.model))) !== docRelease) return null;
+    return resolveAssetMeta(mermaidPath);
+}
+
+async function cachedMermaidBytes(url) {
+    if (!isProductionManifest) return null;
+    try {
+        const response = await globalThis.caches?.match(url, { cacheName: shellCacheNames.objects });
+        return response?.status === 200 ? await response.arrayBuffer() : null;
+    } catch {
+        // CacheStorage may be unavailable even when the same-origin HTTP resource is readable.
+        return null;
+    }
+}
+
+async function fetchMermaidBytes(url, cache) {
+    const response = await fetch(url, { ...staticFetchOptions, cache, signal: AbortSignal.timeout?.(10_000) });
+    if (response.status !== 200) throw new Error(`Mermaid HTTP ${response.status}`);
+    return response.arrayBuffer();
+}
+
+async function readMermaidEngine() {
+    const asset = await mermaidAsset();
+    if (!asset) throw new Error("Missing or invalid Mermaid asset metadata");
+    const { url, bytes, sha256 } = asset;
+    const valid = async (buffer) => buffer.byteLength === bytes && await sha256Hex(buffer) === sha256;
+    let buffer = await cachedMermaidBytes(url);
+    if (!buffer && swWarmPromise) {
+        await waitBriefly(swWarmPromise);
+        buffer = await cachedMermaidBytes(url);
+    }
+    buffer ??= await fetchMermaidBytes(url, "default");
+    if (await valid(buffer)) return buffer;
+
+    const result = await requestAssetRepair(url);
+    if (result.repaired && !result.reloadDirect) {
+        buffer = await cachedMermaidBytes(url) ?? await fetchMermaidBytes(url, "default");
+    } else {
+        buffer = await fetchMermaidBytes(url, "reload");
+    }
+    if (!await valid(buffer)) throw Object.assign(new Error("Mermaid integrity check failed"), { code: "INTEGRITY" });
+    return buffer;
+}
+
+// One read per concurrent batch. Each sandbox owns its transfer; no detached buffers are retained.
+async function loadMermaidEngine() {
+    mermaidLoad ??= readMermaidEngine().finally(() => { mermaidLoad = null; });
+    try {
+        return (await mermaidLoad).slice(0);
+    } catch (cause) {
+        if (cause?.code === "INTEGRITY") throw cause;
+        throw Object.assign(new Error("Mermaid engine unavailable", { cause }), { code: "ASSET_UNAVAILABLE" });
+    }
 }
 
 // Verify X-Kodex-Web-Release on production 200 session responses.
@@ -2001,6 +2103,7 @@ globalThis.kodexBrowserAuth = {
     isControlledByShellSw: isControlledByOwnScope,
     resolveAssetUrl,
     resolveAssetMeta,
+    loadMermaidEngine,
     diagnosticText,
     takeHandoffSession,
     invalidateHandoff,

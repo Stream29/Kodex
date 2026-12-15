@@ -15,9 +15,11 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.serialization.json.Json
+import org.brotli.dec.BrotliInputStream
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -32,6 +34,46 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val cloudStaticFontTest by testSuite {
+    test("packaged Mermaid engine resolves under a proxy prefix and serves byte-identical hashed representations") {
+        val loader = Thread.currentThread().contextClassLoader
+        fun packaged(name: String) = assertNotNull(loader.getResourceAsStream("static/web/$name")).use { it.readAllBytes() }
+        val manifest = Json.decodeFromString<CloudWebAssetManifest>(packaged("asset-manifest.json").decodeToString())
+        val engine = manifest.model.assets.single { it.role == "mermaid-engine" }
+        val original = packaged(engine.path)
+        assertEquals(2_780_292, original.size)
+        assertEquals("2414f23911f25527109f3a0282b9c2fa0704a909d99048fcd5e830ea19f4c430", testSha256Hex(original))
+        assertEquals("immutable-sw-startup", engine.policy)
+        val prefix = "/gateway/kodex/"
+        val publicUrl = URI("https://example.invalid${prefix}index.html").resolve(engine.url)
+        assertEquals("${prefix}kodex-mermaid.js", publicUrl.rawPath)
+        assertEquals("h=${testSha256Hex(original)}", publicUrl.rawQuery)
+        // The reverse proxy owns and strips its mount prefix; Cloud serves the relative path.
+        val originPath = "/" + publicUrl.rawPath.removePrefix(prefix)
+        testApplication {
+            application { routing { installCloudStaticWebRoutes(CloudBackendServerConfig()) } }
+            for ((accept, coding) in listOf("identity" to null, "gzip" to "gzip", "br, gzip" to "br")) {
+                val response = client.get("$originPath?${publicUrl.rawQuery}") { header(HttpHeaders.AcceptEncoding, accept) }
+                assertEquals(HttpStatusCode.OK, response.status)
+                assertEquals("text/javascript; charset=utf-8", response.headers[HttpHeaders.ContentType])
+                assertEquals("public, max-age=31536000, immutable", response.headers[HttpHeaders.CacheControl])
+                assertEquals("Accept-Encoding", response.headers[HttpHeaders.Vary])
+                assertEquals(coding, response.headers[HttpHeaders.ContentEncoding])
+                val encoded = response.bodyAsBytes()
+                val decoded = when (coding) {
+                    "br" -> BrotliInputStream(encoded.inputStream()).use { it.readAllBytes() }
+                    "gzip" -> GZIPInputStream(encoded.inputStream()).use { it.readAllBytes() }
+                    else -> encoded
+                }
+                assertContentEquals(original, decoded)
+                if (coding != null) assertTrue(encoded.size < original.size)
+                println("Mermaid $accept: ${encoded.size} bytes")
+            }
+            val wrong = client.get("$originPath?h=${"0".repeat(64)}")
+            assertEquals(HttpStatusCode.NotFound, wrong.status)
+            assertEquals("no-store", wrong.headers[HttpHeaders.CacheControl])
+        }
+    }
+
     test("packaged TrueType font is precompressed and served with font/ttf") {
         val path = "/composeResources/io.github.stream29.kodex.app.ui.browser.resources/font/jetbrains_mono_regular.ttf"
         val loader = Thread.currentThread().contextClassLoader
