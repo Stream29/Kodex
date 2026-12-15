@@ -311,10 +311,22 @@ BEGIN
         IF ro IS NOT NULL AND rel.relname = ANY(readable) THEN
             EXECUTE format('GRANT SELECT ON TABLE %I TO %I', rel.relname, ro);
         END IF;
-        required := CASE WHEN rel.relkind = 'v' OR rel.relname = 'schema_version' THEN ARRAY['SELECT']
-                         ELSE ARRAY['SELECT','INSERT','UPDATE','DELETE'] END;
+        IF rel.relname = 'cloud_settings' AND app <> owner_name THEN
+            -- Deleting and reinserting the singleton would restart its revision at 1.
+            -- Replace any default grants on the rebuilt table, not the role's memberships.
+            EXECUTE format('REVOKE ALL ON TABLE %I FROM %I', rel.relname, app);
+            required := ARRAY['SELECT','INSERT','UPDATE'];
+        ELSIF rel.relkind = 'v' OR rel.relname = 'schema_version' THEN
+            required := ARRAY['SELECT'];
+        ELSE
+            required := ARRAY['SELECT','INSERT','UPDATE','DELETE'];
+        END IF;
         IF app IS NOT NULL THEN
             EXECUTE format('GRANT %s ON TABLE %I TO %I', array_to_string(required, ', '), rel.relname, app);
+            IF rel.relname = 'cloud_settings' AND app <> owner_name
+               AND has_table_privilege(app, rel.oid, 'DELETE,TRUNCATE') THEN
+                RAISE EXCEPTION 'Unexpected DELETE or TRUNCATE on cloud_settings for app_role %', app;
+            END IF;
         END IF;
         -- A comma-separated privilege list means ANY, not ALL.
         FOREACH priv IN ARRAY required LOOP

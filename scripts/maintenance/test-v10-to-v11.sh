@@ -64,7 +64,14 @@ DO $$ BEGIN
     END IF;
 END $$;
 REVOKE SELECT (name) ON sessions FROM inherited_reader;
+GRANT other_writer TO fixture_app WITH INHERIT TRUE;
+ALTER DEFAULT PRIVILEGES IN SCHEMA "G2-test" GRANT DELETE, TRUNCATE ON TABLES TO fixture_app;
 SQL
+for privilege in DELETE TRUNCATE; do
+    sql -c "ALTER DEFAULT PRIVILEGES IN SCHEMA \"G2-test\" GRANT $privilege ON TABLES TO other_writer"
+    reject 'Unexpected DELETE or TRUNCATE on cloud_settings' -v app_role=fixture_app
+    sql -c "ALTER DEFAULT PRIVILEGES IN SCHEMA \"G2-test\" REVOKE $privilege ON TABLES FROM other_writer"
+done
 sql -v app_role=fixture_app -f v10-to-v11.sql
 reject 'Expected PostgreSQL schema_version = 10, found 11'
 sql <<'SQL'
@@ -92,6 +99,24 @@ SELECT * FROM agent_timeline_preview_view LIMIT 0;
 SELECT nextval('terminal_ref_seq');
 SELECT nextval('agents_agent_id_seq');
 SELECT backend_instance_id FROM cloud_backend_metadata;
+DO $$ BEGIN
+    INSERT INTO cloud_settings (singleton_key, backend_json, frontend_json, updated_at)
+    VALUES (1, '{}', '{}', now()) ON CONFLICT (singleton_key) DO NOTHING;
+    UPDATE cloud_settings SET revision = revision + 1 WHERE singleton_key = 1 AND revision = 1;
+    BEGIN
+        DELETE FROM cloud_settings;
+        RAISE EXCEPTION 'Application could delete the settings singleton';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    BEGIN
+        TRUNCATE cloud_settings;
+        RAISE EXCEPTION 'Application could truncate cloud_settings';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
+    IF (SELECT revision FROM cloud_settings WHERE singleton_key = 1) IS DISTINCT FROM 2 THEN
+        RAISE EXCEPTION 'Application settings update did not survive';
+    END IF;
+END $$;
 INSERT INTO cloud_passkey_challenges VALUES ('fixture', 'login', '{}', now());
 UPDATE cloud_passkey_challenges SET payload_json = '{}' WHERE challenge = 'fixture';
 DELETE FROM cloud_passkey_challenges WHERE challenge = 'fixture';

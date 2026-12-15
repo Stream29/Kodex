@@ -61,6 +61,22 @@ internal fun PostgresDatabase.migrateToV11(roRole: String, appRole: String? = nu
     requireKodexPostgresSchema(this)
     ensureKodexPostgresSchema(this)
     verifyReadOnlySqlRole(this, roRole)
+    // Also exercised by the v9 → v10 → v11 dual-role fixture.
+    transaction {
+        if (appRole != null) exec("SET LOCAL ROLE ${quotePostgresIdentifier(appRole)}")
+        exec(
+            """
+            SELECT pg_get_userbyid(relowner) = current_user AS is_owner,
+                   has_table_privilege(oid, 'DELETE') AS can_delete,
+                   has_table_privilege(oid, 'TRUNCATE') AS can_truncate
+            FROM pg_class WHERE oid = 'cloud_settings'::regclass
+            """.trimIndent(),
+        ) { rows ->
+            assertTrue(rows.next())
+            assertEquals(rows.getBoolean("is_owner"), rows.getBoolean("can_delete"), "cloud_settings DELETE")
+            assertEquals(rows.getBoolean("is_owner"), rows.getBoolean("can_truncate"), "cloud_settings TRUNCATE")
+        }
+    }
 }
 
 private fun PostgresDatabase.assertV11PrivateTables() {

@@ -8,13 +8,17 @@ import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import java.io.File
 import java.sql.Connection
 import kotlinx.serialization.json.Json
@@ -28,6 +32,8 @@ import kotlin.time.Clock
 
 val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+    val defaults = UnifiedSettings(defaultBackendSettings(), CliFrontendSettings())
+    val settingsJson = Json { encodeDefaults = true }
 
     fun migrate(pool: CloudPostgresAdminPool, schema: String): Pair<Int, String> {
         val pg = pool.postgres
@@ -101,11 +107,22 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
             val (failure, error) = migrate(pool, schema)
             assertNotEquals(0, failure, error)
             assertTrue("Conflicting legacy credential and provider identity" in error, error)
+            val replacement = defaults.backend.copy(
+                toolRouting = ToolRoutingSettings(imageProviderId = "relay"),
+                sessionTitle = SessionTitleSettings(providerId = "relay"),
+            )
+            val backendJson = settingsJson.encodeToString(BackendSettings.serializer(), replacement)
             db.transaction {
-                exec("""UPDATE cloud_settings SET backend_json = '{"toolRouting":{"imageProviderId":"relay"}}'""")
+                (connection.connection as Connection).prepareStatement(
+                    "UPDATE cloud_settings SET backend_json = ? WHERE singleton_key = 1",
+                ).use { statement ->
+                    statement.setString(1, backendJson)
+                    assertEquals(1, statement.executeUpdate())
+                }
             }
             val (code, output) = migrate(pool, schema)
             assertEquals(0, code, output)
+            assertEquals(defaults.copy(backend = replacement, revision = 1), PostgresUnifiedSettingsPersistence(db).load(defaults))
             val repo = PostgresProviderRepository(db)
             assertEquals(null, repo.findById("legacy"))
             assertEquals("Legacy", assertNotNull(repo.findById("relay")).label)
@@ -163,7 +180,7 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
                 checkNotNull(exec("SELECT backend_json, revision FROM cloud_settings WHERE singleton_key = 1") {
                     assertTrue(it.next())
                     assertEquals(1L, it.getLong(2))
-                    Json.decodeFromString(BackendSettings.serializer(), it.getString(1))
+                    settingsJson.decodeFromString(BackendSettings.serializer(), it.getString(1))
                 })
             }
             assertEquals("fixture", backend.newSession.defaultEnvironmentId)
@@ -174,6 +191,7 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
             assertEquals("legacy", backend.toolRouting.imageProviderId)
             assertEquals("legacy", backend.toolRouting.webSearchProviderId)
             assertFalse(backend.contextSources.gitRootEnabled)
+            assertEquals(defaults.copy(backend = backend, revision = 1), PostgresUnifiedSettingsPersistence(db).load(defaults))
         }
     }
 }
