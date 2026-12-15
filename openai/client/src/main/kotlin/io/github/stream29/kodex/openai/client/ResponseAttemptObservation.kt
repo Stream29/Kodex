@@ -121,7 +121,7 @@ internal class ResponseAttemptObservation {
 
     fun observe(decoded: DecodedResponseEvent, receivedAt: ComparableTimeMark): ObservedResponseEvent {
         val event = decoded.event
-        if (ended) return ObservedResponseEvent(event)
+        if (ended) return ObservedResponseEvent(event, receivedAt = receivedAt)
         if (firstProgress == null && event.advancesResponse()) {
             firstProgress = ResponseStart(event.responseIdentifier()?.takeIf(String::isNotBlank), receivedAt)
         }
@@ -157,13 +157,14 @@ internal class ResponseAttemptObservation {
                         ttftNanoseconds = ttft,
                         reasoningRemovals = decoded.reasoningRemovals,
                     ),
+                    receivedAt = receivedAt,
                 )
             }
 
             is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete, is ResponsesStreamEvent.Error -> endAttempt()
             else -> Unit
         }
-        return ObservedResponseEvent(event)
+        return ObservedResponseEvent(event, receivedAt = receivedAt)
     }
 
     private data class ResponseStart(val responseId: String?, val receivedAt: ComparableTimeMark)

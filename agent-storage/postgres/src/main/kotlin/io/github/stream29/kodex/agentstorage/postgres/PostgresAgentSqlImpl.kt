@@ -574,6 +574,18 @@ private fun encodeDouble(value: Double): JsonElement =
 private fun pgColumn(name: String, type: String, nullable: Boolean = false) =
     PostgresAgentSqlColumn(name = name, postgresType = type, nullable = nullable)
 
+private val responsesPaths = listOf(
+    "$.diagnostics.requested_model", "$.diagnostics.responses.logical_request_id",
+    "$.diagnostics.responses.provider_id", "$.diagnostics.responses.started_at",
+    "$.diagnostics.responses.duration_ns", "$.diagnostics.responses.outcome", "$.diagnostics.responses.reason",
+) + listOf(
+    "start_ns", "transport", "outcome", "stage", "reason", "http_status",
+    "connection_generation", "connection_reused", "handshake_ns", "request_mode",
+    "request_raw_bytes", "request_full_raw_bytes", "request_encoded_bytes", "request_encoding", "provider_in_flight",
+    "prepare_ns", "submit_ns", "enqueue_ns", "first_inbound_ns", "first_progress_ns",
+    "response_end_ns", "duration_ns", "consume_count", "consume_max_ns", "consume_total_ns",
+).map { "$.diagnostics.responses.attempts[*].$it" }
+
 private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
     relations = listOf(
         PostgresAgentSqlRelation(
@@ -679,6 +691,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         "avg",
         "coalesce",
         "count",
+        "json_array_elements",
         "json_array_length",
         "json_extract_path_text",
         "max",
@@ -694,7 +707,10 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         "error" to listOf("$.message"),
         "message_commit" to listOf("$.message"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
-        "llm_request_meta_response" to listOf("$.total_tokens", "$.latency_ms"),
+        "llm_request_meta_response" to listOf(
+            "$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries",
+        ) + responsesPaths,
+        "responses_observation" to responsesPaths,
     ),
     examples = listOf(
         PostgresAgentSqlExample(
@@ -734,11 +750,44 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
-            title = "Latency and total tokens for requests by Agent 12",
-            sql = "SELECT commit_index, ordinal, payload_json::json->>'latency_ms' AS latency_ms, " +
+            title = "First progress and generation interval (can overlap) for Agent 12",
+            sql = "SELECT commit_index, ordinal, payload_json::json->>'ttft_ns' AS ttft_ns, " +
+                "payload_json::json->>'elapsed_ns' AS elapsed_ns, " +
                 "payload_json::json->>'total_tokens' AS total_tokens FROM agent_commits " +
                 "WHERE agent_id = 12 AND type = 'llm_request_meta_response' AND commit_index >= 0 " +
                 "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+        ),
+        PostgresAgentSqlExample(
+            title = "Responses attempts by provider and request start (ns offsets; in flight per process including self; " +
+                "raw UTF-8 vs encoded HTTP bytes; WS enqueue is not a socket write)",
+            sql = """
+                WITH samples AS (
+                  SELECT agent_id, commit_index, ordinal, payload_json::json->'diagnostics'->'responses' AS r
+                  FROM agent_commits WHERE agent_id IN (12, 13)
+                    AND type IN ('llm_request_meta_response', 'responses_observation')
+                )
+                SELECT agent_id, commit_index, ordinal, r->>'logical_request_id' AS request_id,
+                       r->>'provider_id' AS provider_id, r->>'started_at' AS started_at,
+                       r->>'duration_ns' AS request_ns, r->>'outcome' AS request_outcome, n AS attempt,
+                       a->>'transport' AS transport, a->>'connection_generation' AS generation,
+                       a->>'connection_reused' AS reused, a->>'request_mode' AS mode,
+                       a->>'request_raw_bytes' AS raw_bytes, a->>'request_full_raw_bytes' AS full_raw_bytes,
+                       a->>'request_encoded_bytes' AS encoded_bytes, a->>'request_encoding' AS encoding,
+                       a->>'provider_in_flight' AS in_flight, a->>'start_ns' AS start_ns,
+                       a->>'prepare_ns' AS prepare_ns, a->>'handshake_ns' AS handshake_ns,
+                       a->>'submit_ns' AS submit_ns, a->>'enqueue_ns' AS enqueue_ns,
+                       a->>'first_inbound_ns' AS first_inbound_ns, a->>'first_progress_ns' AS first_progress_ns,
+                       (a->>'first_progress_ns')::bigint - (a->>'submit_ns')::bigint AS wait_ns,
+                       a->>'response_end_ns' AS response_end_ns, a->>'duration_ns' AS attempt_ns,
+                       a->>'consume_count' AS events, a->>'consume_max_ns' AS consume_max_ns,
+                       a->>'consume_total_ns' AS consume_total_ns, a->>'outcome' AS outcome,
+                       a->>'stage' AS stage, a->>'reason' AS reason, a->>'http_status' AS status
+                FROM samples LEFT JOIN LATERAL json_array_elements(r->'attempts') WITH ORDINALITY t(a,n) ON true
+                WHERE r->>'provider_id' = 'test-provider'
+                  AND (r->>'started_at')::timestamptz >= '2026-12-16T02:00:00+08:00'
+                  AND (r->>'started_at')::timestamptz < '2026-12-16T02:05:00+08:00'
+                ORDER BY (r->>'started_at')::timestamptz, agent_id, commit_index, ordinal, n LIMIT 60
+            """.trimIndent(),
         ),
         PostgresAgentSqlExample(
             title = "Recent continuation changes, retries, and execution errors for Agent 12",

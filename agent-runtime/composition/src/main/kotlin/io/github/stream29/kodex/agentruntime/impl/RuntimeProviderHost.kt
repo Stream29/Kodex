@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -761,6 +762,12 @@ internal class RuntimeProviderHost(
             )
         }
         index?.also { commitIndex -> onCommit(current.revertClock, commitIndex, commits) } ?: current.mainTrackIndex
+    }
+
+    override suspend fun recordResponsesObservation(observation: StableResponsesObservation) {
+        // Stop can already have won. Only this non-main-track record is legal while cancelling.
+        val current = writes.withLock { ownedFrontier(cleanup = true) }
+        commitStrict(current, listOf(observation), replayThrough = null, cleanup = true)
     }
 
     override suspend fun addPending(pending: PendingRecord): Int = writes.withLock {

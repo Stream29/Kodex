@@ -549,9 +549,12 @@ public class OpenAiClient internal constructor(
         request: ResponsesApiRequest,
         target: ProviderTarget,
         hasTurnState: Boolean,
-    ): ObservedOpenAiCall? = transportObserver?.let { observer ->
-        val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
-        observer.begin(request, target, operation, hasTurnState)
+    ): ObservedOpenAiCall? {
+        val context = currentCoroutineContext()
+        val trace = context[ResponsesRequestTrace]
+        if (trace == null && transportObserver == null) return null
+        val operation = context[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
+        return transportObserver.begin(request, target, operation, hasTurnState, trace, clock)
     }
 
     internal fun streamResponsesOverHttpSse(
@@ -573,13 +576,7 @@ public class OpenAiClient internal constructor(
             onResponseHeaders = onResponseHeaders,
             clock = clock,
             beginObservation = if (existingObservation == null) {
-                transportObserver?.let { observer ->
-                    {
-                        val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation
-                            ?: OpenAiOperation.Responses
-                        observer.begin(request, target, operation, turnState != null)
-                    }
-                }
+                { beginResponsesObservation(request, target, turnState != null) }
             } else {
                 null
             },
@@ -864,7 +861,7 @@ internal fun HttpClient.streamResponseEvents(
     socketTimeoutMillis: Long,
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     configureRequest: HttpRequestBuilder.() -> Unit,
 ): Flow<ResponsesStreamEvent> = streamResponseEvents(
@@ -882,7 +879,7 @@ internal fun <Prepared> HttpClient.streamResponseEvents(
     socketTimeoutMillis: Long,
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     prepare: suspend () -> Prepared,
     configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
@@ -906,7 +903,7 @@ internal fun HttpClient.streamObservedResponseEvents(
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
     clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
-    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     configureRequest: HttpRequestBuilder.() -> Unit,
 ): Flow<ObservedResponseEvent> = streamObservedResponseEvents(
@@ -925,7 +922,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
     clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
-    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
     existingObservation: ObservedOpenAiCall? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     prepare: suspend () -> Prepared,
@@ -942,6 +939,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
         var protocol = OpenAiResponsesProtocol.Unknown
         val observation = ResponseAttemptObservation()
         try {
+            telemetry?.prepareSse()
             val prepared = prepare()
             val decodingFailures = attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
             val attemptTokenRef = AtomicReference<String?>(null)
@@ -964,7 +962,11 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                                     ),
                                 )
                             },
-                            transformOnRead = { frame -> ReceivedResponseFrame(clock.markNow(), frame.data) },
+                            transformOnRead = { frame ->
+                                val receivedAt = clock.markNow()
+                                telemetry?.inbound(receivedAt)
+                                ReceivedResponseFrame(receivedAt, frame.data)
+                            },
                             configureRequest = {
                                 configureRequest(prepared)
                                 protocol = attributes.getOrNull(ProtocolKey) ?: OpenAiResponsesProtocol.Unknown
@@ -972,7 +974,11 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                                 attributes.put(OpenAiStreamingRequestKey, Unit)
                                 attributes.put(OpenAiStreamingOwnerKey, owner)
                                 attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
-                                attributes.put(OpenAiResponseAttemptStartKey) { observation.requestSentAt = clock.markNow() }
+                                attributes.put(OpenAiResponseAttemptStartKey) {
+                                    val at = clock.markNow()
+                                    observation.requestSentAt = at
+                                    telemetry?.submitting(at)
+                                }
                                 attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
                                 telemetry?.let { attributes.put(ObservedOpenAiCallKey, it) }
                             },
@@ -993,7 +999,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                     val data = frame.data ?: return@mapNotNull null
                     val decoded = decodeObservedResponseEvent(data)
                     val event = decoded.event
-                    telemetry?.event(event, text)
+                    telemetry?.event(event, text, frame.receivedAt)
                     val responseId = event.responseIdentifier()
                     if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
                         observedResponseId = text.clean(responseId)
@@ -1010,7 +1016,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                     emit(observed)
                     !observed.event.isResponseTerminal()
                 }
-                .withSseIdleTimeout(idleTimeoutMillis)
+                .withSseIdleTimeout(idleTimeoutMillis, telemetry)
                 .catch { cause ->
                     currentCoroutineContext().ensureActive()
                     if (cause is CancellationException) throw cause

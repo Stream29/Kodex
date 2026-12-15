@@ -62,6 +62,11 @@ private suspend fun openProviderHost(onStreamEvent: (AgentStreamEvent) -> Unit =
     return host
 }
 
+private suspend fun TestProviderHost.responseObservation(): ResponsesRequestDiagnostics {
+    val row = storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.ResponsesObservation)).single()
+    return assertNotNull(assertIs<StableResponsesObservation>(row.commit).diagnostics.responses)
+}
+
 private suspend fun TestProviderHost.providerContinuation(id: String, turnState: String? = null) = StableContinuation(
     ContinuationCursor.Responses(providerConfig.providerId, providerConfig.model, providerSettings.cwd, turnState, id),
     currentFrontier().revertClock.value,
@@ -717,6 +722,16 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
         assertEquals(2L, meta.outputTokens)
         assertEquals("finished", meta.diagnostics?.responseId)
         assertEquals("req-2", meta.diagnostics?.requestId)
+        val summary = assertNotNull(meta.diagnostics?.responses)
+        assertEquals("test-provider", summary.providerId)
+        assertEquals(listOf("http_sse", "http_sse"), summary.attempts.map { it.transport })
+        assertNotEquals("Success", summary.attempts.first().outcome)
+        val success = summary.attempts.last()
+        assertEquals("Success", success.outcome)
+        assertNull(success.enqueueNs)
+        assertTrue(summary.durationNs >= success.startNs + success.durationNs)
+        assertEquals(meta.ttftNanoseconds, assertNotNull(success.firstProgressNs) - assertNotNull(success.submitNs))
+        assertTrue(assertNotNull(success.consumeTotalNs) >= assertNotNull(success.consumeMaxNs))
         assertTrue(assertNotNull(meta.ttftNanoseconds) >= firstEventDelayMillis * 1_000_000)
         assertTrue(meta.elapsedNanoseconds >= streamDelayMillis * 1_000_000)
     }
@@ -742,6 +757,10 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             assertEquals("usable-cursor", sentCursor.await())
         }
         assertEquals(emptyList(), host.records(AgentCommitType.Retry, AgentCommitType.ContinuationInvalid, AgentCommitType.CompactionReplay, AgentCommitType.Error))
+        val failed = host.responseObservation()
+        assertEquals("Failure", failed.outcome)
+        assertEquals(429, failed.attempts.single().httpStatus)
+        assertTrue(host.records(AgentCommitType.LlmRequestMetaResponse).isEmpty())
         assertEquals(previous, host.activeContinuation())
     }
 
@@ -797,8 +816,61 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             assertEquals(3, attempts.get())
         }
         assertEquals(2, host.streams.size, "Two sends share the first provider attempt")
+        val request = host.responseObservation()
+        assertEquals("Success", request.outcome)
+        assertEquals(listOf(429, 429, 200), request.attempts.map { it.httpStatus })
+        assertEquals(listOf("HttpError", "HttpError", "Success"), request.attempts.map { it.outcome })
+        assertTrue(request.attempts.zipWithNext().all { (a, b) -> a.startNs + a.durationNs <= b.startNs })
+        assertTrue(host.records(AgentCommitType.LlmRequestMetaResponse).isEmpty())
         assertContains(assertIs<StableRetry>(host.records(AgentCommitType.Retry).single()).message, "vendor_throttle")
         assertEquals(emptyList(), host.records(AgentCommitType.Error))
+    }
+
+    test("cancelling a concurrent SSE attempt preserves observations off the main track and releases its slot") {
+        suspend fun newHost() = openProviderHost().also {
+            it.appendCommits(providerSettings.copy(runner = AgentRunnerSettings.Responses(
+                providerConfig.copy(providerId = "concurrent-test"),
+            )), providerUser)
+        }
+        val first = newHost()
+        val second = newHost()
+        val last = newHost()
+        val before = first.currentFrontier()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        withResponsesEndpoint(
+            respond = { attempt ->
+                if (attempt == 1) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                respondText(sseFrame(ResponsesStreamEvent.Completed(
+                    Response(id = "ok-$attempt", output = listOf(providerAnswer)),
+                )), ContentType.Text.EventStream)
+            },
+            onExit = { release.complete(Unit) },
+        ) { client, _ ->
+            coroutineScope {
+                suspend fun request(host: TestProviderHost) =
+                    testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource)
+                val blocked = async { request(first) }
+                entered.await()
+                assertEquals(RequestFinish.Finish, request(second))
+                blocked.cancelAndJoin()
+                release.complete(Unit)
+                assertEquals(RequestFinish.Finish, request(last))
+            }
+        }
+        val cancelled = first.responseObservation()
+        assertEquals("Cancelled", cancelled.outcome)
+        assertEquals("Cancelled", cancelled.attempts.single().outcome)
+        assertNull(cancelled.attempts.single().responseEndNs)
+        assertEquals(before, first.currentFrontier())
+        assertTrue(first.records(AgentCommitType.LlmRequestMetaResponse, AgentCommitType.Retry).isEmpty())
+        val overlapping = second.responseObservation()
+        assertNotEquals(cancelled.logicalRequestId, overlapping.logicalRequestId)
+        assertEquals(2, overlapping.attempts.single().providerInFlight)
+        assertEquals(1, last.responseObservation().attempts.single().providerInFlight)
     }
 
     test("invalid_encrypted_content on a normal turn heals an active encrypted compaction checkpoint to plaintext summary and continues") {

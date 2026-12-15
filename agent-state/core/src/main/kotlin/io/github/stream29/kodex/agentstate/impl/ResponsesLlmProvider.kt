@@ -38,6 +38,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
+import io.github.stream29.kodex.openai.client.ResponsesRequestTrace
 import io.github.stream29.kodex.openai.client.explicitModerationReason
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
@@ -224,6 +225,27 @@ public class ResponsesLlmProvider(
         var localHealedEncryptedCompaction = false
         var recoveredMissingWsContinuation = false
         var everAttempted = false
+        val providerId = runner.providerConfig.providerId
+        val startedAt = clock.now().toString()
+        val trace = ResponsesRequestTrace(providerId)
+        val logicalId = java.util.UUID.randomUUID().toString()
+        var submitted = false
+        var exitFailure: Throwable? = null
+
+        fun observations(outcome: String, reason: String? = null): ResponsesRequestDiagnostics? =
+            runCatching {
+                val attempts = trace.snapshot()
+                if (attempts.isEmpty()) return@runCatching null
+                ResponsesRequestDiagnostics(
+                    logicalId, providerId, startedAt, trace.durationNs(), outcome, attempts, reason,
+                )
+            }.getOrNull()
+
+        fun standalone(summary: ResponsesRequestDiagnostics): StableResponsesObservation =
+            StableResponsesObservation(TokenCountDiagnostics(
+                turnId = settings.turnId, windowId = settings.windowId,
+                requestedModel = runner.providerConfig.model.value, responses = summary,
+            ))
 
         fun hasHealedEncryptedCompaction(): Boolean =
             turnSession?.hasHealedEncryptedCompaction() ?: localHealedEncryptedCompaction
@@ -244,6 +266,7 @@ public class ResponsesLlmProvider(
         try {
             while (true) {
                 if (isPreempted()) return preemptedFinish()
+                trace.preparingRequest()
                 val target = resolveTarget(runner.providerConfig.providerId)
                 val protocol = target.protocol
                 val canContinue = protocol.supportsContinuation
@@ -405,7 +428,7 @@ public class ResponsesLlmProvider(
                             cursor, true, renderedPrefix, toolSpecs, protocol,
                         ).forSampling()
                     } else fullRequest()
-                    preemptable {
+                    preemptable { withContext(trace) {
                         sample(
                             host = host,
                             frontier = frontier,
@@ -424,7 +447,7 @@ public class ResponsesLlmProvider(
                                 everAttempted = true
                             },
                         )
-                    }
+                    } }
                 } catch (failure: ResponsesAttemptFailure) {
                     if (handoff != null) {
                         if (failure.emittedVisibleOutput || failure.diagnostic == null ||
@@ -533,12 +556,17 @@ public class ResponsesLlmProvider(
                 // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
                 val (hasPendingTools, commits, committedIndex) = try {
                     val (stableCommits, drafts) = responseCommits(result.items, protocol, toolSpecs)
+                    val summary = observations("Success")
+                    val meta = result.requestMeta(settings, runner, knownUsage, retries, summary)
                     val batch = stableCommits + listOfNotNull(
-                        result.requestMeta(settings, runner, knownUsage, retries),
+                        meta,
+                        if (meta !is LlmRequestMeta.Response) summary?.let(::standalone) else null,
                         if (canContinue) result.continuation(frontier, settings, runner, store) else null,
                         handoff?.copy(accepted = true),
                     )
                     val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
+                    // An interrupted append may already be durable. Never write a second outcome for it.
+                    submitted = true
                     val index = if (batch.isNotEmpty() || pendingDrafts != null) {
                         host.append(batch, pendingDrafts = pendingDrafts)
                     } else {
@@ -571,6 +599,21 @@ public class ResponsesLlmProvider(
         } catch (_: PreemptedCancellation) {
             currentCoroutineContext().ensureActive()
             return preemptedFinish()
+        } catch (failure: Throwable) {
+            exitFailure = failure
+            throw failure
+        } finally {
+            if (everAttempted && !submitted) {
+                val cancelled = exitFailure == null || exitFailure is CancellationException
+                val summary = observations(
+                    if (cancelled) "Cancelled" else "Failure",
+                    exitFailure?.javaClass?.simpleName ?: "Preempted",
+                )
+                if (summary != null) withContext(NonCancellable) {
+                    // A failed diagnostic write (including a lost lease) must not replace the real failure.
+                    runCatching { host.recordResponsesObservation(standalone(summary)) }
+                }
+            }
         }
     }
 
@@ -1367,6 +1410,7 @@ private data class CompletedAttempt(
 
     fun requestMeta(
         settings: KodexAgentSettings, runner: AgentRunnerSettings.Responses, previousTotal: Long?, retries: Int,
+        summary: ResponsesRequestDiagnostics?,
     ): LlmRequestMeta? {
         val total = response.usage?.totalTokens ?: observed?.reportedTotalTokens
         val elapsed = observed?.elapsed?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
@@ -1392,6 +1436,7 @@ private data class CompletedAttempt(
                 turnStateReceived = headers?.turnState != null,
                 turnStateAdopted = requestTurnState == null && headers?.turnState != null,
                 reasoningRemovals = observed.reasoningRemovals?.takeIf { it.isNotEmpty() },
+                responses = summary,
             ),
             ttftNanoseconds = observed.ttftNanoseconds,
         )

@@ -664,6 +664,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         val connectionReused = existingConnection != null
         val connection: ManagedWebSocketConnection = if (existingConnection != null) {
             telemetry?.beginAttempt(transport = OpenAiTransportWireName.WebSocketV2)
+            telemetry?.connection(existingConnection.generation, reused = true)
             telemetry?.webSocketHandshake(
                 status = 101,
                 requestId = existingConnection.handshakeRawRequestId,
@@ -774,7 +775,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         }
 
         val observation = ResponseAttemptObservation()
-        observation.requestSentAt = client.clock.markNow()
+        observation.requestSentAt = client.clock.markNow().also { telemetry?.submitting(it) }
         val accepted = runCatching { connection.webSocket.send(wireText) }.getOrDefault(false)
         if (!accepted) {
             connection.detachRequestChannel(requestChannel)
@@ -791,6 +792,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             return WsAttemptOutcome.FallbackToSse
         }
 
+        telemetry?.enqueued()
         telemetry?.webSocketRequestSent(
             requestMode = requestMode.wireName,
             fullRawBytes = fullRawBytes,
@@ -845,6 +847,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 turnState = turnState,
             )
             val handshakeTimeoutMillis = minOf(DefaultWebSocketHandshakeTimeoutMillis, client.clientConfig.requestTimeoutMillis)
+            telemetry?.connection(generation, reused = false)
             val outcome = performSingleHandshake(
                 request = request,
                 generation = generation,
@@ -852,6 +855,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 diagnosticText = diagnosticText,
                 timeoutMillis = handshakeTimeoutMillis,
             )
+            telemetry?.handshakeFinished()
 
             when (outcome) {
                 is HandshakeOutcome.Opened -> {
@@ -1093,6 +1097,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 for (frame in requestChannel) {
                     when (frame) {
                         is WsInboundFrame.Text -> {
+                            telemetry?.inbound(frame.receivedAt)
                             val decoded = try {
                                 decodeObservedWebSocketEvent(frame.text)
                             } catch (failure: SerializationException) {
@@ -1105,7 +1110,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                                 )
                             }
                             val event = decoded.event
-                            telemetry?.event(event, diagnosticText)
+                            telemetry?.event(event, diagnosticText, frame.receivedAt)
                             val responseId = event.responseIdentifier()
                             if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
                                 observedResponseId = diagnosticText.clean(responseId)
@@ -1138,6 +1143,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                         }
 
                         is WsInboundFrame.Binary -> {
+                            telemetry?.inbound(frame.receivedAt)
                             throw unknownOutcomeException(
                                 reason = "unexpected_binary_frame",
                                 connection = connection,
@@ -1171,7 +1177,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             }
 
             decodedStream
-                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis)
+                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis, telemetry)
                 .collect { observedEvent ->
                     emit(observedEvent)
                     if (observedEvent.event.isResponseTerminal()) {

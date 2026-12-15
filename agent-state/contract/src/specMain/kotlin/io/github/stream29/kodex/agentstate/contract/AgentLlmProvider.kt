@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -211,6 +212,11 @@ public interface ProviderHost {
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
         pendingDrafts: List<PendingToolDraft>? = null,
     ): Int
+
+    /** Observation only. A stopped worker may still own its lease during cancellation cleanup. */
+    public suspend fun recordResponsesObservation(observation: StableResponsesObservation) {
+        append(listOf(observation))
+    }
 
     /** Adds to the latest pending snapshot under both durable clocks. */
     public suspend fun addPending(pending: PendingRecord): Int

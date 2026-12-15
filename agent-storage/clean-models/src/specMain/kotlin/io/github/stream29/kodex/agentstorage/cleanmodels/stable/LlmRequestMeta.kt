@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.openai.TokenUsage
+import io.github.stream29.kodex.openai.ResponsesAttemptDiagnostics
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -70,7 +71,7 @@ public sealed interface LlmRequestMeta : AgentCommit {
         override val contextWindowTokens: Long? = null,
         @SerialName("timing_scope")
         public val timingScope: ResponseTimingScope = ResponseTimingScope.ModelResponse,
-        /** Time from sending the successful HTTP attempt to its first valid SSE event. */
+        /** Successful WS/SSE attempt: send invocation to the first meaningful inbound event. */
         @SerialName("ttft_ns")
         public val ttftNanoseconds: Long? = null,
     ) : LlmRequestMeta {
@@ -119,4 +120,17 @@ public data class TokenCountDiagnostics(
      */
     @SerialName("reasoning_removals")
     public val reasoningRemovals: Map<String, Long>? = null,
+    public val responses: ResponsesRequestDiagnostics? = null,
+)
+
+/** One sampling operation. The attempt list includes transport retries and WS fallback in dispatch order. */
+@Serializable
+public data class ResponsesRequestDiagnostics(
+    @SerialName("logical_request_id") public val logicalRequestId: String,
+    @SerialName("provider_id") public val providerId: String,
+    @SerialName("started_at") public val startedAt: String,
+    @SerialName("duration_ns") public val durationNs: Long,
+    public val outcome: String,
+    public val attempts: List<ResponsesAttemptDiagnostics>,
+    public val reason: String? = null,
 )
