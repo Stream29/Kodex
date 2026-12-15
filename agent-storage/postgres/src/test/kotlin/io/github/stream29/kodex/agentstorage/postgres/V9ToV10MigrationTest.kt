@@ -113,7 +113,7 @@ private fun locateManifestExporterScript(): File {
     return script
 }
 
-private fun JdbcTransaction.createRealV9Schema(schema: String, readOnlyRole: String?) {
+internal fun JdbcTransaction.createRealV9Schema(schema: String, readOnlyRole: String?) {
     val s = quotePostgresIdentifier(schema)
     val ddl = listOf(
         "CREATE TABLE $s.schema_version (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL)",
@@ -282,16 +282,46 @@ private fun JdbcTransaction.createRealV9Schema(schema: String, readOnlyRole: Str
     }
 }
 
-private fun PostgresDatabase.exportV9Manifest(
+internal fun PostgresDatabase.exportV9Manifest(
     redisDumpJson: String = "{}",
     defaultZone: String? = null,
     scheduleZones: Map<Long, String> = emptyMap(),
     auditedUndeliveredOutboxIds: List<Long> = emptyList(),
     verifiedTerminalExitsJson: String? = null,
-): Triple<Int, String, File> {
-    val env = readPgTestEnv()
+): Triple<Int, String, File> = runV9ManifestExport(
+    redisDumpJson, defaultZone, scheduleZones, auditedUndeliveredOutboxIds, verifiedTerminalExitsJson,
+)
+
+internal inline fun <T> Triple<Int, String, File>.useV9Manifest(block: (Triple<Int, String, File>) -> T): T =
+    try {
+        block(this)
+    } finally {
+        check(third.parentFile.deleteRecursively()) { "Could not clean ${third.parentFile}" }
+    }
+
+internal fun Triple<Int, String, File>.assertV9Blocked(vararg reasons: String) {
+    useV9Manifest { (code, output, staging) ->
+        assertEquals(2, code, output)
+        assertFalse(staging.exists(), output)
+        for (reason in reasons) assertTrue(reason in output, "Missing '$reason': $output")
+    }
+}
+
+private inline fun createV9Manifest(export: (File) -> Triple<Int, String, File>): Triple<Int, String, File> {
     val tmpDir = Files.createTempDirectory("kodex-v9-manifest-").toFile()
-    val redisFile = tmpDir.resolve("redis-dump.json").apply { writeText(redisDumpJson) }
+    return runCatching { export(tmpDir) }.onFailure { tmpDir.deleteRecursively() }.getOrThrow()
+}
+
+internal fun PostgresDatabase.runV9ManifestExport(
+    redisDumpJson: String = "{}",
+    defaultZone: String? = null,
+    scheduleZones: Map<Long, String> = emptyMap(),
+    auditedUndeliveredOutboxIds: List<Long> = emptyList(),
+    verifiedTerminalExitsJson: String? = null,
+    auditedMonotonicClock: Boolean = true,
+    redisUrl: String? = null,
+): Triple<Int, String, File> = createV9Manifest { tmpDir ->
+    val env = readPgTestEnv()
     val manifestJsonFile = tmpDir.resolve("manifest.json")
     val stagingSqlFile = tmpDir.resolve("manifest.pg_temp.sql")
     val cmd = buildList {
@@ -299,9 +329,14 @@ private fun PostgresDatabase.exportV9Manifest(
         add(locateManifestExporterScript().absolutePath)
         addAll(listOf("--pg-host", env.host, "--pg-port", env.port.toString(), "--pg-db", env.database, "--pg-user", env.appCredentials.username))
         addAll(listOf("--schema", config.schema))
-        addAll(listOf("--redis-dump-json", redisFile.absolutePath))
+        if (redisUrl == null) {
+            val redisFile = tmpDir.resolve("redis-dump.json").apply { writeText(redisDumpJson) }
+            addAll(listOf("--redis-dump-json", redisFile.absolutePath))
+        } else {
+            addAll(listOf("--redis-url", redisUrl))
+        }
         if (defaultZone != null) addAll(listOf("--default-timezone", defaultZone))
-        add("--audited-monotonic-clock")
+        if (auditedMonotonicClock) add("--audited-monotonic-clock")
         for ((sid, z) in scheduleZones) addAll(listOf("--schedule-zone", "$sid=$z"))
         if (auditedUndeliveredOutboxIds.isNotEmpty()) {
             addAll(listOf("--audited-undelivered-outbox-ids", auditedUndeliveredOutboxIds.joinToString(",")))
@@ -328,10 +363,10 @@ private fun PostgresDatabase.exportV9Manifest(
     }.start()
     val output = proc.inputStream.bufferedReader().use { it.readText() }
     val code = proc.waitFor()
-    return Triple(code, output, stagingSqlFile)
+    Triple(code, output, stagingSqlFile)
 }
 
-private fun PostgresDatabase.runV9ToV10Psql(
+internal fun PostgresDatabase.runV9ToV10Psql(
     manifestSqlFile: File?,
     readOnlyRole: String = readPgTestEnv().roCredentials.username,
     appRole: String? = null,
@@ -630,14 +665,14 @@ private fun PostgresDatabase.inspectSchemaStructure(roRole: String): SchemaStruc
     )
 }
 
-private fun PostgresDatabase.scalarLongV10(sql: String): Long =
+internal fun PostgresDatabase.scalarLongV10(sql: String): Long =
     jdbcDataSource.connection.use { conn ->
         conn.createStatement().use { stmt ->
             stmt.executeQuery(sql).use { rs -> check(rs.next()); rs.getLong(1) }
         }
     }
 
-private fun PostgresDatabase.scalarStringV10(sql: String): String? =
+internal fun PostgresDatabase.scalarStringV10(sql: String): String? =
     jdbcDataSource.connection.use { conn ->
         conn.createStatement().use { stmt ->
             stmt.executeQuery(sql).use { rs -> if (rs.next()) rs.getString(1) else null }
@@ -700,15 +735,16 @@ val v9ToV10MigrationTest by testSuite {
                         """.trimIndent(),
                     )
 
-                    // Schedules on root 1: one-shot + recurring cron.
+                    // Include an overdue one-shot: cutover must not move its first fire to now.
                     exec(
                         """
                         INSERT INTO $s.schedules (schedule_id, root_agent_id, trigger_at, cron, description, created_at) VALUES
                         (1, 1, '2030-07-01T08:00:00Z', NULL, 'One-shot check', '2026-12-10T01:00:00Z'),
-                        (2, 1, '2030-07-01T09:30:00Z', '30 9 * * 1-5', 'Weekday morning cron', '2026-12-10T01:00:00Z')
+                        (2, 1, '2030-07-01T09:30:00Z', '30 9 * * 1-5', 'Weekday morning cron', '2026-12-10T01:00:00Z'),
+                        (3, 1, '2020-07-01T09:30:00.123456Z', NULL, '逾期日程', '2020-06-30T01:00:00Z')
                         """.trimIndent(),
                     )
-                    exec("SELECT setval(pg_get_serial_sequence('$s.schedules', 'schedule_id'), 2, true)")
+                    exec("SELECT setval(pg_get_serial_sequence('$s.schedules', 'schedule_id'), 3, true)")
 
                     // Agent 1: answered Ask (ask_id=1), cancelled Ask (ask_id=2), pending async steer_turn Ask (ask_id=3),
                     // historical v4 & v8 terminal refs, and 2 scheduled PendingAwaits testing 1ns and 499ns boundaries.
@@ -728,7 +764,7 @@ val v9ToV10MigrationTest by testSuite {
                         """
                         INSERT INTO $s.agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json) VALUES
                         (3, 0, 0, 'user_message', '2026-12-10T04:00:00Z', '{"type":"user_message","content":[{"type":"input_text","text":"mixed"}]}'),
-                        (3, 1, 0, 'unstable_snapshot', '2026-12-10T04:01:00Z', ${'$'}json${'$'}[{"type":"read_media","call_id":"call_media_3","arguments":{"path":"chart.png"}},{"type":"invalid_tool_call","call_id":"call_nul_3","invocation":{"type":"function","name":"bad_tool","arguments":"{\"raw\":\"a\\u0000b\"}"},"message":"has \u0000 nul"},{"type":"await_event","call_id":"wait_500ns","arguments":{"message":"500ns","timeout":60},"timeout_at":"$ts500ns","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_999ns","arguments":{"message":"999ns","timeout":60},"timeout_at":"$ts999ns","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_carry_ceil","arguments":{"message":"carry ceil","timeout":60},"timeout_at":"$tsCarryDownHalfUp","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_carry_both","arguments":{"message":"carry both","timeout":60},"timeout_at":"$tsCarryBoth","armed_for_agent_id":3}]${'$'}json${'$'})
+                        (3, 1, 0, 'unstable_snapshot', '2026-12-10T04:01:00Z', ${'$'}json${'$'}[{"type":"read_media","call_id":"call_media_3","arguments":{"path":"chart.png"}},{"type":"invalid_tool_call","call_id":"call_nul_3","invocation":{"type":"function","name":"bad_tool","arguments":"{\"raw\":\"a\\u0000b\"}"},"message":"错误 🧭 \u0000 café"},{"type":"await_event","call_id":"wait_500ns","arguments":{"message":"500ns","timeout":60},"timeout_at":"$ts500ns","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_999ns","arguments":{"message":"999ns","timeout":60},"timeout_at":"$ts999ns","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_carry_ceil","arguments":{"message":"carry ceil","timeout":60},"timeout_at":"$tsCarryDownHalfUp","armed_for_agent_id":3},{"type":"await_event","call_id":"wait_carry_both","arguments":{"message":"carry both","timeout":60},"timeout_at":"$tsCarryBoth","armed_for_agent_id":3}]${'$'}json${'$'})
                         """.trimIndent(),
                     )
 
@@ -772,21 +808,18 @@ val v9ToV10MigrationTest by testSuite {
                   }
                 }
                 """.trimIndent()
-                val (expCode, expOut, stagingFile) = migratedDb.exportV9Manifest(
+                migratedDb.exportV9Manifest(
                     redisDumpJson = cleanRedisDump,
                     defaultZone = "Asia/Shanghai",
-                )
-                assertEquals(0, expCode, expOut)
-                assertTrue(stagingFile.isFile)
-
-                // Run v9-to-v10.sql using -v schema=... alias to verify alias handling too.
-                val (migCode, migOut) = migratedDb.runV9ToV10Psql(stagingFile, useSchemaAlias = true)
-                assertEquals(0, migCode, migOut)
-
-                // 1. Re-running v9-to-v10.sql must fail closed on schema_version = 10.
-                val (retryCode, retryOut) = migratedDb.runV9ToV10Psql(stagingFile)
-                assertNotEquals(0, retryCode, retryOut)
-                assertTrue("Expected PostgreSQL schema_version = 9, found 10" in retryOut, retryOut)
+                ).useV9Manifest { (expCode, expOut, stagingFile) ->
+                    assertEquals(0, expCode, expOut)
+                    assertTrue(stagingFile.isFile)
+                    val (migCode, migOut) = migratedDb.runV9ToV10Psql(stagingFile, useSchemaAlias = true)
+                    assertEquals(0, migCode, migOut)
+                    val (retryCode, retryOut) = migratedDb.runV9ToV10Psql(stagingFile)
+                    assertNotEquals(0, retryCode, retryOut)
+                    assertTrue("Expected PostgreSQL schema_version = 9, found 10" in retryOut, retryOut)
+                }
 
                 // 2. Startup schema & RO verification gates must pass cleanly on migratedDb.
                 requireKodexPostgresSchema(migratedDb)
@@ -817,14 +850,21 @@ val v9ToV10MigrationTest by testSuite {
                 assertEquals(0L, migratedDb.scalarLongV10("SELECT count(*) FROM agent_commits WHERE source_event_id IS NOT NULL"))
 
                 // 5. Verify schedules migrated to L0 scheduled_jobs + Fired(*, 1) root Owner interests.
-                assertEquals(2L, migratedDb.scalarLongV10("SELECT count(*) FROM scheduled_jobs WHERE kind = 'schedule.fire' AND fire_seq = 1 AND status = 'scheduled' AND max_attempts = 6"))
+                assertEquals(3L, migratedDb.scalarLongV10("SELECT count(*) FROM scheduled_jobs WHERE kind = 'schedule.fire' AND fire_seq = 1 AND status = 'scheduled' AND max_attempts = 6"))
                 assertEquals("one_shot", migratedDb.scalarStringV10("SELECT spec_type FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '1'"))
                 assertNull(migratedDb.scalarStringV10("SELECT zone_id FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '1'"))
                 assertEquals("cron", migratedDb.scalarStringV10("SELECT spec_type FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '2'"))
                 assertEquals("30 9 * * 1-5", migratedDb.scalarStringV10("SELECT cron FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '2'"))
                 assertEquals("Asia/Shanghai", migratedDb.scalarStringV10("SELECT zone_id FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '2'"))
                 assertEquals(Instant.parse("2030-07-01T09:30:00Z"), migratedDb.scalarInstantV10("SELECT scheduled_at FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '2'"))
-                assertEquals(2L, migratedDb.scalarLongV10("SELECT count(*) FROM event_interests WHERE owner_agent_id = 1 AND event_id IN ('schedule:1:fired:1', 'schedule:2:fired:1')"))
+                assertEquals(Instant.parse("2020-07-01T09:30:00.123456Z"), migratedDb.scalarInstantV10(
+                    "SELECT scheduled_at FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = '3' AND ready_at = scheduled_at",
+                ))
+                assertEquals(3L, migratedDb.scalarLongV10(
+                    """SELECT count(*) FROM event_interests JOIN dynamic_events USING (event_id)
+                       WHERE owner_agent_id = 1 AND occurred_at IS NULL
+                       AND event_id IN ('schedule:1:fired:1', 'schedule:2:fired:1', 'schedule:3:fired:1')""",
+                ))
 
                 // 6. Verify subagent completion_epoch = 0 semantics:
                 // Open child 10 -> Pending + direct parent (1) Owner interest;
@@ -843,8 +883,17 @@ val v9ToV10MigrationTest by testSuite {
                     assertNull(body.reason, "Migration must not fabricate completion reason")
                     assertEquals(0L, migratedDb.scalarLongV10("SELECT count(*) FROM event_interests WHERE event_id = 'agent:$childId:completed:0'"))
                     assertEquals(0L, migratedDb.scalarLongV10("SELECT count(*) FROM pg_wakeup_outbox WHERE event_id = 'agent:$childId:completed:0'"))
+                    val reopened = migratedDb.transaction { reopenAgentWithEpochInTransaction(AgentId(childId)) }
+                    assertTrue(reopened.transitioned)
+                    assertEquals("agent:$childId:completed:1", reopened.completionEventId)
+                    assertEquals(1L, migratedDb.scalarLongV10(
+                        """SELECT count(*) FROM event_interests JOIN dynamic_events USING (event_id)
+                           WHERE event_id = 'agent:$childId:completed:1' AND owner_agent_id = 1 AND occurred_at IS NULL""",
+                    ))
+                    assertEquals(rawPayload, migratedDb.scalarStringV10("SELECT payload_json FROM dynamic_events WHERE event_id = 'agent:$childId:completed:0'"))
                 }
                 // Root sessions never get Completed events.
+                assertNull(migratedDb.transaction { reopenAgentWithEpochInTransaction(AgentId(1)) }.completionEventId)
                 assertEquals(0L, migratedDb.scalarLongV10("SELECT count(*) FROM dynamic_events WHERE event_id LIKE 'agent:1:completed:%'"))
 
                 // 7. Verify AskUser: pending async ask 3 restored with owner_epoch = cache_nonce (3); answered/cancelled asks 1 & 2 absent.
@@ -908,7 +957,7 @@ val v9ToV10MigrationTest by testSuite {
                 assertEquals(6, snap3.events.size)
                 assertEquals("call_media_3", assertIs<PendingReadMedia>(snap3.events[0]).callId)
                 val nulTool = assertIs<PendingInvalidToolCall>(snap3.events[1])
-                assertEquals("has \u0000 nul", nulTool.message)
+                assertEquals("错误 🧭 \u0000 café", nulTool.message)
                 val nulInv = assertIs<PendingInvalidToolInvocation.Function>(nulTool.invocation)
                 assertTrue("\\u0000" in nulInv.arguments || "\u0000" in nulInv.arguments)
                 for (i in 2..5) {
@@ -944,7 +993,7 @@ val v9ToV10MigrationTest by testSuite {
                         assertEquals("42501", err.sqlState, "Expected 42501 on $privTable")
                         roConn.rollback()
                     }
-                    for (seqName in listOf("scheduler_ticket_seq", "terminal_ref_seq", "event_await_id_seq", "pg_wakeup_outbox_id_seq")) {
+                    for (seqName in migratedStruct.sequences.keys) {
                         val err = assertFailsWith<SQLException>("RO must not access sequence $seqName") {
                             roConn.createStatement().use { it.executeQuery("SELECT last_value FROM $seqName").close() }
                         }
@@ -982,20 +1031,15 @@ val v9ToV10MigrationTest by testSuite {
                     """.trimIndent(),
                 )
             }
-            val (code, output, staging) = db.exportV9Manifest()
-            try {
-                assertNotEquals(0, code, output)
-                assertFalse(staging.exists())
-                for (key in listOf("unstable_snapshot agent=1", "unstable_snapshot agent=2", "pg_wakeup_outbox id=1")) {
-                    assertTrue("Blocked (v9 Kotlin codec): $key" in output, output)
-                }
-            } finally {
-                staging.parentFile.deleteRecursively()
-            }
+            db.exportV9Manifest().assertV9Blocked(
+                "Blocked (v9 Kotlin codec): unstable_snapshot agent=1",
+                "Blocked (v9 Kotlin codec): unstable_snapshot agent=2",
+                "Blocked (v9 Kotlin codec): pg_wakeup_outbox id=1",
+            )
         }
     }
 
-    test("v9 migration gates block undrained immediate outbox, orphan/prefix-spoofed outbox, Redis dedup/controls/leases, sync asks, illegal timezones, and tampered manifests") {
+    test("v9 migration gates block prefix-spoofed controls, Redis conflicts, sync asks, illegal timezones and manifest drift") {
         val roRole = readPgTestEnv().roCredentials.username
         withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
             val s = quotePostgresIdentifier(db.config.schema)
@@ -1035,28 +1079,24 @@ val v9ToV10MigrationTest by testSuite {
             }
 
             // 1. Disallowed timezones (localtime / posixrules) blocked by exporter.
-            val (missingCode, missingOut, _) = db.exportV9Manifest()
-            assertNotEquals(0, missingCode)
-            assertTrue("--default-timezone" in missingOut, missingOut)
+            db.exportV9Manifest().assertV9Blocked("--default-timezone")
             for (badZone in listOf("localtime", "posixrules")) {
-                val (code, out, _) = db.exportV9Manifest(defaultZone = badZone)
-                assertNotEquals(0, code, "Expected exporter to block zone=$badZone")
-                assertTrue("Disallowed timezone" in out, out)
+                db.exportV9Manifest(defaultZone = badZone).assertV9Blocked("Disallowed timezone")
             }
+            // JVM fixed-offset IDs are not automatically PostgreSQL zone names.
+            db.exportV9Manifest(defaultZone = "UTC+01:00").assertV9Blocked("not present in pg_catalog.pg_timezone_names")
 
             // 2. Redis blockers: queued await_timeout, System dedup hit, legacy unscoped dedup hit, live turn lease, active terminal lease.
             val redisBlockedCases = listOf(
-                "running terminal without lease" to """{"terminal_meta":{"AAAAAAAAAAAAAAAAAAAAAA":{"status":"running"}}}""",
-                "queued await_timeout" to """{"controls":{"1":["{\"type\":\"await_timeout\",\"commandId\":\"await-timeout:1:c_future\",\"targetEpoch\":1,\"call_id\":\"c_future\"}"]}}""",
-                "System dedup hit" to """{"admission_system":{"1":["await-timeout:1:c_future"]}}""",
-                "legacy unscoped dedup hit" to """{"admission_legacy":{"1":["await-timeout:1:c_future"]}}""",
+                "is still running" to """{"terminal_meta":{"AAAAAAAAAAAAAAAAAAAAAA":{"status":"running"}}}""",
+                "queued legacy await_timeout" to """{"controls":{"1":["{\"type\":\"await_timeout\",\"commandId\":\"await-timeout:1:c_future\",\"targetEpoch\":1,\"call_id\":\"c_future\"}"]}}""",
+                "System dedup key" to """{"admission_system":{"1":["await-timeout:1:c_future"]}}""",
+                "legacy unscoped dedup key" to """{"admission_legacy":{"1":["await-timeout:1:c_future"]}}""",
                 "live turn lease" to """{"turns":{"1":"{\"leaseId\":\"live-1\"}"}}""",
                 "active terminal lease" to """{"terminal_leases":["AAAAAAAAAAAAAAAAAAAAAA"]}""",
             )
             for ((label, dump) in redisBlockedCases) {
-                val (code, out, _) = db.exportV9Manifest(redisDumpJson = dump, defaultZone = "UTC")
-                assertNotEquals(0, code, "Expected Redis gate to block $label: $out")
-                assertTrue("Blocked (Redis" in out, "$label: $out")
+                db.exportV9Manifest(redisDumpJson = dump, defaultZone = "UTC").assertV9Blocked("Blocked (Redis", label)
             }
 
             // 3. Undrained immediate outbox row (even with spoofed await-timeout: prefix!) blocks exporter.
@@ -1068,9 +1108,7 @@ val v9ToV10MigrationTest by testSuite {
                     """.trimIndent(),
                 )
             }
-            val (immCode, immOut, _) = db.exportV9Manifest(defaultZone = "UTC")
-            assertNotEquals(0, immCode, immOut)
-            assertTrue("undrained immediate row" in immOut, immOut)
+            db.exportV9Manifest(defaultZone = "UTC").assertV9Blocked("undrained immediate row")
             db.transaction { exec("DELETE FROM $s.pg_wakeup_outbox WHERE command_id = 'await-timeout:1:spoofed'") }
 
             // 4. Past-due await_timeout without audited proof blocks even when Redis is empty (absence of key is not proof!).
@@ -1078,9 +1116,7 @@ val v9ToV10MigrationTest by testSuite {
                 exec("UPDATE $s.pg_wakeup_outbox SET deliver_after = '2020-01-01T00:00:00Z'::timestamptz WHERE command_id = 'await-timeout:1:c_future'")
                 exec("UPDATE $s.agent_commits SET payload_json = '[{\"type\":\"await_event\",\"call_id\":\"c_future\",\"arguments\":{\"message\":\"wait\",\"timeout\":60},\"timeout_at\":\"2020-01-01T00:00:00Z\"}]' WHERE agent_id = 1 AND commit_index = 0")
             }
-            val (pastCode, pastOut, _) = db.exportV9Manifest(defaultZone = "UTC")
-            assertNotEquals(0, pastCode, pastOut)
-            assertTrue("absence of Redis keys is not proof" in pastOut, pastOut)
+            db.exportV9Manifest(defaultZone = "UTC").assertV9Blocked("absence of Redis keys is not proof")
             // Restore valid future timeout.
             db.transaction {
                 exec("UPDATE $s.pg_wakeup_outbox SET deliver_after = '2030-06-01T12:00:00Z'::timestamptz WHERE command_id = 'await-timeout:1:c_future'")
@@ -1092,45 +1128,53 @@ val v9ToV10MigrationTest by testSuite {
                 exec("UPDATE $s.agents SET has_pending_ask = TRUE WHERE agent_id = 1")
                 exec("""INSERT INTO $s.agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json) VALUES (1, 1, 0, 'ask_user_snapshot', now(), '[{"ask_id":1,"questions":{"questions":[{"id":"q","header":"H","question":"Sync?"}]},"created_at":"2026-12-10T00:00:00Z","delivery_mode":"synchronous_cli"}]')""")
             }
-            val (syncCode, syncOut, _) = db.exportV9Manifest(defaultZone = "UTC")
-            assertNotEquals(0, syncCode, syncOut)
-            assertTrue("synchronous_cli" in syncOut, syncOut)
+            db.exportV9Manifest(defaultZone = "UTC").assertV9Blocked("synchronous_cli")
+            // Keep both snapshots: the disconnected v9 waiter was settled before this freeze.
             db.transaction {
-                exec("DELETE FROM $s.agent_commits WHERE agent_id = 1 AND commit_index = 1")
+                exec(
+                    """INSERT INTO $s.agent_commits (agent_id, commit_index, type, created_at, payload_json)
+                       SELECT agent_id, 2, type, now(),
+                              jsonb_set(payload_json::jsonb, '{0,cancelled}', '{"reason":"waiter_disconnected","cancelled_at":"2026-12-10T00:01:00Z"}')::text
+                       FROM $s.agent_commits WHERE agent_id = 1 AND commit_index = 1""",
+                )
                 exec("UPDATE $s.agents SET has_pending_ask = FALSE WHERE agent_id = 1")
             }
-
-            // 6. Export valid staging SQL, then verify SQL-level gates independently block:
-            //    (a) missing manifest, (b) tampered timezone 'localtime', (c) tampered ceilMicros, (d) bytea EXCEPT ALL drift!
-            val (okCode, okOut, validStaging) = db.exportV9Manifest(defaultZone = "UTC")
-            assertEquals(0, okCode, okOut)
 
             val (noManCode, noManOut) = db.runV9ToV10Psql(manifestSqlFile = null)
             assertNotEquals(0, noManCode, noManOut)
             assertTrue("Missing required v9 migration manifest table" in noManOut, noManOut)
 
-            val tamperedZoneFile = File(validStaging.parentFile, "tampered-zone.sql").apply {
-                writeText(validStaging.readText().replace("'555443'", "'6c6f63616c74696d65'")) // 'UTC' -> 'localtime'
-            }
-            val (tzSqlCode, tzSqlOut) = db.runV9ToV10Psql(tamperedZoneFile)
-            assertNotEquals(0, tzSqlCode, tzSqlOut)
-            assertTrue("invalid or disallowed" in tzSqlOut || "disallowed timezone" in tzSqlOut, tzSqlOut)
+            db.exportV9Manifest(defaultZone = "UTC").useV9Manifest { (okCode, okOut, validStaging) ->
+                assertEquals(0, okCode, okOut)
+                fun reject(script: File, reason: String) {
+                    val (code, output) = db.runV9ToV10Psql(script)
+                    assertNotEquals(0, code, output)
+                    assertTrue(reason in output, output)
+                }
+                val tampered = validStaging.parentFile.resolve("tampered.sql")
+                val sql = validStaging.readText()
+                tampered.writeText(sql.replace("'555443'", "'6c6f63616c74696d65'")) // UTC -> localtime
+                reject(tampered, "disallowed")
+                tampered.writeText(sql.replace("'2030-06-01T12:00:00.000001Z'::timestamptz", "'2030-06-01T12:00:00.000000Z'::timestamptz"))
+                reject(tampered, "ceilMicros")
+                tampered.writeText("$sql\nUPDATE pg_temp.v9_manifest_meta SET audited_monotonic_clock = FALSE;\n")
+                reject(tampered, "missing monotonic PG clock audit")
 
-            // Tamper job_scheduled_at from ceil (2030-06-01T12:00:00.000001Z) down to half-up (2030-06-01T12:00:00.000000Z).
-            val tamperedCeilFile = File(validStaging.parentFile, "tampered-ceil.sql").apply {
-                writeText(validStaging.readText().replace("'2030-06-01T12:00:00.000001Z'::timestamptz", "'2030-06-01T12:00:00.000000Z'::timestamptz"))
+                // A single byte changes, with identical JSON semantics, primary keys and row counts.
+                for ((source, table, where) in listOf(
+                    Triple("latest unstable_snapshot", "agent_commits", "commit_index = 0"),
+                    Triple("latest ask_user_snapshot", "agent_commits", "commit_index = 2"),
+                    Triple("pg_wakeup_outbox", "pg_wakeup_outbox", "agent_id = 1"),
+                )) {
+                    db.transaction { exec("UPDATE $s.$table SET payload_json = payload_json || ' ' WHERE $where") }
+                    reject(validStaging, "EXCEPT ALL mismatch on $source")
+                    db.transaction { exec("UPDATE $s.$table SET payload_json = left(payload_json, -1) WHERE $where") }
+                }
+                db.transaction {
+                    exec("""INSERT INTO $s.pg_wakeup_outbox (agent_id, command_id, payload_json, deliver_after, created_at) VALUES (1, 'late-arrival', '{"type":"resume","commandId":"late-arrival","targetEpoch":1}', now(), now())""")
+                }
+                reject(validStaging, "EXCEPT ALL mismatch on pg_wakeup_outbox")
             }
-            val (ceilSqlCode, ceilSqlOut) = db.runV9ToV10Psql(tamperedCeilFile)
-            assertNotEquals(0, ceilSqlCode, ceilSqlOut)
-            assertTrue("ceilMicros" in ceilSqlOut, ceilSqlOut)
-
-            // Mutate live outbox after manifest capture -> SQL bidirectional bytea EXCEPT ALL gate must reject & roll back!
-            db.transaction {
-                exec("""INSERT INTO $s.pg_wakeup_outbox (agent_id, command_id, payload_json, deliver_after, created_at) VALUES (1, 'late-arrival', '{"type":"resume","commandId":"late-arrival","targetEpoch":1}', now(), now())""")
-            }
-            val (driftCode, driftOut) = db.runV9ToV10Psql(validStaging)
-            assertNotEquals(0, driftCode, driftOut)
-            assertTrue("EXCEPT ALL mismatch on pg_wakeup_outbox" in driftOut, driftOut)
 
             // Confirm every failed attempt rolled back atomically: schema is STILL cleanly at v9 with zero v10 tables!
             assertEquals(9L, db.scalarLongV10("SELECT version FROM schema_version WHERE singleton"))
