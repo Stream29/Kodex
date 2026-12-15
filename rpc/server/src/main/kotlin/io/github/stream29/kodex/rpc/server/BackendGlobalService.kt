@@ -177,9 +177,10 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
         inBackend {
-            if (settings.settings.value != expect) return@inBackend false
+            val snapshot = settings.unified.current
+            if (snapshot.backend != expect) return@inBackend false
             val normalized = account.providerStore.validateSettingsChange(expect, update, persistence.acpClientConfigService)
-            settings.compareAndSetSettings(expect, normalized)
+            settings.compareAndSetSettings(snapshot, normalized)
         }
 
     // --- Models, Authentication & Default Usage ---

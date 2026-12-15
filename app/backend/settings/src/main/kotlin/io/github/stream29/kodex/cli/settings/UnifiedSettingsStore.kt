@@ -3,6 +3,10 @@ package io.github.stream29.kodex.cli.settings
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHookType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -10,6 +14,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.Duration.Companion.seconds
+
+private val settingsLogger = System.getLogger(UnifiedSettingsStore::class.java.name)
 
 public interface UnifiedSettingsPersistence {
     public suspend fun load(defaults: UnifiedSettings): UnifiedSettings
@@ -37,8 +44,25 @@ public class UnifiedSettingsStore private constructor(
 
     public suspend fun observeRevisions() {
         persistence.revisions.collect { revision ->
-            mutex.withLock {
-                if (revision == null || revision > snapshot.revision) synchronize()
+            // The subscription retries upstream failures only. Keep this wakeup until the read succeeds.
+            var backoff = 1.seconds
+            while (true) {
+                try {
+                    mutex.withLock {
+                        if (revision == null || revision > snapshot.revision) synchronize()
+                    }
+                    break
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    settingsLogger.log(
+                        System.Logger.Level.WARNING,
+                        "Settings refresh failed (${failure.javaClass.simpleName}); retrying in $backoff.",
+                    )
+                    delay(backoff)
+                    backoff = minOf(backoff * 2, 30.seconds)
+                }
             }
         }
     }
@@ -72,31 +96,53 @@ public class UnifiedSettingsStore private constructor(
             expect: BackendSettings,
             update: BackendSettings,
             validate: (BackendSettings, BackendSettings) -> Unit,
-        ): Boolean = mutex.withLock {
+        ): Boolean {
             val old = snapshot
-            if (old.backend != expect) return@withLock false
-            if (expect == update) return@withLock unchanged(old)
-            validate(old.backend, update)
-            persist(old.copy(backend = update))
+            if (old.backend != expect) return false
+            return compareAndSetBackend(old, update, validate)
         }
+    }
+
+    /** Keep the revision captured before any suspending admission checks. */
+    public suspend fun compareAndSetBackend(
+        expect: UnifiedSettings,
+        update: BackendSettings,
+        validate: (BackendSettings, BackendSettings) -> Unit = { _, _ -> },
+    ): Boolean = compareAndSet(expect, expect.copy(backend = update)) {
+        validate(expect.backend, update)
     }
 
     public suspend fun compareAndSetFrontend(
         expect: CliFrontendSettings,
         update: CliFrontendSettings,
         validate: (CliFrontendSettings, CliFrontendSettings) -> Unit = { _, _ -> },
-    ): Boolean = mutex.withLock {
+    ): Boolean {
         val old = snapshot
-        if (old.frontend != expect) return@withLock false
-        if (expect == update) return@withLock unchanged(old)
-        validateFrontend(update)
-        validate(old.frontend, update)
-        persist(old.copy(frontend = update))
+        if (old.frontend != expect) return false
+        return compareAndSetFrontend(old, update, validate)
     }
 
-    private suspend fun unchanged(expected: UnifiedSettings): Boolean {
-        synchronize()
-        return snapshot.revision == expected.revision
+    public suspend fun compareAndSetFrontend(
+        expect: UnifiedSettings,
+        update: CliFrontendSettings,
+        validate: (CliFrontendSettings, CliFrontendSettings) -> Unit = { _, _ -> },
+    ): Boolean = compareAndSet(expect, expect.copy(frontend = update)) {
+        validateFrontend(update)
+        validate(expect.frontend, update)
+    }
+
+    private suspend fun compareAndSet(
+        expect: UnifiedSettings,
+        update: UnifiedSettings,
+        validate: () -> Unit,
+    ): Boolean = mutex.withLock {
+        if (snapshot != expect) return@withLock false
+        if (expect == update) {
+            synchronize()
+            return@withLock snapshot.revision == expect.revision
+        }
+        validate()
+        persist(update)
     }
 
     private suspend fun persist(value: UnifiedSettings): Boolean {

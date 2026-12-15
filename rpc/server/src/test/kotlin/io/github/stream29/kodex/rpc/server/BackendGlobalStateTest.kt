@@ -19,6 +19,8 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -60,6 +62,41 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             val rebound = edited.copy(mcpServers = edited.mcpServers + ("stdio" to old.copy(environmentId = "new")))
             assertTrue(global.compareAndSetSettings(edited, rebound))
             assertEquals(listOf("old", "unknown", "old", "new"), checked)
+        }
+    }
+
+    test("backend and frontend proposals reject ABA during environment admission without replaying it") {
+        lateinit var store: UnifiedSettingsStore
+        val hook = NotificationHook("err", setOf(NotificationHookType.StopUnhandledError), "echo err", "frontend")
+        val checked = mutableListOf<String>()
+        withGlobalFixture(isStdioEnvironmentAvailable = { id ->
+            checked += id
+            val before = store.current
+            when (id) {
+                "backend" -> {
+                    val other = before.backend.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "other"))
+                    assertTrue(store.backendStore.compareAndSet(before.backend, other))
+                    assertTrue(store.backendStore.compareAndSet(other, before.backend))
+                }
+                "frontend" -> {
+                    val other = before.frontend.copy(hooks = listOf(hook))
+                    assertTrue(store.compareAndSetFrontend(before.frontend, other))
+                    assertTrue(store.compareAndSetFrontend(other, before.frontend))
+                }
+                else -> error("Unexpected environment: $id")
+            }
+            true
+        }) { global, _, persistence ->
+            store = global.unified
+            val initial = store.current
+            val stdio = McpServerConfiguration.Stdio("never-run", "backend", enabled = false)
+            val update = initial.backend.copy(mcpServers = initial.backend.mcpServers + ("stdio" to stdio))
+            assertFalse(global.compareAndSetSettings(initial.backend, update))
+            assertEquals(initial.copy(revision = 2L), persistence.current)
+            assertFalse(global.compareAndSetFrontendSettings(initial.frontend, initial.frontend.copy(hooks = listOf(hook))))
+            assertEquals(initial.copy(revision = 4L), persistence.current)
+            assertEquals(persistence.current, store.current)
+            assertEquals(listOf("backend", "frontend"), checked)
         }
     }
 

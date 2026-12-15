@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -145,20 +146,22 @@ public class BackendGlobalState internal constructor(
 
     internal suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
         repeat(3) {
-            val current = settings.value
+            val snapshot = unified.current
+            val current = snapshot.backend
             val existing = current.mcpServers[serverName]
                 ?: throw globalRejection(
                     BusinessErrorCode.MCP_SERVER_NOT_FOUND, "MCP server '$serverName' is not configured.",
                 )
-            if (existing.enabled != enabled) {
+            // Only the enabled flag is rebased; environment bindings never change on this path.
+            val updated = if (existing.enabled == enabled) current else {
                 val updatedConfig = when (existing) {
                     is McpServerConfiguration.StreamableHttp -> existing.copy(enabled = enabled)
                     is McpServerConfiguration.Stdio -> existing.copy(enabled = enabled)
                 }
-                val updated = current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
-                if (!compareAndSetSettings(current, updated, stdioRejection = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)) {
-                    return@repeat
-                }
+                current.copy(mcpServers = current.mcpServers + (serverName to updatedConfig))
+            }
+            if (!compareAndSetSettings(snapshot, updated, stdioRejection = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)) {
+                return@repeat
             }
             return projectedMcpServers().firstOrNull { it.serverName == serverName }
                 ?: throw globalRejection(
@@ -173,12 +176,23 @@ public class BackendGlobalState internal constructor(
         expect: BackendSettings,
         update: BackendSettings,
         stdioRejection: BusinessErrorCode = BusinessErrorCode.INVALID_SETTINGS,
+    ): Boolean {
+        val snapshot = unified.current
+        if (snapshot.backend != expect) return false
+        return compareAndSetSettings(snapshot, update, stdioRejection)
+    }
+
+    internal suspend fun compareAndSetSettings(
+        snapshot: UnifiedSettings,
+        update: BackendSettings,
+        stdioRejection: BusinessErrorCode = BusinessErrorCode.INVALID_SETTINGS,
     ): Boolean =
-        mcpManager.commitConfigurationChange(expect.mcpServers, update.mcpServers) {
-            if (settings.value != expect) return@commitConfigurationChange false
+        mcpManager.commitConfigurationChange(snapshot.backend.mcpServers, update.mcpServers) {
+            if (unified.current != snapshot) return@commitConfigurationChange false
+            val expect = snapshot.backend
             val unavailableMcp = unavailableStdioEnvironments(expect, update)
             val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
-            store.compareAndSet(expect, update) { current, proposed ->
+            unified.compareAndSetBackend(snapshot, update) { current, proposed ->
                 try {
                     validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
                         if (id in unavailableMcp) throw globalRejection(
@@ -202,9 +216,10 @@ public class BackendGlobalState internal constructor(
         }
 
     internal suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean {
-        if (unified.current.frontend != expect) return false
+        val snapshot = unified.current
+        if (snapshot.frontend != expect) return false
         val unavailableHooks = unavailableHookEnvironments(expect.hooks, update.hooks)
-        return unified.compareAndSetFrontend(expect, update) { current, proposed ->
+        return unified.compareAndSetFrontend(snapshot, update) { current, proposed ->
             validateHookEnvironmentsUpdate(current.hooks, proposed.hooks) { id ->
                 if (id in unavailableHooks) throw globalRejection(
                     BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
@@ -218,7 +233,7 @@ public class BackendGlobalState internal constructor(
 
     /**
      * Resolve durable inventory without holding the settings mutex across database IO.
-     * The store still validates against its actual expected value before persisting.
+     * The store rechecks the original snapshot under its lock before persisting.
      */
     private suspend fun unavailableStdioEnvironments(before: BackendSettings, after: BackendSettings): Set<String> {
         val isAvailable = isStdioEnvironmentAvailable ?: return emptySet()
