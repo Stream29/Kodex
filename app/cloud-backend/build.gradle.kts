@@ -380,6 +380,7 @@ val cloudStorageSuites = listOf(
     "*globalBusinessLiveTest*",
     "*oauthDomainTest*",
     "*postgresProviderRepositoryTest*",
+    "*postgresMcpRefreshHttpTest*",
     "*postgresUnifiedSettingsPersistenceTest*",
 )
 
