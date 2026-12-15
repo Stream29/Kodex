@@ -140,25 +140,25 @@ val PostCliControlAndStreamingE2eTest by testSuite {
         val f = T21bBackendFixture()
         var event: CompletableFuture<List<Group3Frame>>? = null
         var ask: CompletableFuture<List<Group3Frame>>? = null
-        var agent = -1
-        var askId = ""
-        var askEpoch = -1L
+        var eventId = -1L
+        var creatorId = -1L
         try {
             Group3Peer().use { peer ->
                 f.withGroup3Daemon { cwd, _ ->
                     val provider = f.addGroup3Provider(peer)
                     f.checkAskDisconnect(f.spawnGroup3Root(cwd, provider))
-                    agent = f.spawnGroup3Root(cwd, provider)
-                    askEpoch = f.head(agent).field("revertClock").toLong()
-                    val eventRequest = """{"events":[{"type":"timeout","duration_ms":120000}]}"""
-                    f.openLiveCli("event", "await", "--json", eventRequest).also { stream ->
+                    val agent = f.spawnGroup3Root(cwd, provider)
+                    val next = f.nextStopEventId(agent)
+                    f.openLiveCli("event", "await", "--event", next, "--timeout", "120").also { stream ->
                         event = CompletableFuture.supplyAsync { stream.use { it.readSegment() } }
                     }
                     f.openLiveCli("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question).also { stream ->
                         ask = CompletableFuture.supplyAsync { stream.use { it.readSegment() } }
                     }
-                    askId = f.group3Asks(agent).single().field("ask_id")
-                    f.assertNoLegacyWaitTables()
+                    val question = f.group3Asks(agent).single()
+                    assertTrue(question.isPendingAsk())
+                    eventId = f.attachedWaitId("external", next)
+                    creatorId = f.attachedWaitId("ask_creator", question.resolvedEventId(agent))
                 }
             }
         } finally {
@@ -166,8 +166,9 @@ val PostCliControlAndStreamingE2eTest by testSuite {
             f.close()
         }
         val eventCut = checkNotNull(event).get(10, TimeUnit.SECONDS)
-        assertTrue(eventCut.eventReconnectTimeout() in 45_000L until 120_000L, eventCut.toString())
-        assertEquals(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch), checkNotNull(ask).get(10, TimeUnit.SECONDS).resumeCursor())
+        assertEquals(CliResumeCursor.EventAwait(eventId, 1L), eventCut.resumeCursor())
+        assertTrue(eventCut.last().data.field("remaining_ms").toLong() in 45_000L until 120_000L, eventCut.toString())
+        assertEquals(CliResumeCursor.EventAwait(creatorId, 1L), checkNotNull(ask).get(10, TimeUnit.SECONDS).resumeCursor())
     }
 }
 
@@ -220,15 +221,23 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
         assertEquals(0, commitCount(parent, "t21b-conflicting-steer", "user_message"))
         assertEquals("1", sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_created'"))
 
+        val completionId = childReceipt.field("completion_event_id")
+        assertEquals("agent:$child:completed:0", completionId)
+        val wait = parkMailboxWait(peer, parent, epoch, "t21b-wait-for-child", Group3LongWaitSeconds, completionId)
         val complete = postCliText("agent", "complete", "--success", "--agent", "$child").receipt()
         assertEquals("$child", complete.field("agent_id"))
         assertEquals("success", complete.field("outcome"))
+        assertEquals(completionId, complete.field("completion_event_id"))
         // The receipt is synchronous: the completion row must already be visible.
         assertEquals("success", sql("SELECT completion_status FROM agents WHERE agent_id=$child"))
         eventuallyGroup3("exactly one child-completion notice reaches the parent and both turns settle") {
             sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "1" &&
-                turnIdle(parent) && turnIdle(child)
+                commitCount(parent, wait.callId, "tool_await_event") == 1 && turnIdle(parent) && turnIdle(child)
         }
+        assertEquals(completionId, sql(
+            "SELECT source_event_id FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'",
+        ))
+        assertMailboxSettled(parent, wait, completionId)
 
         val rootCount = sql("SELECT count(*) FROM sessions").toInt()
         val fork = postCliText("agent", "fork", "--agent", "$parent").receipt().field("root_agent_id").toInt()
@@ -244,21 +253,24 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
 private fun T21bBackendFixture.checkMailboxWaits(peer: Group3Peer, cwd: String, provider: String) {
     val agent = spawnGroup3Root(cwd, provider)
     val epoch = head(agent).field("revertClock")
-    val messageCall = parkMailboxWait(peer, agent, epoch, "t21b-wait-for-message", Group3LongWaitSeconds)
+    val messageWait = parkMailboxWait(peer, agent, epoch, "t21b-wait-for-message", Group3LongWaitSeconds)
     val message = "t21b-mailbox-message"
     submit(agent, UUID.randomUUID().toString(), epoch, message)
     eventuallyGroup3("message settles AwaitPending and deletes its still-future timeout") {
         commitCount(agent, message, "user_message") == 1 &&
-            commitCount(agent, messageCall, "tool_await_event") == 1 && turnIdle(agent)
+            commitCount(agent, messageWait.callId, "tool_await_event") == 1 && turnIdle(agent)
     }
-    assertMailboxSettled(agent, epoch, messageCall, timedOut = false)
+    assertMailboxSettled(agent, messageWait, null)
 
-    val timeoutCall = parkMailboxWait(peer, agent, epoch, "t21b-wait-for-timeout", 12)
-    eventuallyGroup3("the due outbox control wakes the parked actor and settles exactly once") {
-        commitCount(agent, timeoutCall, "tool_await_event") == 1 && turnIdle(agent)
+    val timeoutWait = parkMailboxWait(peer, agent, epoch, "t21b-wait-for-timeout", 12)
+    eventuallyGroup3("the expiry job wakes the parked actor and settles exactly once") {
+        commitCount(agent, timeoutWait.callId, "tool_await_event") == 1 && turnIdle(agent)
     }
-    assertMailboxSettled(agent, epoch, timeoutCall, timedOut = true)
-    assertNoLegacyWaitTables()
+    assertMailboxSettled(agent, timeoutWait, timeoutWait.timeoutId)
+}
+
+private data class Group3Wait(val callId: String, val id: Long) {
+    val timeoutId = "await:$id:timeout"
 }
 
 private fun T21bBackendFixture.parkMailboxWait(
@@ -267,42 +279,91 @@ private fun T21bBackendFixture.parkMailboxWait(
     epoch: String,
     prompt: String,
     timeoutSeconds: Int,
-): String {
+    eventId: String? = null,
+): Group3Wait {
     val callId = "call-$prompt"
     peer.replyOnce(prompt) {
-        group3ToolReply("await_event", """{"message":"Wait for mailbox","timeout":$timeoutSeconds}""", callId)
+        val targets = eventId?.let { ""","event_ids":[${JsonPrimitive(it)}]""" }.orEmpty()
+        group3ToolReply("await_event", """{"message":"Wait for mailbox","timeout":$timeoutSeconds$targets}""", callId)
     }
     submit(agent, UUID.randomUUID().toString(), epoch, prompt)
-    val timeoutId = "await-timeout:$epoch:$callId"
-    eventuallyGroup3("AwaitPending with a delayed timeout and no Redis turn lease for $callId") {
-        turnIdle(agent) && sql(
-            "SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id=$agent AND command_id='$timeoutId' " +
-                "AND deliver_after > clock_timestamp() AND payload_json::jsonb->>'type'='await_timeout' " +
-                "AND payload_json::jsonb->>'call_id'='$callId' AND payload_json::jsonb->>'targetEpoch'='$epoch'",
-        ) == "1"
+    eventuallyGroup3("durable builtin wait and released turn for $callId") {
+        sql("SELECT count(*) FROM event_awaits WHERE mode='builtin' AND agent_id=$agent AND epoch=$epoch " +
+            "AND call_id='$callId' AND result_json IS NULL") == "1" && turnIdle(agent)
     }
     val parked = actorState(agent)
     assertEquals("await_pending", parked.field("type"))
-    assertEquals(callId, parked.getValue("events").jsonArray.single().jsonObject.field("call_id"))
+    val pending = parked.getValue("events").jsonArray.single().jsonObject
+    assertEquals(callId, pending.field("call_id"))
+    val wait = Group3Wait(callId, pending.field("await_id").toLong())
+    assertEquals("1", sql(
+        """
+        SELECT count(*) FROM event_awaits w
+        JOIN scheduled_jobs j ON j.kind='await.expire' AND j.job_key=w.await_id::text
+        WHERE w.await_id=${wait.id} AND w.mode='builtin' AND w.agent_id=$agent AND w.epoch=$epoch
+          AND w.call_id='$callId' AND w.result_json IS NULL AND w.consumed_at IS NULL
+          AND w.expires_at='${pending.field("timeout_at")}'::timestamptz AND w.expires_at > clock_timestamp()
+          AND j.scheduled_at=w.expires_at AND j.payload_json=w.await_id::text
+          AND j.spec_type='one_shot' AND j.status='scheduled'
+        """.trimIndent(),
+    ))
+    assertEquals(listOfNotNull("0|${wait.timeoutId}", eventId?.let { "1|$it" }), sql(
+        "SELECT i.position,i.event_id FROM event_interests i JOIN dynamic_events e USING(event_id) " +
+            "WHERE i.await_id=${wait.id} AND e.occurred_at IS NULL ORDER BY i.position",
+    ).lines())
     assertEquals(0, commitCount(agent, callId, "tool_await_event"))
-    return callId
+    return wait
 }
 
-private fun T21bBackendFixture.assertMailboxSettled(agent: Int, epoch: String, callId: String, timedOut: Boolean) {
+private fun T21bBackendFixture.assertMailboxSettled(agent: Int, wait: Group3Wait, eventId: String?) {
     val result = sql(
         "SELECT payload_json FROM agent_commits WHERE agent_id=$agent AND type='tool_await_event' " +
-            "AND payload_json::jsonb->>'call_id'='$callId'",
+            "AND payload_json::jsonb->>'call_id'='${wait.callId}' AND source_event_id IS NULL",
     ).objectJson().getValue("result").jsonObject
     assertEquals("output", result.field("type"))
     val output = result.getValue("value").jsonObject
+    val timedOut = eventId == wait.timeoutId
+    val outcome = closedMailboxWait(agent, wait, timedOut)
     assertEquals(timedOut, output["timed_out"]?.jsonPrimitive?.boolean ?: false)
-    assertTrue(output["triggered"]?.jsonArray.orEmpty().isEmpty(), output.toString())
+    assertEquals(eventId == null, output["interrupted"]?.jsonPrimitive?.boolean ?: false)
+    assertFalse("triggered" in output, output.toString())
+    if (eventId == null) {
+        assertTrue(output["event_id"].isAbsent())
+        assertEquals("delivery_failed", outcome.field("type"))
+        assertEquals("INTERRUPTED", outcome.field("reason"))
+    } else {
+        assertEquals(if (timedOut) "timed_out" else "occurred", outcome.field("type"))
+        assertEquals(eventId, outcome.field("event_id"))
+        assertEquals(eventId, output.field("event_id"))
+        assertEquals(outcome.field("occurred_at"), output.field("occurred_at"))
+        if (!timedOut) assertEquals(outcome.field("payload_json").objectJson(), output.getValue("payload"))
+    }
     assertNotEquals("await_pending", actorState(agent).field("type"))
-    eventuallyGroup3("timeout outbox row removed for $callId") { mailboxTimeoutRows(agent, epoch, callId) == "0" }
 }
 
-private fun T21bBackendFixture.mailboxTimeoutRows(agent: Int, epoch: String, callId: String) =
-    sql("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id=$agent AND command_id='await-timeout:$epoch:$callId'")
+private fun T21bBackendFixture.closedMailboxWait(agent: Int, wait: Group3Wait, timedOut: Boolean): JsonObject {
+    eventuallyGroup3("no outstanding delivery for ${wait.id}") {
+        redis("LLEN", "$turnKeyPrefix:{$agent}:controls") == "0" &&
+            sql("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id=$agent " +
+                "AND (command_id='wait:${wait.id}' OR starts_with(command_id,'wait-retry:${wait.id}:'))") == "0"
+    }
+    val timeout = if (timedOut) {
+        "EXISTS (SELECT FROM dynamic_events WHERE event_id='${wait.timeoutId}' " +
+            "AND occurred_at=(w.result_json::jsonb->>'occurred_at')::timestamptz AND occurred_at >= w.expires_at)"
+    } else {
+        "NOT EXISTS (SELECT FROM dynamic_events WHERE event_id='${wait.timeoutId}')"
+    }
+    return sql(
+        """
+        SELECT w.result_json FROM event_awaits w
+        WHERE w.await_id=${wait.id} AND w.agent_id=$agent AND w.call_id='${wait.callId}'
+          AND w.consumed_at IS NOT NULL AND w.retain_until > w.consumed_at
+          AND NOT EXISTS (SELECT FROM event_interests WHERE await_id=w.await_id)
+          AND NOT EXISTS (SELECT FROM scheduled_jobs WHERE kind='await.expire' AND job_key=w.await_id::text)
+          AND $timeout
+        """.trimIndent(),
+    ).objectJson()
+}
 
 private fun T21bBackendFixture.actorState(agent: Int): JsonObject {
     val current = head(agent)
@@ -311,52 +372,33 @@ private fun T21bBackendFixture.actorState(agent: Int): JsonObject {
     ).expect(200).objectJson()
 }
 
-private fun T21bBackendFixture.assertNoLegacyWaitTables() {
-    assertEquals("0", sql(
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema='kodex' " +
-            "AND table_name IN ('event_promises', 'await_select_groups', 'pending_event_waiters')",
-    ))
-}
-
 private fun T21bBackendFixture.checkRevert(peer: Group3Peer, cwd: String, provider: String) {
     val agent = spawnGroup3Root(cwd, provider)
     val initial = head(agent)
     val epoch = initial.field("revertClock")
-    val callId = parkMailboxWait(peer, agent, epoch, "t21b-park-for-revert", Group3LongWaitSeconds)
-
-    // Hold the real worker in beginTurn's PostgreSQL UPDATE. Ordinary MVCC reads still let both
-    // HTTP requests admit controls normally, but the not-yet-started turn cannot dequeue either.
-    val barrier = "t21b-revert-$agent"
-    val lock = CompletableFuture.supplyAsync {
-        sqlResult(
-            "SET application_name='$barrier'; BEGIN; " +
-                "SELECT agent_id FROM agents WHERE agent_id=$agent FOR NO KEY UPDATE; SELECT pg_sleep(60);",
-        )
-    }
+    val wait = parkMailboxWait(peer, agent, epoch, "t21b-park-for-revert", Group3LongWaitSeconds)
     val revertId = UUID.randomUUID().toString()
     val oldId = UUID.randomUUID().toString()
-    try {
-        eventuallyGroup3("PostgreSQL lock barrier is held") {
-            sql("SELECT count(*) FROM pg_stat_activity WHERE application_name='$barrier' AND wait_event='PgSleep'") == "1"
-        }
+    // SHARE blocks beginTurn's NO KEY UPDATE but admits the root Steer's KEY SHARE.
+    withPgLock("SELECT agent_id FROM agents WHERE agent_id=$agent FOR SHARE") {
         val revert = """{"commandId":"$revertId","targetEpoch":"$epoch","untilExclusive":${initial.field("headIndex").toInt() + 1}}"""
         assertEquals(revertId, control(agent, "/history/revert", revert).field("commandId"))
         assertEquals(oldId, submit(agent, oldId, epoch, "t21b-obsolete-steer").field("commandId"))
         val queued = redis("LRANGE", "$turnKeyPrefix:{$agent}:controls", "0", "-1").lineSequence()
-            .filter(String::isNotBlank).map { it.objectJson().field("commandId") }.toList()
-        assertEquals(listOf(revertId, oldId), queued)
-    } finally {
-        sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name='$barrier'")
-        assertNotEquals(0, lock.get(40, TimeUnit.SECONDS).exitCode, "The lock barrier must release by cancellation")
+            .filter(String::isNotBlank).map(String::objectJson).toList()
+        assertEquals(listOf(revertId, oldId), queued.map { it.field("commandId") })
+        queued.forEach { assertEquals(JsonPrimitive(epoch), it.getValue("targetEpoch")) }
     }
-    eventuallyGroup3("Revert advances the clock, prunes the old Redis queue and deletes the delayed timeout") {
+    eventuallyGroup3("Revert advances the clock and prunes the old Redis queue") {
         head(agent).field("revertClock").toLong() == epoch.toLong() + 1 &&
-            mailboxTimeoutRows(agent, epoch, callId) == "0" &&
             redis("LLEN", "$turnKeyPrefix:{$agent}:controls") == "0" && turnIdle(agent)
     }
+    val outcome = closedMailboxWait(agent, wait, timedOut = false)
+    assertEquals("delivery_failed", outcome.field("type"))
+    assertEquals("REVERTED", outcome.field("reason"))
     assertEquals(initial.field("headIndex"), head(agent).field("headIndex"))
     assertNotEquals("await_pending", actorState(agent).field("type"))
-    assertEquals(0, commitCount(agent, callId, "tool_await_event"))
+    assertEquals(0, commitCount(agent, wait.callId, "tool_await_event"))
     assertEquals(0, commitCount(agent, "t21b-obsolete-steer", "user_message"))
 }
 
@@ -368,18 +410,24 @@ private fun T21bBackendFixture.checkStaleWriter(peer: Group3Peer, cwd: String, p
     try {
         submit(agent, UUID.randomUUID().toString(), epoch, "t21b-stale-writer-input")
         gate.entered.get(30, TimeUnit.SECONDS)
-        val oldTurn = sql("SELECT turn_clock FROM agents WHERE agent_id=$agent").toLong()
-        val preFenceLease = redis("GET", "$turnKeyPrefix:{$agent}:turn").objectJson().field("leaseId")
+        val live = redis("GET", "$turnKeyPrefix:{$agent}:turn").objectJson()
+        val oldTurn = live.field("turnClock").toLong()
+        assertEquals(JsonPrimitive(oldTurn.toString()), live.getValue("turnClock"))
+        val preFenceLease = live.field("leaseId")
         // Fault injection: publish a newer *PG* clock while keeping the original process, lease,
         // revert generation, history and provider HTTP connection live. No fake writer is used.
         assertEquals((oldTurn + 1).toString(), sql(
-            "UPDATE agents SET turn_clock=turn_clock+1 WHERE agent_id=$agent RETURNING turn_clock",
+            "UPDATE agents SET stopped_through=turn_clock, turn_clock=turn_clock+1 " +
+                "WHERE agent_id=$agent AND turn_clock=$oldTurn AND active_lease_id='$preFenceLease' RETURNING turn_clock",
         ))
-        assertEquals(preFenceLease, redis("GET", "$turnKeyPrefix:{$agent}:turn").objectJson().field("leaseId"))
+        val stillLive = redis("GET", "$turnKeyPrefix:{$agent}:turn").objectJson()
+        assertEquals(preFenceLease, stillLive.field("leaseId"))
+        assertEquals(oldTurn.toString(), stillLive.field("turnClock"))
         assertEquals(epoch, head(agent).field("revertClock"))
         gate.release.complete(Unit)
         eventuallyGroup3("old provider writer observes the production PG frontier mismatch") {
-            scratch.resolve("backend.log").readText().contains("Main-track frontier mismatch: expected turn $oldTurn,")
+            scratch.resolve("backend.log").readText().contains("Main-track frontier mismatch: expected turn $oldTurn,") &&
+                turnIdle(agent)
         }
         assertEquals(0, commitCount(agent, staleOutput))
         submit(agent, UUID.randomUUID().toString(), epoch, "t21b-fresh-writer-input")
@@ -393,46 +441,90 @@ private fun T21bBackendFixture.checkStaleWriter(peer: Group3Peer, cwd: String, p
     }
 }
 
+private fun T21bBackendFixture.nextStopEventId(agent: Int): String {
+    val status = postCliText("agent", "status", "--agent", "$agent").receipt()
+    assertFalse(status.getValue("active").jsonPrimitive.boolean)
+    val next = status.field("next_stop_event_id")
+    assertEquals("agent:$agent:stopped:${status.field("turn_clock").toLong() + 1}", next)
+    return next
+}
+
+private fun T21bBackendFixture.attachedWaitId(mode: String, target: String): Long {
+    val query = """
+        SELECT w.await_id FROM event_awaits w JOIN event_interests i USING(await_id)
+        WHERE w.mode='$mode' AND i.position=1 AND i.event_id='$target' AND w.result_json IS NULL
+          AND w.attach_version=0 AND w.attach_seq=1 AND w.attach_claimed AND w.attach_handle IS NOT NULL
+          AND w.active_until > clock_timestamp() AND w.attached_until > w.active_until
+    """.trimIndent()
+    var id: Long? = null
+    eventuallyGroup3("$mode attached to $target") {
+        id = sql(query).takeIf(String::isNotEmpty)?.toLong()
+        id != null
+    }
+    return checkNotNull(id)
+}
+
 private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: String) {
-    val terminal = postCliText(
+    val spawn = postCliText(
         "terminal", "spawn", "--env", Group3Environment, "--cwd", cwd, "--no-tty", "--no-login",
         "--timeout", "1", "--ttl", "240", "printf 'pre-\\303\\251\\n'; read -r line; printf 'post-%s\\n' \"\$line\"",
-    ).field("ref")
+    )
+    val terminal = spawn.field("ref")
+    val terminalEventId = spawn.field("exited_event_id")
+    assertEquals("terminal:$terminal:exited", terminalEventId)
+    val next = nextStopEventId(agent)
     val timeoutMs = 108_000L
     val started = System.nanoTime()
-    val event = beginCliSegment("event", "await", "--json", """{"events":[{"type":"timeout","duration_ms":$timeoutMs}]}""")
-    val terminalEventJson = """{"events":[{"type":"terminal_exited","terminal_id":${JsonPrimitive(terminal)}}]}"""
-    val terminalEvent = beginCliSegment("event", "await", "--json", terminalEventJson)
+    val event = beginCliSegment("event", "await", "--event", next, "--timeout", "108")
+    val terminalEvent = beginCliSegment("event", "await", "--event", terminalEventId)
     val ask = beginCliSegment("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question)
     val follow = beginCliSegment("terminal", "read", "--follow", terminal)
     try {
-        assertNoLegacyWaitTables()
+        val eventId = attachedWaitId("external", next)
+        val terminalWaitId = attachedWaitId("external", terminalEventId)
+        eventuallyGroup3("the synchronous ask is pending") { group3Asks(agent).singleOrNull()?.isPendingAsk() == true }
+        val question = group3Asks(agent).single()
+        val creatorId = attachedWaitId("ask_creator", question.resolvedEventId(agent))
         val eventCut = event.awaitSegment()
-        val remaining = eventCut.eventReconnectTimeout()
+        assertEquals(CliResumeCursor.EventAwait(eventId, 1L), eventCut.resumeCursor())
+        val remaining = eventCut.last().data.field("remaining_ms").toLong()
         val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
         assertTrue(remaining in 1L until timeoutMs, eventCut.toString())
         assertTrue(kotlin.math.abs(elapsed + remaining - timeoutMs) < 10_000L, "elapsed=$elapsed remaining=$remaining")
+        // Recover a lost handoff twice. Neither read may claim the new ticket or extend its grace.
+        fun handoff() = sql(
+            "SELECT attached_until FROM event_awaits WHERE await_id=$eventId AND attach_version=1 AND attach_seq=1 " +
+                "AND NOT attach_claimed AND attach_handle IS NULL AND active_until IS NULL AND attached_until > clock_timestamp()",
+        )
+        val grace = handoff()
+        assertTrue(grace.isNotEmpty())
+        repeat(2) {
+            val prior = CliResumeCursor.EventAwait(eventId, 0L)
+            val recovered = openLiveInvocation(CliInvocation.Resume(prior)).use { it.readSegment(5) }
+            assertEquals(eventCut.resumeCursor(), recovered.resumeCursor())
+            assertTrue(recovered.last().data.field("remaining_ms").toLong() in 1L..remaining)
+        }
+        assertEquals(grace, handoff())
         val resumedAt = System.nanoTime()
         val eventResume = beginCliInvocation(CliInvocation.Resume(eventCut.resumeCursor()))
         val eventCompletionTime = eventResume.thenApply { System.nanoTime() }
         try {
             val askCut = ask.awaitSegment()
-            val question = group3Asks(agent).single()
             val askId = question.field("ask_id")
-            val askEpoch = head(agent).field("revertClock").toLong()
-            assertEquals(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch), askCut.resumeCursor())
-            assertTrue(question.isPendingAsk(), "A flushed reconnect must leave the original ask pending")
-            answerGroup3Ask(agent, askId)
+            assertEquals(CliResumeCursor.EventAwait(creatorId, 1L), askCut.resumeCursor())
+            assertEquals(question, group3Asks(agent).single(), "A reconnect must leave the original ask pending")
+            answerGroup3Ask(agent, question)
             val askEnd = openLiveInvocation(CliInvocation.Resume(askCut.resumeCursor())).use { it.readSegment(5) }
             assertEquals(Group3Answer.objectJson(), askEnd.stdout().objectJson())
             val answered = group3Asks(agent).single()
             assertEquals(askId, answered.field("ask_id"))
+            assertEquals(question.resolvedEventId(agent), answered.field("resolved_event_id"))
             assertEquals(Group3Answer.objectJson(), answered.getValue("answer").jsonObject.getValue("response"))
             assertTrue(answered["cancelled"].isAbsent())
 
             val terminalCut = follow.awaitSegment()
             val eventLevelCut = terminalEvent.awaitSegment()
-            assertEquals(CliResumeCursor.EventAwait(terminalEventJson.objectJson()), eventLevelCut.resumeCursor())
+            assertEquals(CliResumeCursor.EventAwait(terminalWaitId, 1L), eventLevelCut.resumeCursor())
             val prefix = "pre-é\n"
             val cursor = prefix.toByteArray().size
             assertEquals(prefix, terminalCut.terminalText(terminal))
@@ -449,19 +541,24 @@ private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: St
 
             // The terminal exited while neither event segment was connected.
             val leveled = openLiveInvocation(CliInvocation.Resume(eventLevelCut.resumeCursor())).use { it.readSegment(5) }.stdout().objectJson()
-            assertEquals("false", leveled.field("timed_out"))
-            val trigger = leveled.getValue("triggered").jsonArray.single().jsonObject
+            assertEquals("occurred", leveled.field("type"))
+            assertEquals(terminalEventId, leveled.field("event_id"))
+            val trigger = leveled.getValue("payload").jsonObject.getValue("body").jsonObject
             assertEquals("terminal_exited", trigger.field("type"))
             assertEquals(terminal, trigger.field("terminal_id"))
-            val lifecycle = trigger.getValue("lifecycle").jsonObject
-            assertEquals("exited", lifecycle.field("type"))
-            assertEquals("0", lifecycle.field("exitCode"))
+            assertEquals("exited", trigger.field("status"))
+            assertEquals("0", trigger.field("exit_code"))
 
             val eventReceipt = eventResume.awaitSegment(remaining / 1_000L + 10).stdout().objectJson()
-            assertEquals("true", eventReceipt.field("timed_out"))
-            assertTrue(eventReceipt.getValue("triggered").jsonArray.isEmpty())
+            assertEquals("timed_out", eventReceipt.field("type"))
+            assertEquals("await:$eventId:timeout", eventReceipt.field("event_id"))
+            assertEquals(eventReceipt, sql(
+                "SELECT result_json FROM event_awaits WHERE await_id=$eventId AND attach_version=1 AND attach_seq=2 " +
+                    "AND mode='external' AND consumed_at IS NULL AND retain_until > clock_timestamp()",
+            ).objectJson())
             val resumedElapsed = TimeUnit.NANOSECONDS.toMillis(eventCompletionTime.get(5, TimeUnit.SECONDS) - resumedAt)
-            assertTrue(resumedElapsed in (remaining - 1_000L)..(remaining + 10_000L), "elapsed=$resumedElapsed remaining=$remaining")
+            val expected = timeoutMs - TimeUnit.NANOSECONDS.toMillis(resumedAt - started)
+            assertTrue(resumedElapsed in (expected - 1_000L)..(expected + 10_000L), "elapsed=$resumedElapsed expected=$expected")
         } finally {
             eventResume.cancel(true)
         }
@@ -471,15 +568,6 @@ private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: St
     }
 }
 
-private fun List<Group3Frame>.eventReconnectTimeout(): Long {
-    val cursor = assertIs<CliResumeCursor.EventAwait>(resumeCursor())
-    val timeout = cursor.request.getValue("events").jsonArray.single().jsonObject
-    assertEquals("timeout", timeout.field("type"))
-    val remaining = last().data.field("remaining_ms").toLong()
-    assertEquals(JsonPrimitive(remaining), timeout.getValue("duration_ms"))
-    return remaining
-}
-
 private fun T21bBackendFixture.group3Asks(agent: Int): List<JsonObject> =
     postCliJson("ask", "list", "--agent", "$agent").jsonArray.map { it.jsonObject }
 
@@ -487,47 +575,79 @@ private fun JsonElement?.isAbsent(): Boolean = this == null || this == JsonNull
 
 private fun JsonObject.isPendingAsk(): Boolean = this["answer"].isAbsent() && this["cancelled"].isAbsent()
 
-private fun T21bBackendFixture.answerGroup3Ask(agent: Int, askId: String) {
-    val answer = postCliText("ask", "answer", "--agent", "$agent", askId, "--json", Group3Answer).receipt()
-    assertEquals("true", answer.field("accepted"))
+private fun JsonObject.resolvedEventId(agent: Int): String {
+    val eventId = field("resolved_event_id")
+    assertEquals("agent:$agent:ask:${field("expected_epoch")}:${field("ask_id")}:resolved", eventId)
+    return eventId
+}
+
+private fun T21bBackendFixture.answerGroup3Ask(agent: Int, question: JsonObject) {
+    val answer = postCliText(
+        "ask", "answer", "--agent", "$agent", question.field("ask_id"),
+        "--expected-epoch", question.field("expected_epoch"), "--json", Group3Answer,
+    ).receipt()
+    assertEquals(question.resolvedEventId(agent), answer.resolvedEventId(agent))
+    assertEquals(Group3Answer.objectJson(), answer.getValue("entry").jsonObject.getValue("answer").jsonObject.getValue("response"))
 }
 
 private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
     val turnClock = sql("SELECT turn_clock FROM agents WHERE agent_id=$agent")
     val create = openLiveCli("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question)
-    val askId = create.use {
+    val (question, creatorId) = create.use {
         val question = group3Asks(agent).single()
         assertTrue(question.isPendingAsk())
-        question.field("ask_id")
+        question to attachedWaitId("ask_creator", question.resolvedEventId(agent))
     }
-    eventuallyGroup3("closing the open response cancels its original ask") {
+    val askId = question.field("ask_id")
+    eventuallyGroup3("creator detaches with the original ask still pending during grace") {
+        sql("SELECT count(*) FROM event_awaits WHERE await_id=$creatorId AND attach_handle IS NULL " +
+            "AND active_until IS NULL AND attached_until > clock_timestamp() AND result_json IS NULL") == "1"
+    }
+    assertEquals(question, group3Asks(agent).single())
+    eventuallyGroup3("creator grace expiry cancels its original ask") {
         group3Asks(agent).single()["cancelled"]?.takeUnless { it == JsonNull }
             ?.jsonObject?.field("reason") == "waiter_disconnected"
     }
     val cancelled = group3Asks(agent).single()
     assertEquals(askId, cancelled.field("ask_id"))
+    assertEquals(question.resolvedEventId(agent), cancelled.field("resolved_event_id"))
     assertTrue(cancelled["answer"].isAbsent())
     assertTrue(group3Asks(agent).none { it.isPendingAsk() })
 
-    val late = request("POST", "/api/cli", cliBody(arrayOf("ask", "answer", "--agent", "$agent", askId, "--json", Group3Answer)))
-    val failure = late.expect(200).objectJson()
+    val late = request("POST", "/api/cli", cliBody(arrayOf(
+        "ask", "answer", "--agent", "$agent", askId, "--expected-epoch", question.field("expected_epoch"), "--json", Group3Answer,
+    )))
+    val failure = late.expect(409).objectJson()
     assertEquals("1", late.headers().firstValue("X-Kodex-Cli-Exit-Code").orElse(null), late.body())
     assertFalse(failure.getValue("ok").jsonPrimitive.boolean, late.body())
-    assertEquals("ask_not_found", failure.getValue("error").jsonObject.field("code"))
-    val askEpoch = head(agent).field("revertClock").toLong()
-    assertCancelledAskExit(
-        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch))).use { it.readSegment(5) },
-    )
+    assertEquals("already_cancelled", failure.getValue("error").jsonObject.field("code"))
+    assertCancelledAskExit(openLiveCli("ask", "wait", "--agent", "$agent", askId).use { it.readSegment(5) })
     assertEquals(cancelled, group3Asks(agent).single())
 
     openLiveCli("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question).use { original ->
-        val pendingId = group3Asks(agent).single { it.isPendingAsk() }.field("ask_id")
-        // Only the current segment owns cancellation, so disconnect the new owner while the
-        // original creation stream is still subscribed (and must observe the cancellation).
-        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, pendingId.toInt(), askEpoch))).close()
-        assertCancelledAskExit(original.readSegment(5))
-        assertEquals("waiter_disconnected", group3Asks(agent).single { it.field("ask_id") == pendingId }
-            .getValue("cancelled").jsonObject.field("reason"))
+        val pending = group3Asks(agent).single { it.isPendingAsk() }
+        val target = pending.resolvedEventId(agent)
+        val pendingId = pending.field("ask_id")
+        val owner = attachedWaitId("ask_creator", target)
+        val departed = openLiveCli("ask", "wait", "--agent", "$agent", pendingId).use {
+            attachedWaitId("external", target)
+        }
+        eventuallyGroup3("disconnected observer releases its ticket") {
+            sql("SELECT count(*) FROM event_awaits WHERE await_id=$departed AND attach_handle IS NULL") == "1"
+        }
+        openLiveCli("ask", "wait", "--agent", "$agent", pendingId).use { observer ->
+            val observing = attachedWaitId("external", target)
+            assertNotEquals(departed, observing)
+            assertEquals(owner, attachedWaitId("ask_creator", target))
+            assertEquals(pending, group3Asks(agent).single { it.isPendingAsk() })
+            answerGroup3Ask(agent, pending)
+            assertEquals(Group3Answer.objectJson(), original.readSegment(5).stdout().objectJson())
+            assertEquals(Group3Answer.objectJson(), observer.readSegment(5).stdout().objectJson())
+            assertEquals("2", sql(
+                "SELECT count(*) FROM event_awaits WHERE await_id IN ($owner,$observing) AND consumed_at IS NULL " +
+                    "AND result_json::jsonb->>'type'='occurred' AND result_json::jsonb->>'event_id'='$target'",
+            ))
+        }
     }
     assertTrue(group3Asks(agent).none { it.isPendingAsk() })
     assertEquals(turnClock, sql("SELECT turn_clock FROM agents WHERE agent_id=$agent"))
@@ -539,7 +659,7 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
 private fun assertCancelledAskExit(ended: List<Group3Frame>) {
     assertEquals("exit", ended.last().event)
     assertEquals("1", ended.last().data.field("code"))
-    assertEquals("ASK_NOT_FOUND", ended.single { it.event == "stderr" }.data.field("text").trim())
+    assertEquals("ASK_ALREADY_CANCELLED", ended.single { it.event == "stderr" }.data.field("text").trim())
 }
 
 private fun T21bBackendFixture.checkOAuthReconnect(
@@ -680,7 +800,8 @@ private fun T21bBackendFixture.commitCount(agent: Int, marker: String, type: Str
 }
 
 private fun T21bBackendFixture.turnIdle(agent: Int): Boolean =
-    redis("EXISTS", "$turnKeyPrefix:{$agent}:turn") == "0"
+    redis("EXISTS", "$turnKeyPrefix:{$agent}:turn") == "0" &&
+        sql("SELECT count(*) FROM agents WHERE agent_id=$agent AND stopped_through=turn_clock AND active_lease_id IS NULL") == "1"
 
 private fun T21bBackendFixture.nativeGroup3Cli(vararg args: String): T21bCliResult =
     cli(*args, env = mapOf("KODEX_BACKEND_URL" to baseUrl))
