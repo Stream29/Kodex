@@ -97,6 +97,14 @@ jobs:
           ./gradlew -p binary-probe "${COMMON_ARGS[@]}" "${PROBE_ARGS[@]}" wasmJsBrowserTest
           cd ../..
           python3 dependency-fix/scripts/compose.py seal --bundle "$RUNNER_TEMP/compose-ui-bundle"
+      - name: Preserve failed browser assertions and stack traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-probe-failures-${{ github.run_attempt }}
+          path: dependency-fix/compose-ui/binary-probe/build/test-results/wasmJsBrowserTest/TEST-*.xml
+          if-no-files-found: ignore
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         with:
           name: compose-ui-bundle
