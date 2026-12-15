@@ -2,6 +2,11 @@
 
 Use `export-v9-migration-manifest.py` together with `v9-to-v10.sql` **once** on a quiescent v9 schema before starting a v10 Cloud Backend. `v9-to-v10.sql` locks `schema_version` (`version = 9`) and fails closed on earlier schemas, already-v10 schemas, missing/stale manifests, undrained obligations, or privilege drift.
 
+Choose the target before stopping writers:
+
+- **v10 only:** follow sections 1–4 and start a matching v10 backend.
+- **v11:** rehearse both steps on a non-empty, isolated PostgreSQL 17 schema and matching Redis first. In production run v9 → v10 → v11 in **one outage, two separate transactions**. At v10 perform only the read-only checks in section 4, then continue to section 5. Do not start any backend or reopen traffic between scripts.
+
 ## What Changes in v10
 
 - **Turn write barrier & completion epoch on `agents`**: adds `completion_epoch BIGINT NOT NULL DEFAULT 0`, `stopped_through BIGINT NOT NULL DEFAULT 0`, `active_lease_id TEXT`, `agents_turn_barrier_check` (`NOT VALID` -> backfilled `stopped_through = turn_clock, active_lease_id = NULL` -> `VALIDATE CONSTRAINT`), and partial index `idx_agents_unclosed_turn`.
@@ -18,14 +23,16 @@ Use `export-v9-migration-manifest.py` together with `v9-to-v10.sql` **once** on 
 
 ## 1. Stop-Writer Freeze Sequence (Mandatory L1 Evidence Rules)
 
+For a live cutover, start an independent supervisor outside the Kodex Home being stopped. It must be able to monitor the outage and restore both stores even if the backend and all managed terminals exit. Disable automatic restarts of old instances. A successful drill or closed ingress alone does not establish a live freeze.
+
 1. **Close ingress and old schedule claiming first**, while keeping v9 runners and `WakeupOutboxWorker` alive long enough to drain:
-   - active environment terminals (`<terminalPrefix>:leases` and `running` terminals) and `<terminalPrefix>:terminal-event-outbox`,
+   - active turns, environment terminals (`<terminalPrefix>:leases` and `running` terminals) and `<terminalPrefix>:terminal-event-outbox`,
    - in-flight synchronous CLI asks (`delivery_mode = 'synchronous_cli'`),
    - **all** immediate `pg_wakeup_outbox` rows regardless of age (`steer`, `resume`, `clear_pending`, `revert`, `compact`, `reconfigure_execution`, `fail_turn`), and
    - already-due v9 `await_timeout` outbox rows (`deliver_after <= now`).
-2. **Stop all v9 `WakeupOutboxWorker` processes**, wait for any in-flight DB claims to roll back or commit and for queued Redis `await_timeout` / `fail_turn` commands and runners to finish settling, then **disable all PG and Redis writes**.
+2. **Stop all v9 `WakeupOutboxWorker` processes**, wait for in-flight DB claims to roll back or commit and for queued Redis `await_timeout` / `fail_turn` commands and runners to finish settling. Stop every backend replica and remaining worker. Verify they stay down and no application can write to PostgreSQL or Redis. Keep both stores available for maintenance.
 3. **Preserve ordinary queued Redis `:controls` in original FIFO order**; verify zero live `:turn` leases, zero Watchdog `claims`/`turn_states`/`active_turns`, zero queued `await_timeout` or `fail_turn` controls, and zero active terminals.
-4. **Take a matched quiescent backup** of both PostgreSQL (v9) and Redis before running the cutover.
+4. **Take a matched quiescent backup** of PostgreSQL (v9, including sequences and ACLs) and Redis for this Home. Record both backup IDs against the same freeze point and verify the restore path before proceeding. If writers resume, repeat the freeze, backups and manifest export.
 
 ---
 
@@ -83,6 +90,10 @@ If any check fails, the exporter writes diagnostics to `--manifest-json`, delete
 
 Run as the schema owner (or superuser; newly created tables and sequences automatically adopt the existing `schema_version` owner).
 
+Use the same database, `target_schema` and roles for both scripts. Specify `read_only_role` explicitly: use the configured Agent SQL role, distinct from owner and writer, or pass `-v read_only_role=''` **on both commands** when Agent SQL is disabled. If omitted, the first script uses `kodex_sql_ro` only when present; the second assumes it exists. An empty value skips role-specific grants and checks; it does not revoke an old role's grants.
+
+Omit `app_role` only when the backend runs as owner. For a separate writer pass the **same** `-v app_role=kodex_app` both times. The first script grants core access; the second rebuilds Cloud tables and cannot rely on their old ACLs.
+
 ### Single-role deployment
 
 ```sh
@@ -114,17 +125,46 @@ Inside one `BEGIN ... COMMIT` transaction with `SET LOCAL search_path TO pg_cata
 
 ---
 
-## 4. Post-Migration Verification
+## 4. Verify v10 with writers stopped
 
-1. Verify `SELECT version FROM <schema>.schema_version WHERE singleton;` returns `10`.
-2. Verify re-running `v9-to-v10.sql` fails closed (`Expected PostgreSQL schema_version = 9, found 10`).
-3. Verify `read_only_role` can run `SELECT * FROM <schema>.agents LIMIT 1;` and `SELECT * FROM <schema>.session_catalog_view LIMIT 5;`, while receiving `42501` (`permission denied`) on all 7 `CorePrivateTables`, `schema_version`, and all sequences (`scheduler_ticket_seq`, `terminal_ref_seq`, `event_await_id_seq`, and identity sequences).
-4. Start the v10 Cloud Backend; confirm `requireKodexPostgresSchema` and `verifyReadOnlySqlRole` pass before reopening external ingress.
+1. In a fresh owner session verify `SELECT version FROM <schema>.schema_version WHERE singleton;` returns exactly one row, `10`. Reconcile schedules, waits, jobs and interests against the frozen manifest. Check `stopped_through = turn_clock`, `active_lease_id IS NULL` and `completion_epoch = 0` for every agent.
+2. Apply the ACL checks below to the v10 objects, including `cloud_openai_credentials` if present. In the **isolated drill only**, confirm replay fails with `Expected PostgreSQL schema_version = 9, found 10`.
+3. **Target v10 only:** start the matching v10 Cloud Backend. Confirm `requireKodexPostgresSchema` and, when configured, `verifyReadOnlySqlRole` pass before reopening ingress. **Target v11:** keep writers stopped and proceed to section 5.
+
+### Effective ACL checks at each checkpoint
+
+Check the actual runtime roles, including inherited grants and column privileges, by target namespace and relation OID. Check each required privilege separately: a comma-separated list passed to a PostgreSQL `has_*_privilege` function means **any**, not all.
+
+- The writer needs schema `USAGE`, `SELECT` on `schema_version` and both views, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on core data tables, and both `USAGE` and `SELECT` on every managed sequence (including identity sequences). At v11 check the same DML on all rebuilt and new Cloud tables, including `cloud_backend_metadata`. Verify the writer can read the backend identity using its own role before v11 startup.
+- When enabled, `read_only_role` needs schema `USAGE` without `CREATE` and `SELECT` only on `agents`, `agent_commits`, `acp_client_configs`, `session_catalog_view` and `agent_timeline_preview_view`. Verify `SELECT * FROM <schema>.agents LIMIT 1;` and `SELECT * FROM <schema>.session_catalog_view LIMIT 5;` succeed. Check for no write privileges, including PostgreSQL 17 `MAINTAIN`.
+- Neither `PUBLIC` nor the read-only role may access any of the seven private core tables, Cloud tables, `schema_version` or sequences. As the configured read-only role, expect `42501` (`permission denied`) on `SELECT * FROM <schema>.<private_relation> LIMIT 0;` for each. Check `has_any_column_privilege` as well as table grants; use `has_sequence_privilege` for `SELECT`, `UPDATE` and `USAGE` without advancing sequences. Stop on any mismatch and have the owner correct the grants or inherited membership.
 
 ---
 
-## 5. Rollback & Disaster-Recovery Boundaries
+## 5. Continue to v11 in the same outage (v11 target only)
 
-- **If `v9-to-v10.sql` fails**: the single PostgreSQL transaction rolls back atomically with zero partial DDL or data changes. Fix the reported cause, re-export the manifest, and retry.
-- **If `v9-to-v10.sql` committed, before reopening v10 traffic**: restore **both** the matching quiescent v9 PostgreSQL backup and pre-cutover Redis snapshot together before restarting v9. Never start a v9 backend against a v10 schema.
+After confirming v10, run the second script as owner in a new `psql` session. Keep the release tree intact: the script includes `agent-storage/postgres/src/main/resources/cloud-v11.sql` relative to its own location. Do not pass the v9 manifest again.
+
+```sh
+# Separate writer. For owner-only use "$DATABASE_URL" and omit the app_role line.
+psql -X "$OWNER_DATABASE_URL" \
+    -v target_schema=kodex \
+    -v app_role=kodex_app \
+    -v read_only_role=kodex_sql_ro \
+    -f scripts/maintenance/v10-to-v11.sql
+```
+
+1. As owner, repeat the version query in a fresh session and require exactly one row, `11`. Repeat the ACL checks, including `cloud_oauth_attempts`, `cloud_device_auth` and `cloud_passkey_challenges`.
+2. Verify session paths in `session_catalog_view` match root `agents`, existing backend identity is preserved and provider IDs, protocols and generations match the authoritative source. An already migrated provider list can legitimately be empty; do not reimport deleted accounts from stale `cloud_openai_credentials`. Resolve ambiguous legacy layouts before retrying. Confirm the release can decode every stored protocol, including `deepseek_responses` if present.
+3. Only after these checks start the v11 backend with external ingress still closed. Verify schema and configured read-only role checks, then trace a controlled job through the event ledger and Redis controls to a single consumer-visible result. Check for stuck outbox deliveries and old workers before reopening ingress and restoring normal supervision.
+
+---
+
+## 6. Rollback & Disaster-Recovery Boundaries
+
+- **Unknown commit result:** keep writers stopped. Wait for the original transaction to finish, then check the target schema's singleton version in a fresh owner session. Never replay on a lost connection or manually decrement `schema_version`.
+- **Still at 9:** the first transaction did not commit. Fix the cause, re-export the manifest and retry the first step.
+- **At 10:** the first commit stands even if the second transaction rolled back. Recheck section 4 and, for a v11 target, fix the cause and retry only `v10-to-v11.sql`. **At 11:** do not rerun either script; resume v11 verification.
+- **Return to v9:** close ingress, stop all writers again and keep automatic restarts disabled. Restore PostgreSQL and Redis from the **same v9 freeze pair** in section 1. Verify the database, schema version `9`, Redis prefixes, saved FIFO controls and identity watermarks before starting only the matching v9 backend. Never combine restored PostgreSQL with live Redis or point v9 at v10/v11.
+- **If any new writer ran**, even before ingress reopened, account for post-backup writes, deliveries and issued identities before restoring. A pre-cutover pair alone cannot undo external effects or preserve later watermarks.
 - **Disaster-recovery honesty boundary**: once-only event identity injectivity relies on non-regressing sequences (`terminal_ref_seq`, `event_await_id_seq`, `scheduler_ticket_seq`) and per-entity counters (`cache_nonce`, `turn_clock`, `completion_epoch`, `fire_seq`). If an outage requires restoring an older backup whose per-entity watermarks cannot be recovered, rotate the logical Kodex Home and clear Redis keyspace/cursors rather than attempting partial `setval` repair.
