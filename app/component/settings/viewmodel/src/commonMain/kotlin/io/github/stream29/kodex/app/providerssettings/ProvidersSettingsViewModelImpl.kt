@@ -13,6 +13,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
@@ -492,7 +493,7 @@ private class DefaultProvidersSettingsViewModel(
         val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
         if (current.token != token || current.saving) return
         val protocol = current.draft.protocol
-        val allowed = protocol.settingsCapabilities()
+        val allowed = protocol.maxCapabilities()
         val updated = transform(current.draft)
         val bounded = updated.copy(
             protocol = protocol,
@@ -731,7 +732,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        val allowed = provider.protocol.settingsCapabilities()
+        val allowed = provider.protocol.maxCapabilities()
         if (enabled && capability !in allowed) {
             setDetailError(providerId, "${provider.protocol.displayLabel()} does not support ${capability.name}.")
             return

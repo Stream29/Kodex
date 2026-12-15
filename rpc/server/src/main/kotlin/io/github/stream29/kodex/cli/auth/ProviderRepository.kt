@@ -217,16 +217,9 @@ public interface ProviderRepository {
     public suspend fun delete(id: String): Boolean
 }
 
-/** Remove this write gate when the independent search route is available. */
-public fun ProviderProtocol.disabledCapabilityError(capabilities: Set<ProviderCapability>): ProviderMutationResult.Invalid? =
-    if (this == ProviderProtocol.DeepSeekResponses && ProviderCapability.WebSearch in capabilities) {
-        ProviderMutationResult.Invalid("DeepSeek web search is not yet available.")
-    } else null
-
 /** Shared post-merge validation for both persistence engines. */
 public fun StoredProvider.validatePatch(request: UpdateProviderRequest): ProviderMutationResult.Invalid? {
     val caps = request.capabilities ?: capabilities
-    protocol.disabledCapabilityError(caps)?.let { return it }
     return try {
         protocol.validateConfiguration(
             caps,
@@ -362,7 +355,6 @@ public class InMemoryProviderRepository : ProviderRepository {
         request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult = mutex.withLock {
-        request.protocol.disabledCapabilityError(request.capabilities)?.let { return@withLock it }
         val trimmedLabel = request.label.trim()
         val trimmedBaseUrl = request.resolvedBaseUrl
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)

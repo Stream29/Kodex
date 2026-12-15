@@ -266,17 +266,12 @@ public class BackendGlobalService internal constructor(
     // --- Global Provider Tools ---
 
     override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
-        val target = account.providerStore.resolveWebSearchTarget()
+        val route = account.providerStore.resolveWebSearchTarget { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
             ?: throw globalRejection(
                 BusinessErrorCode.UNAVAILABLE,
                 "No Web Search provider is configured in Settings > Providers > Tool routing.",
             )
-        client.searchForCli(
-            commands = commands,
-            sessionId = "global",
-            model = DefaultWebSearchModel,
-            target = target,
-        )
+        client.searchForCli(commands, sessionId = "global", route = route)
     }
 
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {

@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
-import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
@@ -139,11 +138,6 @@ public fun ProviderProtocol.displayLabel(): String = when (this) {
     ProviderProtocol.CodexApi -> "Codex API"
     ProviderProtocol.DeepSeekResponses -> "DeepSeek Responses"
 }
-
-/** Independent DeepSeek search is not yet available in tool routing. */
-public fun ProviderProtocol.settingsCapabilities(): Set<ProviderCapability> =
-    if (this == ProviderProtocol.DeepSeekResponses) maxCapabilities() - ProviderCapability.WebSearch
-    else maxCapabilities()
 
 public fun ProviderProtocol.compactionKinds(): List<CompactionStrategyKind> =
     if (this == ProviderProtocol.DeepSeekResponses) CompactionStrategyKind.entries - CompactionStrategyKind.RemoteV2
@@ -387,9 +381,7 @@ public data class ProvidersSettingsState(
         get() = providerCatalogs.map { it.provider }
 
     public val webSearchProviders: List<ProviderSummary>
-        get() = providers.filter {
-            ProviderCapability.WebSearch in it.capabilities && ProviderCapability.WebSearch in it.protocol.settingsCapabilities()
-        }
+        get() = providers.filter { ProviderCapability.WebSearch in it.capabilities }
 
     public val imageProviders: List<ProviderSummary>
         get() = providers.filter { ProviderCapability.Image in it.capabilities }

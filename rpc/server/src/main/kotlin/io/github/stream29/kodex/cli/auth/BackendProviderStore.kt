@@ -38,7 +38,10 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
@@ -52,6 +55,8 @@ import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.server.DefaultWebSearchModel
+import io.github.stream29.kodex.rpc.server.WebSearchTarget
 import io.github.stream29.kodex.rpc.server.globalRejection
 import io.github.stream29.kodex.rpc.server.credentialFailure
 import io.github.stream29.kodex.rpc.server.diagnostic
@@ -85,6 +90,8 @@ private val BackendSettings.preferredLlmProviderId: String?
     get() = (newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
 
 private val ProviderStoreLogger = KotlinLogging.logger {}
+// Alpha Search support is verified independently of membership in the Responses catalog.
+private val DeepSeekSearchModels = listOf(OpenAiModelId("deepseek-flash"), OpenAiModelId("deepseek-v4-pro"))
 internal const val DefaultChatGptBaseUrl: String = "https://chatgpt.com/backend-api/codex"
 internal const val DefaultChatGptAccountBaseUrl: String = "https://chatgpt.com/backend-api"
 
@@ -224,11 +231,27 @@ public class BackendProviderStore(
     internal suspend fun resolveDefaultExecutionLlmProviderId(): String? =
         resolveCreationCatalog(settingsStore.settings.value.preferredLlmProviderId)?.provider?.id
 
-    public suspend fun resolveWebSearchTarget(): ProviderTarget? = writes.withLock {
+    internal suspend fun resolveWebSearchTarget(onIncompatible: (String) -> Nothing): WebSearchTarget? = writes.withLock {
         val id = settingsStore.settings.value.toolRouting.webSearchProviderId ?: return@withLock null
         val record = loadedRecords[id] ?: return@withLock null
         if (ProviderCapability.WebSearch !in record.capabilities) return@withLock null
-        record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+        val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) ?: return@withLock null
+        when (record.protocol) {
+            ProviderProtocol.ChatGptOAuth -> WebSearchTarget(target, DefaultWebSearchModel, ReasoningEffort.Medium)
+            ProviderProtocol.CodexApi -> null
+            ProviderProtocol.DeepSeekResponses -> {
+                val models = if (ProviderCapability.Llm in record.capabilities) {
+                    catalogManager.snapshots.value[id]?.models.orEmpty()
+                } else target.protocol.builtInCatalog
+                DeepSeekSearchModels.firstNotNullOfOrNull { model ->
+                    val row = exactModelOrNull(models, model) ?: return@firstNotNullOfOrNull null
+                    val effort = row.defaultReasoningLevel
+                    if (effort is ReasoningEffort.Known && effort in row.availableReasoningEfforts(target.protocol)) {
+                        WebSearchTarget(target, model, effort)
+                    } else null
+                } ?: onIncompatible("Web Search provider '$id' has no compatible model with a valid default reasoning effort.")
+            }
+        }
     }
 
     public suspend fun resolveImageTarget(): Pair<ProviderTarget, String?>? = writes.withLock {

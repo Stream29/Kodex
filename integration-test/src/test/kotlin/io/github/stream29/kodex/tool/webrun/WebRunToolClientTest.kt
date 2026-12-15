@@ -29,7 +29,7 @@ private fun OpenAiClient.webRunClient(): WebRunToolClient =
     WebRunToolClient(
         client = this,
         sessionId = testSessionId(),
-        modelProvider = { ResponsesTestModel },
+        model = ResponsesTestModel,
     )
 
 private suspend fun WebRunToolClient.runOutputOrFail(commands: SearchCommands): String {
