@@ -55,7 +55,7 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is UnstableSnapshot -> TrackKind.P
     is AskUserSnapshot -> TrackKind.A
     is LlmRequestMeta.Usage, is LlmRequestMeta.Initialization, is LlmRequestMeta.Compaction,
-    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit,
+    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit, is StableResponsesObservation,
     -> TrackKind.O
 }
 
