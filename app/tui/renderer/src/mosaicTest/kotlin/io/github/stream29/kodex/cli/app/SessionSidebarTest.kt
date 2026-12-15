@@ -18,7 +18,7 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.SnapshotStrategy
 import com.jakewharton.mosaic.testing.TestMosaic
-import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.testing.runMosaicTest as runScene
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
@@ -58,7 +58,9 @@ import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1026,8 +1028,13 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     // Release outside the row to leave focus without activating Open output.
                     sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
                     sendMouseEvent(MouseEvent(43, row, MouseEvent.Type.Release))
-                    awaitSnapshot()
-                    val line = draw().render(AnsiLevel.TRUECOLOR, false).lines()[row]
+                    // Hover can produce a frame before the focus change has been drawn.
+                    var line: String
+                    var frames = 0
+                    do {
+                        awaitSnapshot()
+                        line = draw().render(AnsiLevel.TRUECOLOR, false).lines()[row]
+                    } while (++frames < 5 && ";4m" !in line && "\u001B[4m" !in line)
                     assertTrue(";4m" in line || "\u001B[4m" in line, line)
                     assertFalse("\u001B[7m" in line || ";7m" in line || "\u001B[7;" in line, line)
                 }
@@ -1151,6 +1158,18 @@ private class TestTerminal(
 
 private fun terminalMap(vararg terminals: AgentTerminal): Map<EnvironmentTerminalRef, AgentTerminal> =
     terminals.associateBy(AgentTerminal::id)
+
+// Drive each scene's frame clock, recomposition and snapshot reads on one dispatcher, like the TUI.
+private suspend fun runMosaicTest(
+    snapshotStrategy: SnapshotStrategy<String>? = null,
+    block: suspend TestMosaic<String>.() -> Unit,
+) =
+    withContext(Dispatchers.Default.limitedParallelism(1)) {
+        val run: suspend TestMosaic<String>.() -> Unit = {
+            try { block() } finally { cancel() }
+        }
+        if (snapshotStrategy == null) runScene(block = run) else runScene(snapshotStrategy, block = run)
+    }
 
 private class TestHistoryIndexViewModel(
     entries: List<HistoryIndexEntry>,
