@@ -390,15 +390,12 @@ private fun sse(vararg frames: CliStreamFrame): String = frames.joinToString("",
 internal suspend fun withCliSandbox(block: suspend (Path) -> Unit) {
     val fs = SystemCoroutineFileSystem
     val root = Path(SystemTemporaryDirectory, "kodex-cli-wire-${Random.nextLong().toULong()}")
-    fs.createDirectories(root)
-    suspend fun delete(path: Path) {
-        val meta = fs.metadataOrNull(path) ?: return
-        if (meta.isDirectory) fs.list(path).forEach { delete(it) }
-        fs.delete(path)
-    }
+    fs.createDirectories(root, mustCreate = true)
     try {
         block(root)
     } finally {
-        delete(root)
+        // Logout may already have removed the only file. Avoid enumerating an empty directory on Windows.
+        fs.delete(Path(root, DefaultAuthConfigFileName), mustExist = false)
+        fs.delete(root)
     }
 }
