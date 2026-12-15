@@ -177,7 +177,10 @@ class ClientAgentFileOperationsTest {
                 suspend fun execute(id: String, operation: EnvironmentOperation): EnvironmentOperationResult {
                     val call = ExecutionCallId(id)
                     server.dispatch(envId, call, operation)
-                    return assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(call).outcome).result
+                    val outcome = server.awaitResult(call).outcome
+                    return assertIs<EnvironmentCallOutcome.Succeeded>(
+                        outcome, "$id: ${(outcome as? EnvironmentCallOutcome.ToolError)?.message}",
+                    ).result
                 }
                 fs.writeString(Path(dir, "text"), "abcdef")
                 val preflight = EnvironmentOperation.ReadFile("text", workingDirectory, "not-requested")

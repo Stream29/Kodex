@@ -11,7 +11,6 @@ import io.ktor.utils.io.core.*
 import kotlinx.cinterop.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import platform.posix.size_t
 import kotlin.concurrent.Volatile
@@ -65,7 +64,8 @@ internal class KodexCurlHttpResponseBody(
                 // The next Curl callback observes the write failure.
             } finally {
                 paused = false
-                onUnpause()
+                // A reader abort still needs a Curl callback to retire the transfer.
+                if (!bodyChannel.isClosedForWrite || bodyChannel.closedCause != null) onUnpause()
             }
         }
     }
@@ -80,8 +80,15 @@ internal class KodexCurlHttpResponseBody(
     }
 
     override fun close(cause: Throwable?) {
-        if (bodyChannel.isClosedForWrite) return
-        bodyChannel.close(cause)
-        cancel(cause as? CancellationException ?: CancellationException(cause))
+        if (cause == null) {
+            // ByteWriteChannel.close(null) starts a second, suspending flush when the
+            // tail fills the channel. ByteChannel.close() publishes EOF synchronously
+            // and wakes the existing writer without waiting for the reader to drain.
+            if (!job.isCancelled) bodyChannel.close()
+            job.complete()
+        } else {
+            bodyChannel.cancel(cause)
+            job.cancel(cause as? CancellationException ?: CancellationException(cause))
+        }
     }
 }
