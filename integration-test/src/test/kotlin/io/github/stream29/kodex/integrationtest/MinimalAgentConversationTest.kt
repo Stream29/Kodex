@@ -204,7 +204,11 @@ private fun integrationRuntime(
 private object IntegrationFixtureExecClient : SpawnTerminalClient {
     override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart =
         throw SpawnTerminalToolException("The integration fixture provides only media reading.")
 
     override fun close(): Unit = Unit
