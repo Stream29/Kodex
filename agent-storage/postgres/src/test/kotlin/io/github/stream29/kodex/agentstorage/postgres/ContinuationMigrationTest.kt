@@ -68,7 +68,7 @@ val continuationMigrationTest by testSuite {
                 createV6Layout()
                 for (id in (1..5) + blocked.map { it.first }) {
                     insertTestAgent(id, path = if (id in setOf(2, 4)) "/acp" else "/responses")
-                    insertTestSession(id)
+                    insertLegacySession(id)
                 }
                 exec(
                     """

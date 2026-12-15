@@ -402,7 +402,7 @@ private fun <T> JdbcTransaction.appendBatch(
             }
         }
     }
-    if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, normalizedTimestamp, settings, clearArchivedAt = clearArchivedAt)
+    if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, normalizedTimestamp, clearArchivedAt = clearArchivedAt)
     return WriteOutcome(
         TimelineHead(locked.revertClock, commitIndex),
         result,
@@ -616,7 +616,7 @@ public class PostgresAgentStorage private constructor(
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
     private val onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)?,
-    private val onSessionGroupsChanged: ((Set<AgentCwd>) -> Unit)?,
+    private val onSessionGroupsChanged: (() -> Unit)?,
     initialHead: TimelineHead,
 ) : MutableObservableKodexAgentStorage, DynamicEventAgentStorage {
     public constructor(
@@ -625,7 +625,7 @@ public class PostgresAgentStorage private constructor(
         dispatcher: CoroutineDispatcher = database.ioDispatcher,
         requireAccess: () -> Unit = {},
         onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
-        onSessionGroupsChanged: ((Set<AgentCwd>) -> Unit)? = null,
+        onSessionGroupsChanged: (() -> Unit)? = null,
     ) : this(
         database = database,
         agentId = agentId.also { require(it.value >= 0) { "Agent ID must be non-negative: $it" } },
@@ -643,7 +643,7 @@ public class PostgresAgentStorage private constructor(
             dispatcher: CoroutineDispatcher = database.ioDispatcher,
             requireAccess: () -> Unit = {},
             onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)? = null,
-            onSessionGroupsChanged: ((Set<AgentCwd>) -> Unit)? = null,
+            onSessionGroupsChanged: (() -> Unit)? = null,
         ): PostgresAgentStorage {
             require(agentId.value >= 0) { "Agent ID must be non-negative: $agentId" }
             val initialHead = database.suspendTransaction(dispatcher) {
@@ -700,21 +700,12 @@ public class PostgresAgentStorage private constructor(
             withContext(NonCancellable) {
                 withContext(dispatcher) {
                     requireAccess()
-                    val (outcome, groups) = database.suspendTransactionRetryingDrift {
+                    val outcome = database.suspendTransactionRetryingDrift {
                         val locked = lockForWrite?.invoke(this) ?: lockSelfInTree(lockParentAscending)
-                        val notifyCatalog = onSessionGroupsChanged != null
-                        val before = if (notifyCatalog) sessionCatalogGroup(agentId) else null
-                        val outcome = block(locked)
-                        val groups = if (outcome.catalogChanged && notifyCatalog) {
-                            val after = sessionCatalogGroup(agentId)
-                            setOfNotNull(before, after)
-                        } else {
-                            emptySet()
-                        }
-                        outcome to groups
+                        block(locked)
                     }
                     outcome.head?.let(::publishTimelineHead)
-                    if (groups.isNotEmpty()) onSessionGroupsChanged?.invoke(groups)
+                    if (outcome.catalogChanged) onSessionGroupsChanged?.invoke()
                     if (outcome.head != null) onHistoryChanged?.invoke(outcome.changedTypes)
                     outcome.result
                 }
@@ -2007,7 +1998,7 @@ public class PostgresAgentStorage private constructor(
             answer = AskUserAnswer(response, normalizedTimestamp, resolvedEpoch = locked.revertClock),
         )
         entries[position] = answered
-        val reopened = if (locked.isRoot) false else reopenAgentWithEpochInTransaction(agentId).transitioned
+        if (!locked.isRoot) reopenAgentWithEpochInTransaction(agentId)
         val outcome = appendBatch(
             sqlAgentId = sqlAgentId,
             locked = locked,
@@ -2043,7 +2034,7 @@ public class PostgresAgentStorage private constructor(
             ownerTargetEpochOverride = locked.revertClock,
         )
         persistEffects(answered, locked.revertClock)
-        outcome.copy(catalogChanged = outcome.catalogChanged || reopened)
+        outcome
     }
 
     public override suspend fun cancelAskUser(

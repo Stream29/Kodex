@@ -81,8 +81,6 @@ import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
@@ -141,7 +139,6 @@ public class PostgresKodexSessionRepository internal constructor(
     )
 
     public override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
-    public val sessionGroupsNonce: Flow<Long> = projections.catalogNonce
     /** Invalidates root and child catalog metadata, committed history and running state. */
     public val sessionCatalogNonce: Flow<Long> = projections.catalogNonce
 
@@ -527,21 +524,8 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         projections.getEntry(rootAgentId)
 
-    public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = projections.catalogNonce
-        .map { nonce -> nonce to projections.groupFingerprint(cwd) }
-        .distinctUntilChanged { old, new -> old.second == new.second }
-        .map { it.first }
-
     public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
         projections.runningAgents(agentIds)
-
-    public suspend fun listSessionGroups(): List<StoredSessionGroup> = projections.listSessionGroups()
-
-    public suspend fun listSessionsInGroup(
-        cwd: AgentCwd,
-        includeArchived: Boolean,
-        limit: Int?,
-    ): StoredSessionGroupPage = projections.listSessionsInGroup(cwd, includeArchived, limit)
 
     public override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = dbTransaction { queryAgentCwd(agentId) }
 

@@ -46,7 +46,7 @@ val v7ToV8MigrationTest by testSuite {
             db.migrate(v6ToV7Migration)
             db.transaction {
                 insertTestAgent(1)
-                insertTestSession(1)
+                insertLegacySession(1)
                 val rows = listOf(
                     0 to ("tool_command_execution" to """{"type":"command_execution_tool_event","call_id":"call_spawn_1","item_id":"fc_spawn_1","action":{"type":"spawn_terminal","arguments":{"cmd":"echo hi","name":"Say hello","timeout":5,"notify_on_exit":false,"max_output_tokens":4096}},"result":{"type":"output","value":{"chunk_id":"c1","wall_time_seconds":0.25,"exit_code":0,"original_token_count":1,"output":"hi","terminal_id":"${DrillTerminalRef.value}","status":"exited"}}}"""),
                     1 to ("tool_command_execution" to """{"type":"command_execution_tool_event","call_id":"call_exec_full","item_id":"fc_exec_full","action":{"type":"exec_command","arguments":{"cmd":"./gradlew check","name":"Run project checks","workdir":"/repo/sub","shell":"/bin/zsh","yield_time_ms":10000,"max_output_tokens":20000}},"result":{"type":"output","value":{"chunk_id":"c2","wall_time_seconds":1.5,"exit_code":0,"original_token_count":12,"output":"BUILD SUCCESSFUL"}}}"""),

@@ -159,9 +159,17 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(actualCommitCols.toSet(), commits.columns.map { it.name }.toSet())
             val catalog = schema.relations.single { it.name == "session_catalog_view" }
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("archived_at", "TIMESTAMPTZ", true)))
-            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("session_lifecycle", "TEXT", false)))
+            // PostgreSQL does not propagate table NOT NULL constraints to view attributes.
+            assertTrue(catalog.derived)
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("session_lifecycle", "TEXT", true)))
             assertFalse(catalog.columns.any { it.name == "completion_status" })
-            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("frontier_is_error", "BOOLEAN", false)))
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("frontier_is_error", "BOOLEAN", true)))
+            assertTrue(agents.indices.any { "idx_agents_roots_cwd" in it })
+            db.transaction { exec("ALTER TABLE agents ADD COLUMN sql_discovery_probe TEXT") }
+            assertEquals(
+                PostgresAgentSqlColumn("sql_discovery_probe", "TEXT", true),
+                engine.schema().relations.single { it.name == "agents" }.columns.last(),
+            )
             assertTrue(schema.payloadPaths.keys.containsAll(listOf("continuation", "continuation_invalid", "retry", "error")))
             assertEquals(listOf("$.message"), schema.payloadPaths["message_commit"])
             val preview = schema.relations.single { it.name == "agent_timeline_preview_view" }
@@ -199,9 +207,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 insertTestAgent(12, path = "/work")
                 SessionsTable.insert {
                     it[rootAgentId] = 12
-                    it[cwdEnvironment] = StorageTestDaemonId
                     it[name] = "demo"
-                    it[cwdPath] = "/work"
                 }
                 AgentCommitsTable.insert {
                     it[agentId] = 12
@@ -241,9 +247,29 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
             // PostgreSQL rejects every core private table and schema_version even on the read-only pool directly.
             assertV7InternalReadsDenied(db)
-            for (privateTable in CorePrivateTables + "schema_version") {
-                assertTrue(engine.schema().relations.none { it.name == privateTable }, privateTable)
+            verifyReadOnlySqlRole(db, readPgTestEnv().roCredentials.username)
+            val visible = engine.schema().relations.map { it.name }
+            assertTrue(CorePrivateTables.containsAll(listOf("cloud_oauth_attempts", "cloud_device_auth", "cloud_passkey_challenges")))
+            for (privateTable in CorePrivateTables + CorePrivateSequences + "schema_version") {
+                assertFalse(privateTable in visible, privateTable)
                 assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM $privateTable").error?.code, privateTable)
+            }
+            assertEquals(
+                listOf(listOf(JsonPrimitive("on"), JsonPrimitive("on"))),
+                engine.query("SELECT current_setting('default_transaction_read_only'), current_setting('transaction_read_only')").rows,
+            )
+            for (sql in listOf(
+                "SET ROLE NONE", "RESET ROLE", "SET TRANSACTION READ WRITE", "COMMIT",
+                "SELECT pg_catalog.\"set_config\" /* test */ ('application_name', 'changed', false)",
+                "SELECT pg_notify('test', 'changed')",
+                "SELECT pg_try_advisory_lock(42)",
+                "WITH changed AS (DELETE FROM agents RETURNING *) SELECT * FROM changed",
+            )) {
+                assertEquals(PostgresAgentSqlError.DENIED, engine.query(sql).error?.code, sql)
+            }
+            assertNull(engine.query("WITH sessions AS (SELECT 'pg_notify(' AS name) SELECT * FROM sessions").error)
+            for (sql in listOf("-- nothing", "SELECT '\u0000'", "SELECT 1; /* test */ SELECT 2")) {
+                assertEquals(PostgresAgentSqlError.INVALID_INPUT, engine.query(sql).error?.code, sql)
             }
 
             // Reject DML writes & DDL
@@ -346,22 +372,47 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("concurrent queries use all configured slots and only reject overflow with BUSY") {
+    test("a leaked private column grant blocks query and discovery until revoked") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
-            assertFailsWith<IllegalArgumentException> { PostgresAgentSql(db, maxConcurrentQueries = 0) }
-            val defaultPool = PostgresConfig(host = "localhost", database = "unused").readOnlyPool
-            assertEquals(8, PostgresAgentSqlMaxConcurrentQueries)
-            assertEquals(PostgresAgentSqlMaxConcurrentQueries, defaultPool.maximumPoolSize)
-            assertEquals(2, defaultPool.minimumIdle)
-            val limit = 2
-            val engine = PostgresAgentSql(db, maxConcurrentQueries = limit)
-            // Start each query through admission before probing overflow, without a scheduling delay.
-            val queries = List(limit) {
-                async(start = CoroutineStart.UNDISPATCHED) { engine.query("SELECT pg_sleep(0.5)") }
+            val engine = PostgresAgentSql(db)
+            val role = quotePostgresIdentifier(readPgTestEnv().roCredentials.username)
+            db.transaction { exec("GRANT SELECT (name) ON sessions TO $role") }
+            try {
+                assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT name FROM sessions").error?.code)
+                assertFailsWith<IllegalStateException> { engine.schema() }
+            } finally {
+                db.transaction { exec("REVOKE SELECT (name) ON sessions FROM $role") }
             }
-            assertEquals(PostgresAgentSqlError.BUSY, engine.query("SELECT 1").error?.code)
-            for (query in queries) assertNull(query.await().error)
             assertNull(engine.query("SELECT 1").error)
+        }
+    }
+
+    test("query and schema fail closed without the dedicated role") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            val engine = PostgresAgentSql(db)
+            assertEquals(PostgresAgentSqlError.UNAVAILABLE, engine.query("SELECT 1").error?.code)
+            assertFailsWith<IllegalStateException> { engine.schema() }
+        }
+    }
+
+    test("pool checkout queues and counts against the query deadline") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            val pool = checkNotNull(db.readOnlyDataSource)
+            val held = mutableListOf<java.sql.Connection>()
+            try {
+                repeat(pool.maximumPoolSize) { held += pool.connection }
+                val engine = PostgresAgentSql(db, deadlineMillis = 2000L)
+                val queued = async(start = CoroutineStart.UNDISPATCHED) { engine.query("SELECT 1") }
+                val start = TimeSource.Monotonic.markNow()
+                val expired = PostgresAgentSql(db, deadlineMillis = 100L).query("SELECT 2")
+                assertEquals(PostgresAgentSqlError.TIMEOUT, expired.error?.code)
+                assertTrue(start.elapsedNow() < 1500.milliseconds)
+                assertFalse(queued.isCompleted)
+                held.removeAt(0).close()
+                assertNull(queued.await().error)
+            } finally {
+                held.forEach { it.close() }
+            }
         }
     }
 
@@ -375,8 +426,8 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val timeoutElapsed = timeoutStart.elapsedNow()
             val timeoutError = assertNotNull(timedOut.error)
             assertEquals(PostgresAgentSqlError.TIMEOUT, timeoutError.code)
-            assertTrue("SQLSTATE 57014" in timeoutError.message, timeoutError.message)
-            assertTrue("statement timeout" in timeoutError.message, timeoutError.message)
+            // Server and caller enforce the same deadline. Either cancellation can win the race.
+            assertTrue("SQLSTATE 57014" in timeoutError.message || "deadline exceeded" in timeoutError.message, timeoutError.message)
             assertTrue(timeoutElapsed < 3500.milliseconds, "Expected ~1000ms server timeout, took $timeoutElapsed")
 
             // Pool remains healthy after evicting the timed-out connection.
@@ -419,7 +470,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("enforces streaming budgets (1000 rows, 1 MiB JSON, 256 KiB cell) and typed JSON cell encodings") {
+    test("enforces streaming budgets (1000 rows, 1 MiB JSON) and typed JSON cell encodings") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
             val engine = PostgresAgentSql(db)
 
@@ -448,7 +499,9 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertTrue(encodedSize <= PostgresAgentSqlResultBytes, "Encoded JSON $encodedSize exceeded 1 MiB limit.")
             assertTrue((bytesResult.rows?.size ?: 0) in 40..60, "Expected ~50 rows of 20 KiB, got ${bytesResult.rows?.size}")
 
-            // 3. 256 KiB single cell rejection
+            // 3. Large cells may use the available row budget, including JSON escaping.
+            assertNull(engine.query("SELECT repeat('a', 300000)").error)
+            assertEquals(PostgresAgentSqlError.VALUE_TOO_LARGE, engine.query("SELECT repeat(chr(10), 600000)").error?.code)
             val hugeCell = engine.query("SELECT repeat('a', ${PostgresAgentSqlCellBytes + 1024})")
             assertEquals(PostgresAgentSqlError.VALUE_TOO_LARGE, hugeCell.error?.code)
 

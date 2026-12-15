@@ -331,14 +331,14 @@ private fun PostgresDatabase.exportV9Manifest(
     return Triple(code, output, stagingSqlFile)
 }
 
-private fun PostgresDatabase.runV9ToV10Psql(
+internal fun PostgresDatabase.runMigrationPsql(
+    script: File,
     manifestSqlFile: File?,
     readOnlyRole: String = readPgTestEnv().roCredentials.username,
     appRole: String? = null,
     useSchemaAlias: Boolean = false,
 ): Pair<Int, String> {
     val env = readPgTestEnv()
-    val script = locateV9ToV10Script()
     val cmd = buildList {
         addAll(listOf("psql", "-X", "-w", "-h", env.host, "-p", env.port.toString(), "-d", env.database, "-U", env.appCredentials.username))
         addAll(listOf("-v", "${if (useSchemaAlias) "schema" else "target_schema"}=${config.schema}"))
@@ -353,6 +353,18 @@ private fun PostgresDatabase.runV9ToV10Psql(
     }.start()
     val output = proc.inputStream.bufferedReader().use { it.readText() }
     return proc.waitFor() to output
+}
+
+internal fun PostgresDatabase.runV9ToV10Psql(
+    manifestSqlFile: File?,
+    readOnlyRole: String = readPgTestEnv().roCredentials.username,
+    appRole: String? = null,
+    useSchemaAlias: Boolean = false,
+): Pair<Int, String> =
+    runMigrationPsql(locateV9ToV10Script(), manifestSqlFile, readOnlyRole, appRole, useSchemaAlias)
+
+internal fun PostgresDatabase.assertSameCatalogAs(fresh: PostgresDatabase, roRole: String) {
+    assertEquals(fresh.inspectSchemaStructure(roRole), inspectSchemaStructure(roRole))
 }
 
 private fun PostgresDatabase.inspectSchemaStructure(roRole: String): SchemaStructureSnapshot = transaction {
@@ -630,7 +642,7 @@ private fun PostgresDatabase.inspectSchemaStructure(roRole: String): SchemaStruc
     )
 }
 
-private fun PostgresDatabase.scalarLongV10(sql: String): Long =
+internal fun PostgresDatabase.scalarLongV10(sql: String): Long =
     jdbcDataSource.connection.use { conn ->
         conn.createStatement().use { stmt ->
             stmt.executeQuery(sql).use { rs -> check(rs.next()); rs.getLong(1) }
@@ -657,7 +669,8 @@ val v9ToV10MigrationTest by testSuite {
     test("v9 to v10 produces 100% catalog isomorphism with fresh v10, conserves all data/sub-microsecond precision/v8 watermark, and enforces RO boundary") {
         val roRole = readPgTestEnv().roCredentials.username
         withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { migratedDb ->
-            withIsolatedPostgresDatabaseSuspend(initializeSchema = true, withReadOnlyPool = true) { freshDb ->
+            withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { freshDb ->
+                freshDb.initializeFreshV10(roRole)
                 val v8RefLow = EnvironmentTerminalRef.fromSequence(42L)
                 val v8RefHigh = EnvironmentTerminalRef.fromSequence(1007L)
                 val v4Ref = EnvironmentTerminalRef.random()
@@ -779,6 +792,7 @@ val v9ToV10MigrationTest by testSuite {
                 assertEquals(0, expCode, expOut)
                 assertTrue(stagingFile.isFile)
 
+                migratedDb.assertV11MigrationRejected(sourceVersion = 9)
                 // Run v9-to-v10.sql using -v schema=... alias to verify alias handling too.
                 val (migCode, migOut) = migratedDb.runV9ToV10Psql(stagingFile, useSchemaAlias = true)
                 assertEquals(0, migCode, migOut)
@@ -788,12 +802,8 @@ val v9ToV10MigrationTest by testSuite {
                 assertNotEquals(0, retryCode, retryOut)
                 assertTrue("Expected PostgreSQL schema_version = 9, found 10" in retryOut, retryOut)
 
-                // 2. Startup schema & RO verification gates must pass cleanly on migratedDb.
-                requireKodexPostgresSchema(migratedDb)
-                ensureKodexPostgresSchema(migratedDb)
-                verifyReadOnlySqlRole(migratedDb, roRole)
-                assertEquals(10L, migratedDb.scalarLongV10("SELECT version FROM schema_version WHERE singleton"))
-
+                // This is still a v10 database; current startup must not silently upgrade it.
+                migratedDb.assertV10RejectedByStartup()
                 // 3. Assert 100% structural isomorphism between Schema A (v9 -> v10) and Schema B (fresh v10).
                 val migratedStruct = migratedDb.inspectSchemaStructure(roRole)
                 val freshStruct = freshDb.inspectSchemaStructure(roRole)
@@ -937,7 +947,7 @@ val v9ToV10MigrationTest by testSuite {
                     assertNull(res.error, "Example '${example.title}' failed: ${res.error}")
                 }
                 migratedDb.readOnlyDataSource!!.connection.use { roConn ->
-                    for (privTable in CorePrivateTables + "schema_version") {
+                    for (privTable in V10PrivateTables) {
                         val err = assertFailsWith<SQLException>("RO must not read $privTable") {
                             roConn.createStatement().use { it.executeQuery("SELECT * FROM $privTable").close() }
                         }
@@ -952,6 +962,7 @@ val v9ToV10MigrationTest by testSuite {
                         roConn.rollback()
                     }
                 }
+                migratedDb.migrateToV11(roRole)
             }
         }
     }

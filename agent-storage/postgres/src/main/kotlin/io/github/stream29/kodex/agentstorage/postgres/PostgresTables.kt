@@ -139,13 +139,10 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
 /** Root session metadata (including the independent title) and derived catalog fields. */
 public object SessionsTable : Table("sessions") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
-    public val cwdEnvironment: Column<String> = text("cwd_environment")
-    public val cwdPath: Column<String> = text("cwd_path")
     public val name: Column<String?> = text("name").nullable()
     public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
-    public val manuallyRenamed: Column<Boolean> = bool("manually_renamed").default(false)
 
     override val primaryKey: PrimaryKey = PrimaryKey(rootAgentId)
 }

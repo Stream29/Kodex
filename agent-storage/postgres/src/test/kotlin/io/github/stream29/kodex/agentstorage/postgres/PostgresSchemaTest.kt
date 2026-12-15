@@ -123,14 +123,7 @@ val postgresSchemaTest by testSuite {
                     "schema_version",
                     "agent_commits",
                     "acp_client_configs",
-                    "sessions",
-                    "scheduled_jobs",
-                    "schedules",
-                    "dynamic_events",
-                    "event_awaits",
-                    "event_interests",
-                    "pg_wakeup_outbox",
-                ),
+                ) + CorePrivateTables,
                 tables,
             )
 
@@ -421,7 +414,7 @@ val postgresSchemaTest by testSuite {
             }
             fun reject(sql: String, state: String) =
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
-            reject("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (9, 'env', '.')", "23503")
+            reject("INSERT INTO sessions (root_agent_id) VALUES (9)", "23503")
             reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
             reject("UPDATE agents SET completion_status = 'success' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET completion_status = 'failure' WHERE agent_id = 1", "23514")
@@ -567,7 +560,60 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("v10 constraints, NO CYCLE sequences, and verifyReadOnlySqlRole strict privilege audit reject leaked grants") {
+    test("v11 fresh cloud schema keeps settings absent, checks protocol credentials and accepts nullable OAuth states") {
+        withIsolatedPostgresDatabase { db ->
+            db.transaction {
+                assertEquals(true, exec("SELECT NOT EXISTS (SELECT FROM cloud_settings)") { rs -> check(rs.next()); rs.getBoolean(1) })
+                exec("INSERT INTO cloud_settings (singleton_key, backend_json, frontend_json, updated_at) VALUES (1, '{}', '{}', now())")
+                assertEquals(1L, exec("SELECT revision FROM cloud_settings") { rs -> check(rs.next()); rs.getLong(1) })
+                exec(
+                    """INSERT INTO cloud_environments (environment_id, display_name, os_platform, hostname, created_at)
+                       VALUES ('env', 'host', 'Linux', 'host', now())""",
+                )
+                assertEquals(0L, exec("SELECT next_connection_generation FROM cloud_environments") { rs -> check(rs.next()); rs.getLong(1) })
+                exec(
+                    """INSERT INTO cloud_providers
+                       (id, label, protocol, capabilities_json, compaction_strategy_json, base_url, api_key, created_at, updated_at)
+                       VALUES ('ds', 'ds', 'deepseek_responses', '[]', '{}', 'https://example.org', 'synthetic', now(), now())""",
+                )
+                exec(
+                    """INSERT INTO cloud_oauth_attempts (attempt_id, target_json, context_json, status, expires_at, updated_at)
+                       VALUES ('a', '{}', '{}', 'PENDING', now(), now()), ('b', '{}', '{}', 'PENDING', now(), now())""",
+                )
+            }
+            for (sql in listOf(
+                "UPDATE cloud_settings SET revision = 0",
+                "UPDATE cloud_environments SET next_connection_generation = -1",
+                "UPDATE cloud_providers SET protocol = 'chatgpt_oauth'",
+                "UPDATE cloud_providers SET api_key = NULL",
+            )) {
+                assertEquals("23514", assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState, sql)
+            }
+            assertEquals("23505", assertFailsWith<PostgresFailure> {
+                db.transaction { exec("UPDATE cloud_oauth_attempts SET state = 'same'") }
+            }.sqlState)
+        }
+    }
+
+    test("validate-only startup never initializes, upgrades, or repairs incomplete cloud schemas") {
+        withIsolatedPostgresDatabase(initializeSchema = false) { db ->
+            assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            initializeKodexPostgresSchema(db)
+            db.transaction { exec("UPDATE schema_version SET version = 10") }
+            assertTrue("v11" in assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }.message.orEmpty())
+            db.transaction {
+                exec("UPDATE schema_version SET version = 11")
+                exec("ALTER TABLE cloud_device_auth DROP CONSTRAINT cloud_device_auth_user_code_key")
+            }
+            val missing = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue("UNIQUE (user_code)" in missing.message.orEmpty(), missing.message)
+            db.transaction { exec("DROP TABLE cloud_passkey_challenges") }
+            val incomplete = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("cloud_passkey_challenges" in incomplete.message.orEmpty(), incomplete.message)
+        }
+    }
+
+    test("v11 constraints, NO CYCLE sequences, and verifyReadOnlySqlRole strict privilege audit reject leaked grants") {
         withIsolatedPostgresDatabase(initializeSchema = false, withReadOnlyPool = true) { db ->
             val role = readPgTestEnv().roCredentials.username
             val schemaIdent = quotePostgresIdentifier(db.config.schema)
@@ -579,7 +625,7 @@ val postgresSchemaTest by testSuite {
                 exec("ALTER DEFAULT PRIVILEGES IN SCHEMA $schemaIdent GRANT USAGE, SELECT ON SEQUENCES TO PUBLIC")
             }
             initializeKodexPostgresSchema(db)
-            assertEquals(10, db.transaction {
+            assertEquals(11, db.transaction {
                 exec("SELECT version FROM schema_version WHERE singleton") { rs -> check(rs.next()); rs.getInt(1) }
             })
             assertTrue(canGrantReadOnlySqlRole(db, role, enforceReadOnlyRole = false))

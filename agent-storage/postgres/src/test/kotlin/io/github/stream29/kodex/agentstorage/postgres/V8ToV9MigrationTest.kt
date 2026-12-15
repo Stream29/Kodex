@@ -48,7 +48,7 @@ val v8ToV9MigrationTest by testSuite {
             db.transaction {
                 for (root in listOf(1, 2, 3, 4, 5, 6, 9, 10)) {
                     insertTestAgent(root)
-                    insertTestSession(root)
+                    insertLegacySession(root)
                 }
                 insertTestAgent(7, root = 1, parent = 1)
                 insertTestAgent(8, root = 3, parent = 3)
@@ -283,7 +283,6 @@ val v8ToV9MigrationTest by testSuite {
 
             val schema = sql.schema()
             val declaredAgentsCols = schema.relations.single { it.name == "agents" }.columns.map { it.name }
-            val v10AddedAgentCols = setOf("completion_epoch", "stopped_through", "active_lease_id")
             val actualAgentsCols = db.transaction {
                 exec(
                     """
@@ -294,7 +293,7 @@ val v8ToV9MigrationTest by testSuite {
                     """.trimIndent(),
                 ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
             }.orEmpty()
-            assertEquals(declaredAgentsCols.toSet() - v10AddedAgentCols, actualAgentsCols.toSet())
+            assertEquals(actualAgentsCols, declaredAgentsCols)
 
             val declaredViewCols = schema.relations.single { it.name == "session_catalog_view" }.columns.map { it.name }
             val actualViewCols = db.transaction {

@@ -10,11 +10,11 @@ import kotlinx.serialization.json.JsonElement
 @OptIn(ExperimentalSerializationApi::class)
 public val PostgresAgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNulls = false }
 
-/** Result encoding version, independent of the database schema version (currently v7). */
+/** Result encoding version, independent of the database schema version. */
 public const val PostgresAgentSqlQueryModelVersion: Int = 2
 public const val PostgresAgentSqlInputBytes: Int = 64 * 1024
-public const val PostgresAgentSqlCellBytes: Int = 256 * 1024
 public const val PostgresAgentSqlResultBytes: Int = 1024 * 1024
+public const val PostgresAgentSqlCellBytes: Int = PostgresAgentSqlResultBytes
 public const val PostgresAgentSqlResultRows: Int = 1000
 public const val PostgresAgentSqlDeadlineMillis: Long = 1000L
 public const val PostgresAgentSqlLockTimeoutMillis: Long = 250L
@@ -26,7 +26,6 @@ public const val PostgresAgentSqlMaxConcurrentQueries: Int = 8
 public enum class PostgresAgentSqlError {
     INVALID_INPUT,
     DENIED,
-    BUSY,
     TIMEOUT,
     VALUE_TOO_LARGE,
     UNAVAILABLE,

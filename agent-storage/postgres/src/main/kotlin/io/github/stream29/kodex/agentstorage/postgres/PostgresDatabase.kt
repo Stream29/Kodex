@@ -208,6 +208,7 @@ private fun createDataSource(
         addDataSourceProperty("currentSchema", config.schema)
         if (readOnly) {
             addDataSourceProperty("preferQueryMode", "extended")
+            addDataSourceProperty("options", "-c default_transaction_read_only=on")
         }
     }
     return try {

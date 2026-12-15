@@ -319,7 +319,7 @@ private suspend fun withPostgresAgent(block: suspend (PostgresDatabase, Postgres
                         VALUES (17, 17, 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
                         """.trimIndent(),
                     )
-                    exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (17, 'test-env', '/work')")
+                    exec("INSERT INTO sessions (root_agent_id) VALUES (17)")
                 }
                 val storage = PostgresAgentStorage.open(db, AgentId(17))
                 storage.initialize(pgTestSettings("root"))

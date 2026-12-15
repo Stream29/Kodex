@@ -124,8 +124,6 @@ internal object PostgresAgentRecords {
         }
         SessionsTable.insert {
             it[rootAgentId] = nextId
-            it[cwdEnvironment] = cwd.environmentId
-            it[cwdPath] = cwd.path
             it[name] = sessionName
         }
         return AgentId(nextId)

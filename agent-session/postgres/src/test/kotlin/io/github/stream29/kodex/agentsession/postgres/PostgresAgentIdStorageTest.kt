@@ -142,7 +142,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                             withTimeout(5.seconds) { running.await() }
                             val lease = checkNotNull(turnStore.getTurnState(childId) as? TurnState.Active)
                             assertFalse(repository.getEntry(rootId).running)
-                            assertFalse(repository.listSessionGroups().single().hasRunning)
+                            assertFalse(repository.listEntries().single().running)
                             assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(rootId) }
                             assertEquals(childId, repository.getAgentRecord(childId)?.agentId)
                             repository.closeSession(rootId)
@@ -174,8 +174,6 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 }
                 SessionsTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
                     this[SessionsTable.rootAgentId] = id
-                    this[SessionsTable.cwdEnvironment] = TestDaemonId
-                    this[SessionsTable.cwdPath] = "."
                 }
                 alignAgentIdSequenceForTest()
             }

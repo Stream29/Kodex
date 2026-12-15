@@ -51,16 +51,6 @@ public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = 
     )
 }
 
-/** Captures one root's `(environmentId, cwd)` group within the Exposed transaction that will change the catalog or archive flag. */
-public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): AgentCwd? =
-    SessionsTable
-        .select(SessionsTable.cwdEnvironment, SessionsTable.cwdPath)
-        .where { SessionsTable.rootAgentId eq rootAgentId.value }
-        .singleOrNull()
-        ?.let { row ->
-            AgentCwd(row[SessionsTable.cwdEnvironment], row[SessionsTable.cwdPath])
-        }
-
 public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
     AgentsTable.select(AgentsTable.cwdEnvironment, AgentsTable.cwdPath)
         .where { AgentsTable.agentId eq agentId.value }
@@ -71,16 +61,11 @@ internal fun JdbcTransaction.appendSessionCatalog(
     rootAgentId: Int,
     commitIndex: Int,
     timestamp: Instant,
-    settings: KodexAgentSettings?,
     clearArchivedAt: Boolean = false,
 ) {
     val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId }) {
         if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
         it[SessionsTable.updatedAt] = timestamp
-        if (settings != null) {
-            it[cwdEnvironment] = settings.cwd.environmentId
-            it[cwdPath] = settings.cwd.path
-        }
         if (clearArchivedAt) {
             it[archivedAt] = null
         }
@@ -138,10 +123,6 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
         ?.get(AgentCommitsTable.createdAt)
 
     SessionsTable.update({ SessionsTable.rootAgentId eq id }) {
-        if (decodedSettings != null) {
-            it[cwdEnvironment] = decodedSettings.cwd.environmentId
-            it[cwdPath] = decodedSettings.cwd.path
-        }
         it[SessionsTable.createdAt] = createdAt
         it[SessionsTable.updatedAt] = updatedAt
     }

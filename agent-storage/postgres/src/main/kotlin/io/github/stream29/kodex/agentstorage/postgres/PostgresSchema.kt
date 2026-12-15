@@ -58,6 +58,56 @@ internal object V9ScheduleAudit {
     }
 }
 
+// The same catalog contract drives fresh-schema detection, validation and private-table grants.
+private val CloudColumns = mapOf(
+    "cloud_backend_metadata" to arrayOf("singleton_key:int4!", "backend_instance_id:text!", "created_at:timestamptz!"),
+    "cloud_environments" to arrayOf(
+        "environment_id:text!", "display_name:text!", "custom_display_name:text", "os_platform:text!", "hostname:text!",
+        "auto_detected_shells_json:text!", "host_default_shell:text", "default_shell_override:text",
+        "revoked_at:timestamptz", "last_heartbeat_at:timestamptz", "created_at:timestamptz!", "next_connection_generation:int8!",
+    ),
+    "cloud_environment_shells" to arrayOf(
+        "environment_id:text!", "name:text!", "kind:text!", "spec_json:text!", "description:text!",
+        "created_at:timestamptz!", "updated_at:timestamptz!",
+    ),
+    "cloud_device_tokens" to arrayOf(
+        "token_id:text!", "label:text!", "token_hash:text!", "role:text!", "bound_environment_id:text",
+        "created_at:timestamptz!", "expires_at:timestamptz", "revoked_at:timestamptz", "last_used_at:timestamptz",
+    ),
+    "cloud_browser_sessions" to arrayOf(
+        "session_id_hash:text!", "token_id:text", "auth_method:text!", "created_at:timestamptz!", "expires_at:timestamptz!",
+        "revoked_at:timestamptz", "last_seen_at:timestamptz",
+    ),
+    "cloud_admin_user" to arrayOf(
+        "id:int4!", "username:text!", "password_hash:text!", "password_updated_at:timestamptz!", "created_at:timestamptz!",
+    ),
+    "cloud_webauthn_credentials" to arrayOf(
+        "credential_id:text!", "label:text!", "public_key_cose:bytea!", "sign_count:int8!", "transports_json:text!",
+        "aaguid:text", "created_at:timestamptz!", "last_used_at:timestamptz",
+    ),
+    "cloud_providers" to arrayOf(
+        "id:text!", "label:text!", "protocol:text!", "capabilities_json:text!", "compaction_strategy_json:text!",
+        "base_url:text", "api_key:text", "image_model:text", "extra_models_json:text!", "model_overrides_json:text!",
+        "account_id:text", "email:text", "subscription_plan:text", "access_token:text", "refresh_token:text",
+        "id_token:text", "expires_at:timestamptz", "last_refresh_at:timestamptz", "health:text!", "last_error:text",
+        "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
+    ),
+    "cloud_settings" to arrayOf(
+        "singleton_key:int4!", "backend_json:text!", "frontend_json:text!", "updated_at:timestamptz!", "revision:int8!",
+    ),
+    "cloud_oauth_attempts" to arrayOf(
+        "attempt_id:text!", "state:text", "target_json:text!", "context_json:text!", "status:text!", "result_json:text",
+        "next_poll_at:timestamptz", "expires_at:timestamptz!", "updated_at:timestamptz!",
+    ),
+    "cloud_device_auth" to arrayOf(
+        "device_code_hash:text!", "user_code:text!", "source:text!", "target_json:text!", "status:text!",
+        "interval_seconds:int4!", "expires_at:timestamptz!", "next_poll_at:timestamptz",
+    ),
+    "cloud_passkey_challenges" to arrayOf(
+        "challenge:text!", "purpose:text!", "payload_json:text!", "expires_at:timestamptz!",
+    ),
+)
+
 /**
  * Core private tables excluded from the public `kodex agent sql` read-only model and revoked
  * from both `PUBLIC` and the read-only SQL role.
@@ -70,7 +120,7 @@ public val CorePrivateTables: Set<String> = setOf(
     "sessions",
     "schedules",
     "pg_wakeup_outbox",
-)
+) + CloudColumns.keys
 
 /**
  * Core private sequences excluded from the public `kodex agent sql` read-only model and revoked
@@ -90,7 +140,7 @@ private val PublicReadOnlyRelations: Set<String> = setOf(
     "acp_client_configs",
 )
 
-private val RetiredTables = setOf("agent_control_settlements", "agent_await_deadlines")
+private val RetiredTables = setOf("agent_control_settlements", "agent_await_deadlines", "cloud_openai_credentials")
 
 private val CoreRelations = CorePrivateTables + setOf("schema_version") + PublicReadOnlyRelations
 
@@ -161,6 +211,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         )
         add("CREATE INDEX idx_agents_root_agent ON $s.agents(root_agent_id)")
         add("CREATE INDEX idx_agents_roots ON $s.agents(agent_id) WHERE parent_agent_id IS NULL")
+        add("CREATE INDEX idx_agents_roots_cwd ON $s.agents(cwd_environment, cwd_path, agent_id) WHERE parent_agent_id IS NULL")
         add("CREATE INDEX idx_agents_roots_active_frontier ON $s.agents(frontier_kind, has_pending_ask, agent_id) WHERE parent_agent_id IS NULL AND (has_pending_ask OR frontier_kind IN ('await_pending', 'error'))")
         add("CREATE INDEX idx_agents_acp_client_config ON $s.agents ((provider_config->>'clientConfigId')) WHERE provider_config->>'type' = 'acp'")
         add("CREATE INDEX idx_agents_responses_provider ON $s.agents ((provider_config->>'providerId')) WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL")
@@ -210,21 +261,16 @@ private fun coreDdlForSchema(schema: String): List<String> {
             """
             CREATE TABLE $s.sessions (
                 root_agent_id INTEGER PRIMARY KEY,
-                cwd_environment TEXT NOT NULL,
-                cwd_path TEXT NOT NULL,
                 name TEXT,
                 archived_at TIMESTAMPTZ,
                 created_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ,
-                manually_renamed BOOLEAN NOT NULL DEFAULT FALSE,
                 CONSTRAINT sessions_root_agent_fk
                     FOREIGN KEY (root_agent_id, root_agent_id) REFERENCES $s.agents(agent_id, root_agent_id) ON DELETE CASCADE
             )
             """.trimIndent(),
         )
-        add("CREATE INDEX idx_sessions_env_cwd_updated ON $s.sessions(cwd_environment, cwd_path, updated_at DESC NULLS LAST, root_agent_id DESC)")
         add("CREATE INDEX idx_sessions_unarchived_updated ON $s.sessions(updated_at DESC NULLS LAST, root_agent_id DESC) WHERE archived_at IS NULL")
-        add("CREATE INDEX idx_sessions_env_cwd_unarchived_updated ON $s.sessions(cwd_environment, cwd_path, updated_at DESC NULLS LAST, root_agent_id DESC) WHERE archived_at IS NULL")
         addAll(qualifyScheduledJobsDdl(s))
         add("CREATE SEQUENCE $s.terminal_ref_seq AS bigint NO CYCLE")
         add("CREATE SEQUENCE $s.event_await_id_seq AS bigint NO CYCLE")
@@ -474,8 +520,8 @@ private fun coreDdlForSchema(schema: String): List<String> {
             """
             CREATE VIEW $s.session_catalog_view AS
             SELECT s.root_agent_id,
-                   s.cwd_environment,
-                   s.cwd_path,
+                   a.cwd_environment,
+                   a.cwd_path,
                    a.provider_config,
                    s.name,
                    s.archived_at,
@@ -501,6 +547,8 @@ private fun coreDdlForSchema(schema: String): List<String> {
             FROM $s.agent_commits CROSS JOIN (SELECT 1) AS read_only
             """.trimIndent(),
         )
+        val cloudDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v11.sql")).readText()
+        add("SET LOCAL search_path TO $s, pg_temp;\n$cloudDdl")
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
@@ -514,7 +562,7 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 10
+public const val PostgresSchemaVersion: Int = 11
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -541,8 +589,7 @@ public fun requireKodexPostgresSchema(database: PostgresDatabase) {
         val jdbc = connection.connection as Connection
         val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
         catalog.rejectLegacySessions()
-        if (catalog.hasRelation("schema_version")) requireSchemaVersion(jdbc, catalog.schema)
-        requireCoreSchema(catalog)
+        requireCoreSchema(jdbc, catalog)
     }
 }
 
@@ -558,11 +605,11 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
         connection.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
         catalog = PostgresSchemaCatalog(connection, catalog.schema)
     }
-    if (catalog.hasRelation("schema_version")) requireSchemaVersion(connection, catalog.schema)
-    requireCoreSchema(catalog)
+    requireCoreSchema(connection, catalog)
 }
 
-private fun requireSchemaVersion(connection: Connection, schema: String) {
+private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCatalog) = with(catalog) {
+    requireTable("schema_version", "singleton:bool!", "version:int4!")
     val s = quotePostgresIdentifier(schema)
     connection.createStatement().use { stmt ->
         stmt.executeQuery("SELECT version FROM $s.schema_version WHERE singleton").use { rs ->
@@ -571,9 +618,6 @@ private fun requireSchemaVersion(connection: Connection, schema: String) {
             }
         }
     }
-}
-
-private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
     RetiredTables.forEach(::rejectRelation)
     requireTable(
         "agents",
@@ -583,7 +627,6 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
         "frontier_kind:text!", "last_error_turn_clock:int8",
         "has_pending_ask:bool!", "cwd_environment:text!", "cwd_path:text!", "provider_config:jsonb!",
     )
-    requireTable("schema_version", "singleton:bool!", "version:int4!")
     requireTable(
         "agent_commits",
         "id:int8!", "agent_id:int4!", "commit_index:int4!", "ordinal:int4!",
@@ -595,8 +638,8 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
         "args_json:text!", "defaults_json:text!", "cached_config_options_json:text!", "updated_at:timestamptz!",
     )
     requireTable(
-        "sessions", "root_agent_id:int4!", "cwd_environment:text!", "cwd_path:text!",
-        "name:text", "archived_at:timestamptz", "created_at:timestamptz", "updated_at:timestamptz", "manually_renamed:bool!",
+        "sessions", "root_agent_id:int4!", "name:text", "archived_at:timestamptz",
+        "created_at:timestamptz", "updated_at:timestamptz",
     )
     requireTable(
         "scheduled_jobs",
@@ -695,14 +738,14 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
 
     requireIndexes(
         "agents",
-        "idx_agents_root_agent", "idx_agents_roots", "idx_agents_roots_active_frontier",
+        "idx_agents_root_agent", "idx_agents_roots", "idx_agents_roots_cwd", "idx_agents_roots_active_frontier",
         "idx_agents_acp_client_config", "idx_agents_responses_provider", "idx_agents_unclosed_turn",
     )
     rejectIndex("agents", "idx_agents_roots_completion")
     requireIndexes("agent_commits", "idx_agent_commits_agent_type_index")
     requireUniqueIndex("agent_commits", "idx_agent_commits_source_event", listOf("source_event_id IS NOT NULL"))
     requireIndexes("acp_client_configs", "idx_acp_client_configs_env")
-    requireIndexes("sessions", "idx_sessions_env_cwd_updated", "idx_sessions_unarchived_updated", "idx_sessions_env_cwd_unarchived_updated")
+    requireIndexes("sessions", "idx_sessions_unarchived_updated")
     requireIndexes("scheduled_jobs", "idx_jobs_due", "idx_jobs_expired", "idx_jobs_dead")
     requireIndexes("schedules", "idx_schedules_root_agent_id")
     rejectIndex("schedules", "idx_schedules_trigger_at")
@@ -719,6 +762,41 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
     requireIndexes("event_interests", "idx_event_interests_owner", "idx_event_interests_wait_event")
     requireIndexes("pg_wakeup_outbox", "idx_wakeup_event", "idx_pg_wakeup_outbox_live_head", "idx_pg_wakeup_outbox_dead_letter")
     rejectIndex("pg_wakeup_outbox", "idx_pg_wakeup_outbox_deliver_after")
+
+    for ((name, columns) in CloudColumns) requireTable(name, *columns)
+    requireConstraint("cloud_backend_metadata", "PRIMARY KEY (singleton_key)")
+    requireConstraint("cloud_backend_metadata", "CHECK ((singleton_key = 1))")
+    requireConstraint("cloud_environments", "PRIMARY KEY (environment_id)")
+    requireConstraint("cloud_environments", "CHECK ((next_connection_generation >= 0))")
+    requireConstraint("cloud_environment_shells", "PRIMARY KEY (environment_id, name)")
+    requireConstraint("cloud_environment_shells", "FOREIGN KEY (environment_id) REFERENCES cloud_environments(environment_id) ON DELETE CASCADE")
+    requireConstraint("cloud_device_tokens", "PRIMARY KEY (token_id)")
+    requireConstraint("cloud_device_tokens", "UNIQUE (token_hash)")
+    requireIndexes("cloud_device_tokens", "idx_cloud_device_tokens_bound_env")
+    requireConstraint("cloud_browser_sessions", "PRIMARY KEY (session_id_hash)")
+    requireConstraint("cloud_browser_sessions", "FOREIGN KEY (token_id) REFERENCES cloud_device_tokens(token_id) ON DELETE CASCADE")
+    requireIndexes("cloud_browser_sessions", "idx_cloud_browser_sessions_token_id", "idx_cloud_browser_sessions_expires_at")
+    requireConstraint("cloud_admin_user", "PRIMARY KEY (id)")
+    requireConstraint("cloud_admin_user", "CHECK ((id = 1))")
+    requireConstraint("cloud_webauthn_credentials", "PRIMARY KEY (credential_id)")
+    requireConstraint("cloud_providers", "PRIMARY KEY (id)")
+    requireConstraint("cloud_providers", "UNIQUE (label)")
+    requireCheck("cloud_providers", "chk_cloud_providers_protocol", listOf("'chatgpt_oauth'", "'codex_api'", "'deepseek_responses'"))
+    requireCheck("cloud_providers", "chk_cloud_providers_health", listOf("'active'", "'refresh_failed'"))
+    requireCheck("cloud_providers", "chk_cloud_providers_credentials", listOf("api_key", "access_token", "refresh_token"))
+    requireConstraint("cloud_settings", "PRIMARY KEY (singleton_key)")
+    requireConstraint("cloud_settings", "CHECK ((singleton_key = 1))")
+    requireConstraint("cloud_settings", "CHECK ((revision >= 1))")
+    requireConstraint("cloud_oauth_attempts", "PRIMARY KEY (attempt_id)")
+    requireConstraint("cloud_oauth_attempts", "UNIQUE (state)")
+    requireConstraint("cloud_device_auth", "PRIMARY KEY (device_code_hash)")
+    requireConstraint("cloud_device_auth", "UNIQUE (user_code)")
+    requireConstraint("cloud_passkey_challenges", "PRIMARY KEY (challenge)")
+    connection.createStatement().use { stmt ->
+        stmt.executeQuery("SELECT 1 FROM $s.cloud_backend_metadata WHERE singleton_key = 1").use { rs ->
+            check(rs.next()) { "Missing backend identity in '$schema.cloud_backend_metadata'." }
+        }
+    }
 }
 
 /**
@@ -785,7 +863,6 @@ public fun grantReadOnlySqlRole(
     database: PostgresDatabase,
     roleName: String,
     enforceReadOnlyRole: Boolean = true,
-    additionalPrivateTables: Set<String> = emptySet(),
 ) {
     val schemaIdent = quotePostgresIdentifier(database.config.schema)
     val roleIdent = quotePostgresIdentifier(roleName)
@@ -797,8 +874,7 @@ public fun grantReadOnlySqlRole(
         val privileges = readOnlyTablePrivileges(jdbc)
         exec("REVOKE $privileges ON ALL TABLES IN SCHEMA $schemaIdent FROM $roleIdent")
         exec("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
-        val managedRelations = (CoreRelations + additionalPrivateTables)
-            .filter { catalog.hasRelation(it) }
+        val managedRelations = CoreRelations.filter { catalog.hasRelation(it) }
         if (managedRelations.isNotEmpty()) {
             val relations = managedRelations.joinToString { "$schemaIdent.${quotePostgresIdentifier(it)}" }
             exec("REVOKE $privileges ON TABLE $relations FROM PUBLIC")
@@ -828,7 +904,6 @@ private fun readOnlyTablePrivileges(jdbc: Connection): String =
 public fun verifyReadOnlySqlRole(
     database: PostgresDatabase,
     roleName: String,
-    additionalPrivateTables: Set<String> = emptySet(),
 ) {
     database.transaction {
         val jdbc = connection.connection as Connection
@@ -911,7 +986,7 @@ public fun verifyReadOnlySqlRole(
             }
         }
 
-        for (privRel in CorePrivateTables + "schema_version" + additionalPrivateTables) {
+        for (privRel in CorePrivateTables + "schema_version") {
             val oid = catalog.relationOid(privRel) ?: continue
             checkColumnPrivileges(roleName, oid, privRel, allowSelect = false)
             checkColumnPrivileges("public", oid, privRel, allowSelect = false)
