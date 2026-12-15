@@ -12,6 +12,7 @@ import io.ktor.client.plugins.HttpSend
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.plugins.plugin
+import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
 import io.ktor.http.HttpMethod
@@ -92,7 +93,14 @@ internal actual fun isDaemonShutdownSignalRequested(): Boolean = mingwShutdownRe
 
 internal actual fun createPlatformClientAgentHttpClient(
     block: HttpClientConfig<*>.() -> Unit,
-): HttpClient = createPlatformHttpClient(block).also { client ->
+): HttpClient = createPlatformHttpClient {
+    block()
+    install(WebSockets) {
+        // WinHTTP flush() is a no-op. Hand off Close only after the writer has finished
+        // AgentDraining, before Ktor releases the request on outgoing channel closure.
+        channels { outgoing = bounded(capacity = 0) }
+    }
+}.also { client ->
     client.plugin(HttpSend).intercept { request ->
         val upgrade = request.body
         if (request.method != HttpMethod.Get || !request.url.protocol.isWebsocket() ||
