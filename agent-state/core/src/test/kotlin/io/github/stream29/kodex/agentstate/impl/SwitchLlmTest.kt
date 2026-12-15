@@ -482,7 +482,13 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
         assertFalse("opaque-openai-blob" in rendered || "Very early user request" in rendered)
         assertTrue("Earlier plaintext milestone" in rendered && "Build the handoff path" in rendered && "Now switch providers" in rendered)
 
-        withTestExecution(withSum) {
+        withTestExecution(
+            storage = withSum,
+            toolSpecs = emptyList(),
+            providerResolver = { id ->
+                ProviderExecutionTarget(id, ProviderTarget("https://$id.invalid/v1", "test"), ResponsesCompactionMode.Disabled)
+            },
+        ) {
             val before = withSum.currentMainTrackFrontier()
             val rejected = assertIs<SwitchLlmResult.Rejected>(state.switchLlm(SwitchLlmRequest(initSettings.cwd, openai.copy(providerId = "different-upstream")), provider.switchCodec))
             assertEquals(SwitchLlmRejection.MigrationFailed, rejected.reason)

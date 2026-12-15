@@ -74,7 +74,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                         fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         searchWithTarget { request, target ->
                             assertEquals("global", request.id)
-                            assertEquals(OpenAiResponsesProtocol.ChatGptOAuth, target?.protocol)
+                            assertEquals(OpenAiResponsesProtocol.ChatGptOAuth, target.protocol)
                             assertEquals(ReasoningEffort.Medium, request.reasoning.effort)
                             OpenAiResult.Success(SearchResponse(encryptedOutput = "opaque", output = request.model.value))
                         }
@@ -124,8 +124,8 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                         mockOpenAiClient {
                             fetchModelCatalogWithTarget { OpenAiModelCatalogFetchResult.HttpFailure(401) }
                             searchWithTarget { request, target ->
-                                assertEquals(OpenAiResponsesProtocol.DeepSeekResponses, target?.protocol)
-                                assertEquals("https://gateway.invalid/relay", target?.baseUrl)
+                                assertEquals(OpenAiResponsesProtocol.DeepSeekResponses, target.protocol)
+                                assertEquals("https://gateway.invalid/relay", target.baseUrl)
                                 requests += request
                                 OpenAiResult.Success(SearchResponse(encryptedOutput = "opaque", output = "result"))
                             }

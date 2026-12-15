@@ -59,7 +59,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 manager.upsertProvider(config)
                 runCurrent()
                 assertEquals(emptyList(), manager.modelsFor("ds"))
-                manager.upsertProvider(config.copy(target = config.target!!.copy(bearerToken = "B")))
+                manager.upsertProvider(config.copy(target = config.target.copy(bearerToken = "B")))
                 assertEquals(protocol.builtInCatalog, manager.modelsFor("ds"))
                 runCurrent()
                 manager.syncProviders(listOf(config))
@@ -196,7 +196,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
             val client = mockOpenAiClient {
                 fetchModelCatalogWithTarget { target ->
                     fetchTargets += target
-                    when (target?.baseUrl) {
+                    when (target.baseUrl) {
                         oauthTarget.baseUrl -> OpenAiModelCatalogFetchResult.Success(
                             ModelsResponse(
                                 listOf(
@@ -318,7 +318,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                     ),
                 )
                 runCurrent()
-                assertEquals("sk-relay-rotated", fetchTargets.last()?.bearerToken)
+                assertEquals("sk-relay-rotated", fetchTargets.last().bearerToken)
 
                 // Removing provider cancels its in-flight fetch and removes it from snapshots
                 manager.removeProvider("p-relay")

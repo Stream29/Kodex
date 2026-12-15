@@ -183,7 +183,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
         }
     }
 
-    test("explicit gateway protocol controls request bytes, first terminal, trace id and status-first retry policy") {
+    test("explicit gateway protocol controls request bytes, first terminal, trace id and quota-aware retries") {
         val attempts = mutableListOf<OpenAiAttemptResult>()
         val shapes = mutableListOf<OpenAiRequestShape>()
         val observer = OpenAiTransportObserver { shape ->
@@ -257,19 +257,22 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
                 client.createResponse(flash, emptyList(), target = gateway).toList()
             }
             assertEquals(422, invalid.status)
+            assertEquals(4, requests.size)
             status = 503
             payload = """{"error":{"type":"insufficient_quota","message":"exhausted"}}"""
             val search = SearchRequest("synthetic", flash, high)
             val denied = client.search(search, gateway)
             assertTrue(denied is OpenAiResult.Failure)
             assertEquals(OpenAiFailureReason.InsufficientQuota, denied.error.diagnostic?.reason)
-            assertEquals(6, requests.size)
+            assertEquals(503, denied.error.diagnostic?.httpStatus)
+            assertEquals("trace-5", denied.error.diagnostic?.requestId)
+            assertEquals(5, requests.size, "A structured quota failure must stop retries even on HTTP 503")
             payload = "<html>overloaded</html>"
             val busy = client.search(search, gateway)
             assertTrue(busy is OpenAiResult.Failure)
             assertEquals(503, busy.error.diagnostic?.httpStatus)
-            assertEquals("trace-8", busy.error.diagnostic?.requestId)
-            assertEquals(8, requests.size)
+            assertEquals("trace-7", busy.error.diagnostic?.requestId)
+            assertEquals(7, requests.size, "An unclassified HTTP 503 must consume the one available retry")
             status = 200
             payload = """{"output":"{\"answer\":1}","results":[]}"""
             val query = search.copy(
@@ -286,7 +289,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             assertFailsWith<IllegalArgumentException> {
                 client.search(query.copy(reasoning = Reasoning(ReasoningEffort.Auto)), gateway)
             }
-            assertEquals(9, requests.size)
+            assertEquals(8, requests.size)
             for (request in requests) {
                 assertEquals("Bearer fixture", request.header("Authorization"))
                 assertNull(request.url.query)

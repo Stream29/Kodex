@@ -849,10 +849,12 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                 )), ContentType.Text.EventStream)
             },
             onExit = { release.complete(Unit) },
-        ) { client, _ ->
+        ) { client, _, target ->
             coroutineScope {
                 suspend fun request(host: TestProviderHost) =
-                    testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource)
+                    testResponsesProvider(client, providerResolver = { id ->
+                        ProviderExecutionTarget(id, target, ResponsesCompactionMode.RemoteV2)
+                    }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource)
                 val blocked = async { request(first) }
                 entered.await()
                 assertEquals(RequestFinish.Finish, request(second))

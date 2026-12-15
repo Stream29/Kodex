@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -24,6 +23,8 @@ internal fun summaryCompletion(text: String): ResponsesStreamEvent.Completed = R
 )
 
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    val target = ProviderTarget("https://example.invalid", "test")
+
     test("requests a plaintext handoff summary in the conversation's language") {
         val summary = "已保留用户要求。"
         mockOpenAiClient {
@@ -33,7 +34,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             }
         }.use { client ->
             assertEquals(summary, requestLocalCompactionSummary(
-                client, target = ProviderTarget("https://example.invalid", "test"), model = OpenAiModelId("fixture-model"),
+                client, target = target, model = OpenAiModelId("fixture-model"),
                 historyInput = listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("保留用户要求。")))),
             ))
         }
@@ -44,7 +45,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             createResponse { flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "partial")) }
         }.use { client ->
             assertFailsWith<IllegalStateException> {
-                requestLocalCompactionSummary(client, null, OpenAiModelId("fixture"), emptyList())
+                requestLocalCompactionSummary(client, target, OpenAiModelId("fixture"), emptyList())
             }
         }
     }

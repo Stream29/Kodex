@@ -113,7 +113,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 loginClient = ControlledRefreshLoginClient(),
                 openAiClient = mockOpenAiClient {
                     fetchModelCatalogWithTarget { target ->
-                        val catalog = when (target?.baseUrl) {
+                        val catalog = when (target.baseUrl) {
                             "https://first.invalid" -> ModelsResponse(listOf(
                                 flash.copy(slug = OpenAiModelId("deepseek-flash-preview")),
                                 flash.copy(defaultReasoningLevel = ReasoningEffort.Auto),
@@ -617,7 +617,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 loginClient = ControlledRefreshLoginClient(),
                 openAiClient = mockOpenAiClient {
                     fetchModelCatalogWithTarget { target ->
-                        target?.baseUrl?.let(fetchedBaseUrls::add)
+                        fetchedBaseUrls.add(target.baseUrl)
                         OpenAiModelCatalogFetchResult.Success(
                             ModelsResponse(
                                 listOf(

@@ -7,6 +7,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -108,8 +109,13 @@ val ultrafastModelCatalogTest by testSuite(compartment = { TestCompartment.RealT
             client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(remote))) } },
         )
         try {
-            val refreshed = withTimeout(10.seconds) { catalog.models.first { it == listOf(remote) } }
-            assertEquals(listOf(ServiceTier.Default), refreshed.single().availableServiceTiers())
+            val status = withTimeout(10.seconds) { catalog.status.first { it.lastAttempt != null } }
+            assertEquals(ModelCatalogSource.Remote, status.source)
+            val refreshed = catalog.models.value.single()
+            assertEquals(remote.slug, refreshed.slug)
+            assertEquals(ReasoningEffort.Low, refreshed.defaultReasoningLevel)
+            assertEquals(remote.serviceTiers, refreshed.serviceTiers)
+            assertEquals(listOf(ServiceTier.Default), refreshed.availableServiceTiers())
         } finally {
             catalog.close()
         }

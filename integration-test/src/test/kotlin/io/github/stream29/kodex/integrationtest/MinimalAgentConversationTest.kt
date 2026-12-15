@@ -223,6 +223,7 @@ private suspend fun OpenAiClient.collectResponseProbe(input: List<ResponseItem>)
         model = testOpenAiModel(),
         input = input,
         store = false,
+        target = kodexTarget(),
     ).toList()
 
 internal suspend fun realOpenAiClient(): RealOpenAiClient =
