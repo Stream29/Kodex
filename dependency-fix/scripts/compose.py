@@ -95,30 +95,30 @@ ACTIVE_RECIPE = {
     "leaf": "ui",
     "pinnedUiWasmVersion": PINNED_UI_WASM_VERSION,
     "pinnedUiTextWasmVersion": PINNED_UI_TEXT_WASM_VERSION,
-    "authorizedCommit": "5679766925f31cac26981728b26d18cf894cc1ef",
+    "authorizedCommit": "b4093f1e8807a9f38207a060c1c85c462806e038",
     "authorizedFiles": {
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.5679766925f3/ui-wasm-js-1.11.1-kodex.5679766925f3-kotlin_resources.kotlin_resources.zip": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-kotlin_resources.kotlin_resources.zip": {
             "size": 342,
             "sha256": "ed05e3212875af365fb5ad391fd3ec04864c3d79e868d038f683ff58551dcbaa",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.5679766925f3/ui-wasm-js-1.11.1-kodex.5679766925f3-sources.jar": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-sources.jar": {
             "size": 855793,
             "sha256": "fac9b60060865a1c906418980c608c3e509c7bb42047db1e52be2b82c75d3bcd",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.5679766925f3/ui-wasm-js-1.11.1-kodex.5679766925f3.klib": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.klib": {
             "size": 2471473,
             "sha256": "eb0426f87951138fd2a700e0b0305defc68d797179fc34d4c894f99185a1c748",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.5679766925f3/ui-wasm-js-1.11.1-kodex.5679766925f3.module": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.module": {
             "size": 15189,
-            "sha256": "73ce4bcf70798ff2365c16c9749c76f0fc9a6e9e288e64c12f617623b64bc03e",
+            "sha256": "c399d4b861ff16987bf172ac12cf5bfda459c70059459cbadbb537d63265db29",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.5679766925f3/ui-wasm-js-1.11.1-kodex.5679766925f3.pom": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.pom": {
             "size": 6142,
-            "sha256": "29e84276e72186a37a8f08b0d4e48f77b79d62c04d6f473c65987a467edc5989",
+            "sha256": "1cbdd6954267a0c3b9f57bd69b1bad16ba1230b0acf7f6e4252588fa6972c9da",
         },
     },
-    "authorizedPayloadSha256": "01a8ba81019c14afcc47bc70b4474eb1af9ace8c6de2c8b6a5023ef09c153271",
+    "authorizedPayloadSha256": "7c5b30a81da6583b213a8f5dc2fccaec999e490ade21200550e1ebab818debed",
 }
 
 
