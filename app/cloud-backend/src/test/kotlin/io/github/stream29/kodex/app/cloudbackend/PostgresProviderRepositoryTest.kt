@@ -140,16 +140,16 @@ val postgresProviderRepositoryTest by testSuite(
                         t0,
                     ),
                 )
-                val replace = UpsertCodexApiProviderRequest(
+                val replace = UpsertApiKeyProviderRequest(
                     id = apiProvider.id, expectedGeneration = apiProvider.generation,
                     label = "Renamed", baseUrl = "https://new.example.test/v1",
                 )
-                val replaced = assertIs<ProviderMutationResult.Success>(repo.upsertCodexApi(replace, t0)).record
+                val replaced = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(replace, t0)).record
                 assertEquals(apiProvider.apiKey, replaced.apiKey)
                 assertEquals(replace.baseUrl, replaced.baseUrl)
                 assertEquals(apiProvider.generation + 1L, replaced.generation)
-                assertEquals(ProviderMutationResult.GenerationConflict, repo.upsertCodexApi(replace, t0))
-                assertIs<ProviderMutationResult.Invalid>(repo.upsertCodexApi(replace.copy(id = created.id), t0))
+                assertEquals(ProviderMutationResult.GenerationConflict, repo.upsertApiKey(replace, t0))
+                assertIs<ProviderMutationResult.Invalid>(repo.upsertApiKey(replace.copy(id = created.id), t0))
                 assertNull(repo.commitOAuthRelogin(apiProvider.id, payload1, t0))
                 assertNull(repo.commitOAuthRefresh(apiProvider.id, replaced.generation, payload1, t0))
                 assertEquals(replaced, repo.findByLabel("Renamed"))

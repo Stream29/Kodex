@@ -35,7 +35,7 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
 
             val input = requests.single().input
             assertTrue(input.developerText().contains("<tool_cli_instructions>"))
-            assertTrue(input.developerText().contains("kodex ask (create | list | get)"))
+            assertContains(input.developerText(), "`kodex ask create`")
             assertTrue(input.contextText().contains("user instructions\n\nkodex instructions\n\n--- project-doc ---\n\nproject instructions"))
             assertEquals(user, input.last())
             assertEquals(listOf(StableUserMessage(user.content)), storage.groupAt(inputIndex))
@@ -67,11 +67,11 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
             assertEquals(listOf(null, null), requests.map { it.previousResponseId })
             assertTrue(requests[0].input.contextText().contains("first instructions"))
             assertFalse(requests[0].input.contextText().contains("<shell>"))
-            assertTrue(requests[0].input.developerText().contains("kodex ask (create | list | get)"))
+            assertContains(requests[0].input.developerText(), "`kodex ask create`")
             assertTrue(requests[1].input.contextText().contains("second instructions"))
             assertTrue(requests[1].input.contextText().contains("updated project instructions"))
             assertFalse(requests[1].input.contextText().contains("<shell>"))
-            assertFalse(requests[1].input.developerText().contains("kodex ask (create | list | get)"))
+            assertFalse("kodex ask" in requests[1].input.developerText())
             assertEquals(visibleToolSpecs(), requests[0].tools)
             assertEquals(visibleToolSpecs(), requests[1].tools)
         }
