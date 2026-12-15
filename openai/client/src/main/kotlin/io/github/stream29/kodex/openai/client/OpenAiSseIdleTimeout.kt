@@ -21,7 +21,10 @@ internal class OpenAiSseIdleTimeoutException(timeoutMillis: Long) :
 
 /** Bound waits for upstream progress without timing the downstream handling of a progress event. */
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
-internal fun Flow<ObservedResponseEvent>.withSseIdleTimeout(timeoutMillis: Long): Flow<ObservedResponseEvent> = flow {
+internal fun Flow<ObservedResponseEvent>.withSseIdleTimeout(
+    timeoutMillis: Long,
+    telemetry: ObservedOpenAiCall? = null,
+): Flow<ObservedResponseEvent> = flow {
     coroutineScope {
         fun idleTimer() = async(start = CoroutineStart.UNDISPATCHED) { delay(timeoutMillis) }
         var idle = idleTimer()
@@ -43,6 +46,7 @@ internal fun Flow<ObservedResponseEvent>.withSseIdleTimeout(timeoutMillis: Long)
                     break
                 }
                 val event = next.getOrThrow()
+                event.receivedAt?.let { telemetry?.consumed(it) }
                 val progress = event.event.advancesResponse()
                 if (progress) idle.cancel()
                 terminalSeen = terminalSeen || event.event is ResponsesStreamEvent.Completed ||

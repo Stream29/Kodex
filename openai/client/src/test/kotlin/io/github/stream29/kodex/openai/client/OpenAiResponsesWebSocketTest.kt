@@ -64,6 +64,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.Inflater
 import kotlin.test.assertEquals
+import kotlinx.coroutines.withContext
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -306,7 +307,8 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val round1Input = listOf<ResponseItem>(userMessage(firstPrompt))
 
                 // Round 1: initial full create over WS via proxy
-                val round1Observed = withTimeout(10.seconds) {
+                val trace1 = ResponsesRequestTrace("ws-test")
+                val round1Observed = withContext(trace1) { withTimeout(10.seconds) {
                     session.createResponse(
                         model = OpenAiModelId("gpt-6.2-sol"),
                         input = round1Input,
@@ -329,7 +331,16 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                         },
                         onDispatch = { dispatches += it },
                     ).withReadObservations().toList()
-                }
+                } }
+                val full = trace1.snapshot().single()
+                assertEquals(false, full.connectionReused)
+                assertEquals(1L, full.connectionGeneration)
+                assertNotNull(full.handshakeNs)
+                assertEquals("full", full.requestMode)
+                assertTrue(assertNotNull(full.enqueueNs) >= assertNotNull(full.submitNs))
+                assertTrue(assertNotNull(full.firstProgressNs) >= assertNotNull(full.firstInboundNs))
+                assertTrue(full.durationNs >= assertNotNull(full.responseEndNs))
+                assertFalse(full.toString().contains(SyntheticWsPromptDecoy))
 
                 assertEquals(1, server.wsHandshakes.size)
                 assertEquals(2, proxy.proxiedRequests.get())
@@ -378,7 +389,8 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                         output = FunctionCallOutputPayload.fromText("tool-ok"),
                     ),
                 )
-                val round2Events = withTimeout(10.seconds) {
+                val trace2 = ResponsesRequestTrace("ws-test")
+                val round2Events = withContext(trace2) { withTimeout(10.seconds) {
                     session.createResponse(
                         model = OpenAiModelId("gpt-6.2-sol"),
                         input = round1Input + delta2,
@@ -400,8 +412,15 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                         },
                         onDispatch = { dispatches += it },
                     ).toList()
-                }
+                } }
                 assertIs<ResponsesStreamEvent.Completed>(round2Events.last())
+                val incremental = trace2.snapshot().single()
+                assertEquals(true, incremental.connectionReused)
+                assertEquals(full.connectionGeneration, incremental.connectionGeneration)
+                assertEquals("incremental", incremental.requestMode)
+                assertNull(incremental.handshakeNs)
+                assertTrue(assertNotNull(incremental.requestRawBytes) < assertNotNull(full.requestRawBytes))
+                assertTrue(incremental.consumeCount > 0)
                 assertEquals(1, server.wsHandshakes.size, "Round 2 must reuse existing WebSocket without re-handshaking")
 
                 val wire2 = server.wsFrames[1]
@@ -594,15 +613,26 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                     transportObserver = observer,
                 ).use { client ->
                     client.openResponsesTurnSession().use { session ->
-                        val events = withTimeout(10.seconds) {
+                        val fallback = ResponsesRequestTrace("ws-fallback")
+                        val events = withContext(fallback) { withTimeout(10.seconds) {
                             session.createResponse(
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(multiByteText)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
                             ).toList()
-                        }
+                        } }
                         assertIs<ResponsesStreamEvent.Completed>(events.last())
                         assertTrue(session.isWebSocketDisabledForTurn)
+                        val pair = fallback.snapshot()
+                        assertEquals(listOf("ws_v2", "http_sse"), pair.map { it.transport })
+                        assertEquals("message_too_large", pair.first().reason)
+                        assertEquals(exactUtf8Bytes, pair.first().requestFullRawBytes)
+                        assertNull(pair.first().requestRawBytes)
+                        assertNull(pair.first().submitNs)
+                        assertNull(pair.first().enqueueNs)
+                        assertEquals("Success", pair.last().outcome)
+                        assertNotNull(pair.last().requestEncodedBytes)
+                        assertEquals(listOf(1, 1), pair.map { it.providerInFlight })
                     }
                 }
                 assertEquals(1, server.wsHandshakes.size)

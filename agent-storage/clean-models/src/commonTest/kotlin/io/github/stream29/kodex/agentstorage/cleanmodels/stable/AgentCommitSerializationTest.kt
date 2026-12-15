@@ -139,6 +139,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.Continuation to ("continuation" to AgentCommitFamily.Continuation),
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
             AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
+            AgentCommitType.ResponsesObservation to ("responses_observation" to AgentCommitFamily.Observation),
             AgentCommitType.Error to ("error" to AgentCommitFamily.Index),
             AgentCommitType.MessageCommit to ("message_commit" to AgentCommitFamily.Observation),
         )
@@ -179,7 +180,10 @@ val agentCommitSerializationTest by testSuite {
         assertFalse(type.track.invalidatesDisplayStream)
         assertEquals(setOf(type), AgentCommitType.MessageCommitTypes)
         assertEquals(AgentCommitType.WorkTypes + type, AgentCommitType.WorkSpanTypes)
-        assertEquals(AgentCommitType.AskUserTypes + type + AgentCommitType.EventSubagentCreated, AgentCommitType.NonMainTrackTypes)
+        assertEquals(
+            AgentCommitType.AskUserTypes + type + AgentCommitType.EventSubagentCreated + AgentCommitType.ResponsesObservation,
+            AgentCommitType.NonMainTrackTypes,
+        )
         assertEquals(AgentCommitType.All - AgentCommitType.NonMainTrackTypes, AgentCommitType.MainTrackTypes)
         assertFalse(type in AgentCommitType.WorkTypes)
         assertFalse(type in AgentCommitType.CleanEventTypes)
@@ -549,6 +553,9 @@ val agentCommitSerializationTest by testSuite {
             ),
             StableContinuationInvalid(reason = "switch_llm"),
             StableRetry(attempt = 2, message = "provider temporarily unavailable"),
+            StableResponsesObservation(TokenCountDiagnostics(responses = ResponsesRequestDiagnostics(
+                "sample", "example", "2026-12-16T00:00:00Z", 100, "Cancelled", emptyList(),
+            ))),
             StableError(message = "retry budget exhausted"),
             StableMessageCommit(message = "Check storage\nRun the tests"),
         )
