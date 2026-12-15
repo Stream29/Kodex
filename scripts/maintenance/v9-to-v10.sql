@@ -1444,6 +1444,7 @@ DECLARE
         'cloud_browser_sessions',
         'cloud_admin_user',
         'cloud_webauthn_credentials',
+        'cloud_openai_credentials',
         'cloud_providers',
         'cloud_settings'
     ];

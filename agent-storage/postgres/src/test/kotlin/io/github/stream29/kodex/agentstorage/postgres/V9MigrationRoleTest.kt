@@ -43,6 +43,8 @@ val v9MigrationRoleTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 db.transaction {
                     createRealV9Schema(schema, reader)
+                    exec("CREATE TABLE cloud_openai_credentials (id text PRIMARY KEY)")
+                    exec("GRANT SELECT ON cloud_openai_credentials TO PUBLIC, $reader")
                     exec(
                         """
                         INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config)
@@ -118,7 +120,7 @@ val v9MigrationRoleTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertEquals(1L, db.scalarLongV10("SELECT * FROM agents"))
                     db.jdbcDataSource.connection.use { connection ->
                         connection.createStatement().use { statement ->
-                            for (relation in CorePrivateTables + "schema_version" + sequences) {
+                            for (relation in CorePrivateTables + "schema_version" + "cloud_openai_credentials" + sequences) {
                                 val failure = assertFailsWith<SQLException>(relation) {
                                     statement.executeQuery("SELECT * FROM ${quotePostgresIdentifier(relation)}").close()
                                 }
