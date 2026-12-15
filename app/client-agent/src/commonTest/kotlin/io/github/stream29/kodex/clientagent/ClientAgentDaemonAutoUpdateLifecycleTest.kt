@@ -3,6 +3,7 @@ package io.github.stream29.kodex.clientagent
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -237,7 +238,7 @@ private suspend fun withRunningDaemon(
                                 }
                             },
                         ))
-                    }).also { daemon.complete(it) }
+                    }, probeHostShells = { HostShellDiscovery(emptyList(), null) }).also { daemon.complete(it) }
                 }
             }
             UpdateDaemonFixture(server, probes, commands, launcherResult, launcherCancelled, daemon, exitCode, messages).test()

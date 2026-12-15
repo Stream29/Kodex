@@ -616,6 +616,9 @@ public actual class ClientAgentDaemon internal constructor(
                         }
                         diagnoseCleanup("close draining WebSocket") {
                             socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
+                            // Native engines can queue both frames and return from flush() before
+                            // sending either. Keep the HTTP client alive through session shutdown.
+                            socket.coroutineContext[Job]?.join()
                         }
                     } else {
                         diagnoseCleanup("close WebSocket") { socket.close() }
