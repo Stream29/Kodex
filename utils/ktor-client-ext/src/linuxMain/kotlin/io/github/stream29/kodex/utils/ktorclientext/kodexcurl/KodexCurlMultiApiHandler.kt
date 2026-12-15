@@ -16,7 +16,6 @@ import io.ktor.utils.io.locks.*
 import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.*
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.io.IOException
@@ -393,11 +392,15 @@ internal class KodexCurlMultiApiHandler(
         websocket: KodexCurlWebSocketResponseBody,
         flags: Int,
         data: ByteArray,
-        completionHandler: CompletableJob,
+        completionHandler: CompletableDeferred<Unit>,
     ) {
         try {
+            // A queued frame can outlive its native handle, or the pointer can be reused.
+            if (activeHandles[websocket.easyHandle]?.responseWrapper?.get() !== websocket) {
+                throw IOException("WebSocket connection is no longer active")
+            }
             trySendWebSocketFrame(websocket.easyHandle, flags, data)
-            completionHandler.complete()
+            completionHandler.complete(Unit)
         } catch (cause: Throwable) {
             completionHandler.completeExceptionally(cause)
         }

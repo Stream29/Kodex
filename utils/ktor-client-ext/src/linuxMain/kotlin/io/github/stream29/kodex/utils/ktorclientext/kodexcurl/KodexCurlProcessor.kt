@@ -91,10 +91,10 @@ internal class KodexCurlProcessor(
     }
 
     suspend fun sendWebSocketFrame(websocket: KodexCurlWebSocketResponseBody, flags: Int, data: ByteArray) {
-        val result = Job()
+        val result = CompletableDeferred<Unit>()
         taskQueue.send(KodexCurlTask.SendWebSocketFrame(websocket, flags, data, result))
         curlApi?.wakeup()
-        result.join()
+        result.await()
     }
 
     fun cancelWebSocket(websocket: KodexCurlWebSocketResponseBody) {
@@ -238,7 +238,7 @@ private sealed interface KodexCurlTask {
         val websocket: KodexCurlWebSocketResponseBody,
         val flags: Int,
         val data: ByteArray,
-        val completionHandler: CompletableJob,
+        val completionHandler: CompletableDeferred<Unit>,
     ) : KodexCurlTask
 
     class CancelWebSocket(
