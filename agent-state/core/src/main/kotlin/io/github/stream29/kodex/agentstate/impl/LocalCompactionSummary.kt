@@ -36,13 +36,21 @@ private const val LocalCompactionInstructions: String =
 private const val LocalCompactionUserPrompt: String =
     "Summarize the conversation above into a concise, accurate handoff brief so work can resume seamlessly in a fresh context window."
 
+private val summaryPrompt = ResponseItem.Message(
+    role = MessageRole.User,
+    content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
+)
+
+internal fun estimateLocalSummaryTokens(items: List<ResponseItem.HistoryItem>): Long =
+    estimateResponsesInputTokens(items + summaryPrompt, LocalCompactionInstructions, emptyList())
+
 /**
  * Reads plaintext commits suitable for cross-provider / cross-runner handoff summarization.
  *
  * When the current active window begins with an upstream-exclusive encrypted [StableContextCompaction],
  * backtracks through persisted `agent_commits` (stopping at the most recent plaintext
  * [StableSummaryCompaction] if any, or index 0) and omits native checkpoints. This is
- * only for explicit summary compaction, not direct replay or switching.
+ * only for preparing a summary, never for direct replay.
  */
 public suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
@@ -140,10 +148,6 @@ public suspend fun requestLocalCompactionSummary(
     historyInput: List<ResponseItem.HistoryItem>,
     reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
 ): String {
-    val summaryPrompt = ResponseItem.Message(
-        role = MessageRole.User,
-        content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
-    )
     var completed: ResponsesStreamEvent.Completed? = null
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {

@@ -10,7 +10,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputPayload
-import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
@@ -42,17 +41,7 @@ internal class ModelHistoryProjection(
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }
             }
-            is StableSummaryCompaction -> {
-                for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
-                if (commit.summary.isNotBlank()) {
-                    add(
-                        ResponseItem.Message(
-                            role = MessageRole.User,
-                            content = listOf(ContentItem.InputText("[Context Summary]\n${commit.summary}")),
-                        ),
-                    )
-                }
-            }
+            is StableSummaryCompaction -> addAll(commit.toResponseHistoryItems())
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
                 if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {

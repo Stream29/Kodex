@@ -120,8 +120,8 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val execution = KodexAgentState(host.storage, { _, _ -> error("unexpected ask") }, AgentStateExecution(provider, host))
             var checked = false
             val codec = object : SwitchCodec by provider.switchCodec {
-                override suspend fun validateReplay(replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?): SwitchReplayRejection? {
-                    assertTrue(switchTail in replay.window); checked = true; return null
+                override suspend fun validateReplay(replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?): SwitchReplaySelection {
+                    assertTrue(switchTail in replay.window); checked = true; return SwitchReplaySelection(false)
                 }
             }
             assertIs<SwitchLlmResult.Applied>(execution.switchLlm(SwitchLlmRequest(providerSettings.cwd, providerConfig.copy(model = OpenAiModelId("other"))), codec))

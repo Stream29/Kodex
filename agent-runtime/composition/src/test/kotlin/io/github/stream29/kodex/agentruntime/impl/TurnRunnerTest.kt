@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -1052,9 +1053,9 @@ val turnRunnerTest by testSuite {
                     override val switchCodec = object : SwitchCodec by delegate.switchCodec {
                         override suspend fun validateReplay(
                             replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-                        ): SwitchReplayRejection? {
+                        ): SwitchReplaySelection {
                             calls += "validateReplay"
-                            return null
+                            return SwitchReplaySelection(replay.incremental != null)
                         }
                     }
                 }

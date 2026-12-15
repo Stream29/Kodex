@@ -18,6 +18,14 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.SwitchPendingSettlementPreparer
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
+import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
+import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
@@ -46,7 +54,6 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchE
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -276,7 +283,8 @@ private class KodexAgentStateImpl(
         val reuse = canReuseWithoutDelta && !deltaInvalidatesContinuation
 
         val deltaClean = delta.filter { it.commitType in AgentCommitType.CleanEventTypes }
-        val projectedWindow = storage.activeMessageWindowAt(replayThrough, revertClock) + deltaClean
+        val persisted = storage.unclippedWindowAt(replayThrough, revertClock)
+        val projectedWindow = persisted.map { it.commit } + deltaClean
         val incremental = if (reuse) {
             val suffixBeforeDelta = storage.getCommitsIn(
                 activeContinuation.index..replayThrough,
@@ -304,18 +312,33 @@ private class KodexAgentStateImpl(
         } else {
             null
         }
-        targetCodec.validateReplay(
-            SwitchReplayInput(window = projectedWindow, incremental = incremental),
+        val sourceHistory = SwitchReplaySource(storage, replayThrough, revertClock) {
+            val actual = host.ownedFrontier()
+            if (actual != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, index, actual)
+        }
+        val selected = when (val result = targetCodec.validateReplay(
+            SwitchReplayInput(projectedWindow, incremental, persisted, sourceHistory),
             request,
             target,
             checkpointProviderId,
-        )?.let {
-            return SwitchLlmResult.Rejected(SwitchLlmRejection.MigrationFailed, it.detail, it.reason)
+        )) {
+            is SwitchReplayRejection ->
+                return SwitchLlmResult.Rejected(SwitchLlmRejection.MigrationFailed, result.detail, result.reason)
+            is SwitchReplaySelection -> result
         }
+        val selectedReuse = selected.continuationReused
+        check(!selectedReuse || reuse)
+        val next = if (selected.checkpoint != null) target.nextContextWindow() else target
+        // A switch back to ACP must also retire the previous Responses view.
+        val marker = selected.handoff ?: storage.switchHandoffAt(replayThrough, revertClock)?.let {
+            StableSwitchHandoff(SwitchMode.Replay, 0, accepted = true)
+        }
+        sourceHistory.requireCurrent()
+        selected.verifyTarget()
 
         var onCommitFailed: (suspend (Boolean) -> Unit)? = null
         if (commitPreparation != null) {
-            when (val prep = commitPreparation.beforeCommit(source, target, activeContinuation?.cursor, reuse)) {
+            when (val prep = commitPreparation.beforeCommit(source, next, activeContinuation?.cursor, selectedReuse)) {
                 is SwitchCommitPreparationResult.Ready -> onCommitFailed = prep.onCommitFailed
                 is SwitchCommitPreparationResult.Rejected ->
                     return SwitchLlmResult.Rejected(prep.reason, prep.detail)
@@ -327,10 +350,13 @@ private class KodexAgentStateImpl(
                 add(UnstableSnapshot(emptyList()))
                 addAll(delta)
             }
-            add(target)
-            if (!reuse && activeContinuation != null) {
+            selected.checkpoint?.let { add(it) }
+            add(next)
+            if (selected.checkpoint != null) add(LlmRequestMeta.Compaction(0))
+            if (!selectedReuse && activeContinuation != null) {
                 add(StableContinuationInvalid(reason = "switch_llm"))
             }
+            marker?.let { add(it) }
         }
         host.resetTurnSession()
         val commitIndex = try {
@@ -349,7 +375,7 @@ private class KodexAgentStateImpl(
             }
             throw failure
         }
-        return SwitchLlmResult.Applied(commitIndex, compacted = false, continuationReused = reuse)
+        return SwitchLlmResult.Applied(commitIndex, compacted = selected.checkpoint != null, continuationReused = selectedReuse)
     }
 
     override suspend fun createAskUser(

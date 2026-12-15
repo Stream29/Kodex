@@ -242,8 +242,8 @@ internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : 
 
     override suspend fun validateReplay(
         replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-    ): SwitchReplayRejection? = if (target.providerConfig is AgentProviderConfig.Acp) {
-        null
+    ): SwitchReplayDecision = if (target.providerConfig is AgentProviderConfig.Acp) {
+        SwitchReplaySelection(replay.incremental != null)
     } else {
         SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
     }
