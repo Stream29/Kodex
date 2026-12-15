@@ -1,5 +1,10 @@
+import org.gradle.api.tasks.bundling.Compression
+import org.gradle.api.tasks.bundling.Tar
 import org.gradle.api.tasks.testing.AbstractTestTask
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
+import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeHostTest
 
 val testPgKeys = listOf("HOST", "PORT", "DB", "USER", "PASSWORD", "RO_USER", "RO_PASSWORD")
 val storageEnvNames = testPgKeys.map { "KODEX_TEST_PG_$it" } +
@@ -63,6 +68,29 @@ native.configureNativeLaneGuards(nativeTarget, hostOs, hostArch, fixtureSmoke)
 web.configureWebLaneGuards(fixtureSmoke)
 live.configureLiveLaneGuards(nativeTarget, fixtureSmoke)
 
+// Kotlin/Native supports linuxArm64 as a target, but not as a compiler host.
+// Transfer this archive between runners; only the ARM64 runner executes and audits the tests.
+val armTestArchive = layout.buildDirectory.file("distributions/linuxArm64-tests.tar.gz")
+val packageArmTests = if (nativeTarget == "linuxX64") {
+    tasks.register<Tar>("packageLinuxArm64Tests") {
+        group = "build"
+        description = "Cross-links the Linux ARM64 product tests for execution on an ARM64 runner."
+        archiveFileName.set(armTestArchive.map { it.asFile.name })
+        destinationDirectory.set(layout.buildDirectory.dir("distributions"))
+        compression = Compression.GZIP
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+        filePermissions { unix("0755") }
+    }
+} else null
+val armTestDirectory = layout.buildDirectory.dir("linuxArm64-tests")
+val unpackArmTests = if (nativeTarget == "linuxArm64") {
+    tasks.register<Sync>("unpackLinuxArm64Tests") {
+        inputs.file(armTestArchive)
+        from(tarTree(armTestArchive))
+        into(armTestDirectory)
+    }
+} else null
+
 val storageProjects = setOf(
     ":agent-storage-postgres",
     ":agent-session-postgres",
@@ -113,6 +141,9 @@ gradle.projectsEvaluated {
     for (candidate in subprojects) {
         candidate.tasks.withType<AbstractTestTask>().configureEach {
             cleanJunitXmlReportOnExecute()
+            if (audit) {
+                testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+            }
         }
         if (candidate.path == liveProject || candidate.path in storageProjects) continue
         val kmp = candidate.extensions.findByType<KotlinMultiplatformExtension>()
@@ -122,24 +153,59 @@ gradle.projectsEvaluated {
             }
             continue
         }
-        fun addTarget(lane: TaskProvider<ProductTestLane>, target: String, taskName: String) {
-            val sources = kmp.targets.findByName(target)?.compilations?.findByName("test") ?: return
-            if (sources.allKotlinSourceSets.any { it.kotlin.matching { include("**/*.kt") }.isEmpty.not() }) {
-                lane.addTest(candidate, taskName)
-            }
+        fun hasTests(target: String): Boolean {
+            val sources = kmp.targets.findByName(target)?.compilations?.findByName("test") ?: return false
+            return sources.allKotlinSourceSets.any { it.kotlin.matching { include("**/*.kt") }.isEmpty.not() }
         }
         val rendererShardedTask = if (candidate.path == RENDERER_PROJECT_PATH) {
             candidate.configureRendererWasmSharding(wasmTestShards)
         } else {
             null
         }
-        addTarget(fast, "jvm", "jvmTest")
+        if (hasTests("jvm")) fast.addTest(candidate, "jvmTest")
         if (!fixtureSmoke) {
-            nativeTarget?.let { addTarget(native, it, "${it}Test") }
+            val modulePath = candidate.path.removePrefix(":").replace(':', '/')
+            if (packageArmTests != null && hasTests("linuxArm64")) {
+                val target = kmp.targets.getByName("linuxArm64") as KotlinNativeTarget
+                val link = target.binaries.getTest(NativeBuildType.DEBUG).linkTaskProvider
+                packageArmTests.configure {
+                    dependsOn(link)
+                    from(link.flatMap { it.outputFile }) {
+                        into(modulePath)
+                        rename { "test.kexe" }
+                    }
+                    if (candidate.path == ":app-launcher") {
+                        val launcher = target.binaries.getExecutable("debug").linkTaskProvider
+                        dependsOn(launcher)
+                        from(launcher.flatMap { it.outputFile }) {
+                            into(modulePath)
+                            rename { "kodex.kexe" }
+                        }
+                    }
+                }
+            }
+            if (nativeTarget != null && hasTests(nativeTarget)) {
+                val taskName = "${nativeTarget}Test"
+                if (unpackArmTests != null) {
+                    val executableFile = armTestDirectory.map { it.file("$modulePath/test.kexe").asFile }
+                    candidate.tasks.register<KotlinNativeHostTest>(taskName) {
+                        group = "verification"
+                        targetName = "linuxArm64"
+                        workingDir = candidate.projectDir.absolutePath
+                        dependsOn(unpackArmTests)
+                        executable(executableFile)
+                        val results = candidate.layout.buildDirectory.dir("test-results/$taskName")
+                        binaryResultsDirectory.set(results.map { it.dir("binary") })
+                        reports.junitXml.outputLocation.set(results)
+                        reports.html.outputLocation.set(candidate.layout.buildDirectory.dir("reports/tests/$taskName"))
+                    }
+                }
+                native.addTest(candidate, taskName)
+            }
             if (rendererShardedTask != null && wasmTestShards > 1) {
                 web.addShardedWasmTest(candidate, rendererShardedTask)
-            } else {
-                addTarget(web, "wasmJs", "wasmJsBrowserTest")
+            } else if (hasTests("wasmJs")) {
+                web.addTest(candidate, "wasmJsBrowserTest")
             }
         }
     }
