@@ -27,7 +27,6 @@ import io.ktor.http.headersOf
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
-import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -143,9 +142,10 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("reconnect sends each typed resume cursor with unchanged identity and version, without tty or stdin") {
         val cases = listOf(
-            listOf("event", "await", "--stdin") to CliResumeCursor.EventAwait(JsonObject(emptyMap())),
+            listOf("event", "await", "--timeout", "60") to CliResumeCursor.EventAwait(42, 1),
             listOf("terminal", "read", "--follow", "ref") to CliResumeCursor.TerminalFollow("ref", 4096uL),
-            listOf("ask", "create", "--wait", "--stdin") to CliResumeCursor.AskWait(42, 7, 1L),
+            listOf("ask", "create", "--wait", "--stdin") to CliResumeCursor.EventAwait(43, 1),
+            listOf("ask", "wait", "7") to CliResumeCursor.EventAwait(44, 1),
             listOf("provider", "login") to CliResumeCursor.OAuthAttempt("attempt-1", CliOAuthResumeTarget.ProviderLogin()),
         )
         for ((args, cursor) in cases) {
@@ -170,14 +170,87 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             }
             assertEquals(27, runRemote(args, client, read = { "input\n" }) { text, error -> chunks += text to error })
             assertEquals(2, requests)
-            assertEquals(listOf("first" to false, "warning\n" to true, "second\n" to false), chunks)
+            val expected = if (cursor is CliResumeCursor.EventAwait) listOf("warning\n" to true)
+                else listOf("first" to false, "warning\n" to true, "second\n" to false)
+            assertEquals(expected, chunks)
         }
+    }
+
+    test("two lost receipts resend only the same wait cursor and publish one confirmed JSON result") {
+        val cursor = CliResumeCursor.EventAwait(9_007_199_254_740_993L, 1)
+        val next = cursor.copy(attachVersion = 2)
+        var requests = 0
+        val remote = mockCli {
+            val invocation = checkedInvocation(it)
+            val body = when (requests++) {
+                0 -> {
+                    assertTrue(invocation is CliInvocation.Command)
+                    sse(CliStreamFrame.Stdout("discard"), CliStreamFrame.Reconnect(cursor, 10_000))
+                }
+                1, 2 -> {
+                    assertEquals(CliInvocation.Resume(cursor), invocation)
+                    sse(CliStreamFrame.Stdout("{")) + "event: reconnect\ndata: {"
+                }
+                3 -> {
+                    assertEquals(CliInvocation.Resume(cursor), invocation)
+                    sse(CliStreamFrame.Reconnect(next, 8_000))
+                }
+                4 -> {
+                    assertEquals(CliInvocation.Resume(next), invocation)
+                    sse(CliStreamFrame.Stdout("{\"ok\":"), CliStreamFrame.Stdout("true}\n"), CliStreamFrame.Exit(0))
+                }
+                else -> fail("Replayed after exit")
+            }
+            respond(body, headers = sseHeaders)
+        }
+        val chunks = mutableListOf<String>()
+        assertEquals(0, runRemote(listOf("event", "await", "--timeout", "60"), remote) { text, error ->
+            assertFalse(error)
+            chunks += text
+        })
+        assertEquals(listOf("{\"ok\":true}\n"), chunks)
+        assertEquals(5, requests)
+    }
+
+    test("pre-header interruption is unknown without a cursor and bounded with a cursor") {
+        val cursor = CliResumeCursor.EventAwait(1, 0)
+        for (resume in listOf(false, true)) {
+            var calls = 0
+            val remote = mockCli {
+                val invocation = checkedInvocation(it)
+                if (calls++ == 0) {
+                    assertTrue(invocation is CliInvocation.Command)
+                    if (resume) return@mockCli respond(sse(CliStreamFrame.Reconnect(cursor, null)), headers = sseHeaders)
+                } else {
+                    assertEquals(CliInvocation.Resume(cursor), invocation)
+                }
+                throw kotlinx.io.IOException("connection reset")
+            }
+            assertFailsWith<CliOutcomeUnknown> { runRemote(listOf("ask", "wait", "7"), remote) }
+            assertEquals(if (resume) 5 else 1, calls)
+        }
+    }
+
+    test("business rejection on a wait cursor is final") {
+        var calls = 0
+        val remote = mockCli {
+            when (calls++) {
+                0 -> respond(sse(CliStreamFrame.Reconnect(CliResumeCursor.EventAwait(1, 1), null)), headers = sseHeaders)
+                1 -> respond("CURSOR_EXPIRED", HttpStatusCode.Gone, headersOf(CliWireProtocol.ExitCodeHeader, "23"))
+                else -> fail("Retried a rejected cursor")
+            }
+        }
+        assertEquals(23, runRemote(listOf("ask", "wait", "7"), remote) { text, error ->
+            assertTrue(error)
+            assertContains(text, "CURSOR_EXPIRED")
+        })
+        assertEquals(2, calls)
     }
 
     test("later reconnect frames cannot extend an existing wait deadline") {
         val clock = TestTimeSource()
         var calls = 0
-        val cursor = CliResumeCursor.EventAwait(JsonObject(emptyMap()))
+        val cursor = CliResumeCursor.EventAwait(42, 1)
         val client = mockCliHttp {
             val frame = when (calls++) {
                 0 -> CliStreamFrame.Reconnect(cursor, 500)
@@ -203,7 +276,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
     test("EOF or a 426 during resume cannot replay the original operation") {
         for (reconnect in listOf(false, true)) {
             var requests = 0
-            val cursor = CliResumeCursor.AskWait(42, 7, 1L)
+            val cursor = CliResumeCursor.EventAwait(42, 1)
             val remote = mockCli {
                 when (requests++) {
                     0 -> {
@@ -226,7 +299,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
                 val failure = assertFailsWith<CliOutcomeUnknown> {
                     runRemote(listOf("ask", "create", "--wait", "--stdin"), remote, read = { "{}" }) { text, _ -> messages += text }
                 }
-                assertEquals(listOf("partial"), messages)
+                assertTrue(messages.isEmpty())
                 assertContains(failure.cliDiagnostic(), "outcome is unknown")
             }
             assertEquals(if (reconnect) 2 else 1, requests)

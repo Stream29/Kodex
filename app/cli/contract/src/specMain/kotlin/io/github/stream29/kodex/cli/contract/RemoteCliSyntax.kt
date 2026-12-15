@@ -2,6 +2,12 @@ package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
+import kotlin.time.Duration.Companion.seconds
+
+private val timeoutSeconds = Regex("^[1-9][0-9]*$")
+private const val eventAwaitExamples =
+    "kodex event await --event terminal:<ref>:exited --timeout 60\n" +
+        "kodex event await --event agent:<id>:stopped:<turn> --timeout 60"
 
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
@@ -205,17 +211,29 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         operands = listOf(CliOperand("NAME"), CliOperand("NEW-NAME"))),
     CliLeaf(EnvironmentRemove, "Revoke and remove an execution environment identified by its env_name.", operands = operand("NAME")),
     CliLeaf(EventAwait, "Wait until any listed event is satisfied or the optional timeout expires.", listOf(
-        opt("json", "JSON", "Inline JSON object with a nonempty events array."),
-        flag("stdin", "Read the same JSON object from standard input."),
-    ), epilog = """
-        Event fields:
-          terminal_exited: terminal_id (opaque base64url string)
-          agent_stopped: agent_id, optional expected_cache_nonce
-          ask_user_answered: agent_id, ask_id
-          timeout: duration_ms (positive integer)
-        Use JSON integers for numeric fields. List each event target at most once.
-        Specify at most one timeout. Omit timeout to wait indefinitely.
-    """.trimIndent(), stdin = textStdin) { either("--json", "--stdin") },
+        opt("event", "ID", "Canonical DynamicEventId to wait on (repeatable).", repeat = true),
+        opt("timeout", "SEC", "Positive integer timeout in seconds."),
+        opt("message", "TEXT", "Optional single-line wait description."),
+        json.copy(hidden = true), stdin.copy(hidden = true),
+    ), epilog = "External callers must supply at least one unique event ID. Managed ACP waits require a timeout " +
+        "and can omit --event to wait for their own events.\n\n$eventAwaitExamples", stdin = textStdin) {
+        if (flag("--json") || flag("--stdin")) requireSyntax(false) {
+            "event await no longer accepts --json or --stdin. Choose the target event ID:\n$eventAwaitExamples\n" +
+                "The old agent_stopped idle condition with optional expected_cache_nonce differs from " +
+                "agent:<id>:stopped:<turn>, which waits for the specified turn to stop. " +
+                "Only whole seconds convert losslessly from milliseconds (duration_ms)."
+        }
+        option("--timeout")?.let { raw ->
+            requireSyntax(timeoutSeconds.matches(raw) && raw.toLongOrNull()?.seconds?.isFinite() == true) {
+                "--timeout must be a positive, finite integer number of seconds."
+            }
+        }
+        option("--message")?.let { text ->
+            requireSyntax(text.isNotBlank() && '\n' !in text && '\r' !in text) {
+                "--message must be a non-blank single line."
+            }
+        }
+    },
     CliLeaf(HookList, "List configured notification hooks and their target environments as JSON.", listOf(
         opt("scope", "all|backend|frontend", "Which hook section to list (default: all)."),
     )),

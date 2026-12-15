@@ -12,6 +12,10 @@ import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentturn.contract.AcpControlAdmission
+import io.github.stream29.kodex.agentturn.contract.AcpNotLiveReason
+import io.github.stream29.kodex.agentturn.contract.AcpWaitArmResult
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
@@ -72,6 +76,7 @@ public sealed interface WakeupDeliveryOutcome {
 
     /** Permanent payload conflict in Redis (`ControlAdmission.Conflict`). */
     public data object Conflict : WakeupDeliveryOutcome
+    public data object DeferredAttachment : WakeupDeliveryOutcome
 }
 
 /**
@@ -90,7 +95,7 @@ public sealed interface WakeupDeliveryOutcome {
  *     proving System dedup still covers the initial attempt, `!hasAdmissionRecord`, absent from
  *     `:controls`, and PG `W.consumed_at IS NULL`).
  *   - Atomically marks the original row `dead_letter_error = 'WAIT_RETRY_ISSUED'` and inserts a
- *     single derived `wait-retry:<awaitId>:1` row carrying the same frozen outcome with a
+ *     single derived `wait-retry:<awaitId>:<originalRowId>` row carrying the same frozen outcome with a
  *     fresh admission window.
  *   - Derived retry ACK does NOT reset the original `WAIT_RETRY_ISSUED` row; a second window expiry
  *     or ambiguous evidence marks `WAIT_DELIVERY_UNRESOLVED` and alerts without chaining retries.
@@ -171,6 +176,8 @@ public class WakeupOutboxWorker(
                     SELECT DISTINCT ON (agent_id) id
                     FROM pg_wakeup_outbox
                     WHERE dead_letter_error IS NULL
+                      AND (next_attempt_at <= statement_timestamp()
+                           OR (command_id NOT LIKE 'wait:%' AND command_id NOT LIKE 'wait-retry:%'))
                     ORDER BY agent_id ASC, id ASC
                 ),
                 picked AS (
@@ -256,6 +263,7 @@ public class WakeupOutboxWorker(
         }
 
         when (outcome) {
+            WakeupDeliveryOutcome.DeferredAttachment -> deferAttachment(entry)
             WakeupDeliveryOutcome.Admitted -> ackOutboxRow(entry)
             WakeupDeliveryOutcome.Conflict -> markDeadLetter(entry, "CONTROL_CONFLICT")
             WakeupDeliveryOutcome.WindowExpired -> handleWindowExpired(entry, decoded)
@@ -264,7 +272,7 @@ public class WakeupOutboxWorker(
     }
 
     private suspend fun deliverToTurnStore(entry: WakeupOutboxEntry, command: TurnControl): WakeupDeliveryOutcome =
-        when (
+        if (command is TurnControl.AcpAwaitEvent) deliverAcp(entry, command) else when (
             turnStore.enqueueControl(
                 agentId = entry.agentId,
                 control = command,
@@ -276,6 +284,49 @@ public class WakeupOutboxWorker(
             ControlAdmission.WindowExpired -> WakeupDeliveryOutcome.WindowExpired
             ControlAdmission.PayloadConflict -> WakeupDeliveryOutcome.Conflict
         }
+
+    private suspend fun deliverAcp(entry: WakeupOutboxEntry, command: TurnControl.AcpAwaitEvent): WakeupDeliveryOutcome {
+        suspend fun enqueue(): AcpControlAdmission = turnStore.enqueueAcpAwaitControl(
+            entry.agentId, command, ControlDeduplicationScope.System, entry.notAfterMs,
+        )
+        var admission = enqueue()
+        if (admission is AcpControlAdmission.NotLiveAwait && admission.reason != AcpNotLiveReason.RevokedOrScopeClosed) {
+            val live = database.suspendTransaction {
+                val row = readWaitRow(command.awaitId) ?: return@suspendTransaction null
+                if (row.mode != EventWaitMode.Acp || row.agentId != entry.agentId || row.epoch != command.targetEpoch ||
+                    row.leaseId != command.leaseId.value || row.turnClock != command.turnClock || row.promptSeq != command.promptSeq ||
+                    row.consumedAt != null || row.attachHandle == null || row.activeUntil == null) return@suspendTransaction null
+                val remaining = (row.activeUntil - pgClockTimestamp()).inWholeMilliseconds
+                if (remaining > 0) row to remaining else null
+            }
+            if (live != null) {
+                val (row, remaining) = live
+                // Redis rejects a paused ticket; only a higher PG ticket can replace it.
+                val result = turnStore.armOrResumeAcpWait(entry.agentId, row.promptScope(), row.awaitId, row.ticket(), remaining)
+                if (result == AcpWaitArmResult.Armed || result == AcpWaitArmResult.AlreadyLiveSameTicket) admission = enqueue()
+            }
+        }
+        return when (admission) {
+            AcpControlAdmission.Accepted, AcpControlAdmission.AlreadyAccepted -> WakeupDeliveryOutcome.Admitted
+            AcpControlAdmission.PayloadConflict -> WakeupDeliveryOutcome.Conflict
+            AcpControlAdmission.WindowExpired -> WakeupDeliveryOutcome.WindowExpired
+            is AcpControlAdmission.NotLiveAwait -> WakeupDeliveryOutcome.DeferredAttachment
+        }
+    }
+
+    private suspend fun deferAttachment(entry: WakeupOutboxEntry) {
+        database.suspendTransaction {
+            waitConnection.prepareStatement(
+                """UPDATE pg_wakeup_outbox SET claim_token = NULL, claim_until = NULL, attempts = attempts - 1,
+                   next_attempt_at = statement_timestamp() + interval '500 milliseconds'
+                   WHERE id = ? AND claim_token = ?""",
+            ).use {
+                it.setLong(1, entry.id)
+                it.setString(2, entry.claimToken)
+                it.executeUpdate()
+            }
+        }
+    }
 
     private suspend fun ackOutboxRow(entry: WakeupOutboxEntry) {
         database.suspendTransaction {
@@ -356,9 +407,10 @@ public class WakeupOutboxWorker(
         awaitId: AwaitId,
         originalCommand: TurnControl,
     ): Boolean {
-        val retryId = waitRetryCommandId(awaitId, 1L)
+        val retryId = waitRetryCommandId(awaitId, entry.id)
         val retryCommand: TurnControl = when (originalCommand) {
             is TurnControl.BuiltinAwaitEvent -> originalCommand.copy(commandId = retryId)
+            is TurnControl.AcpAwaitEvent -> originalCommand.copy(commandId = retryId)
             else -> return false
         }
         val encodedRetry = TurnControlJson.encodeToString(TurnControl.serializer(), retryCommand)

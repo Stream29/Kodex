@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -605,14 +606,23 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
             // Scenario 2: Owner-first arrival order (Owner Steer for child2 arrives BEFORE Wait settles):
             // Owner commit lands with source_event_id = evChild2 -> settling W later must NOT write a second body!
             val evChild2 = DynamicEventId.Completed(child2, 0L).encode()
-            val w2 = db.transaction {
-                ensurePendingDynamicEventInTx(evChild2)
-                registerOwnerInterestInTx(evChild2, ownerAgentId = root)
+            val stop = DynamicEventId.Stopped(root, turn1.turnClock).encode()
+            val (w2, wStop, wTimeout) = db.transaction {
                 lockSingleAgentInTree(root)
-                registerBuiltinWaitLockedInTx(schema, root, turn1.revertClock, "call-2", listOf(evChild2), now + 60.seconds, now).first
+                ensurePendingDynamicEventInTx(evChild2)
+                ensurePendingDynamicEventInTx(stop)
+                registerOwnerInterestInTx(evChild2, ownerAgentId = root)
+                fun waitFor(call: String, ids: List<String>) = registerBuiltinWaitLockedInTx(
+                    schema, root, turn1.revertClock, call, ids, now + 60.seconds, now,
+                ).first
+                Triple(waitFor("call-2", listOf(evChild2)), waitFor("stop", listOf(stop)), waitFor("timeout", emptyList()))
             }
-            val p2 = PendingAwait("call-2", arguments = AwaitEventArguments("w2", timeoutSeconds = 60), timeoutAt = now + 60.seconds, awaitId = w2)
-            storage.commitIfAt(turn1.revertClock, turn1.turnClock, null, listOf(UnstableSnapshot(listOf(p2))), expectedLeaseId = "settle-lease-1")
+            fun pending(call: String, id: AwaitId, events: List<String>? = null) = PendingAwait(
+                call, arguments = AwaitEventArguments(call, timeoutSeconds = 60, eventIds = events),
+                timeoutAt = now + 60.seconds, awaitId = id,
+            )
+            val batch = listOf(pending("stop", wStop, listOf(stop)), pending("call-2", w2, listOf(evChild2)), pending("timeout", wTimeout))
+            storage.commitIfAt(turn1.revertClock, turn1.turnClock, null, listOf(UnstableSnapshot(batch)), expectedLeaseId = "settle-lease-1")
             db.transaction {
                 emitDynamicEventInTx(
                     schema = schema,
@@ -625,23 +635,51 @@ val dynamicEventLedgerAndWaitConsumerTest by testSuite(compartment = { TestCompa
                     now = now,
                 )
             }
-            // Owner-first Steer arrives via trailingCommits while settling p2.
+            // Owner-first Steer resolves only the middle tool; both other waits yield.
             val ownerBody2 = StableSubagentCompletedEvent(child2, AgentCompletionOutcome.Success, null, completionEventId = evChild2)
-            val res2 = storage.settleBuiltinAwaitsBatchIfAt(
+            val delivered = mutableListOf<Pair<String, EventOutcome?>>()
+            suspend fun settle() = storage.settleBuiltinAwaitsBatchIfAt(
                 revertClock = turn1.revertClock,
                 turnClock = turn1.turnClock,
                 expectedLeaseId = "settle-lease-1",
-                targets = listOf(p2),
+                targets = batch,
                 trailingCommits = listOf(ownerBody2),
                 trailingSourceEventIds = mapOf(0 to evChild2),
-                buildCompletedCommit = { rec, outcome, ts -> buildAwaitResult(rec as PendingAwait, outcome, ts) },
+                buildCompletedCommit = { rec, outcome, ts ->
+                    val pending = assertIs<PendingAwait>(rec)
+                    delivered += pending.callId to outcome
+                    buildAwaitResult(pending, outcome, ts)
+                },
                 timestamp = now,
             )
-            val batch2Events = storage.getCommitExact(res2.commitIndex).map { it.commit }.filterIsInstance<StableSubagentCompletedEvent>()
+            val res2 = settle()
+            assertEquals(setOf(w2, wStop, wTimeout), res2.consumedAwaitIds)
+            assertEquals(setOf(w2), res2.resolvedOutcomes.keys)
+            val occurred = assertIs<EventOutcome.Occurred>(res2.resolvedOutcomes[w2])
+            assertEquals(evChild2, occurred.eventId)
+            // Runtime maps null to interrupted; PG's internal termination marker must not escape as a delivery failure.
+            assertEquals(listOf<Pair<String, EventOutcome?>>("stop" to null, "call-2" to occurred, "timeout" to null), delivered)
+            val batch2Commits = storage.getCommitExact(res2.commitIndex).map { it.commit }
+            assertEquals(batch.map { it.callId }, batch2Commits.filterIsInstance<StableAwait>().map { it.callId })
+            val batch2Events = batch2Commits.filterIsInstance<StableSubagentCompletedEvent>()
             assertEquals(listOf(ownerBody2), batch2Events, "Owner-first trailing Steer + resolved Wait must emit body exactly once")
             assertEquals(setOf(evChild1, evChild2), storage.findCommittedSourceEventIds(setOf(evChild1, evChild2)))
-            val snapW2 = assertNotNull(storage.inspectManagedWait(w2))
-            assertTrue(snapW2.consumed)
+            val settled = storage.inspectManagedWaits(res2.consumedAwaitIds)
+            assertEquals(res2.consumedAwaitIds, settled.keys)
+            assertTrue(settled.values.all { it.consumed })
+            assertEquals(occurred, settled.getValue(w2).outcome)
+            for (id in listOf(wStop, wTimeout)) {
+                assertEquals(EventOutcome.DeliveryFailed("INTERRUPTED"), settled.getValue(id).outcome)
+            }
+            assertFailsWith<PendingRecordMismatchException> { settle() }
+            assertEquals(res2.commitIndex, storage.latestIndex())
+            assertEquals(settled, storage.inspectManagedWaits(res2.consumedAwaitIds))
+            db.transaction {
+                for (rows in listOf("event_interests WHERE await_id IS NOT NULL", "scheduled_jobs WHERE kind = 'await.expire'",
+                    "dynamic_events WHERE event_id LIKE 'await:%'", "pg_wakeup_outbox WHERE command_id LIKE 'wait:%'")) {
+                    assertEquals(0, exec("SELECT count(*) FROM $rows") { it.next(); it.getInt(1) }, rows)
+                }
+            }
         }
     }
 

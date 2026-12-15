@@ -240,11 +240,11 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                     val attempts = mutableListOf<Boolean>()
                     val store = object : TurnStore by raw {
                         override suspend fun ackControl(
-                            agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?,
+                            agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?, expectedIndex: Int?,
                         ): Boolean {
-                            if (rawToken != "{broken") return raw.ackControl(agentId, leaseId, rawToken, expectedVersion)
+                            if (rawToken != "{broken") return raw.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
                             if (attempts.isEmpty()) raw.enqueueControl(agentId, steer("concurrent"))
-                            return raw.ackControl(agentId, leaseId, rawToken, expectedVersion).also { attempts += it }
+                            return raw.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex).also { attempts += it }
                         }
                     }
                     raw.injectCorruptedControlForTest(testAgent, "{broken")

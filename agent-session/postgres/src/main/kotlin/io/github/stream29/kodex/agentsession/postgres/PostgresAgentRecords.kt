@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -312,7 +313,7 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.discardUninitializedChild(
         agentId: AgentId,
         schema: String? = null,
-        acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+        acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
     ): AgentId? {
         val jdbc = connection.connection as Connection
         val effectiveSchema = schema ?: checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {

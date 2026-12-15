@@ -60,7 +60,7 @@ import kotlin.time.Instant
  * Deterministic in-process [TurnStore] fake for testing [WakeupOutboxWorker] admission windows,
  * System deduplication proofs, single derived wait retry, and dead-letter isolation against PG17.
  */
-private class FakeRelayTurnStore(
+internal class FakeRelayTurnStore(
     val clockMs: AtomicLong = AtomicLong(1_000_000L),
     override val deduplicationTtlMs: Long = 100_000L,
 ) : TurnStore {
@@ -338,7 +338,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(if (missing) null else claimed.evidenceUntilMs, original.evidenceUntilMs)
                     if (redisNow < 1_100_000L && !missing) {
                         assertEquals(WAIT_RETRY_ISSUED_DEAD_LETTER, original.deadLetterError)
-                        assertEquals("wait-retry:${id.value}:1", rows.single { it.id != rowId }.commandId)
+                        assertEquals("wait-retry:${id.value}:$rowId", rows.single { it.id != rowId }.commandId)
                         assertEquals(1, replacement.drainOnce())
                         assertEquals(listOf(original), db.readAllOutboxRows())
                     } else {
@@ -360,7 +360,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             val now = Clock.System.now()
 
             // Case 1: Initial wait:<id> expires window WITH positive non-admission proof ->
-            // original row marked WAIT_RETRY_ISSUED, single derived wait-retry:<id>:1 created & admitted,
+            // original row marked WAIT_RETRY_ISSUED, single derived wait-retry:<id>:<originalRowId> created & admitted,
             // and derived ACK does NOT reset WAIT_RETRY_ISSUED (and redrive/scan exclude WAIT_RETRY_ISSUED!).
             val (waitConfirmed, origRow1) = db.insertResolvedBuiltinWaitAndOutbox(agent, "call-confirmed", now)
             val clock1 = AtomicLong(1_000_000L)
@@ -390,7 +390,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             try {
                 // Drain 1: initial row hits WindowExpired -> verified never admitted -> marks WAIT_RETRY_ISSUED + inserts derived retry.
                 assertEquals(1, worker1.drainOnce())
-                val retryCmdId = waitRetryCommandId(waitConfirmed, 1L)
+                val retryCmdId = waitRetryCommandId(waitConfirmed, origRow1)
                 val rowsAfterDerive = db.readAllOutboxRows()
                 assertEquals(2, rowsAfterDerive.size)
                 val origAfterDerive = rowsAfterDerive.single { it.id == origRow1 }
@@ -445,7 +445,9 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             } finally {
                 worker2.closeAndJoin()
             }
-            val retryCmdId2 = waitRetryCommandId(waitSecondExpiry, 1L)
+            assertTrue(origRow2 > 1L)
+            val retryCmdId2 = waitRetryCommandId(waitSecondExpiry, origRow2)
+            assertEquals(waitSecondExpiry to origRow2, parseWaitRetryCommandIdOrNull(retryCmdId2))
             val rows2 = db.readAllOutboxRows()
             assertEquals(2, rows2.size, "Must NEVER chain a third retry row")
             assertEquals(WAIT_RETRY_ISSUED_DEAD_LETTER, rows2.single { it.id == origRow2 }.deadLetterError)

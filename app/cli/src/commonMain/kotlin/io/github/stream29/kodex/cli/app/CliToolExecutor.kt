@@ -3,9 +3,11 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.cli.contract.CliBackendOptions
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
 import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
@@ -32,8 +34,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -181,10 +185,19 @@ internal suspend fun postCli(
 ): Int {
     var segmentRequest: CliInvocation = request
     var receiptDeadline: TimeMark? = null
+    var retries = 0
+    // The shared parser emits canonical paths and --key=value, so values cannot impersonate --wait.
+    val waitCommand = when (request.args.take(2)) {
+        CliCommandId.EventAwait.path, CliCommandId.AskWait.path -> true
+        CliCommandId.AskCreate.path -> "--wait" in request.args
+        else -> false
+    }
     while (true) {
+        val eventResume = (segmentRequest as? CliInvocation.Resume)?.cursor is CliResumeCursor.EventAwait
+        val buffered = if (waitCommand || eventResume) StringBuilder() else null
         val payload = CliWireProtocol.encodeRequest(segmentRequest)
         var responseSummary: String? = null
-        var streaming = false
+        var readingStream = false
         val segment = try {
             suspend fun receive(): CliStreamFrame = http.preparePost(config.backendUrl + CliEndpointPath) {
                 cliRequest(config, context, protocolVersion, payload)
@@ -200,8 +213,14 @@ internal suspend fun postCli(
                     if (segmentRequest is CliInvocation.Command) throw upgrade
                     throw CliOutcomeUnknown(upgrade, config.token, summary)
                 }
-                streaming = status in 200..299 && response.contentType()?.withoutParameters() == ContentType.Text.EventStream
-                if (streaming) return@execute readCliStream(response, summary, config.token, output)
+                if (status in 200..299 && response.contentType()?.withoutParameters() == ContentType.Text.EventStream) {
+                    readingStream = true
+                    val receipt = readCliStream(response) { text, error ->
+                        if (!error && buffered != null) buffered.append(text) else output(text, error)
+                    }
+                    readingStream = false
+                    return@execute receipt
+                }
 
                 val exitHeader = response.headers[CliWireProtocol.ExitCodeHeader]
                 val code = exitHeader?.toIntOrNull()
@@ -231,7 +250,9 @@ internal suspend fun postCli(
                 }
 
                 val body = response.bodyAsText()
-                if (body.isNotEmpty()) output(body, code != 0)
+                if (body.isNotEmpty()) {
+                    if (buffered != null && code == 0) buffered.append(body) else output(body, code != 0)
+                }
                 CliStreamFrame.Exit(checkNotNull(code))
             }
             val deadline = receiptDeadline
@@ -240,7 +261,7 @@ internal suspend fun postCli(
                     val failure = IllegalStateException("CLI resume did not return a receipt before its deadline.")
                     val summary = responseSummary
                     // A resume deadline belongs to the already-started stream, even before the next segment's headers.
-                    if (streaming || summary == null) throw CliOutcomeUnknown(failure, config.token, summary)
+                    if (eventResume || readingStream || summary == null) throw CliOutcomeUnknown(failure, config.token, summary)
                     throw CliCredentialFailure(summary, failure, config.token)
                 }
             }
@@ -250,18 +271,29 @@ internal suspend fun postCli(
             throw diagnosed
         } catch (failure: Exception) {
             val summary = responseSummary
-            val message = when {
-                summary != null -> "$summary Could not complete the CLI response."
-                segmentRequest === request ->
-                    "POST $CliEndpointPath to ${config.backendUrl} failed before receiving HTTP response headers."
-                else -> "CLI resume POST $CliEndpointPath to ${config.backendUrl} failed before receiving HTTP response headers."
+            if (summary == null || readingStream) {
+                // Only a server-issued wait cursor is safe to resend. Never replay argv or malformed frames.
+                if (eventResume && retries < 3 && (summary == null || failure is IOException)) {
+                    val backoff = (100L shl retries).milliseconds
+                    val deadline = receiptDeadline
+                    if (deadline == null || -deadline.elapsedNow() > backoff) {
+                        delay(backoff)
+                        retries++
+                        continue
+                    }
+                }
+                throw CliOutcomeUnknown(failure, config.token, summary)
             }
-            throw CliCredentialFailure(message, failure, config.token)
+            throw CliCredentialFailure("$summary Could not complete the CLI response.", failure, config.token)
         }
         when (segment) {
-            is CliStreamFrame.Exit -> return segment.code
+            is CliStreamFrame.Exit -> {
+                if (segment.code == 0 && buffered != null && buffered.isNotEmpty()) output(buffered.toString(), false)
+                return segment.code
+            }
             is CliStreamFrame.Reconnect -> {
                 segmentRequest = CliInvocation.Resume(segment.cursor)
+                retries = 0
                 // Honor the existing wait budget without resetting it on subsequent segments.
                 segment.remainingMs?.let { remaining ->
                     val nextDeadline = clock.markNow() + remaining.milliseconds
@@ -287,25 +319,15 @@ internal class CliOutcomeUnknown(cause: Exception, credential: String? = null, r
         credential,
     )
 
-private inline fun <T> receiveCliStreamPart(summary: String, credential: String, read: () -> T): T = try {
-    read()
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (failure: Exception) {
-    throw CliOutcomeUnknown(failure, credential, summary)
-}
-
 // JSON encodes text line breaks. Still accept SSE comments, CRLF, and multi-line data fields.
 // A partial final event must not be accepted as a receipt.
 private suspend fun readCliStream(
     response: HttpResponse,
-    summary: String,
-    credential: String,
     output: (text: String, error: Boolean) -> Unit,
 ): CliStreamFrame {
-    val channel = receiveCliStreamPart(summary, credential) { response.bodyAsChannel() }
+    val channel = response.bodyAsChannel()
     while (true) {
-        when (val frame = receiveCliStreamPart(summary, credential) { channel.readCliFrame() }) {
+        when (val frame = channel.readCliFrame()) {
             is CliStreamFrame.Exit, is CliStreamFrame.Reconnect -> return frame
             is CliStreamFrame.Stdout -> output(frame.text, false)
             is CliStreamFrame.Stderr -> output(frame.text, true)
@@ -319,7 +341,7 @@ private suspend fun ByteReadChannel.readCliFrame(): CliStreamFrame {
     var hasData = false
     while (true) {
         val line = readLineStrict(CliWireProtocol.MaxRequestBytes.toLong())
-            ?: error("CLI stream ended without an exit frame")
+            ?: throw IOException("CLI stream ended without an exit or reconnect frame")
         if (line.isEmpty()) {
             if (hasData) return CliWireProtocol.decodeSseEvent(event, data.toString())
             event = ""

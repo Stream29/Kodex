@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -66,9 +67,8 @@ public enum class ResumeReason {
 /**
  * Command on the Agent's single FIFO. At a safe point, cancellation wins before any claim.
  * With ordinary pending tools, only a [Resume] or [ClearPending] immediately after a nonempty
- * prefix of [Steer] and [AwaitTimeout] commands may pass that prefix. Otherwise selection stays
- * FIFO, subject to execution preconditions.
- * A command may execute only after atomic dequeue, and is never replayed as a result of a crash.
+ * prefix of [Steer], [AwaitTimeout] and [BuiltinAwaitEvent] commands may pass that prefix.
+ * A sealed [AcpAwaitEvent] remains queued until its durable settlement is acknowledged.
  */
 @Serializable
 public sealed interface TurnControl {
@@ -137,6 +137,26 @@ public sealed interface TurnControl {
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
+
+    @Serializable
+    @SerialName("acp_await_event")
+    public data class AcpAwaitEvent(
+        public override val commandId: String,
+        public override val targetEpoch: RevertClock,
+        @SerialName("await_id") public val awaitId: AwaitId,
+        @SerialName("lease_id") public val leaseId: TurnLeaseId,
+        @SerialName("turn_clock") public val turnClock: TurnClock,
+        @SerialName("prompt_seq") public val promptSeq: Long,
+        public val outcome: EventOutcome,
+        public override val traceparent: String? = null,
+        public override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl {
+        init {
+            require(commandId.isNotBlank()) { "AcpAwaitEvent commandId must not be blank." }
+            require(turnClock.value > 0L) { "AcpAwaitEvent turnClock must be positive." }
+            require(promptSeq > 0L) { "AcpAwaitEvent promptSeq must be positive." }
+        }
+    }
 
     @Serializable
     @SerialName("reconfigure_execution")
@@ -208,6 +228,7 @@ public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpoc
     is TurnControl.Resume -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.AwaitTimeout -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.BuiltinAwaitEvent -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.AcpAwaitEvent -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.ReconfigureExecution -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)

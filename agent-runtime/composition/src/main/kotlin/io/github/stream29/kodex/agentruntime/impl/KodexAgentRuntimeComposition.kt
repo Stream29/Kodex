@@ -80,7 +80,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
@@ -126,6 +126,19 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
+
+internal fun PendingAwaitRecord.matches(command: TurnControl.BuiltinAwaitEvent): Boolean =
+    callId == command.callId && awaitId == command.awaitId
+
+internal fun EventOutcome?.awaitOutput(now: Instant): AwaitEventOutput = when (this) {
+    is EventOutcome.Occurred -> AwaitEventOutput(
+        now, eventId = eventId, occurredAt = occurredAt, payload = TurnControlJson.parseToJsonElement(payloadJson),
+    )
+    is EventOutcome.TimedOut -> AwaitEventOutput(now, timedOut = true, eventId = eventId, occurredAt = occurredAt)
+    is EventOutcome.Retired -> AwaitEventOutput(now, eventId = eventId, retiredReason = reason)
+    is EventOutcome.DeliveryFailed -> AwaitEventOutput(now, deliveryFailedReason = reason)
+    null -> AwaitEventOutput(now, interrupted = true)
+}
 
 private val ProgressCommitTypes: Set<AgentCommitType> =
     AgentCommitType.All -
@@ -694,7 +707,12 @@ private class ComposedRuntime(
             }
             add(StableError(message, stopCommandId = stopCommandId))
         }
-        host.commit(frontier, commits)
+        if (kind == "stop" || kind == "fail_turn") {
+            AcpWaitLifecycle(mutableStorage, store, agentId, leaseId, dependencies.clock)
+                .terminating(frontier.revertClock) { host.commit(frontier, commits) }
+        } else {
+            host.commit(frontier, commits)
+        }
 
         // Disabling exit notifications for cleared non-notify terminal awaits is best-effort outside PG.
         for (record in pending) {
@@ -980,7 +998,7 @@ private class ComposedRuntime(
                 progress: Boolean,
                 afterFrontier: MainTrackFrontier,
                 afterPhase: AgentState,
-                refreshedAfter: ControlsSnapshot,
+                refreshedAfter: RawControlsSnapshot,
             ) {
                 if (result == RequestFinish.Finish || result == RequestFinish.Skipped || progress) {
                     noProgress = 0
@@ -1003,6 +1021,7 @@ private class ComposedRuntime(
                 check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
             }
 
+            host.acp.recover()
             while (true) {
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
@@ -1023,12 +1042,23 @@ private class ComposedRuntime(
                                     "CORRUPTED_CONTROL_ENTRY",
                                 )
                             }
-                            controls.ackControl(headEntry.rawToken, expectedVersion = peekedHead.version)
+                            controls.ackControl(headEntry.rawToken, peekedHead.version, headEntry.index)
                             noProgress = 0
                             lastNoProgressFact = null
                             continue
                         }
                         is QueuedControlEntry.Valid -> {
+                            if (headEntry.control is TurnControl.AcpAwaitEvent) {
+                                if (host.acp.consume(headEntry, frontier, peekedHead.version)) {
+                                    if (beforeInputs == null) beforeInputs = frontier.mainTrackIndex
+                                    completedLlmFinish = false
+                                    completionReminderPending = false
+                                    continuation = true
+                                    dispatchTools = false
+                                    obligation = ContinuationObligation.SettledWork
+                                }
+                                continue
+                            }
                             if (controls.current().version < peekedHead.version) {
                                 controls.refresh()
                             }
@@ -1041,10 +1071,14 @@ private class ComposedRuntime(
                 val candidate = snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
                 if (candidate != null) {
                     val command = candidate
+                    if (command is TurnControl.AcpAwaitEvent) {
+                        controls.refresh()
+                        continue
+                    }
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
                     if (command is TurnControl.FailTurn && validEpoch) {
                         val validHead = peekedHead?.entry as? QueuedControlEntry.Valid
-                        if (validHead == null || validHead.control.commandId != command.commandId) {
+                        if (validHead == null || validHead.control != command || peekedHead.version != snapshot.version) {
                             controls.refresh()
                             continue
                         }
@@ -1081,9 +1115,13 @@ private class ComposedRuntime(
                                         message = command.message,
                                         stopCommandId = command.commandId,
                                     )
+                                } else {
+                                    host.acp.terminating(frontier.revertClock) { Unit }
                                 }
                                 // Conditional ACK strictly AFTER PG proof succeeds.
-                                controls.ackControl(validHead.rawToken, expectedVersion = null)
+                                controls.ackExact(validHead, snapshot.version) {
+                                    check(mutableStorage.hasStopErrorCommand(command.commandId, frontier.revertClock))
+                                }
                                 release.finishing = true
                                 try {
                                     // Consuming an old recovery FailTurn does NOT settle an independent Stop on this new lease!
@@ -1108,23 +1146,21 @@ private class ComposedRuntime(
                     }
                     if (command is TurnControl.BuiltinAwaitEvent) {
                         val validHead = peekedHead?.entry as? QueuedControlEntry.Valid
-                        if (selection != ControlSelection.Head || validHead == null || validHead.control.commandId != command.commandId) {
+                        if (selection != ControlSelection.Head || validHead == null ||
+                            validHead.control != command || peekedHead.version != snapshot.version
+                        ) {
                             controls.refresh()
                             continue
                         }
                         noProgress = 0
                         lastNoProgressFact = null
-                        if (!validEpoch) {
-                            controls.ackControl(validHead.rawToken, expectedVersion = null)
-                            continue
-                        }
-                        if (phase !is AgentState.AwaitPending || phase.events.none { it.callId == command.callId }) {
+                        if (!validEpoch || phase !is AgentState.AwaitPending || phase.events.none { it.matches(command) }) {
                             // Authoritatively terminate/consume any orphaned wait before ACKing.
                             (mutableStorage as? DynamicEventAgentStorage)?.markManagedWaitTerminatedOrConsumed(
                                 command.awaitId,
                                 "WAIT_NO_LONGER_PENDING",
                             )
-                            controls.ackControl(validHead.rawToken, expectedVersion = null)
+                            host.acp.ackWait(validHead, snapshot.version, command.awaitId)
                             continue
                         }
                         observation?.command(command, false)
@@ -1135,11 +1171,11 @@ private class ComposedRuntime(
                             triggerAwaitId = command.awaitId,
                             triggerOutcome = command.outcome,
                         ) { record ->
-                            (record.callId == command.callId && command.outcome is EventOutcome.TimedOut) ||
+                            (record.matches(command) && command.outcome is EventOutcome.TimedOut) ||
                                 record.timeoutAt?.let { deadline -> deadline <= now } == true
                         }
                         // Non-destructive peek -> PG commit -> conditional ACK!
-                        controls.ackControl(validHead.rawToken, expectedVersion = null)
+                        host.acp.ackWait(validHead, snapshot.version, command.awaitId)
                         completedLlmFinish = false
                         completionReminderPending = false
                         continuation = true
@@ -1327,7 +1363,7 @@ private class ComposedRuntime(
                             is TurnControl.FailTurn -> {
                                 error("Valid FailTurn must be dequeued via dequeueFailTurn.")
                             }
-                            is TurnControl.BuiltinAwaitEvent -> {
+                            is TurnControl.AcpAwaitEvent, is TurnControl.BuiltinAwaitEvent -> {
                                 error("BuiltinAwaitEvent must be handled via non-destructive peek and ack.")
                             }
                             is TurnControl.ReconfigureExecution -> {
@@ -1364,7 +1400,7 @@ private class ComposedRuntime(
                                 withContext(NonCancellable) {
                                     resetObligations(resetNoProgress = true)
                                     host.resetTurnSession()
-                                    val updated = host.revert(command.untilExclusive)
+                                    val updated = host.acp.terminating(frontier.revertClock) { host.revert(command.untilExclusive) }
                                     reverted = true
                                     release.parked = true
                                     store.pruneControls(agentId, frontier.revertClock)
@@ -1469,7 +1505,9 @@ private class ComposedRuntime(
                 val runNormalSample = continuation && phase.canRequestLlm
                 val runCompletionReminder = !runNormalSample && isSubagent && completionReminderPending && reminderEligiblePhase
                 if (runNormalSample || runCompletionReminder) {
+                    if (storage.getSettingsAt(frontier.mainTrackIndex).runner is AgentRunnerSettings.Acp) host.acp.recover()
                     val refreshed = controls.refresh()
+                    if (refreshed.entries.firstOrNull() is QueuedControlEntry.Corrupted) continue
                     if (runCompletionReminder) {
                         // Last feasible admission check before entering the provider for an online completion reminder.
                         // Once inside requestLlm, an in-flight request is never cancelled by a concurrent complete.
@@ -1635,7 +1673,7 @@ private class ComposedRuntime(
             return refreshed.commands.candidateIndex(selectionFor(currentPhase, refreshed)) >= 0
         }
 
-        private fun selectionFor(phase: AgentState, snapshot: ControlsSnapshot): ControlSelection {
+        private fun selectionFor(phase: AgentState, snapshot: RawControlsSnapshot): ControlSelection {
             val head = snapshot.commands.firstOrNull()
             return if (phase is AgentState.ToolPending &&
                 (head is TurnControl.Steer || head is TurnControl.AwaitTimeout || head is TurnControl.BuiltinAwaitEvent)
@@ -1696,12 +1734,11 @@ private class ComposedRuntime(
                     buildCompletedCommit = { record, outcome, pgNow ->
                         when (record) {
                             is PendingAwait -> {
-                                val effectiveTimedOut = outcome is EventOutcome.TimedOut || timedOut(record)
                                 StableAwait(
                                     record.callId,
                                     record.itemId,
                                     record.arguments,
-                                    StableAwaitEventResult.Output(AwaitEventOutput(pgNow, timedOut = effectiveTimedOut)),
+                                    StableAwaitEventResult.Output(outcome.awaitOutput(pgNow)),
                                 )
                             }
                             is PendingSpawnTerminalAwait -> {
@@ -1742,7 +1779,13 @@ private class ComposedRuntime(
                             pending.callId,
                             pending.itemId,
                             pending.arguments,
-                            StableAwaitEventResult.Output(AwaitEventOutput(now, timedOut = timedOut(pending))),
+                            StableAwaitEventResult.Output(
+                                when {
+                                    triggerAwaitId != null && triggerAwaitId == pending.awaitId -> triggerOutcome.awaitOutput(now)
+                                    timedOut(pending) -> AwaitEventOutput(now, timedOut = true)
+                                    else -> AwaitEventOutput(now, interrupted = true)
+                                },
+                            ),
                         ),
                     )
                     is PendingSpawnTerminalAwait -> {

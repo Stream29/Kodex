@@ -50,7 +50,6 @@ internal const val CloudStorageSlotsProperty: String = "kodex.cloud.slots"
 internal const val MaxCloudStorageSlots: Int = 4
 internal const val SubscriptionMuxRedisRootForTest: String = "kodex:sse-mux:v1"
 internal const val EnvironmentConnectRedisRootForTest: String = "kodex:env-connect"
-internal const val CliAskWaitRedisRootForTest: String = "kodex:cli-ask-wait"
 
 internal fun resolveCloudStorageSlots(raw: String? = System.getProperty(CloudStorageSlotsProperty)): Int {
     val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return 1
@@ -221,7 +220,6 @@ internal data class CloudRedisNamespaces(
             "$OAuthAttemptRedisRoot:$commandAdmissionNamespace:*",
             "$SubscriptionMuxRedisRootForTest:$commandAdmissionNamespace:*",
             "$EnvironmentConnectRedisRootForTest:$commandAdmissionNamespace:*",
-            "$CliAskWaitRedisRootForTest:$commandAdmissionNamespace:*",
         )
     }
 

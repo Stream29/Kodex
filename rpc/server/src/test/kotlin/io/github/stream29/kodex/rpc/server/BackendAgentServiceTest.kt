@@ -400,12 +400,9 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                     timeoutAt = f.now)))))
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val (ask, askEpoch) = f.agent.createAskUserWithRevertClock(child, BusinessRequests.CreateAsk(args))
-            val waiter = async { f.agent.awaitAskUserAnswer(child, ask.askId, askEpoch) }
             runCurrent()
-            assertFalse(waiter.isCompleted)
             repeat(2) { f.agent.completeAgent(child, BusinessRequests.CompleteAgent()) }
             runCurrent()
-            assertFalse(waiter.isCompleted)
             assertTrue(storage.getAskUsersAt(storage.currentHead().headIndex).single().isPending)
             assertTrue(f.publishedHeads.isEmpty())
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
@@ -417,8 +414,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
             f.agent.asks.answer(child, ask.askId, response)
             runCurrent()
-            assertTrue(waiter.isCompleted)
-            assertEquals(response, waiter.await())
+            assertEquals(response, f.agent.readAskUserAtEpoch(child, ask.askId, askEpoch)?.answer?.response)
         }
     } }
 
@@ -492,27 +488,19 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("AskUser cancel wakes a waiter and rejects late answers without writing or steering") { runTest {
+    test("AskUser cancel persists cancellation and rejects late answers without writing or steering") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val (ask, askEpoch) = f.agent.createAskUserWithRevertClock(child, BusinessRequests.CreateAsk(args, AskUserDeliveryMode.SteerTurn))
             assertTrue(ask.isPending)
-            val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId, askEpoch) } }
             runCurrent()
-            assertFalse(waiter.isCompleted)
             val reason = AskUserCancellationReason.WaiterDisconnected
             val cancelled = f.agent.cancelAskUser(child, ask.askId, reason, askEpoch)
             assertEquals(reason, cancelled?.cancelled?.reason)
             runCurrent()
-            assertTrue(waiter.isCompleted)
-            val waiterFailure = waiter.await()
-            assertFalse(waiterFailure.alreadyAnswered)
-            assertTrue(waiterFailure.alreadyCancelled)
-            val secondWaitFailure = assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId, askEpoch) }
-            assertFalse(secondWaitFailure.alreadyAnswered)
-            assertTrue(secondWaitFailure.alreadyCancelled)
-            val head = f.agent.getHead(child)
+            val head = f.repository.storage(child).currentHead()
+            assertEquals(cancelled, f.agent.readAskUserAtEpoch(child, ask.askId, askEpoch))
             assertNull(f.agent.cancelAskUser(child, ask.askId, reason, askEpoch))
             val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
             val lateFailure = assertFailsWith<AskAnswerRejected> {
@@ -618,9 +606,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             for (mode in AskUserDeliveryMode.entries) {
                 val (entry, askEpoch) = f.agent.createAskUserWithRevertClock(f.root, BusinessRequests.CreateAsk(arguments, mode))
                 assertEquals(Notification.AskUserCreated(f.root, entry, f.root), f.notifications.last())
-                val waiter = async { f.agent.awaitAskUserAnswer(f.root, entry.askId, askEpoch) }
                 runCurrent()
-                assertFalse(waiter.isCompleted)
                 f.beforePublish = { id, head ->
                     val storage = f.repository.storage(id)
                     assertEquals(storage.currentHead(), head)
@@ -633,8 +619,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 assertEquals(askEpoch, answered.answer?.resolvedEpoch)
                 assertEquals(f.root to f.agent.getHead(f.root), f.publishedHeads.last())
                 runCurrent()
-                assertTrue(waiter.isCompleted)
-                assertEquals(response, waiter.await())
+                assertEquals(response, f.agent.readAskUserAtEpoch(f.root, entry.askId, askEpoch)?.answer?.response)
                 val duplicate = assertFailsWith<AskAnswerRejected> {
                     f.agent.submitAskUserAnswer(f.root, entry.askId, answer)
                 }
@@ -649,25 +634,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("AskUser wait rechecks durable state when an answer races attachment to the head stream") { runTest {
-        withAgentServices { f ->
-            val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
-            val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
-            val (ask, askEpoch) = f.agent.createAskUserWithRevertClock(f.root, BusinessRequests.CreateAsk(args, AskUserDeliveryMode.SynchronousCli))
-            val attach = CompletableDeferred<Unit>()
-            f.beforeSubscribe = { attach.await() }
-            val waiter = async { f.agent.awaitAskUserAnswer(f.root, ask.askId, askEpoch) }
-            runCurrent()
-            assertFalse(waiter.isCompleted)
-            f.agent.asks.answer(f.root, ask.askId, response)
-            attach.complete(Unit)
-            runCurrent()
-            assertTrue(waiter.isCompleted)
-            assertEquals(response, waiter.await())
-        }
-    } }
-
-    test("an AskUser publication failure does not undo the answer; a new wait reads it without Redis") { runTest {
+    test("an AskUser publication failure does not undo the answer; a durable read works without Redis") { runTest {
         withAgentServices { f ->
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
@@ -676,7 +643,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             f.beforeSubscribe = { error("An answered ask should not need a subscription") }
             assertEquals(response, f.agent.asks.answer(f.root, ask.askId, response).answer?.response)
             assertTrue(f.publishedHeads.isEmpty())
-            assertEquals(response, f.agent.awaitAskUserAnswer(f.root, ask.askId, askEpoch))
+            assertEquals(response, f.agent.readAskUserAtEpoch(f.root, ask.askId, askEpoch)?.answer?.response)
         }
     } }
 
@@ -827,7 +794,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("C3-Ask cross-generation fencing rejects stale await, read, and cancel after revert and AskId reuse") { runTest {
+    test("C3-Ask cross-generation fencing rejects stale read and cancel after revert and AskId reuse") { runTest {
         withAgentServices { f ->
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val (oldAsk, oldEpoch) = f.agent.createAskUserWithRevertClock(
@@ -837,24 +804,12 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(oldAsk to oldEpoch, f.agent.readAskUserAtCurrentEpoch(f.root, oldAsk.askId))
             assertEquals(oldAsk, f.agent.readAskUserAtEpoch(f.root, oldAsk.askId, oldEpoch))
 
-            val oldWaiter = async {
-                assertFailsWith<AskAnswerRejected> {
-                    f.agent.awaitAskUserAnswer(f.root, oldAsk.askId, oldEpoch)
-                }
-            }
-            runCurrent()
-            assertFalse(oldWaiter.isCompleted)
-
             // Revert past oldAsk to index 0, advancing revertClock to oldEpoch + 1.
             val storage = f.repository.storage(f.root)
             val frontier = storage.currentMainTrackFrontier()
             val reverted = storage.revertTo(frontier.revertClock, frontier.turnClock, 0)
             f.store.publishHead(f.root, reverted)
             runCurrent()
-
-            // The old waiter fails immediately on epoch mismatch.
-            assertTrue(oldWaiter.isCompleted)
-            assertFalse(oldWaiter.await().alreadyAnswered)
 
             // Create a new ask in the new epoch; AskId(1) is reused!
             val (newAsk, newEpoch) = f.agent.createAskUserWithRevertClock(
@@ -887,13 +842,10 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             assertTrue(f.agent.readAskUserAtEpoch(f.root, newAsk.askId, newEpoch)?.isPending == true)
 
-            // Answering the new-generation reused AskId still rejects any late await bound to oldEpoch.
+            // The new answer remains bound to its own generation.
             val answeredNew = f.agent.submitAskUserAnswer(f.root, newAsk.askId, BusinessRequests.SubmitAnswer(newEpoch, newResponse))
             assertEquals(newEpoch, answeredNew.answer?.resolvedEpoch)
-            assertFailsWith<AskAnswerRejected> {
-                f.agent.awaitAskUserAnswer(f.root, oldAsk.askId, oldEpoch)
-            }
-            assertEquals(newResponse, f.agent.awaitAskUserAnswer(f.root, newAsk.askId, newEpoch))
+            assertEquals(newResponse, f.agent.readAskUserAtEpoch(f.root, newAsk.askId, newEpoch)?.answer?.response)
         }
     } }
 

@@ -14,10 +14,18 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                     "Do not copy arguments, include sensitive literals, or predict the result."
             }
         }
+        property("event_ids") {
+            required = false
+            array {
+                description = "Wait for any of these distinct event IDs. Required if timeout is omitted."
+                minItems = 1
+                ofString { }
+            }
+        }
         property("timeout") {
-            required = true
+            required = false
             integer {
-                description = "Maximum wait in seconds."
+                description = "Maximum wait in seconds. Required if event_ids is omitted."
                 minimum = 1.0
             }
         }

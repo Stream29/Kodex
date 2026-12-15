@@ -57,7 +57,6 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -319,11 +318,11 @@ public class BackendAgentService internal constructor(
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
     ): AskUserEntry = asks.submitAnswer(agentId, askId, request)
 
-    public suspend fun awaitAskUserAnswer(
+    /** Keep admission, epoch fencing and post-commit notification common to both creation transactions. */
+    public suspend fun <T> createAskUserAndNotify(
         agentId: AgentId,
-        askId: AskId,
-        expectedRevertClock: RevertClock,
-    ): RequestUserInputResponse = asks.awaitAnswer(agentId, askId, expectedRevertClock)
+        create: suspend (MutableKodexAgentStorage, RevertClock) -> Pair<AskUserEntry, T>,
+    ): T = asks.createAndNotify(agentId, create)
 
     public suspend fun cancelAskUser(
         agentId: AgentId,

@@ -94,7 +94,7 @@ public fun PgHandlers.bindDynamicEventJobs(
     gcBatchLimit: Int = 200,
     eventRetention: Duration = DefaultOccurredEventRetention,
     awaitRetention: Duration = DefaultAwaitResultRetention,
-    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
 ) {
     bind(ExpireAwaitJob) { firing ->
         val awaitId = AwaitId(firing.payload)
@@ -129,7 +129,7 @@ public fun JdbcTransaction.expireAwaitInTx(
     now: Instant,
     eventRetention: Duration = DefaultOccurredEventRetention,
     awaitRetention: Duration = DefaultAwaitResultRetention,
-    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = ::defaultAcpControlEncoder,
 ) {
     val jdbc = connection.connection as Connection
     // Unlocked pre-read of W's agent and target events to follow §四.1 Receiver-Tree lock order.

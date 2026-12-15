@@ -2,137 +2,222 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
-import io.github.stream29.kodex.rpc.models.AwaitEventsResult
-import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
-import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.onCompletion
-import kotlinx.coroutines.flow.onSubscription
-import kotlinx.coroutines.flow.single
-import kotlinx.coroutines.withTimeout
-import java.util.concurrent.atomic.AtomicInteger
-import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
-import kotlin.time.Clock
-import kotlin.time.Instant
+import io.github.stream29.kodex.agentstorage.cleanmodels.*
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.*
+import io.github.stream29.kodex.app.cloudbackend.cli.core.*
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.*
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliResumeCursor
+import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.tool.requestuserinput.*
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.*
+import kotlin.test.*
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private val clock = object : Clock {
-    override fun now(): Instant = Instant.parse("2026-12-06T12:00:00Z")
-}
-private val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-private val examples = linkedMapOf<CliAwaitEventInput, AwaitTriggeredEvent>(
-    CliAwaitEventInput.TerminalExited(terminal) to AwaitTriggeredEvent.TerminalExited(terminal, TerminalLifecycle.Exited(7)),
-    CliAwaitEventInput.AgentStopped(42, 9) to AwaitTriggeredEvent.AgentStopped(42, AwaitAgentPhase.AssistantMessage, 9),
-    CliAwaitEventInput.AskUserAnswered(42, 1) to AwaitTriggeredEvent.AskUserAnswered(
-        42, 1, RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes")))),
-    ),
+private suspend fun CliResult.Stream.framesList() = withTimeout(5.seconds) { frames.toList() }
+private suspend fun CliResult.Stream.cursor() = assertIs<CliResumeCursor.EventAwait>(
+    assertIs<CliStreamFrame.Reconnect>(framesList().single()).cursor,
 )
-
-private class TestAwaitSources(ready: Boolean = false) {
-    private class Target(val state: MutableStateFlow<AwaitTriggeredEvent?>) {
-        val subscribed = CompletableDeferred<Unit>()
-    }
-
-    private val targets = examples.mapValues { (_, result) -> Target(MutableStateFlow(result.takeIf { ready })) }
-    val readers = AtomicInteger()
-    val coordinator = AwaitEventsCoordinator(::observe, clock)
-
-    suspend fun observe(input: CliAwaitEventInput): AwaitEventObservation {
-        val target = targets[input] ?: rejectBusiness(when (input) {
-            is CliAwaitEventInput.TerminalExited -> BusinessErrorCode.SHELL_NOT_REGISTERED
-            is CliAwaitEventInput.AgentStopped -> BusinessErrorCode.AGENT_NOT_FOUND
-            is CliAwaitEventInput.AskUserAnswered -> BusinessErrorCode.ASK_NOT_FOUND
-            is CliAwaitEventInput.Timeout -> error("Unexpected timeout source")
-        })
-        return AwaitEventObservation(
-            target.state.value,
-            target.state.onSubscription {
-                readers.incrementAndGet()
-                target.subscribed.complete(Unit)
-            }.filterNotNull().onCompletion { readers.decrementAndGet() },
-        )
-    }
-
-    fun fire(input: CliAwaitEventInput) {
-        targets.getValue(input).state.value = examples.getValue(input)
-    }
-
-    suspend fun waitForReaders(inputs: Set<CliAwaitEventInput> = targets.keys) {
-        for (input in inputs) targets.getValue(input).subscribed.await()
-    }
+private suspend fun CliResult.Stream.stdoutJson(): JsonObject {
+    val output = framesList()
+    assertEquals(2, output.size, output.toString())
+    assertEquals(CliStreamFrame.Exit(0), output.last())
+    return Json.parseToJsonElement(assertIs<CliStreamFrame.Stdout>(output.first()).text).jsonObject
 }
 
-val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("one snapshot contains all events already satisfied, with no subscriptions") {
-        val sources = TestAwaitSources(ready = true)
-        val result = sources.coordinator.open(AwaitEventsRequest(examples.keys.toList())).single()
-        assertEquals(AwaitEventsResult(examples.values.toList(), false, clock.now()), result)
-        assertEquals(0, sources.readers.get())
+val eventAwaitDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val stack = testFixture { ManagedTwoPieceStack.fromEnvironment() }
+    val admin = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
+    test("PG handoff permits repeated lost-frame recovery but does not renew or overwrite a new claimant") {
+        withDualCloudBackend(stack(), adminPool = admin()) { ctx ->
+            val agent = createInitializedUnopenedRootAgent(ctx)
+            val other = createInitializedUnopenedRootAgent(ctx)
+            val turns = ctx.nodeA.turnStore
+            val policy = WaitAttachmentPolicy(reconnectGrace = 3.seconds)
+            val store = EventAwaitAttachmentStore(ctx.database, policy)
+            fun engine(cut: Boolean): CliEngine {
+                val draining = CompletableDeferred<Unit>().apply { if (cut) complete(Unit) }
+                val waits = CliEventWaits(store, turns, draining, null, policy.heartbeatLease, null, { false })
+                return CliEngine(CliHandlers().apply { registerCliEventAwaitCommand(waits) })
+            }
+            val first = engine(true)
+            val next = engine(false)
+            val id = "agent:${agent.value}:stopped:1"
+            val args = listOf("event", "await", "--event", id, "--timeout", "60")
+            val terminal = AgentCliHostKey(agent, "terminal", TurnControlDaemonId, terminalId = FakeCliCoreBackend.SampleTerminalRef)
+            val terminalCursor = assertIs<CliResult.Stream>(first.execute(agentContext(terminal, args))).cursor()
+            val terminalRow = checkNotNull(store.readWaitRecord(AwaitId(terminalCursor.awaitId)))
+            assertEquals(EventWaitMode.External, terminalRow.mode)
+            assertEquals("agent:${agent.value}:terminal:${FakeCliCoreBackend.SampleTerminalRef.value}", terminalRow.principal)
+            suspend fun resume(cursor: CliResumeCursor.EventAwait) = assertIs<CliResult.Stream>(
+                next.execute(operatorContext(CliInvocation.Resume(cursor))),
+            )
+            suspend fun reject(stream: CliResult.Stream, code: String) {
+                assertEquals(listOf<CliStreamFrame?>(CliStreamFrame.Stderr("$code\n"), CliStreamFrame.Exit(1)), stream.framesList())
+            }
+            reject(resume(terminalCursor), "FORBIDDEN")
+            reject(resume(CliResumeCursor.EventAwait(Long.MAX_VALUE, 0)), "CURSOR_EXPIRED")
+            for ((event, code) in listOf(
+                "bad" to "INVALID_EVENT_ID", "await:1:timeout" to "FORBIDDEN",
+                "agent:2147483647:stopped:1" to "NOT_FOUND", "agent:${agent.value}:stopped:9" to "UNISSUED_GENERATION",
+                id to "INVALID_EVENT_ID",
+            )) reject(assertIs<CliResult.Stream>(first.execute(operatorContext(args + listOf("--event", event)))), code)
+            assertEquals(2, assertIs<CliResult.Text>(first.execute(operatorContext(listOf("event", "await", "--timeout", "1")))).exitCode)
+            val segment = assertIs<CliResult.Stream>(first.execute(operatorContext(args + listOf("--event", "agent:${other.value}:stopped:1"))))
+            val cursor = segment.cursor()
+            val key = AwaitId(cursor.awaitId)
+            val before = checkNotNull(store.readWaitRecord(key))
+            assertEquals(1L, cursor.attachVersion)
+            assertFalse(before.attachClaimed)
+            repeat(2) {
+                assertEquals(cursor, resume(cursor.copy(attachVersion = 0)).cursor())
+                assertEquals(before, store.readWaitRecord(key))
+            }
+            val claimed = resume(cursor)
+            val attached = checkNotNull(store.readWaitRecord(key))
+            assertEquals(before.attachSeq + 1, attached.attachSeq)
+            reject(resume(cursor), "BUSY")
+            checkNotNull(segment.onDisconnect)(false)
+            assertEquals(attached, store.readWaitRecord(key))
+            checkNotNull(claimed.onDisconnect)(false)
+            val reclaimed = resume(cursor)
+            val current = checkNotNull(store.readWaitRecord(key))
+            assertEquals(attached.attachSeq + 1, current.attachSeq)
+            assertFalse(store.disconnectAttachment(key, io.github.stream29.kodex.agentturn.contract.AcpWaitTicket(
+                attached.attachVersion, attached.attachSeq, checkNotNull(attached.attachHandle),
+            )))
+            assertEquals(current, store.readWaitRecord(key))
+            checkNotNull(reclaimed.onDisconnect)(false)
+        }
     }
 
-    test("each event source wakes a pending wait and subscriptions close") {
-        for ((input, value) in examples) {
-            val sources = TestAwaitSources()
-            withTimeout(5.seconds) {
-                val outcome = async { sources.coordinator.open(AwaitEventsRequest(listOf(input))).single() }
-                sources.waitForReaders(setOf(input))
-                sources.fire(input)
-                assertEquals(AwaitEventsResult(listOf(value), false, clock.now()), outcome.await())
-                assertEquals(0, sources.readers.get())
+    test("Ask creator and multiple observers survive handoff, preserve their projection and recover without LISTEN") {
+        withDualCloudBackend(stack(), adminPool = admin()) { ctx ->
+            val agent = createInitializedUnopenedRootAgent(ctx)
+            val other = createInitializedUnopenedRootAgent(ctx)
+            val service = ctx.nodeA.services.agent
+            val policy = WaitAttachmentPolicy(reconnectGrace = 2.seconds)
+            val store = EventAwaitAttachmentStore(ctx.database, policy)
+            val backend = object : CliCoreBackend by FakeCliCoreBackend() {
+                override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId) =
+                    service.readAskUserAtCurrentEpoch(agentId, askId)
+            }
+            fun engine(short: Boolean): CliEngine {
+                val waits = CliEventWaits(store, ctx.nodeA.turnStore, CompletableDeferred(), null, policy.heartbeatLease,
+                    null, { false }, if (short) 60.milliseconds else 10.seconds)
+                return CliEngine(CliHandlers().apply {
+                    registerCliEventAwaitCommand(waits)
+                    registerCliAskWaitCommands(backend, service, waits)
+                })
+            }
+            val first = engine(true)
+            val second = engine(false)
+            suspend fun stream(vararg args: String) = assertIs<CliResult.Stream>(first.execute(operatorContext(args.toList())))
+            suspend fun resume(cursor: CliResumeCursor.EventAwait) = assertIs<CliResult.Stream>(second.execute(operatorContext(CliInvocation.Resume(cursor))))
+            val questions = """{"questions":[{"id":"q","header":"H","question":"Continue?"}]}"""
+            suspend fun create() = stream("ask", "create", "--agent", "${agent.value}", "--wait", "--json", questions)
+            val creator = create().cursor()
+            val row = checkNotNull(store.readWaitRecord(AwaitId(creator.awaitId)))
+            assertEquals(EventWaitMode.AskCreator, row.mode)
+            val ask = checkNotNull(row.askId)
+            val epoch = checkNotNull(row.epoch)
+            val target = DynamicEventId.Resolved(agent, epoch, ask).encode()
+            suspend fun observe() = stream("ask", "wait", "--agent", "${agent.value}", "${ask.value}")
+            val observer = observe().cursor()
+            checkNotNull(observe().onDisconnect)(false)
+            val raw = stream("event", "await", "--event", "agent:${other.value}:stopped:1", "--event", target).cursor()
+            val pending = listOf(creator, observer, raw).map { resume(it) }
+            val results = pending.map { async { it.stdoutJson() } }
+            delay(100)
+            assertTrue(checkNotNull(service.readAskUserAtEpoch(agent, ask, epoch)).isPending)
+            val answer = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("yes"))))
+            ctx.nodeB.services.agent.submitAskUserAnswer(agent, ask, BusinessRequests.SubmitAnswer(epoch, answer))
+            val expected = CliJson.encodeToJsonElement(RequestUserInputResponse.serializer(), answer)
+            assertEquals(expected, results[0].await())
+            assertEquals(expected, results[1].await())
+            assertEquals(JsonPrimitive(target), results[2].await()["event_id"])
+            assertEquals(expected, resume(observer).stdoutJson())
+            assertEquals(JsonPrimitive("occurred"), resume(raw).stdoutJson()["type"])
+            val abandoned = create().cursor()
+            val old = checkNotNull(store.readWaitRecord(AwaitId(abandoned.awaitId)))
+            val abandonedId = checkNotNull(old.askId)
+            assertTrue(checkNotNull(service.readAskUserAtEpoch(agent, abandonedId, epoch)).isPending)
+            val restarted = EventAwaitAttachmentStore(ctx.database, policy)
+            withTimeout(6.seconds) {
+                while (checkNotNull(service.readAskUserAtEpoch(agent, abandonedId, epoch)).isPending) {
+                    restarted.sweepAttachmentsAndRetention(ctx.nodeB.turnStore)
+                    delay(100)
+                }
+            }
+            assertEquals(CliStreamFrame.Stderr("ASK_ALREADY_CANCELLED\n"), resume(abandoned).framesList().first())
+
+            // A newly issued ask may reuse its local ID; neither an old cursor nor an old
+            // cleanup receipt can move to the new epoch.
+            val oldCursor = create().cursor()
+            val oldRow = checkNotNull(store.readWaitRecord(AwaitId(oldCursor.awaitId)))
+            val storage = io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage(ctx.database, agent)
+            val frontier = storage.currentMainTrackFrontier()
+            storage.revertTo(frontier.revertClock, frontier.turnClock, 0)
+            val newCursor = create().cursor()
+            val newRow = checkNotNull(store.readWaitRecord(AwaitId(newCursor.awaitId)))
+            assertNotEquals(oldRow.epoch, newRow.epoch)
+            assertEquals(ask, newRow.askId)
+            assertEquals(expected, resume(creator).stdoutJson())
+            assertEquals(CliStreamFrame.Stderr("ASK_ALREADY_CANCELLED\n"), resume(oldCursor).framesList().first())
+            assertTrue(checkNotNull(service.readAskUserAtCurrentEpoch(agent, ask)).first.isPending)
+            val stale = stream("event", "await", "--event", "agent:${agent.value}:ask:${epoch.value}:999:resolved")
+            assertEquals(CliStreamFrame.Stderr("STALE_GENERATION\n"), stale.framesList().first())
+        }
+    }
+
+    test("only a matching live ACP attachment opens a managed wait; synchronous Ask never preempts its prompt") {
+        val peer = ControlledAcpPeer()
+        withDualCloudBackend(stack(), adminPool = admin(), acpPeer = peer) { ctx ->
+            val agent = ctx.createAcpRoot()
+            HttpClient(CIO).use { it.submitToA15(ctx, agent, "waiting") }
+            val request = peer.nextPrompt("waiting")
+            try {
+                val node = ctx.nodeB
+                val scope = checkNotNull(node.turnStore.inspectCurrentAcpPromptScope(agent)).first
+                val host = AgentCliHostKey(agent, scope.invocationId, TurnControlDaemonId, peer.generation)
+                val store = EventAwaitAttachmentStore(ctx.database)
+                val waits = CliEventWaits(store, node.turnStore, CompletableDeferred(), null, 30.seconds, node.bridges,
+                    { true }, 100.milliseconds)
+                val engine = CliEngine(CliHandlers().apply {
+                    registerCliEventAwaitCommand(waits)
+                    registerCliAskWaitCommands(FakeCliCoreBackend(), node.services.agent, waits)
+                })
+                val args = listOf("event", "await", "--timeout", "60")
+                val stale = assertIs<CliResult.Stream>(engine.execute(agentContext(host.copy(invocationId = "stale"), args)))
+                assertEquals(CliStreamFrame.Stderr("FORBIDDEN\n"), stale.framesList().first())
+                assertEquals(2, assertIs<CliResult.Text>(engine.execute(agentContext(host, args.take(2)))).exitCode)
+                val cursor = assertIs<CliResult.Stream>(engine.execute(agentContext(host, args))).cursor()
+                val row = checkNotNull(store.readWaitRecord(AwaitId(cursor.awaitId)))
+                assertEquals(EventWaitMode.Acp, row.mode)
+                assertNull(row.attachHandle)
+                assertFalse(row.awaitId in node.turnStore.inspectControlsAndAcpScope(agent, scope).liveAwaitIds)
+                val askStream = assertIs<CliResult.Stream>(engine.execute(agentContext(host, listOf(
+                    "ask", "create", "--wait", "--json", """{"questions":[{"id":"q","header":"H","question":"Q?"}]}""",
+                ))))
+                val askCursor = askStream.cursor()
+                val askRow = checkNotNull(store.readWaitRecord(AwaitId(askCursor.awaitId)))
+                assertEquals(EventWaitMode.AskCreator, askRow.mode)
+                val answer = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ok"))))
+                node.services.agent.submitAskUserAnswer(agent, checkNotNull(askRow.askId), BusinessRequests.SubmitAnswer(scope.epoch, answer))
+                val resumed = CliContext(agentContext(host, args).identity, CliInvocation.Resume(askCursor))
+                assertEquals(CliJson.encodeToJsonElement(RequestUserInputResponse.serializer(), answer),
+                    assertIs<CliResult.Stream>(engine.execute(resumed)).stdoutJson())
+                assertNull(withTimeoutOrNull(300) { peer.requests.receive() })
+            } finally {
+                peer.finish(request)
             }
         }
-    }
-
-    test("a change before subscription is observed, and an ANY winner cancels the other readers") {
-        val input = examples.keys.last()
-        val request = AwaitEventsRequest(examples.keys.toList() + CliAwaitEventInput.Timeout(30_000))
-        val between = TestAwaitSources()
-        val flow = between.coordinator.open(request)
-        between.fire(input)
-        withTimeout(5.seconds) {
-            assertEquals(listOf(examples.getValue(input)), flow.single().triggered)
-            assertEquals(0, between.readers.get())
-            val competing = TestAwaitSources()
-            val result = async { competing.coordinator.open(request).single() }
-            competing.waitForReaders()
-            competing.fire(input)
-            assertEquals(listOf(examples.getValue(input)), result.await().triggered)
-            assertEquals(0, competing.readers.get())
-        }
-    }
-
-    test("one timeout expires and releases all subscriptions") {
-        val sources = TestAwaitSources()
-        val request = AwaitEventsRequest(examples.keys.toList() + CliAwaitEventInput.Timeout(80))
-        withTimeout(5.seconds) {
-            val result = sources.coordinator.open(request).single()
-            assertEquals(AwaitEventsResult(emptyList(), true, clock.now()), result)
-            assertEquals(0, sources.readers.get())
-        }
-    }
-
-    test("unknown targets fail before a ready event is returned") {
-        val sources = TestAwaitSources(ready = true)
-        for ((input, code) in listOf(
-            CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ")) to BusinessErrorCode.SHELL_NOT_REGISTERED,
-            CliAwaitEventInput.AgentStopped(999) to BusinessErrorCode.AGENT_NOT_FOUND,
-            CliAwaitEventInput.AskUserAnswered(42, 999) to BusinessErrorCode.ASK_NOT_FOUND,
-        )) {
-            assertEquals(code, assertFailsWith<BusinessRejected> {
-                sources.coordinator.open(AwaitEventsRequest(listOf(examples.keys.first(), input)))
-            }.code)
-        }
-        assertEquals(0, sources.readers.get())
     }
 }

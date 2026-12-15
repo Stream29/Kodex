@@ -840,6 +840,15 @@ public class AcpLlmProvider internal constructor(
                 }
             }
 
+            val attempt = AcpPromptAttempt(host, frozenFrontier.revertClock)
+            suspend fun seal(cooperative: Boolean = false) {
+                val opened = attempt.opened ?: return
+                attempt.opened = null
+                val winner = attempt.winner.takeIf {
+                    cooperative && attempt.cancelWriteAttempted && !attempt.cancelFailed && !hasNativeAsk
+                }
+                withContext(NonCancellable) { host.sealAcpPromptScope(opened, winner) }
+            }
             return try {
                 val promptOutcome = coroutineScope {
                     // The resident RPC reader must not perform host writes or inherit their
@@ -947,10 +956,7 @@ public class AcpLlmProvider internal constructor(
                                 canSendStopCancel = {
                                     (host as? AskUserWaiterCleanup)?.stillOwnsLease() ?: true
                                 },
-                                canPreempt = {
-                                    host.requireActiveTurn()
-                                    host.hasValidPreemptingControl()
-                                },
+                                attempt = attempt,
                             )
                             Result.success(outcome)
                         } catch (cancelled: CancellationException) {
@@ -972,6 +978,7 @@ public class AcpLlmProvider internal constructor(
                 }
                 when (promptOutcome) {
                     AcpPromptOutcome.NotSent -> {
+                        seal()
                         withContext(NonCancellable) {
                             try {
                                 rollbackIfUnattempted()
@@ -1007,7 +1014,11 @@ public class AcpLlmProvider internal constructor(
                             }
                         }
                         val finish = try {
-                            finishPrompt(promptOutcome.result, cooperativeCancelled)
+                            finishPrompt(promptOutcome.result, cooperativeCancelled).also {
+                                currentCoroutineContext().ensureActive()
+                                if (cooperativeCancelled) host.requireActiveTurn()
+                                seal(cooperativeCancelled && !promptOutcome.disconnectedUnexpectedly)
+                            }
                         } finally {
                             if (needsDirtyQuarantine) {
                                 withContext(NonCancellable) {
@@ -1022,6 +1033,7 @@ public class AcpLlmProvider internal constructor(
                     }
 
                     is AcpPromptOutcome.TimedOut -> {
+                        seal()
                         handleTimedOutOrCancelWriteFailure(
                             disconnectedUnexpectedly = promptOutcome.disconnectedUnexpectedly,
                             cause = null,
@@ -1029,6 +1041,7 @@ public class AcpLlmProvider internal constructor(
                     }
                 }
             } catch (writeFailure: AcpCancelWriteFailedException) {
+                seal()
                 val envOnline = registry.isEnvironmentOnline(client)
                 val underlyingDisconnect = !envOnline ||
                     writeFailure.cause?.let { it is AcpTransportClosedException || AcpBridgeHandle.isDisconnectError(it) } == true
@@ -1037,6 +1050,7 @@ public class AcpLlmProvider internal constructor(
                     cause = writeFailure,
                 )
             } catch (failure: Exception) {
+                failure.suppressCleanup { seal() }
                 val askDisabled = failure is AskUserDisabledException
                 val missing = !askDisabled && failure.isExternalSessionMissing()
                 val disconnected = !askDisabled && !missing &&
@@ -1085,6 +1099,8 @@ public class AcpLlmProvider internal constructor(
                     throw RecoverableTurnInterruptionException(failure.acpDiagnostic(), failure)
                 }
                 throw failure
+            } finally {
+                seal()
             }
         }
 
