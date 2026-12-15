@@ -41,8 +41,11 @@ internal fun PostgresDatabase.assertV10RejectedByStartup() {
     assertEquals(10L, scalarLongV10("SELECT version FROM schema_version WHERE singleton"))
 }
 
-private fun PostgresDatabase.runV11Script(): Pair<Int, String> =
-    runMigrationPsql(File(checkNotNull(System.getProperty("kodex.test.migration.v10-to-v11"))), manifestSqlFile = null)
+internal fun PostgresDatabase.runV11Script(
+    roRole: String = readPgTestEnv().roCredentials.username,
+    appRole: String? = null,
+): Pair<Int, String> =
+    runMigrationPsql(File(checkNotNull(System.getProperty("kodex.test.migration.v10-to-v11"))), null, roRole, appRole)
 
 internal fun PostgresDatabase.assertV11MigrationRejected(sourceVersion: Int) {
     val (code, output) = runV11Script()
@@ -51,8 +54,8 @@ internal fun PostgresDatabase.assertV11MigrationRejected(sourceVersion: Int) {
     assertEquals(sourceVersion.toLong(), scalarLongV10("SELECT version FROM schema_version WHERE singleton"))
 }
 
-internal fun PostgresDatabase.migrateToV11(roRole: String) {
-    val (code, output) = runV11Script()
+internal fun PostgresDatabase.migrateToV11(roRole: String, appRole: String? = null) {
+    val (code, output) = runV11Script(roRole, appRole)
     assertEquals(0, code, output)
     assertEquals(11L, scalarLongV10("SELECT version FROM schema_version WHERE singleton"))
     requireKodexPostgresSchema(this)
