@@ -28,7 +28,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -178,8 +178,8 @@ public class BackendGlobalService internal constructor(
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
         inBackend {
             if (settings.settings.value != expect) return@inBackend false
-            account.providerStore.validateNewSessionProvider(update, persistence.acpClientConfigService)
-            settings.compareAndSetSettings(expect, update)
+            val normalized = account.providerStore.validateSettingsChange(expect, update, persistence.acpClientConfigService)
+            settings.compareAndSetSettings(expect, normalized)
         }
 
     // --- Models, Authentication & Default Usage ---
@@ -212,8 +212,8 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
     public fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-        inBackend { account.upsertCodexApiProvider(request) }
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+        inBackend { account.upsertApiKeyProvider(request) }
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
         inBackend { account.updateProvider(request) }
     public suspend fun deleteProvider(providerId: String): Boolean =
@@ -241,17 +241,12 @@ public class BackendGlobalService internal constructor(
     // --- Global Provider Tools ---
 
     override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
-        val target = account.providerStore.resolveWebSearchTarget()
+        val route = account.providerStore.resolveWebSearchTarget { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
             ?: throw globalRejection(
                 BusinessErrorCode.UNAVAILABLE,
                 "No Web Search provider is configured in Settings > Providers > Tool routing.",
             )
-        client.searchForCli(
-            commands = commands,
-            sessionId = "global",
-            model = DefaultWebSearchModel,
-            target = target,
-        )
+        client.searchForCli(commands, sessionId = "global", route = route)
     }
 
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {

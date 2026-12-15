@@ -42,7 +42,6 @@ private val imageInspectionTool: ResponsesApiTool =
 val openAiFunctionCallImageOutputTest by testSuite {
     testFixture {
         OpenAiClient(
-            authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
     } closeWith { close() } asParameterForEach {
@@ -83,6 +82,7 @@ val openAiFunctionCallImageOutputTest by testSuite {
             )
             val events = withContext(Dispatchers.Default) {
                 client.createResponse(
+                    target = kodexTarget(),
                     model = ResponsesTestModel,
                     input = input,
                     tools = listOf(imageInspectionTool),

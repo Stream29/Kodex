@@ -2,11 +2,10 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.inMemoryBackendBusinessTransport
-import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
@@ -32,7 +31,7 @@ public suspend fun <R> withKodexApplication(
     workingDirectory: Path = Path("."),
     applicationWidth: Int? = null,
     settingsPersistence: UnifiedSettingsPersistence = InMemorySettingsPersistence(),
-    createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
+    createClient: () -> ModelClient = { OpenAiClient() },
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     onPhase: suspend (ApplicationStartupPhase) -> Unit = {},
     onNotificationHook: suspend (NotificationHook, String) -> Unit = { _, _ -> },

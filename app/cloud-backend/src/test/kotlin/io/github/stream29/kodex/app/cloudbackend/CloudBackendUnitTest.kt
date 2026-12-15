@@ -6,6 +6,17 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -561,15 +572,47 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("CloudExecutionTargetValidator rejects non-Known custom reasoning efforts and accepts Auto and Known efforts") {
+    test("execution validation retains explicit values and clears private options only on a changed binding") {
+        fun catalog(id: String, protocol: ProviderProtocol): ProviderCatalogEntry {
+            val models = protocol.responsesProtocol.builtInCatalog
+            return ProviderCatalogEntry(
+                ProviderSummary(
+                    id, id, protocol, setOf(ProviderCapability.Llm), ProviderCompactionStrategy.LocalSummary(),
+                    updatedAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+                ),
+                models,
+                ModelCatalogStatus(source = ModelCatalogSource.Remote, modelCount = models.size),
+            )
+        }
+        val catalogs = listOf(
+            catalog("p-openai", ProviderProtocol.CodexApi),
+            catalog("ds", ProviderProtocol.DeepSeekResponses),
+        ).associateBy { it.provider.id }
         val validator = CloudExecutionTargetValidator(
             bridge = CloudEnvironmentRuntimeBridge(),
             findAcpClient = { null },
-            providerAvailable = { it == "p-openai" },
+            resolveResponses = { old, patch ->
+                val id = patch.providerId ?: old?.providerId ?: "ds"
+                catalogs[id]?.chooseResponses(old?.toSelection(), patch.model, patch.reasoningEffort, patch.serviceTier)?.bind(id)
+            },
         )
         val cwd = AgentCwd("local", "/workspace")
         val base = AgentProviderConfig.Responses("p-openai", OpenAiModelId("gpt-6.3-astra"), ReasoningEffort.Medium)
         val previous = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(base))
+        val old = previous.runner as AgentRunnerSettings.Responses
+        val options = ResponsesExecutionOptions(
+            old.reasoningSummary, old.reasoningContext, old.toolChoice, true, old.include, old.text, "private",
+        )
+        val providerOnly = ResponsesExplicitFields(providerId = true, model = false, reasoningEffort = false, serviceTier = false)
+        val switched = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
+            validator.validate(previous, cwd, base.copy(providerId = "ds"), providerOnly, options),
+        )
+        val deepSeek = AgentProviderConfig.Responses("ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
+        assertEquals(deepSeek, switched.normalizedConfig)
+        assertEquals(options.copy(parallelToolCalls = false, promptCacheKey = null), switched.normalizedResponsesOptions)
+        assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
+            validator.validate(previous, cwd, deepSeek.copy(reasoningEffort = ReasoningEffort.Medium)),
+        )
 
         val rejected = assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
             validator.validate(previous, cwd, base.copy(reasoningEffort = ReasoningEffort.Custom("future-mode"))),
@@ -579,9 +622,10 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
 
         for (effort in listOf(ReasoningEffort.Max, ReasoningEffort.Auto)) {
             val accepted = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
-                validator.validate(previous, cwd, base.copy(reasoningEffort = effort)),
+                validator.validate(previous, cwd, base.copy(reasoningEffort = effort), responsesOptions = options),
             )
             assertEquals(base.copy(reasoningEffort = effort), accepted.normalizedConfig)
+            assertEquals(options, accepted.normalizedResponsesOptions)
         }
     }
 }

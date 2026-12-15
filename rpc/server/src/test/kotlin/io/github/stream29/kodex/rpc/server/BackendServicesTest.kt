@@ -30,11 +30,10 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
-import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -45,6 +44,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.*
@@ -303,8 +303,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(unavailable, services.global.spawnSession(SessionSpawnRequest(cwd)))
             assertTrue(services.global.getSessionCatalog(includeArchived = true).isEmpty())
 
-            suspend fun register(label: String) = services.providerStore.upsertCodexApiProvider(
-                UpsertCodexApiProviderRequest(
+            suspend fun register(label: String) = services.providerStore.upsertApiKeyProvider(
+                UpsertApiKeyProviderRequest(
                     label = label,
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",
@@ -347,7 +347,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val defaults = KodexNewSessionSettings(
                 providerConfig = AgentProviderSelection.Responses(
                     providerId = original.runner.providerConfig.let { assertIs<AgentProviderConfig.Responses>(it).providerId },
-                    model = OpenAiModelId("backend-only-model"),
+                    model = OpenAiModelId("gpt-6.2-astra"),
                     reasoningEffort = ReasoningEffort.High,
                     serviceTier = ServiceTier.Ultrafast,
                 ),
@@ -475,8 +475,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val fs = SystemCoroutineFileSystem
             val global = services.global
             val agent = services.agent
+            val search = services.registerDeepSeekSearchProvider()
             val before = global.getSettings()
-            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-updated"))
+            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = search.id))
             assertTrue(global.compareAndSetSettings(before, updatedSettings))
             val saved = assertNotNull(persistence.current)
             assertEquals(updatedSettings, saved.backend)
@@ -495,7 +496,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(global.deleteSession(agentId))
             assertTrue(global.getSessionCatalog(true).isEmpty())
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
-            assertEquals("cred-updated", global.getSettings().toolRouting.webSearchProviderId)
+            assertEquals(search.id, global.getSettings().toolRouting.webSearchProviderId)
             assertEquals(saved, persistence.current)
         }
     }
@@ -714,9 +715,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val edited = global.upsertAcpClientConfig("acp-1", "Codex v2", "env-1", "codex-acp", listOf("--v2"), mapOf("model" to "m2"))
                 assertEquals(listOf("--v2"), edited.args)
 
-                fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
-                    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
-
                 // Cross-environment move (known or unknown target) maps to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
                 for (targetEnv in listOf("env-2", "unknown-env")) {
                     val failure = assertFailsWith<IllegalArgumentException> {
@@ -776,6 +774,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
 
 internal class ServicesTestScope(scope: CoroutineScope, val home: Path) : CoroutineScope by scope
 
+internal fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
+    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
+
 internal suspend fun withServices(
     settingsPersistence: InMemoryUnifiedSettingsPersistence = InMemoryUnifiedSettingsPersistence(),
     titleGenerator: SessionTitleGenerator? = null,
@@ -796,10 +797,10 @@ internal suspend fun withServices(
     val login = ServicesTestLogin()
     var clientClosed = false
     val mock = mockOpenAiClient {
-        listModels {
-            OpenAiResult.Success(
+        fetchModelCatalog {
+            OpenAiModelCatalogFetchResult.Success(
                 ModelsResponse(
-                    listOf(
+                    BuiltInModelCatalog + listOf(
                         ModelInfo(
                             OpenAiModelId("test-model"),
                             "Test Model",
@@ -841,8 +842,8 @@ internal suspend fun withServices(
     }
     val providerRepo = InMemoryProviderRepository().apply {
         if (seedDefaultProvider) {
-            upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "Test Fixture Provider",
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",
@@ -861,7 +862,7 @@ internal suspend fun withServices(
             ),
             createLoginClient = { login },
             createClient = { client },
-            createTitleGenerator = { titleGenerator ?: OpenAiSessionTitleGenerator(it) },
+            createTitleGenerator = titleGenerator?.let { generator -> { generator } },
             checkAdmission = checkAdmission,
             providerRepository = providerRepo,
             acpClientConfigService = acpClientConfigService,

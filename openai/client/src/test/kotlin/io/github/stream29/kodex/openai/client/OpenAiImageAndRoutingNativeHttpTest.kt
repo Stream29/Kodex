@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
@@ -10,7 +12,6 @@ import io.github.stream29.kodex.openai.ImageUrl
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponseResult
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.Response
@@ -18,7 +19,6 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.ktor.client.network.sockets.SocketTimeoutException
 import io.ktor.client.plugins.HttpRequestTimeoutException
@@ -68,14 +68,13 @@ private const val imageFixtureJson = """{"created":1,"data":[{"b64_json":"Zml4dH
 
 val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("ordinary responses reject partial Codex identity before transport") {
-        OpenAiClient(
-            InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(accessToken = "unused", accountId = null)),
-        ).use { client ->
+        OpenAiClient().use { client ->
             assertFailsWith<IllegalArgumentException> {
                 client.createResponse(
                     model = OpenAiModelId("test"),
                     input = emptyList(),
                     threadId = "thread",
+                    target = ProviderTarget("https://example.invalid", "unused"),
                 )
             }
         }
@@ -109,7 +108,6 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
             server.startSuspend()
             val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
             OpenAiClient(
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("loopback-only", null)),
                 OpenAiClientConfig(
                     baseUrl = baseUrl,
                     requestTimeoutMillis = 150,
@@ -118,11 +116,11 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                     retry = fastRetry,
                 ),
             ).use { client ->
-                client.requestTestImage("generations").assertImageSuccess()
-                client.requestTestImage("edits").assertImageSuccess()
+                client.requestTestImage("generations", ProviderTarget(baseUrl, "loopback-only")).assertImageSuccess()
+                client.requestTestImage("edits", ProviderTarget(baseUrl, "loopback-only")).assertImageSuccess()
                 assertEquals(2, attempts.value)
-                assertFailsWith<Throwable> { client.listModels() }.assertTransportTimeout()
-                val events = client.createResponse(OpenAiModelId("fixture"), emptyList()).toList()
+                assertTrue(assertIs<OpenAiModelCatalogFetchResult.TransportFailure>(client.fetchModelCatalog(ProviderTarget(baseUrl, "loopback-only"))).timedOut)
+                val events = client.createResponse(OpenAiModelId("fixture"), emptyList(), target = ProviderTarget(baseUrl, "loopback-only")).toList()
                 assertIs<ResponsesStreamEvent.Completed>(events.single())
             }
         } finally {
@@ -151,7 +149,6 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
             server.startSuspend()
             val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
             OpenAiClient(
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("loopback-only", null)),
                 OpenAiClientConfig(
                     baseUrl = baseUrl,
                     imageRequestTimeoutMillis = 2_000,
@@ -159,12 +156,12 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                 ),
             ).use { client ->
                 coroutineScope {
-                    val request = launch { client.requestTestImage("edits") }
+                    val request = launch { client.requestTestImage("edits", ProviderTarget(baseUrl, "loopback-only")) }
                     withTimeout(5_000) { started.await() }
                     withTimeout(5_000) { request.cancelAndJoin() }
                 }
                 assertEquals(1, attempts.value)
-                assertIs<OpenAiResult.Success<*>>(client.listModels())
+                assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ProviderTarget(baseUrl, "loopback-only")))
                 assertEquals(1, attempts.value)
             }
         } finally {
@@ -253,7 +250,6 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
             server.startSuspend()
             val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
             OpenAiClient(
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("loopback-only", null)),
                 OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = fastRetry.copy(maxRetries = 2),
@@ -277,6 +273,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                             receivedTurnState = headers.turnState
                             receivedRequestId = headers.requestId
                         },
+                        target = ProviderTarget(baseUrl, "loopback-only"),
                     ).collect()
                     assertEquals("server-turn-state", receivedTurnState)
                     assertEquals("request-id", receivedRequestId)
@@ -310,6 +307,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                                 turnMetadata = "{}",
                             ),
                         ),
+                        target = ProviderTarget(baseUrl, "loopback-only"),
                     )
                     val compaction = captured.value.last()
                     assertEquals("remote_compaction_v2", compaction.beta)
@@ -319,7 +317,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                     )
                 }
 
-                client.listModels()
+                client.fetchModelCatalog(ProviderTarget(baseUrl, "loopback-only"))
                 val modelsReq = captured.value.last()
                 assertEquals("/models", modelsReq.path)
                 assertNull(modelsReq.routing)
@@ -329,6 +327,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                     model = OpenAiModelId("gpt-6.3-astra"),
                     input = emptyList(),
                     reasoning = Reasoning(ReasoningEffort.Auto),
+                    target = ProviderTarget(baseUrl, "loopback-only"),
                 ).collect()
                 val autoRespJson = OpenAiJsonCodec.parseToJsonElement(captured.value.last().body).jsonObject
                 assertEquals(
@@ -341,6 +340,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                         input = emptyList(),
                         reasoning = Reasoning(ReasoningEffort.Auto),
                     ),
+                    target = ProviderTarget(baseUrl, "loopback-only"),
                 )
                 val autoCompactJson = OpenAiJsonCodec.parseToJsonElement(captured.value.last().body).jsonObject
                 assertEquals(
@@ -355,6 +355,7 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                             OpenAiModelId("reject-$status"),
                             emptyList(),
                             serviceTier = ServiceTier.Ultrafast,
+                            target = ProviderTarget(baseUrl, "loopback-only"),
                         ).collect()
                     }
                     assertFalse(failure is CancellationException)
@@ -367,15 +368,16 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
     }
 }
 
-private suspend fun OpenAiClient.requestTestImage(endpoint: String): OpenAiResponseResult<ImageResponse> =
+private suspend fun OpenAiClient.requestTestImage(endpoint: String, target: ProviderTarget): OpenAiResponseResult<ImageResponse> =
     when (endpoint) {
-        "generations" -> generateImage(ImageGenerationRequest("fixture", OpenAiModelId("fixture")))
+        "generations" -> generateImage(ImageGenerationRequest("fixture", OpenAiModelId("fixture")), target)
         "edits" -> editImage(
             ImageEditRequest(
                 listOf(ImageUrl("data:image/png;base64,Zml4dHVyZQ==")),
                 "fixture",
                 OpenAiModelId("fixture"),
             ),
+            target,
         )
         else -> error("Unknown image endpoint: $endpoint")
     }

@@ -48,7 +48,7 @@ public class ImageGenerationToolClient(
     private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     private val transformer: PromptImageTransformer = HostPromptImageTransformer,
     private val model: OpenAiModelId = ImageGenDefaultModel,
-    private val target: ProviderTarget? = null,
+    private val target: ProviderTarget,
 ) {
     /**
      * Generates or edits a PNG or animated GIF image purely in memory from client-supplied [arguments],
@@ -165,8 +165,8 @@ public class ImageGenerationToolClient(
         outputDirectory: Path,
     ): GeneratedImageArtifact {
         val response = when (val request = requestFor(arguments)) {
-            is ImageToolRequest.Generate -> client.generateImage(request.value)
-            is ImageToolRequest.Edit -> client.editImage(request.value)
+            is ImageToolRequest.Generate -> client.generateImage(request.value, target)
+            is ImageToolRequest.Edit -> client.editImage(request.value, target)
         }
         val b64Json = try {
             response.getOrThrow()

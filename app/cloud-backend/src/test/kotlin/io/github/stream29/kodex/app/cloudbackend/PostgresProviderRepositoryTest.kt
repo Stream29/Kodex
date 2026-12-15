@@ -8,7 +8,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -112,7 +112,7 @@ val postgresProviderRepositoryTest by testSuite(
 
                 // CodexApi rejects WebSearch capability at request validation and repository update layers
                 assertFailsWith<IllegalArgumentException> {
-                    UpsertCodexApiProviderRequest(
+                    UpsertApiKeyProviderRequest(
                         label = "BadApi",
                         baseUrl = "https://api.example.test/v1",
                         apiKey = "sk-secret-123456",
@@ -120,8 +120,8 @@ val postgresProviderRepositoryTest by testSuite(
                     )
                 }
                 val apiProvider = assertIs<ProviderMutationResult.Success>(
-                    repo.upsertCodexApi(
-                        UpsertCodexApiProviderRequest(
+                    repo.upsertApiKey(
+                        UpsertApiKeyProviderRequest(
                             label = "CodexProxy",
                             baseUrl = "https://api.example.test/v1",
                             apiKey = "sk-secret-123456",

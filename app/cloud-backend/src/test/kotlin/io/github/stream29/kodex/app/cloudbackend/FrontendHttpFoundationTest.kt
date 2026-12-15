@@ -21,7 +21,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -82,7 +82,6 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -530,7 +529,7 @@ val frontendHttpFoundationTest by testSuite(
                         settingsPersistence = PostgresUnifiedSettingsPersistence(f.database),
                         clock = Clock.System,
                         turnStore = turns,
-                        createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+                        createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }
                         },

@@ -118,12 +118,9 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
 
             assertEquals(listOf("p-oauth", "p-relay"), vm.state.value.providerOptions.map { it.providerId })
             val oauthModels = vm.state.value.providerOptions[0].models
-            assertEquals(listOf("shared-model", "first", "current"), oauthModels.map { it.model.value })
+            assertEquals(listOf("shared-model"), oauthModels.map { it.model.value })
             assertEquals(listOf(ReasoningEffort.Low, ReasoningEffort.Max), oauthModels[0].efforts)
             assertEquals(listOf(ServiceTier.Default, ServiceTier.Fast), oauthModels[0].tiers)
-            assertEquals(listOf(custom), oauthModels[1].efforts)
-            assertEquals(listOf(custom), oauthModels[2].efforts)
-            assertEquals(listOf(ServiceTier.Default), oauthModels[2].tiers)
 
             // Relay provider keeps its own isolated model capabilities without inheriting current model.
             val relayModels = vm.state.value.providerOptions[1].models
@@ -179,16 +176,33 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
             val deps = RuntimePorts()
             val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
             runCurrent()
-            assertEquals(
-                RuntimeConfigurationModelOption(
-                    OpenAiModelId("current"), listOf(ReasoningEffort.High), listOf(ServiceTier.Default),
-                ),
-                vm.state.value.modelOptions.single(),
-            )
+            assertTrue(vm.state.value.modelOptions.isEmpty())
             val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
             assertEquals("current high", cascade.triggerLabel)
             assertFalse(cascade.enabled)
             assertTrue(cascade.roots.isEmpty())
+            vm.close()
+        }
+    }
+
+    test("DeepSeek uses the catalog default focus and filters unsupported efforts, tiers and extra IDs") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.providerCatalog.value = listOf(providerEntry("ds", "DeepSeek", ProviderProtocol.DeepSeekResponses,
+                models = listOf(
+                    info("extra", emptyList()),
+                    info("deepseek-flash", listOf(ReasoningEffort.None, ReasoningEffort.Low, ReasoningEffort.High,
+                        ReasoningEffort.Auto, ReasoningEffort.Max), ServiceTier.Fast).copy(defaultReasoningLevel = ReasoningEffort.High),
+                )))
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            val root = assertIs<RuntimeMenuOption.Branch>(assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first()).roots.single())
+            val model = assertIs<RuntimeMenuOption.Branch>(root.children().single())
+            assertEquals(ReasoningEffort.High, model.initialChildKey)
+            assertEquals(listOf("low", "high", "max"), model.children().map { it.label })
+            val high = assertIs<RuntimeMenuOption.Branch>(model.children()[1])
+            assertEquals(listOf("default"), high.children().map { it.label })
+            vm.select(assertIs<RuntimeMenuOption.Leaf>(high.children().single()).selection)
+            assertEquals(ModelTuple("ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High, ServiceTier.Default), deps.tuples.single())
             vm.close()
         }
     }
@@ -273,7 +287,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
     test("active ACP folds live options model first and submits one complete leaf in declared order") {
         runTest {
             val deps = RuntimePorts()
-            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", listOf(ReasoningEffort.None)))))
             deps.acpClients.value = listOf(
                 client("claude-code", name = "Claude Code", options = listOf(select("stale", "model", "stale"))),
             )
@@ -357,7 +371,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
                 client("cached", environmentId = "pending", defaults = mapOf("mode" to "act"),
                     options = listOf(select("mode", null, "plan", "act"))),
             )
-            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", listOf(ReasoningEffort.None)))))
             val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
             val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
             assertTrue(cascade.enabled)
@@ -393,7 +407,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
     test("ACP trigger distinguishes probing, failure, offline, and broken binding without hiding recovery choices") {
         runTest {
             val deps = RuntimePorts()
-            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", listOf(ReasoningEffort.None)))))
             deps.acpClients.value = listOf(client("agy", name = "Antigravity"))
             val runner = RuntimeRunnerConfiguration.Acp(clientConfigId = "agy")
             deps.runner.value = runner
@@ -779,7 +793,7 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
         assertTrue(projectRuntimeMenuControls(state.copy(closed = true)).isEmpty())
     }
 
-    test("missing catalog model retains custom effort and saved tier while offering default tier without auto-correcting") {
+    test("missing model remains display-only and empty effort list disables provider") {
         runTest {
             val deps = RuntimePorts()
             val custom = ReasoningEffort.Custom("provider-effort")
@@ -799,20 +813,9 @@ val runtimeConfigurationViewModelTest by testSuite(compartment = { TestCompartme
             val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
             assertEquals("missing provider-effort flex", cascade.triggerLabel)
             val provider = assertIs<RuntimeMenuOption.Branch>(cascade.roots.single())
-            val missingModel = assertIs<RuntimeMenuOption.Branch>(provider.children().last())
-            assertEquals("missing", missingModel.label)
-            assertTrue(missingModel.selected)
-            val effortBranch = assertIs<RuntimeMenuOption.Branch>(missingModel.children().single())
-            assertEquals("provider-effort", effortBranch.label)
-            val tierLeaves = effortBranch.children()
-            assertEquals(listOf("default"), tierLeaves.map { it.label })
-            val defaultLeaf = assertIs<RuntimeMenuOption.Leaf>(tierLeaves.single())
-            assertFalse(defaultLeaf.selected)
-            assertEquals(RuntimeConfigurationResult.Applied, vm.select(defaultLeaf.selection))
-            assertEquals(
-                listOf(ModelTuple("default-provider", OpenAiModelId("missing"), custom, ServiceTier.Default)),
-                deps.tuples,
-            )
+            assertFalse(provider.enabled)
+            assertTrue(provider.children().isEmpty())
+            assertTrue(deps.tuples.isEmpty())
             assertEquals(ServiceTier.Flex, vm.state.value.responsesConfiguration?.tier)
             vm.close()
         }

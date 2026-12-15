@@ -32,7 +32,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -281,7 +281,7 @@ val settingsPageTest by testSuite {
                     override val toolRouting = routing
                     override val environments = envs
                     override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) = Unit
-                    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary = error("unused")
+                    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary = error("unused")
                     override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary = error("unused")
                     override suspend fun deleteProvider(providerId: String): Boolean = true
                     override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
@@ -680,7 +680,7 @@ val settingsPageTest by testSuite {
                     override val toolRouting = MutableStateFlow(ToolRoutingSettings())
                     override val environments = envs
                     override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) = Unit
-                    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary = error("unused")
+                    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary = error("unused")
                     override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary = error("unused")
                     override suspend fun deleteProvider(providerId: String): Boolean = true
                     override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult = error("unused")

@@ -37,7 +37,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -356,6 +357,7 @@ internal class FakeGlobalBackend(
     }
 
     fun registerGlobalRoutes(routes: FakeBusinessRoutes, kernel: FakeAgentBackend) = with(routes) {
+        kernel.responsesCatalogs = { providerCatalogs(providersFlow.value) }
         kernel.defaultResponsesProviderId = {
             providersFlow.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
         }
@@ -403,7 +405,7 @@ internal class FakeGlobalBackend(
 
         unary(G.listProviders) { _, _ -> providersFlow.value }
         stream(G.getProvidersFlow) { _, _ -> providersFlow }
-        unary(G.upsertCodexApiProvider) { _, b -> upsertCodexApiProvider(b) }
+        unary(G.upsertApiKeyProvider) { _, b -> upsertApiKeyProvider(b) }
         unary(G.updateProvider) { _, b -> updateProvider(b) }
         unary(G.deleteProvider) { _, b ->
             providersFlow.getAndUpdate { list -> list.filterNot { it.id == b.providerId } }.any { it.id == b.providerId }
@@ -548,15 +550,20 @@ internal class FakeGlobalBackend(
     private fun builtInCatalogStatus(modelCount: Int) = ModelCatalogStatus(ModelCatalogSource.BuiltIn, modelCount = modelCount)
 
     private fun providerCatalogs(providers: List<ProviderSummary>): List<ProviderCatalogEntry> = providers.map { provider ->
-        val availableModels = if (ProviderCapability.Llm in provider.capabilities) models else emptyList()
+        val availableModels = when {
+            ProviderCapability.Llm !in provider.capabilities -> emptyList()
+            provider.protocol == ProviderProtocol.DeepSeekResponses -> provider.protocol.responsesProtocol.builtInCatalog
+            else -> models
+        }
         ProviderCatalogEntry(provider, availableModels, builtInCatalogStatus(availableModels.size))
     }
 
-    private suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+    private suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
         registryMutex.withLock {
             val existing = request.id?.let { id -> providersFlow.value.firstOrNull { it.id == id } }
             if (request.id != null) {
                 if (existing == null) rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+                if (existing.protocol != request.protocol) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
                 if (existing.generation != request.expectedGeneration) {
                     rejectFakeRoute(BusinessErrorCode.PROVIDER_GENERATION_CONFLICT)
                 }
@@ -565,10 +572,10 @@ internal class FakeGlobalBackend(
             val summary = ProviderSummary(
                 id = id,
                 label = request.label,
-                protocol = ProviderProtocol.CodexApi,
+                protocol = request.protocol,
                 capabilities = request.capabilities,
                 compactionStrategy = request.compactionStrategy,
-                baseUrl = request.baseUrl,
+                baseUrl = request.resolvedBaseUrl,
                 apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" } ?: existing?.apiKeyMasked,
                 imageModel = request.imageModel,
                 extraModelIds = request.extraModelIds,

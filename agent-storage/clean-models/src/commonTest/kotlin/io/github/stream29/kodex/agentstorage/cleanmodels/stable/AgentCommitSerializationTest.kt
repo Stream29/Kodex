@@ -126,6 +126,8 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.AcpPlanUpdate to ("acp_plan_update" to AgentCommitFamily.Index),
             AgentCommitType.CompactionReplay to ("compaction_replay" to AgentCommitFamily.Index),
             AgentCommitType.SummaryCompaction to ("summary_compaction" to AgentCommitFamily.Index),
+            AgentCommitType.SwitchBoundary to ("switch_boundary" to AgentCommitFamily.Index),
+            AgentCommitType.SwitchHandoff to ("switch_handoff" to AgentCommitFamily.Settings),
             AgentCommitType.TurnAborted to ("turn_aborted" to AgentCommitFamily.Index),
             AgentCommitType.LlmRequestMetaUsage to ("llm_request_meta_usage" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.LlmRequestMetaInitialization to ("llm_request_meta_initialization" to AgentCommitFamily.LlmRequestMeta),
@@ -137,6 +139,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.Continuation to ("continuation" to AgentCommitFamily.Continuation),
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
             AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
+            AgentCommitType.ResponsesObservation to ("responses_observation" to AgentCommitFamily.Observation),
             AgentCommitType.Error to ("error" to AgentCommitFamily.Index),
             AgentCommitType.MessageCommit to ("message_commit" to AgentCommitFamily.Observation),
         )
@@ -155,6 +158,20 @@ val agentCommitSerializationTest by testSuite {
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
     }
 
+    test("switch progress and logical coverage survive the durable codec without changing execution phase") {
+        val cutoff = HistoryPosition(17, 4)
+        val records = listOf(
+            StableSwitchHandoff(SwitchMode.Clip, 4, through = cutoff, clipped = listOf(HistoryPosition(2, 1))),
+            StableSummaryCompaction("read history", handoff = SwitchBoundary(cutoff, readHistory = true)),
+            StableContextCompaction(encryptedContent = "opaque", handoff = SwitchBoundary(cutoff)),
+        )
+        for (record in records) {
+            assertEquals(record, record.commitType.decodePayloadJson(record.encodePayloadJson()))
+            assertFalse(record.commitType in AgentCommitType.StateHistoryTypes)
+            assertTrue(record.commitType in AgentCommitType.MainTrackTypes)
+        }
+    }
+
     test("message commits are observational work span boundaries, not replay or main-track records") {
         val note = StableMessageCommit("Check storage\nRun the tests")
         val type = note.commitType
@@ -163,7 +180,10 @@ val agentCommitSerializationTest by testSuite {
         assertFalse(type.track.invalidatesDisplayStream)
         assertEquals(setOf(type), AgentCommitType.MessageCommitTypes)
         assertEquals(AgentCommitType.WorkTypes + type, AgentCommitType.WorkSpanTypes)
-        assertEquals(AgentCommitType.AskUserTypes + type + AgentCommitType.EventSubagentCreated, AgentCommitType.NonMainTrackTypes)
+        assertEquals(
+            AgentCommitType.AskUserTypes + type + AgentCommitType.EventSubagentCreated + AgentCommitType.ResponsesObservation,
+            AgentCommitType.NonMainTrackTypes,
+        )
         assertEquals(AgentCommitType.All - AgentCommitType.NonMainTrackTypes, AgentCommitType.MainTrackTypes)
         assertFalse(type in AgentCommitType.WorkTypes)
         assertFalse(type in AgentCommitType.CleanEventTypes)
@@ -533,6 +553,9 @@ val agentCommitSerializationTest by testSuite {
             ),
             StableContinuationInvalid(reason = "switch_llm"),
             StableRetry(attempt = 2, message = "provider temporarily unavailable"),
+            StableResponsesObservation(TokenCountDiagnostics(responses = ResponsesRequestDiagnostics(
+                "sample", "example", "2026-12-16T00:00:00Z", 100, "Cancelled", emptyList(),
+            ))),
             StableError(message = "retry budget exhausted"),
             StableMessageCommit(message = "Check storage\nRun the tests"),
         )

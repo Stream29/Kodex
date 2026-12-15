@@ -248,14 +248,9 @@ public object ReasoningEffortSerializer : KSerializer<ReasoningEffort> {
             ReasoningEffort.XHigh.wireName -> ReasoningEffort.XHigh
             ReasoningEffort.Max.wireName -> ReasoningEffort.Max
             ReasoningEffort.Auto.wireName -> ReasoningEffort.Auto
-            LegacyUltraReasoningEffortWireName -> ReasoningEffort.Max
-            UpstreamPersistentReasoningEffortWireName -> ReasoningEffort.Auto
             else -> ReasoningEffort.Custom(wireName)
         }
 }
-
-private const val LegacyUltraReasoningEffortWireName: String = "ultra"
-private const val UpstreamPersistentReasoningEffortWireName: String = "persistent"
 
 public object FunctionCallOutputPayloadSerializer : KSerializer<FunctionCallOutputPayload> {
     private val contentItemsSerializer = ListSerializer(FunctionCallOutputContentItem.serializer())

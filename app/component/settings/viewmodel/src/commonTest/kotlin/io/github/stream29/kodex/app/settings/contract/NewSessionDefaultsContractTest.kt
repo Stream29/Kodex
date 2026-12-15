@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.settings.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -12,9 +11,7 @@ val newSessionDefaultsContractTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             NewSessionSettingsState(revision = -1, settings = settings, modelOptions = listOf((settings.providerConfig as AgentProviderSelection.Responses).model))
         }
-        assertFailsWith<IllegalArgumentException> {
-            NewSessionSettingsState(revision = 0, settings = settings, modelOptions = emptyList())
-        }
+        assertEquals(settings, NewSessionSettingsState(revision = 0, settings = settings, modelOptions = emptyList()).settings)
         assertFailsWith<IllegalArgumentException> {
             NewSessionSettingsState(revision = 0, settings = settings, modelOptions = listOf((settings.providerConfig as AgentProviderSelection.Responses).model, (settings.providerConfig as AgentProviderSelection.Responses).model))
         }

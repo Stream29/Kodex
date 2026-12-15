@@ -34,7 +34,6 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
@@ -248,7 +247,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
 }
 
 internal open class ServeCommand(
-    private val createClient: ((OpenAiAuthStore) -> ModelClient)? = null,
+    private val createClient: (() -> ModelClient)? = null,
     private val enableTurnWakeupWorker: Boolean = true,
     private val enableTurnWatchdog: Boolean = true,
     private val telemetryQueueSize: Int = 2048,
@@ -486,9 +485,8 @@ internal open class ServeCommand(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
                                 val streaming = CloudTurnStreaming(streamingStore)
-                                val effectiveCreateClient: (OpenAiAuthStore) -> ModelClient = createClient ?: { authStore ->
+                                val effectiveCreateClient: () -> ModelClient = createClient ?: {
                                     createCloudOpenAiClient(
-                                        authStore = authStore,
                                         responsesWebSocketEnabled = openAiWsV2Enabled,
                                         transportObserver = CloudTelemetry.active()?.transportObserver,
                                     )
@@ -739,11 +737,9 @@ internal fun createCloudOpenAiClientConfig(
 )
 
 internal fun createCloudOpenAiClient(
-    authStore: OpenAiAuthStore,
     responsesWebSocketEnabled: Boolean = true,
     transportObserver: OpenAiTransportObserver? = null,
 ): OpenAiClient = OpenAiClient(
-    authStore = authStore,
     config = createCloudOpenAiClientConfig(responsesWebSocketEnabled = responsesWebSocketEnabled),
     transportObserver = transportObserver,
 )

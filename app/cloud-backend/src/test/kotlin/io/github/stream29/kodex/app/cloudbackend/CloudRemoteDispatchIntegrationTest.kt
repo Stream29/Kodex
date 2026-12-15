@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import kotlinx.serialization.json.jsonArray
@@ -92,7 +93,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -207,7 +207,7 @@ internal suspend fun withStage404LiveServerLease(
     protocolVersion: String = TestBusinessProtocolVersion,
     createClient: () -> OpenAiClient = {
         mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
         }
     },
     block: suspend (Stage404ServerContext) -> Unit,
@@ -260,7 +260,7 @@ internal suspend fun withStage404LiveServerLease(
                 ),
                 providerRepository = cloudTestProviderRepository(),
                 createLoginClient = { StubOpenAiLoginClient },
-                createClient = { _ -> createClient() },
+                createClient = createClient,
                 turnStore = turnStore,
                 settingsPersistence = settings,
                 mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
@@ -348,7 +348,7 @@ internal suspend fun withStage404LiveServer(
     enableReadOnlyPool: Boolean = true,
     createClient: () -> OpenAiClient = {
         mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
         }
     },
     block: suspend (
@@ -719,7 +719,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
         enableReadOnlyPool: Boolean = false,
         createClient: () -> OpenAiClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
             }
         },
         block: suspend (
@@ -2586,7 +2586,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         enableTurnWakeups = true,
                         createClient = {
                             mockOpenAiClient {
-                                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                                 createResponse { request ->
                                     llmRequests.send(request)
                                     when (val index = callCounter.incrementAndGet()) {

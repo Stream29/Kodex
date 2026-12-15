@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -956,7 +957,7 @@ internal suspend fun frontend(
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-frontend-${Random.nextLong()}")
     SystemCoroutineFileSystem.createDirectories(root)
     val client = mockOpenAiClient {
-        listModels { OpenAiResult.Success(ModelsResponse(fixtureModels)) }
+        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(fixtureModels)) }
         createResponse { request ->
             onRequest(request)
             val events = flow<ResponsesStreamEvent> { response() }

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -24,13 +27,12 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
@@ -504,13 +506,13 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { Cloud
             coroutineScope {
                 InMemoryTurnStore().use { turnStore ->
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse()) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                         createResponse { req ->
                             requests += req
                             flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-${requests.size}", endTurn = true)))
                         }
                     }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val baseDeps = KodexAgentDependencies(
                                 client = client,
                                 modelCatalog = catalog,

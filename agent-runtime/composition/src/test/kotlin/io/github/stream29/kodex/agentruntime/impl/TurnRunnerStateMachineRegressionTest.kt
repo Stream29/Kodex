@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -58,9 +61,8 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -170,8 +172,8 @@ val turnRunnerStateMachineRegressionTest by testSuite {
     test("withTurn finally retains Cancelling lease when Stop arrives before durable turnClock binds (no null == null misjudgment)") {
         coroutineScope {
             InMemoryTurnStore().use { store ->
-                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                    ownedOpenAiModelCatalog(client).use { catalog ->
+                mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                    ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                         val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
                         val beginEntered = CompletableDeferred<Unit>()
                         val finishBegin = CompletableDeferred<Unit>()
@@ -234,8 +236,8 @@ val turnRunnerStateMachineRegressionTest by testSuite {
 
     test("corrupt head ACK retries from the new version after a concurrent enqueue") {
         InMemoryTurnStore().use { raw ->
-            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                ownedOpenAiModelCatalog(client).use { catalog ->
+            mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                     val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                     val attempts = mutableListOf<Boolean>()
                     val store = object : TurnStore by raw {
@@ -261,8 +263,8 @@ val turnRunnerStateMachineRegressionTest by testSuite {
 
     test("late Stop keeps the cancelling lease for Watchdog when storage has advanced") {
         InMemoryTurnStore().use { raw ->
-            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                ownedOpenAiModelCatalog(client).use { catalog ->
+            mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                     val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                     val proofs = mutableListOf<Boolean>()
                     val store = object : TurnStore by raw {
@@ -294,8 +296,8 @@ val turnRunnerStateMachineRegressionTest by testSuite {
     test("publishHead failure after durable PG commit logs warning without failing the committed write") {
         coroutineScope {
             InMemoryTurnStore().use { rawStore ->
-                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                    ownedOpenAiModelCatalog(client).use { catalog ->
+                mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                    ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                         var publishAttempts = 0
                         val flakyHeadStore = object : TurnStore by rawStore {
@@ -660,8 +662,8 @@ val turnRunnerStateMachineRegressionTest by testSuite {
         for (viaFailTurn in listOf(false, true)) coroutineScope {
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { rawStore ->
-                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                    ownedOpenAiModelCatalog(client).use { catalog ->
+                mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                    ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                         var publishAttempts = 0
                         val flakyErrorStore = object : TurnStore by rawStore {

@@ -25,7 +25,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -170,8 +170,8 @@ private class TelemetryFixture(
 
     suspend fun verify() {
         token = PostgresDeviceTokenStore(database).createToken("isolated telemetry operator", TokenRole.FrontendClient).plaintextToken
-        val provider = assertIs<ProviderMutationResult.Success>(PostgresProviderRepository(database).upsertCodexApi(
-            UpsertCodexApiProviderRequest(label = "Mock provider", baseUrl = wire.url, apiKey = headerDecoy,
+        val provider = assertIs<ProviderMutationResult.Success>(PostgresProviderRepository(database).upsertApiKey(
+            UpsertApiKeyProviderRequest(label = "Mock provider", baseUrl = wire.url, apiKey = headerDecoy,
                 compactionStrategy = ProviderCompactionStrategy.RemoteV2),
             Clock.System.now(),
         )).record

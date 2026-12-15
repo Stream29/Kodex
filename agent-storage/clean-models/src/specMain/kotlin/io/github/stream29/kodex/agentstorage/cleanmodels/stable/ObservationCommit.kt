@@ -5,6 +5,13 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+/** No measurable response: preserve dispatch evidence without creating a usage or TPS sample. */
+@Serializable
+@SerialName("responses_observation")
+public data class StableResponsesObservation(
+    public val diagnostics: TokenCountDiagnostics,
+) : AgentCommit
+
 /** A planned retry. Its attempt number and reason are observational, not replay input. */
 @Serializable
 @SerialName("retry")

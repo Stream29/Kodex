@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -601,7 +602,11 @@ private class NormalizingHooks : ExecutionReconfigureHooks {
     override suspend fun validateAndNormalize(
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
-    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd.copy(path = "${targetCwd.path}/normalized"), targetConfig)
+        explicit: io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields,
+        responsesOptions: io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions?,
+    ) = ExecutionReconfigureHooks.Validation.Accepted(
+        targetCwd.copy(path = "${targetCwd.path}/normalized"), targetConfig, responsesOptions,
+    )
 
     override suspend fun onReconfigured(
         agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
@@ -621,7 +626,7 @@ private class FixtureAcpProvider(
         override suspend fun validateReplay(
             replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
             nativeCheckpointProviderId: String?,
-        ) = null
+        ) = SwitchReplaySelection(replay.incremental != null)
     }
 
     override suspend fun requestLlm(

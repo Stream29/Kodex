@@ -275,6 +275,46 @@ public sealed interface ResponsesStreamEvent {
         @SerialName("call_id")
         public val callId: String? = null,
         public val delta: String,
+        @SerialName("output_index")
+        public val outputIndex: Long? = null,
+    ) : Known
+
+    /** Final custom input replaces, rather than extends, the streamed fragments. */
+    @Serializable
+    @SerialName("response.custom_tool_call_input.done")
+    public data class ToolCallInputDone(
+        @SerialName("item_id")
+        public val itemId: String? = null,
+        @SerialName("call_id")
+        public val callId: String? = null,
+        public val input: String,
+        @SerialName("output_index")
+        public val outputIndex: Long? = null,
+    ) : Known
+
+    /** Gateways may omit either id when they supply the output index. */
+    @Serializable
+    @SerialName("response.function_call_arguments.delta")
+    public data class FunctionCallArgumentsDelta(
+        @SerialName("item_id")
+        public val itemId: String? = null,
+        @SerialName("call_id")
+        public val callId: String? = null,
+        public val delta: String,
+        @SerialName("output_index")
+        public val outputIndex: Long? = null,
+    ) : Known
+
+    @Serializable
+    @SerialName("response.function_call_arguments.done")
+    public data class FunctionCallArgumentsDone(
+        @SerialName("item_id")
+        public val itemId: String? = null,
+        @SerialName("call_id")
+        public val callId: String? = null,
+        public val arguments: String,
+        @SerialName("output_index")
+        public val outputIndex: Long? = null,
     ) : Known
 
     @Serializable

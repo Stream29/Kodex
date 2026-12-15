@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
+import io.github.stream29.kodex.openai.client.contract.encodeResponsesBody
+
 import com.github.luben.zstd.ZstdInputStream
 import com.github.luben.zstd.ZstdOutputStream
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -9,7 +12,6 @@ import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
@@ -19,7 +21,6 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.HttpRequestBuilder
@@ -175,38 +176,34 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
 
         fun decide(
             rawBaseUrl: String,
-            target: ProviderTarget? = null,
-            hasSubscriptionAuthStore: Boolean = true,
+            target: ProviderTarget = ProviderTarget(rawBaseUrl, SyntheticCompressionToken, "acct_1"),
             overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression> = emptyMap(),
             rejected: Set<OpenAiCompressionEndpoint> = emptySet(),
             zstd: OpenAiZstdSupport = availableZstd,
         ): CompressionPolicyDecision = selectResponsesRequestCompression(
-            rawBaseUrl = rawBaseUrl,
             target = target,
-            hasAuthenticatedSubscriptionAuthStore = hasSubscriptionAuthStore,
             overrides = overrides,
             rejectedEndpoints = rejected,
             zstdSupport = zstd,
         )
 
-        // Built-in default: exact Codex endpoint with authStore or non-blank chatGptAccountId
+        // Built-in default: exact Codex endpoint with a non-blank chatGptAccountId
         assertEquals(
             CompressionPolicyDecision(OpenAiRequestCompression.Zstd, null),
-            decide("https://CHATGPT.COM:443/backend-api/codex/", target = null, hasSubscriptionAuthStore = true),
+            decide("https://CHATGPT.COM:443/backend-api/codex/"),
         )
         assertEquals(
             CompressionPolicyDecision(OpenAiRequestCompression.Zstd, null),
             decide(
                 "https://chatgpt.com/backend-api/codex",
                 target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken, chatGptAccountId = "acct_1"),
-                hasSubscriptionAuthStore = false,
             ),
         )
 
         // Missing subscription evidence -> identity
         assertEquals(
             CompressionPolicyDecision(OpenAiRequestCompression.Identity, null),
-            decide("https://chatgpt.com/backend-api/codex", target = null, hasSubscriptionAuthStore = false),
+            decide("https://chatgpt.com/backend-api/codex", target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken)),
         )
         for (missingAccount in listOf(null, "", "   ")) {
             assertEquals(
@@ -214,7 +211,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 decide(
                     "https://chatgpt.com/backend-api/codex",
                     target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken, chatGptAccountId = missingAccount),
-                    hasSubscriptionAuthStore = true,
                 ),
             )
         }
@@ -239,7 +235,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 decide(
                     url,
                     target = ProviderTarget(url, SyntheticCompressionToken, chatGptAccountId = "acct_1"),
-                    hasSubscriptionAuthStore = true,
                 ),
                 "Expected identity for $url",
             )
@@ -358,9 +353,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
         for (compression in listOf(OpenAiRequestCompression.Gzip, OpenAiRequestCompression.Zstd)) {
             val prepared = prepareResponsesRequestBodyBytes(
                 rawBytes = tinyBytes,
-                rawBaseUrl = "https://chatgpt.com/backend-api/codex",
-                target = null,
-                hasAuthenticatedSubscriptionAuthStore = true,
+                target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken, "acct_1"),
                 overrides = mapOf(endpoint to compression),
                 rejectedEndpoints = emptySet(),
                 zstdSupport = ProcessOpenAiZstdSupport,
@@ -371,12 +364,11 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
         }
 
         val largeRequest = compressibleRequest("snapshot")
+        val rawBytes = largeRequest.encodeResponsesBody(null)
         for (compression in listOf(OpenAiRequestCompression.Gzip, OpenAiRequestCompression.Zstd)) {
-            val prepared = prepareResponsesRequestBody(
-                request = largeRequest,
-                rawBaseUrl = "https://chatgpt.com/backend-api/codex",
-                target = null,
-                hasAuthenticatedSubscriptionAuthStore = true,
+            val prepared = prepareResponsesRequestBodyBytes(
+                rawBytes = rawBytes,
+                target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken, "acct_1"),
                 overrides = mapOf(endpoint to compression),
                 rejectedEndpoints = emptySet(),
                 zstdSupport = ProcessOpenAiZstdSupport,
@@ -395,20 +387,16 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
         }
 
         // Pre-existing Content-Encoding in any case or repeated values fails before sending
-        val preparedIdentity = prepareResponsesRequestBody(
-            request = largeRequest,
-            rawBaseUrl = "https://code4ai.top/v1",
-            target = null,
-            hasAuthenticatedSubscriptionAuthStore = false,
+        val preparedIdentity = prepareResponsesRequestBodyBytes(
+            rawBytes = rawBytes,
+            target = ProviderTarget("https://code4ai.top/v1", SyntheticCompressionToken, "acct_1"),
             overrides = emptyMap(),
             rejectedEndpoints = emptySet(),
             zstdSupport = ProcessOpenAiZstdSupport,
         )
-        val preparedZstd = prepareResponsesRequestBody(
-            request = largeRequest,
-            rawBaseUrl = "https://chatgpt.com/backend-api/codex",
-            target = null,
-            hasAuthenticatedSubscriptionAuthStore = true,
+        val preparedZstd = prepareResponsesRequestBodyBytes(
+            rawBytes = rawBytes,
+            target = ProviderTarget("https://chatgpt.com/backend-api/codex", SyntheticCompressionToken, "acct_1"),
             overrides = emptyMap(),
             rejectedEndpoints = emptySet(),
             zstdSupport = ProcessOpenAiZstdSupport,
@@ -572,9 +560,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 val observer = CompressionRecordingTransportObserver()
                 val mutableOverrides = mutableMapOf(endpoint to compression)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(
-                        OpenAiSubscriptionAuthState(accessToken = SyntheticCompressionToken, accountId = "acct_ok"),
-                    ),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noCompressionRetry,
@@ -600,6 +585,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                             windowId = "thread-1:0",
                             turnState = SyntheticTurnStateDecoy,
                             onResponseHeaders = { headersSeen = it },
+                            target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_ok"),
                         ).toList()
                     }
                     assertIs<ResponsesStreamEvent.Completed>(ordinaryEvents.single())
@@ -631,7 +617,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                         serviceTier = ServiceTier.Ultrafast,
                     )
                     val compacted = withTimeout(15_000) {
-                        client.createRemoteCompactionV2Response(compactionRequest)
+                        client.createRemoteCompactionV2Response(compactionRequest, target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_ok"))
                     }
                     assertEquals("enc_wire_ok", compacted.compactionOutput.encryptedContent)
                     val v2Wire = captured[1]
@@ -651,9 +637,9 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     assertEquals(compactionRequest.model, parsedV2.model)
 
                     // Non-Responses endpoints must not be compressed or carry internal marker
-                    assertIs<OpenAiResult.Success<*>>(client.listModels())
+                    assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_ok")))
                     assertIs<OpenAiResult.Success<*>>(
-                        client.generateImage(ImageGenerationRequest("draw", OpenAiModelId("gpt-image-1"))),
+                        client.generateImage(ImageGenerationRequest("draw", OpenAiModelId("gpt-image-1")), target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_ok")),
                     )
                     val modelsWire = captured[2]
                     val imageWire = captured[3]
@@ -775,7 +761,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttpForTest(baseUrl)
             val observer = CompressionRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, "acct_retry")),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = fastCompressionRetry,
@@ -793,6 +778,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                                 content = listOf(ContentItem.InputText(compressibleText("retry-ordinary"))),
                             ),
                         ),
+                        target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_retry"),
                     ).toList()
                 }
                 assertIs<ResponsesStreamEvent.Completed>(events.single())
@@ -816,7 +802,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 mode.set(1)
                 attemptCounter.set(0)
                 val v2 = withTimeout(15_000) {
-                    client.createRemoteCompactionV2Response(compressibleRequest("retry-v2"))
+                    client.createRemoteCompactionV2Response(compressibleRequest("retry-v2"), target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_retry"))
                 }
                 assertEquals("enc_retry_ok", v2.compactionOutput.encryptedContent)
                 assertEquals(3, v2Payloads.size)
@@ -910,7 +896,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
             // Part 1: 415 triggers single-POST failure -> next call sends identity; secondary endpoint unaffected
             val observer415 = CompressionRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, "acct_415")),
                 config = OpenAiClientConfig(
                     baseUrl = primaryUrl,
                     retry = fastCompressionRetry,
@@ -929,6 +914,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                             content = listOf(ContentItem.InputText(compressibleText("415-test"))),
                         ),
                     ),
+                    target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_415"),
                 )
                 primaryBehavior.set(0)
                 val failure = assertFailsWith<OpenAiHttpStreamException> { coldFlow.toList() }
@@ -946,7 +932,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
 
                 // Subsequent independent call (and v2) automatically sends identity and succeeds
                 primaryBehavior.set(1)
-                val recovered = client.createRemoteCompactionV2Response(compressibleRequest("415-v2-recover"))
+                val recovered = client.createRemoteCompactionV2Response(compressibleRequest("415-v2-recover"), target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_415"))
                 assertEquals("enc_downgraded", recovered.compactionOutput.encryptedContent)
                 assertEquals(3, primaryHits.size)
                 assertNull(primaryHits[2].contentEncoding)
@@ -980,7 +966,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     ProcessOpenAiZstdSupport.openDecompressingStream(input)
             }
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, "acct_400")),
                 config = OpenAiClientConfig(
                     baseUrl = primaryUrl,
                     retry = noCompressionRetry,
@@ -993,7 +978,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 for (behavior in listOf(3, 4, 5)) {
                     primaryBehavior.set(behavior)
                     assertFailsWith<OpenAiHttpStreamException> {
-                        client.createRemoteCompactionV2Response(compressibleRequest("neg-$behavior"))
+                        client.createRemoteCompactionV2Response(compressibleRequest("neg-$behavior"), target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_400"))
                     }
                     assertEquals(OpenAiHttpEncoding.Zstd, primaryHits.last().contentEncoding)
                     assertNull(observer400.attempts.last().compressionDowngradeReason)
@@ -1004,6 +989,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 assertFailsWith<OpenAiHttpStreamException> {
                     client.createRemoteCompactionV2Response(
                         ResponsesApiRequest(model = OpenAiModelId("m"), input = emptyList()),
+                        target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_400"),
                     )
                 }
                 assertNull(primaryHits.last().contentEncoding)
@@ -1013,7 +999,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 primaryBehavior.set(2)
                 val hitsBefore = primaryHits.size
                 val structured400 = assertFailsWith<OpenAiHttpStreamException> {
-                    client.createRemoteCompactionV2Response(compressibleRequest("structured-400"))
+                    client.createRemoteCompactionV2Response(compressibleRequest("structured-400"), target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_400"))
                 }
                 assertEquals(400, structured400.status)
                 assertEquals(UnsupportedContentEncodingErrorCode, structured400.failureDiagnostic?.errorCode)
@@ -1026,7 +1012,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
 
                 // Next call sends identity
                 primaryBehavior.set(1)
-                val ok = client.createRemoteCompactionV2Response(compressibleRequest("after-structured-400"))
+                val ok = client.createRemoteCompactionV2Response(compressibleRequest("after-structured-400"), target = ProviderTarget(primaryUrl, SyntheticCompressionToken, "acct_400"))
                 assertEquals("enc_downgraded", ok.compactionOutput.encryptedContent)
                 assertNull(primaryHits.last().contentEncoding)
                 assertEquals(OpenAiHttpEncoding.Identity, observer400.attempts.last().requestEncoding)
@@ -1085,7 +1071,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
             val observer = CompressionRecordingTransportObserver()
 
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, "acct_conc")),
                 config = OpenAiClientConfig(
                     baseUrl = urlA,
                     retry = noCompressionRetry,
@@ -1171,7 +1156,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttpForTest(baseUrl)
             val observer = CompressionRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, "acct_nojni")),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = fastCompressionRetry,
@@ -1189,6 +1173,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                             content = listOf(ContentItem.InputText(compressibleText("no-jni-gzip"))),
                         ),
                     ),
+                    target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_nojni"),
                 ).toList()
                 assertEquals("resp_no_jni", assertIs<ResponsesStreamEvent.Completed>(events.single()).response.id)
                 assertNull(captured[0].contentEncoding)
@@ -1207,6 +1192,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                                 content = listOf(ContentItem.InputText(compressibleText("no-jni-zstd-resp"))),
                             ),
                         ),
+                        target = ProviderTarget(baseUrl, SyntheticCompressionToken, "acct_nojni"),
                     ).toList()
                 }
                 assertEquals(2, captured.size) // 0 retries on encoding error
@@ -1263,7 +1249,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
                     val observer = CompressionRecordingTransportObserver()
                     OpenAiClient(
-                        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                         config = OpenAiClientConfig(baseUrl = baseUrl, retry = noCompressionRetry),
                         transportObserver = observer,
                     ).use { client ->
@@ -1275,6 +1260,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                                     model = OpenAiModelId("gpt-5.4"),
                                     input = emptyList(),
                                     onResponseHeaders = { responseHeaders = it },
+                                    target = ProviderTarget(baseUrl, SyntheticCompressionToken, null),
                                 ).onEach { event ->
                                     seenEvents += event
                                     if (event is ResponsesStreamEvent.OutputTextDelta && event.delta == "first-$encoding") {
@@ -1346,7 +1332,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 server.startSuspend()
                 val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noCompressionRetry,
@@ -1357,7 +1342,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val seenBeforeTimeout = mutableListOf<ResponsesStreamEvent>()
                     val idleFailure = withTimeout(10_000) {
                         assertFailsWith<OpenAiRetryableStreamException> {
-                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList())
+                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null))
                                 .onEach { seenBeforeTimeout += it }
                                 .toList()
                         }
@@ -1369,7 +1354,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     // Slow consumer delays longer than sseIdleTimeoutMillis during downstream handling
                     mode.set(1)
                     val events = withTimeout(10_000) {
-                        client.createResponse(OpenAiModelId("gpt-5.4"), emptyList())
+                        client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null))
                             .onEach { delay(360) }
                             .toList()
                     }
@@ -1419,13 +1404,13 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
                     val observer = CompressionRecordingTransportObserver()
                     OpenAiClient(
-                        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                         config = OpenAiClientConfig(baseUrl = baseUrl, retry = fastCompressionRetry),
                         transportObserver = observer,
                     ).use { client ->
                         val result = withTimeout(10_000) {
                             client.createRemoteCompactionV2Response(
                                 ResponsesApiRequest(model = OpenAiModelId("gpt-5.4"), input = listOf(ResponseItem.CompactionTrigger)),
+                                target = ProviderTarget(baseUrl, SyntheticCompressionToken, null),
                             )
                         }
                         assertEquals("enc_v2_$encoding", result.compactionOutput.encryptedContent)
@@ -1475,12 +1460,11 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val baseUrl = "http://127.0.0.1:${server.localPort}"
                     val observer = CompressionRecordingTransportObserver()
                     OpenAiClient(
-                        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                         config = OpenAiClientConfig(baseUrl = baseUrl, retry = fastCompressionRetry),
                         transportObserver = observer,
                     ).use { client ->
                         val job = launch {
-                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList())
+                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null))
                                 .onEach { firstFrameReceived.complete(Unit) }
                                 .toList()
                         }
@@ -1526,12 +1510,11 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
                     val observer = CompressionRecordingTransportObserver()
                     OpenAiClient(
-                        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                         config = OpenAiClientConfig(baseUrl = baseUrl, retry = fastCompressionRetry),
                         transportObserver = observer,
                     ).use { client ->
                         val failure = assertFailsWith<OpenAiStreamException> {
-                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList()).toList()
+                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null)).toList()
                         }
                         assertEquals(1, hits.get())
                         assertEquals(200, failure.failureDiagnostic?.httpStatus)
@@ -1550,6 +1533,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                                     model = OpenAiModelId("gpt-5.4"),
                                     input = listOf(ResponseItem.CompactionTrigger),
                                 ),
+                                target = ProviderTarget(baseUrl, SyntheticCompressionToken, null),
                             )
                         }
                         assertEquals(hitsBeforeV2 + 1, hits.get())
@@ -1600,7 +1584,6 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttpForTest(baseUrl)
                     val observer = CompressionRecordingTransportObserver()
                     OpenAiClient(
-                        authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                         config = OpenAiClientConfig(
                             baseUrl = baseUrl,
                             retry = fastCompressionRetry,
@@ -1617,6 +1600,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                                         content = listOf(ContentItem.InputText(compressibleText("bad-resp-enc"))),
                                     ),
                                 ),
+                                target = ProviderTarget(baseUrl, SyntheticCompressionToken, null),
                             ).toList()
                         }
                         assertEquals(1, hits.get()) // ZERO extra retries even for HTTP 503
@@ -1687,13 +1671,12 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                 val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
                 val observer = CompressionRecordingTransportObserver()
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticCompressionToken, null)),
                     config = OpenAiClientConfig(baseUrl = baseUrl, retry = fastCompressionRetry),
                     transportObserver = observer,
                 ).use { client ->
                     mode.set(0)
                     val err400 = assertFailsWith<OpenAiHttpStreamException> {
-                        client.createResponse(OpenAiModelId("gpt-5.4"), emptyList()).toList()
+                        client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null)).toList()
                     }
                     assertEquals(400, err400.status)
                     assertEquals("context_length_exceeded", err400.failureDiagnostic?.errorCode)
@@ -1707,7 +1690,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                     hits.set(0)
                     val errBomb = withTimeout(10_000) {
                         assertFailsWith<OpenAiHttpStreamException> {
-                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList()).toList()
+                            client.createResponse(OpenAiModelId("gpt-5.4"), emptyList(), target = ProviderTarget(baseUrl, SyntheticCompressionToken, null)).toList()
                         }
                     }
                     assertEquals(503, errBomb.status)

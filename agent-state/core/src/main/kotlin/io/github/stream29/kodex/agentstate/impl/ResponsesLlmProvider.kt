@@ -11,8 +11,14 @@ import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySource
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
+import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
@@ -32,6 +38,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
+import io.github.stream29.kodex.openai.client.ResponsesRequestTrace
 import io.github.stream29.kodex.openai.client.explicitModerationReason
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
@@ -39,11 +46,11 @@ import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesDispatch
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
-import io.github.stream29.kodex.openai.client.contract.withReadObservations
+import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -73,32 +80,24 @@ public class ResponsesLlmProvider(
     private val clock: Clock = Clock.System,
     private val storeResponses: Boolean = false,
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
-    private val defaultProtocol: ResponsesProviderProtocol = ResponsesProviderProtocol.Unknown,
+    private val defaultProtocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
 ) : AgentLlmProvider {
     private val deliveredPrefixLock = Any()
     private val deliveredPrefixByResponseId = LinkedHashMap<String, List<ResponseItem.HistoryItem>>()
 
     override fun openTurnSession(): AgentLlmTurnSession = ResponsesTurnSession(client)
 
-    override val switchCodec: SwitchCodec = ResponsesSwitchCodec(
+    private val switchSelector = ResponsesSwitchCodec(
         providerResolver = providerResolver,
         contextBudgetTokens = contextBudgetTokens,
+        client = client,
+        tools = toolSpecs,
         storeResponses = storeResponses,
-    ) { settings, replay, resolvedCursor ->
-        val resolvedPrefix = prefixSource?.let { projectPrefix(it, settings) }.orEmpty()
-        val prevId = resolvedCursor?.cursor?.previousResponseId?.takeIf { it.isNotBlank() }
-        val prefixChanged = prevId != null && deliveredPrefixFor(prevId)?.let { it != resolvedPrefix } == true
-        val effectiveCursor = if (prefixChanged) null else resolvedCursor
-        val items = projectResponsesRequestInput(
-            settings = settings,
-            window = { replay.window },
-            incremental = effectiveCursor,
-            usePreviousResponseId = storeResponses && !prefixChanged,
-            prefix = { resolvedPrefix },
-            project = ::project,
-        )
-        estimateResponsesInputTokens(items, settings.instructions, toolSpecs)
-    }
+        defaultProtocol = defaultProtocol,
+        prefix = { settings -> prefixSource?.let { projectPrefix(it, settings) }.orEmpty() },
+        deliveredPrefix = ::deliveredPrefixFor,
+    )
+    override val switchCodec: SwitchCodec get() = switchSelector
 
     private fun deliveredPrefixFor(responseId: String): List<ResponseItem.HistoryItem>? =
         synchronized(deliveredPrefixLock) { deliveredPrefixByResponseId[responseId] }
@@ -226,6 +225,27 @@ public class ResponsesLlmProvider(
         var localHealedEncryptedCompaction = false
         var recoveredMissingWsContinuation = false
         var everAttempted = false
+        val providerId = runner.providerConfig.providerId
+        val startedAt = clock.now().toString()
+        val trace = ResponsesRequestTrace(providerId)
+        val logicalId = java.util.UUID.randomUUID().toString()
+        var submitted = false
+        var exitFailure: Throwable? = null
+
+        fun observations(outcome: String, reason: String? = null): ResponsesRequestDiagnostics? =
+            runCatching {
+                val attempts = trace.snapshot()
+                if (attempts.isEmpty()) return@runCatching null
+                ResponsesRequestDiagnostics(
+                    logicalId, providerId, startedAt, trace.durationNs(), outcome, attempts, reason,
+                )
+            }.getOrNull()
+
+        fun standalone(summary: ResponsesRequestDiagnostics): StableResponsesObservation =
+            StableResponsesObservation(TokenCountDiagnostics(
+                turnId = settings.turnId, windowId = settings.windowId,
+                requestedModel = runner.providerConfig.model.value, responses = summary,
+            ))
 
         fun hasHealedEncryptedCompaction(): Boolean =
             turnSession?.hasHealedEncryptedCompaction() ?: localHealedEncryptedCompaction
@@ -246,23 +266,61 @@ public class ResponsesLlmProvider(
         try {
             while (true) {
                 if (isPreempted()) return preemptedFinish()
+                trace.preparingRequest()
                 val target = resolveTarget(runner.providerConfig.providerId)
-                val knownUsage = storage.usageAt(frontier)?.totalTokens
-                val limit = contextBudgetTokens(runner.providerConfig, settings.autoCompactionTokenLimit)
-                val canAutoCompact = !compacted && target?.compactionMode != ResponsesCompactionMode.Disabled
+                val protocol = target.protocol
+                val canContinue = protocol.supportsContinuation
+                val store = storeResponses && canContinue
+                val view = storage.switchHandoffAt(frontier.mainTrackIndex, frontier.revertClock)
+                val handoff = view?.takeUnless { it.accepted }
+                if (handoff != null) retries = maxOf(retries, MAX_RETRIES - handoff.retriesRemaining)
+                val usageStart = view?.through?.index?.plus(1) ?: 0
+                val knownUsage = if (handoff == null) storage.usageAt(frontier, runner.providerConfig, usageStart) else null
+                val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
+                val canAutoCompact = handoff == null && !compacted && target.compactionMode != ResponsesCompactionMode.Disabled
+                val renderedPrefix = projectPrefix(prefix, settings)
+                val headIndex = storage.contentHeadAt(frontier)
+                // Sampling only: a stored upstream response may retain this input in its response chain.
+                val resume = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
+                    listOf(ResponseItem.Message(
+                        role = MessageRole.User,
+                        content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(
+                            waitingAction = "`await_event`",
+                            allowUserInput = settings.requestUserInputMode == RequestUserInputMode.AskUser,
+                        ))),
+                    ))
+                } else emptyList()
+                fun ResponsesRequestInput.forSampling(): ResponsesRequestInput =
+                    if (resume.isEmpty()) this else copy(input = input + resume)
+                var full: ResponsesRequestInput? = null
+                suspend fun fullRequest(): ResponsesRequestInput = full ?: projectResponsesRequestInput(
+                    settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) }, null,
+                    false, renderedPrefix, toolSpecs, protocol,
+                ).forSampling().also { full = it }
                 val effectiveUsage = if (limit != null && canAutoCompact) {
-                    storage.estimatedContextTokensAt(frontier, knownUsage, ::project)
+                    storage.estimatedContextTokensAt(frontier, headIndex, runner.providerConfig, protocol, usageStart)
+                        ?: fullRequest().cost(protocol)
                 } else {
                     knownUsage
                 }
                 val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
-                suspend fun autoCompact(phase: CompactionPhase) {
+                suspend fun autoCompact(phase: CompactionPhase, rejectedCost: Long? = null) {
                     host.resetTurnSession()
                     val index = compactAt(
                         host, frontier, settings, target,
                         CompactionTrigger.Auto, CompactionReason.ContextLimit, phase,
                         allowEncryptedCompactionSelfHeal = !hasHealedEncryptedCompaction(),
                         onHealedEncryptedCompaction = ::markHealedEncryptedCompaction,
+                        validateCheckpoint = { checkpoint ->
+                            if (rejectedCost != null) {
+                                val after = projectResponsesRequestInput(
+                                    settings, { listOf(checkpoint) }, null, false, renderedPrefix, toolSpecs, protocol,
+                                ).forSampling().cost(protocol)
+                                check(after < rejectedCost) {
+                                    "Compaction did not reduce the projected context ($rejectedCost -> $after tokens)."
+                                }
+                            }
+                        },
                         runRemote = { remoteCall -> preemptable(remoteCall) },
                     )
                     frontier = frontier.copy(mainTrackIndex = index)
@@ -275,10 +333,85 @@ public class ResponsesLlmProvider(
                     continue
                 }
 
-                val renderedPrefix = projectPrefix(prefix, settings)
+                // Compare logical context, not just the suffix sent with a stored response ID.
+                val switchCost = handoff?.let {
+                    if (it.selecting) checkNotNull(it.rejectedTokens) else fullRequest().cost(protocol)
+                }
+                suspend fun recover(failure: ResponsesAttemptFailure?) {
+                    val progress = checkNotNull(handoff)
+                    val cutoff = checkNotNull(progress.through)
+                    val expected = frontier
+                    var replayThrough = headIndex
+                    val clock = expected.revertClock
+                    val settingsAtSwitch = storage.responsesSettings(expected.copy(mainTrackIndex = cutoff.index))
+                    check(settingsAtSwitch.runner.providerConfig == settings.runner.providerConfig &&
+                        settingsAtSwitch.cwd == settings.cwd) { "Switch recovery target changed." }
+                    val original = storage.unclippedWindowAt(cutoff.index, clock)
+                    val added = storage.getCommitsIn(cutoff.index..headIndex, AgentCommitType.CleanEventTypes, clock)
+                        .filter { it.position > cutoff && it.commit !is CompactionCheckpoint }.map { it.commit }
+                    val source = SwitchReplaySource(storage, cutoff.index, clock) {
+                        val actual = host.captureFrontier()
+                        if (actual != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+                        if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
+                    }
+                    val reason = failure?.let { openAiFailureSummary(it) } ?: progress.reason.takeIf { progress.selecting }
+                        ?: "Local context budget $limit exceeded"
+                    val frozen = progress.copy(retriesRemaining = MAX_RETRIES - retries)
+                    val rejected = failure != null || progress.upstreamRejected
+                    val rejectedCost = checkNotNull(switchCost)
+                    var selecting = frozen.copy(
+                        rejectedTokens = rejectedCost, reason = reason, selecting = true, upstreamRejected = rejected,
+                    )
+                    suspend fun persistProgress() {
+                        val index = host.commit(frontier, listOf(selecting), replayThrough = replayThrough)
+                        frontier = frontier.copy(mainTrackIndex = index)
+                        replayThrough = index
+                    }
+                    // A restart during selection must not resend the explicitly rejected view.
+                    if (failure != null) persistProgress()
+                    val recovery = SwitchRecovery(
+                        frozen, added, resume, renderedPrefix, rejectedCost, rejected, reason,
+                    ) {
+                        // A crash after dispatch must not issue another summary for this handoff.
+                        selecting = selecting.copy(compressionUsed = true)
+                        persistProgress()
+                    }
+                    val choice = preemptable {
+                        switchSelector.select(
+                            SwitchReplayInput(original.map { it.commit }, persisted = original, source = source),
+                            settings, runner.providerConfig.providerId, target, recovery,
+                        )
+                    }
+                    val plan = when (choice) {
+                        is SwitchReplaySelection -> choice
+                        is SwitchReplayRejection -> throw IllegalStateException(choice.detail, failure)
+                    }
+                    source.requireCurrent()
+                    plan.verifyTarget()
+                    val marker = checkNotNull(plan.handoff)
+                    val updates = buildList<AgentCommit> {
+                        if (rejected) add(StableRetry(retries + 1, reason))
+                        plan.checkpoint?.let {
+                            add(it)
+                            add(settings.nextContextWindow())
+                            add(LlmRequestMeta.Compaction(0))
+                        }
+                        if (progress.mode == SwitchMode.Continue) add(StableContinuationInvalid("switch_llm"))
+                        add(marker)
+                    }
+                    host.resetTurnSession()
+                    val index = host.commit(frontier, updates, replayThrough = replayThrough)
+                    frontier = frontier.copy(mainTrackIndex = index)
+                    settings = storage.responsesSettings(frontier)
+                    runner = settings.responsesRunner()
+                    retries = MAX_RETRIES - marker.retriesRemaining
+                }
+                if (handoff?.selecting == true || (switchCost != null && limit != null && switchCost > limit)) {
+                    recover(null)
+                    continue
+                }
                 val result = try {
-                    val headIndex = storage.contentHeadAt(frontier)
-                    val rawCursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
+                    val rawCursor = if (canContinue) storage.replayCursor(frontier, headIndex, settings, store) else null
                     val previousResponseId = rawCursor?.cursor?.previousResponseId?.takeIf { it.isNotBlank() }
                     val prefixChanged = previousResponseId != null &&
                         deliveredPrefixFor(previousResponseId)?.let { it != renderedPrefix } == true
@@ -289,29 +422,13 @@ public class ResponsesLlmProvider(
                     } else {
                         rawCursor
                     }
-                    val history = projectResponsesRequestInput(
-                        settings = settings,
-                        window = { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
-                        incremental = cursor,
-                        usePreviousResponseId = storeResponses && !prefixChanged,
-                        prefix = { renderedPrefix },
-                        project = ::project,
-                    )
-                    // Sampling only: a stored upstream response may retain this input in its response chain.
-                    val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
-                        history + ResponseItem.Message(
-                            role = MessageRole.User,
-                            content = listOf(
-                                ContentItem.InputText(
-                                    renderSubagentCompletionRequiredPrompt(
-                                        waitingAction = "`await_event`",
-                                        allowUserInput = settings.requestUserInputMode == RequestUserInputMode.AskUser,
-                                    ),
-                                ),
-                            ),
-                        )
-                    } else history
-                    preemptable {
+                    val request = if (store && !cursor?.cursor?.previousResponseId.isNullOrBlank()) {
+                        projectResponsesRequestInput(
+                            settings, { storage.activeMessageWindowAt(headIndex, frontier.revertClock) },
+                            cursor, true, renderedPrefix, toolSpecs, protocol,
+                        ).forSampling()
+                    } else fullRequest()
+                    preemptable { withContext(trace) {
                         sample(
                             host = host,
                             frontier = frontier,
@@ -319,8 +436,8 @@ public class ResponsesLlmProvider(
                             runner = runner,
                             executionTarget = target,
                             cursor = cursor?.cursor,
-                            input = input,
-                            turnSession = turnSession,
+                            request = request,
+                            turnSession = turnSession.takeIf { canContinue },
                             beforeCreateResponse = {
                                 host.requireActiveTurn()
                                 currentCoroutineContext().ensureActive()
@@ -330,8 +447,20 @@ public class ResponsesLlmProvider(
                                 everAttempted = true
                             },
                         )
-                    }
+                    } }
                 } catch (failure: ResponsesAttemptFailure) {
+                    if (handoff != null) {
+                        if (failure.emittedVisibleOutput || failure.diagnostic == null ||
+                            failure.exception is OpenAiWebSocketUnknownOutcomeException ||
+                            failure.exception is OpenAiResponseStreamIncompleteException ||
+                            failure.diagnostic.termination == OpenAiFailureTermination.TransportError ||
+                            failure.diagnostic.termination == OpenAiFailureTermination.MissingTerminal
+                        ) throw failure.exception ?: failure
+                        if (failure.diagnostic.reason == OpenAiFailureReason.ContextLengthExceeded) {
+                            recover(failure)
+                            continue
+                        }
+                    }
                     val quotaExhausted = failure.diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
                         failure.diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded
                     if (!quotaExhausted &&
@@ -359,7 +488,7 @@ public class ResponsesLlmProvider(
                         runner = settings.responsesRunner()
                         continue
                     }
-                    if (!quotaExhausted &&
+                    if (handoff == null && !quotaExhausted &&
                         !hasHealedEncryptedCompaction() &&
                         failure.diagnostic.isInvalidEncryptedContent() &&
                         storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact &&
@@ -376,16 +505,32 @@ public class ResponsesLlmProvider(
                         runner = settings.responsesRunner()
                         continue
                     }
-                    val compactThenRetry = canAutoCompact &&
+                    val compactThenRetry = canAutoCompact && !failure.emittedVisibleOutput &&
+                        failure.exception !is OpenAiWebSocketUnknownOutcomeException &&
                         failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded &&
                         storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact
                     val shouldRetry = !quotaExhausted && (compactThenRetry || failure.retryable)
                     if (shouldRetry && retries < MAX_RETRIES) {
-                        host.append(listOf(StableRetry(++retries, failure.message)))
+                        host.append(listOfNotNull(
+                            StableRetry(++retries, failure.message),
+                            handoff?.copy(retriesRemaining = MAX_RETRIES - retries),
+                        ))
                         frontier = host.captureFrontier()
                         settings = storage.responsesSettings(frontier)
                         runner = settings.responsesRunner()
-                        if (compactThenRetry) autoCompact(CompactionPhase.MidTurn)
+                        if (compactThenRetry) {
+                            try {
+                                autoCompact(CompactionPhase.MidTurn, fullRequest().cost(protocol))
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (compaction: Exception) {
+                                if (compaction.isProviderWriteOwnershipLost()) throw compaction
+                                throw ResponsesAttemptFailure(
+                                    diagnostic = failure.diagnostic, usedContinuation = failure.usedContinuation,
+                                    exception = compaction, retryCount = retries,
+                                ).also { it.addSuppressed(failure) }
+                            }
+                        }
                         else preemptable { retryDelay(responsesRetryDelayMillis(retries, failure.retryAfter, clock)) }
                         continue
                     }
@@ -410,12 +555,18 @@ public class ResponsesLlmProvider(
                 // Publish the closed call set, model output, cursor and observations in one fenced batch.
                 // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
                 val (hasPendingTools, commits, committedIndex) = try {
-                    val (stableCommits, drafts) = responseCommits(result.items)
+                    val (stableCommits, drafts) = responseCommits(result.items, protocol, toolSpecs)
+                    val summary = observations("Success")
+                    val meta = result.requestMeta(settings, runner, knownUsage, retries, summary)
                     val batch = stableCommits + listOfNotNull(
-                        result.requestMeta(settings, runner, knownUsage, retries),
-                        result.continuation(frontier, settings, runner, storeResponses),
+                        meta,
+                        if (meta !is LlmRequestMeta.Response) summary?.let(::standalone) else null,
+                        if (canContinue) result.continuation(frontier, settings, runner, store) else null,
+                        handoff?.copy(accepted = true),
                     )
                     val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
+                    // An interrupted append may already be durable. Never write a second outcome for it.
+                    submitted = true
                     val index = if (batch.isNotEmpty() || pendingDrafts != null) {
                         host.append(batch, pendingDrafts = pendingDrafts)
                     } else {
@@ -436,7 +587,7 @@ public class ResponsesLlmProvider(
                         turnSession?.finishWithoutBaseline(candidate.requestToken)
                     }
                 }
-                if (storeResponses && result.response.id.isNotBlank()) {
+                if (store && result.response.id.isNotBlank()) {
                     recordDeliveredPrefix(result.response.id, renderedPrefix)
                 }
                 return if (result.response.endTurn == false || hasPendingTools) {
@@ -448,6 +599,21 @@ public class ResponsesLlmProvider(
         } catch (_: PreemptedCancellation) {
             currentCoroutineContext().ensureActive()
             return preemptedFinish()
+        } catch (failure: Throwable) {
+            exitFailure = failure
+            throw failure
+        } finally {
+            if (everAttempted && !submitted) {
+                val cancelled = exitFailure == null || exitFailure is CancellationException
+                val summary = observations(
+                    if (cancelled) "Cancelled" else "Failure",
+                    exitFailure?.javaClass?.simpleName ?: "Preempted",
+                )
+                if (summary != null) withContext(NonCancellable) {
+                    // A failed diagnostic write (including a lost lease) must not replace the real failure.
+                    runCatching { host.recordResponsesObservation(standalone(summary)) }
+                }
+            }
         }
     }
 
@@ -456,23 +622,22 @@ public class ResponsesLlmProvider(
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
         runner: AgentRunnerSettings.Responses,
-        executionTarget: ProviderExecutionTarget?,
+        executionTarget: ProviderExecutionTarget,
         cursor: ContinuationCursor.Responses?,
-        input: List<ResponseItem.HistoryItem>,
+        request: ResponsesRequestInput,
         turnSession: ResponsesTurnSession?,
         beforeCreateResponse: suspend () -> Unit,
     ): CompletedAttempt = host.withStreamingOutput {
         val sink = this
         val mapper = ResponsesStreamEventMapper()
         val outputEstimate = ResponseOutputEstimate()
-        val done = sortedMapOf<Long, ResponseItem>()
         val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
-        val target = executionTarget?.target
-        val protocol = (executionTarget?.protocol ?: defaultProtocol).toOpenAiResponsesProtocol()
+        val target = executionTarget.target
+        val protocol = executionTarget.protocol
         val scopeIdentity = ResponsesTurnScopeIdentity(
-            endpoint = (target?.baseUrl ?: "").trim().trimEnd('/'),
+            endpoint = target.baseUrl.trim().trimEnd('/'),
             providerId = runner.providerConfig.providerId,
-            accountId = target?.chatGptAccountId?.takeIf(String::isNotBlank),
+            accountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
             protocol = protocol,
             windowId = settings.windowId,
             cwd = settings.cwd,
@@ -492,7 +657,6 @@ public class ResponsesLlmProvider(
         var retryAfter: OpenAiRetryAfter? = null
         var diagnostic: OpenAiFailureDiagnostic? = null
         var terminal: ObservedResponseEvent? = null
-        var outputConflict = false
         var duplicateTerminal = false
         var emittedVisibleOutput = false
 
@@ -507,11 +671,11 @@ public class ResponsesLlmProvider(
             val stream = if (wsSession != null && turnSession != null && requestToken != null) {
                 wsSession.createResponse(
                     model = runner.providerConfig.model,
-                    input = input,
-                    instructions = settings.instructions,
+                    input = request.input,
+                    instructions = request.instructions,
                     store = storeResponses,
                     previousResponseId = null,
-                    tools = toolSpecs,
+                    tools = request.tools,
                     toolChoice = runner.toolChoice,
                     parallelToolCalls = runner.parallelToolCalls,
                     reasoning = runner.reasoning,
@@ -543,11 +707,11 @@ public class ResponsesLlmProvider(
             } else {
                 client.createResponse(
                     model = runner.providerConfig.model,
-                    input = input,
-                    instructions = settings.instructions,
-                    store = storeResponses,
+                    input = request.input,
+                    instructions = request.instructions,
+                    store = storeResponses && protocol.supportsContinuation,
                     previousResponseId = if (storedPreviousResponseId) cursor.previousResponseId else null,
-                    tools = toolSpecs,
+                    tools = request.tools,
                     toolChoice = runner.toolChoice,
                     parallelToolCalls = runner.parallelToolCalls,
                     reasoning = runner.reasoning,
@@ -570,7 +734,9 @@ public class ResponsesLlmProvider(
                     target = target,
                 )
             }
-            stream.withReadObservations().collect { observed ->
+            stream.collectResponseEvents(
+                protocol, isWebSocket = { lastDispatch?.transport == OpenAiResponsesTransport.WebSocketV2 },
+            ) { observed ->
                 val event = observed.event
                 event.explicitModerationReason()?.let { reason ->
                     val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
@@ -600,10 +766,6 @@ public class ResponsesLlmProvider(
                 when (event) {
                     is ResponsesStreamEvent.OutputItemDone -> {
                         emittedVisibleOutput = true
-                        val existing = done.put(event.outputIndex, event.item)
-                        if (existing != null && existing != event.item) {
-                            outputConflict = true
-                        }
                     }
                     is ResponsesStreamEvent.Completed -> {
                         if (terminal == null) {
@@ -670,14 +832,14 @@ public class ResponsesLlmProvider(
                 emittedVisibleOutput = emittedVisibleOutput,
             )
         }
+        if (duplicateTerminal) {
+            requestToken?.let { turnSession.finishWithoutBaseline(it) }
+            error("Duplicate or conflicting Responses WebSocket terminal events.")
+        }
         val finished = terminal
         when (val event = finished?.event) {
             is ResponsesStreamEvent.Completed -> {
-                val merged = mergeCompletedOutputs(
-                    done = done,
-                    completedOutput = event.response.output,
-                    hadOutputConflict = outputConflict || duplicateTerminal,
-                )
+                val history = event.response.output.filterIsInstance<ResponseItem.HistoryItem>()
                 val dispatch = lastDispatch
                 val connectionGeneration = dispatch?.connectionGeneration
                 val stagedCandidate = if (
@@ -687,7 +849,8 @@ public class ResponsesLlmProvider(
                     dispatch.transport == OpenAiResponsesTransport.WebSocketV2 &&
                     connectionGeneration != null &&
                     event.response.id.isNotBlank() &&
-                    merged.baselineItems != null
+                    finished.outputAligned && history.size == event.response.output.size &&
+                    history.canReplayWebSocketBaseline()
                 ) {
                     val candidate = ResponsesTurnCandidate(
                         scopeIdentity = scopeIdentity,
@@ -696,7 +859,7 @@ public class ResponsesLlmProvider(
                         expectedFrontier = frontier,
                         fullRequest = dispatch.fullRequest,
                         responseId = event.response.id,
-                        outputItems = merged.baselineItems,
+                        outputItems = history,
                     )
                     if (turnSession.stageCandidate(candidate)) candidate else null
                 } else {
@@ -705,7 +868,7 @@ public class ResponsesLlmProvider(
                 }
                 CompletedAttempt(
                     response = event.response,
-                    items = merged.historyItems,
+                    items = history,
                     observed = finished.completion,
                     estimatedTokens = outputEstimate.estimatedTokens(event.response),
                     headers = headers,
@@ -773,12 +936,13 @@ public class ResponsesLlmProvider(
         host: ProviderHost,
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
         allowEncryptedCompactionSelfHeal: Boolean = true,
         onHealedEncryptedCompaction: () -> Unit = {},
+        validateCheckpoint: suspend (CompactionCheckpoint) -> Unit = {},
         runRemote: suspend (suspend () -> CompactionCheckpoint) -> CompactionCheckpoint = { it() },
     ): Int {
         val storage = host.storage
@@ -789,7 +953,7 @@ public class ResponsesLlmProvider(
         val headIndex = storage.contentHeadAt(frontier)
         val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
         val checkpoint = runRemote {
-            when (val mode = target?.compactionMode ?: ResponsesCompactionMode.RemoteV2) {
+            when (val mode = target.compactionMode) {
                 ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
                 is ResponsesCompactionMode.LocalSummary -> {
                     buildPlaintextSummaryCompaction(
@@ -798,6 +962,9 @@ public class ResponsesLlmProvider(
                     )
                 }
                 ResponsesCompactionMode.RemoteV2 -> {
+                    check(target.protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
+                        "DeepSeek does not support native compaction."
+                    }
                     val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock)
                     val metadata = settings.toResponsesMetadata(
                         requestKind = CodexResponsesRequestKind.Compaction(CompactionTurnMetadata(
@@ -811,7 +978,7 @@ public class ResponsesLlmProvider(
                     )
                     host.requireActiveTurn()
                     try {
-                        val result = client.createRemoteCompactionV2Response(request, target?.target)
+                        val result = client.createRemoteCompactionV2Response(request, target.target)
                         StableContextCompaction(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -829,22 +996,19 @@ public class ResponsesLlmProvider(
                 }
             }
         }
-        val nextSettings = settings.copy(
-            windowNumber = settings.windowNumber + 1,
-            previousWindowId = settings.windowId,
-            windowId = @OptIn(kotlin.uuid.ExperimentalUuidApi::class) Uuid.generateV7().toString(),
-        )
+        validateCheckpoint(checkpoint)
+        val nextSettings = settings.nextContextWindow()
         return host.commit(frontier, listOf(
             checkpoint, nextSettings, LlmRequestMeta.Compaction(0),
             StableContinuationInvalid(if (checkpoint is StableSummaryCompaction) "compaction_summary" else "compaction"),
-        ))
+        ), replayThrough = headIndex)
     }
 
     private suspend fun healEncryptedCompactionAt(
         host: ProviderHost,
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         runRemote: suspend (suspend () -> StableSummaryCompaction) -> StableSummaryCompaction = { it() },
     ): Int {
         val storage = host.storage
@@ -854,11 +1018,7 @@ public class ResponsesLlmProvider(
         val checkpoint = runRemote {
             buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
         }
-        val nextSettings = settings.copy(
-            windowNumber = settings.windowNumber + 1,
-            previousWindowId = settings.windowId,
-            windowId = @OptIn(kotlin.uuid.ExperimentalUuidApi::class) Uuid.generateV7().toString(),
-        )
+        val nextSettings = settings.nextContextWindow()
         return host.commit(frontier, listOf(
             checkpoint, nextSettings, LlmRequestMeta.Compaction(0),
             StableContinuationInvalid("compaction_summary"),
@@ -871,18 +1031,29 @@ public class ResponsesLlmProvider(
         headIndex: Int,
         frontier: MainTrackFrontier,
         runner: AgentRunnerSettings.Responses,
-        target: ProviderExecutionTarget?,
+        target: ProviderExecutionTarget,
         retained: List<CompactionRetainedItem>,
-        summaryModelOverride: OpenAiModelId? = (target?.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
+        summaryModelOverride: OpenAiModelId? = (target.compactionMode as? ResponsesCompactionMode.LocalSummary)?.summaryModel,
     ): StableSummaryCompaction {
         val history = readPlaintextCommitsForHandoff(storage, headIndex, frontier.revertClock)
+        val model = summaryModelOverride ?: runner.providerConfig.model
+        val deepSeek = target.protocol == OpenAiResponsesProtocol.DeepSeekResponses
+        val effort = if (deepSeek) {
+            val resolved = target
+            val row = exactModelOrNull(
+                resolved.baseModels ?: resolved.protocol.builtInCatalog, model, resolved.modelOverrides,
+            ) ?: throw ProviderUnavailableException(resolved.providerId, "Summary model '$model' is unavailable.")
+            row.defaultReasoningLevel?.takeIf { it in row.availableReasoningEfforts(resolved.protocol) }
+                ?: throw ProviderUnavailableException(resolved.providerId, "Summary model '$model' has no usable default effort.")
+        } else ReasoningEffort.Low
+        val input = if (deepSeek) projectDeepSeekHistory(history, model, summary = true)
+            else projectPlaintextHistoryForCompaction(history)
         host.requireActiveTurn()
         return StableSummaryCompaction(
             requestLocalCompactionSummary(
                 client,
-                target?.target,
-                summaryModelOverride ?: runner.providerConfig.model,
-                projectPlaintextHistoryForCompaction(history),
+                target.target,
+                model, input, effort,
             ),
             retained,
         )
@@ -923,11 +1094,17 @@ public class ResponsesLlmProvider(
     private fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
         ModelHistoryProjection().project(commits)
 
-    private suspend fun resolveTarget(providerId: String): ProviderExecutionTarget? =
-        providerResolver?.let { it(providerId) ?: throw ProviderUnavailableException(providerId) }
+    private suspend fun resolveTarget(providerId: String): ProviderExecutionTarget =
+        providerResolver?.invoke(providerId) ?: throw ProviderUnavailableException(providerId)
 }
 
-private const val MAX_RETRIES = 6
+internal const val MAX_RETRIES = 6
+
+internal fun KodexAgentSettings.nextContextWindow(): KodexAgentSettings = copy(
+    windowNumber = windowNumber + 1,
+    previousWindowId = windowId,
+    windowId = @OptIn(kotlin.uuid.ExperimentalUuidApi::class) Uuid.generateV7().toString(),
+)
 private const val MAX_RETRY_DELAY_MS = 30_000L
 private const val MAX_TRACKED_RESPONSE_PREFIXES = 64
 
@@ -958,12 +1135,6 @@ private suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier)
     return head.headIndex
 }
 
-private fun ResponsesProviderProtocol.toOpenAiResponsesProtocol(): OpenAiResponsesProtocol = when (this) {
-    ResponsesProviderProtocol.ChatGptOAuth -> OpenAiResponsesProtocol.ChatGptOAuth
-    ResponsesProviderProtocol.CodexApi -> OpenAiResponsesProtocol.CodexApi
-    ResponsesProviderProtocol.Unknown -> OpenAiResponsesProtocol.Unknown
-}
-
 private class ResponsesAttemptFailure(
     val diagnostic: OpenAiFailureDiagnostic?,
     val usedContinuation: Boolean,
@@ -972,9 +1143,10 @@ private class ResponsesAttemptFailure(
     val retryAfter: OpenAiRetryAfter? = null,
     val usedWebSocketContinuation: Boolean = false,
     val emittedVisibleOutput: Boolean = false,
+    private val retryCount: Int? = null,
 ) : IllegalStateException(exception), OpenAiFailureDiagnosticCarrier {
     override val failureDiagnostic: OpenAiFailureDiagnostic? get() = diagnostic
-    override val retries: Int? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.retries
+    override val retries: Int? get() = retryCount ?: (exception as? OpenAiFailureDiagnosticCarrier)?.retries
     override val operationId: Long? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.operationId
     val retryable = if (exception is OpenAiWebSocketUnknownOutcomeException) {
         false
@@ -1082,7 +1254,7 @@ private suspend fun KodexAgentStorage.activeWindowHasEncryptedCompaction(
     return activeMessageWindowAt(headIndex, frontier.revertClock).any { it is StableContextCompaction }
 }
 
-private fun KodexAgentStorage.fallbackThreadId(settings: KodexAgentSettings): String =
+internal fun KodexAgentStorage.fallbackThreadId(settings: KodexAgentSettings): String =
     agentId?.toString() ?: settings.windowId
 
 private fun KodexAgentSettings.responsesRunner(): AgentRunnerSettings.Responses =
@@ -1098,10 +1270,22 @@ private suspend fun KodexAgentStorage.pendingAt(frontier: MainTrackFrontier): Li
         0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, 1, frontier.revertClock,
     ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
 
-private suspend fun KodexAgentStorage.usageAt(frontier: MainTrackFrontier): LlmRequestMeta? =
-    getLastCommitsIn(
-        0..frontier.mainTrackIndex, AgentCommitType.LlmRequestMetaTypes, 1, frontier.revertClock,
-    ).lastOrNull()?.commit as? LlmRequestMeta
+private suspend fun KodexAgentStorage.hasBindingAt(
+    frontier: MainTrackFrontier, index: Int, config: AgentProviderConfig.Responses,
+): Boolean {
+    val binding = responsesSettings(frontier.copy(mainTrackIndex = index)).runner.providerConfig
+    return binding is AgentProviderConfig.Responses && binding.providerId == config.providerId && binding.model == config.model
+}
+
+private suspend fun KodexAgentStorage.usageAt(
+    frontier: MainTrackFrontier, config: AgentProviderConfig.Responses, from: Int,
+): Long? {
+    if (from > frontier.mainTrackIndex) return null
+    val entry = getLastCommitsIn(
+        from..frontier.mainTrackIndex, AgentCommitType.LlmRequestMetaTypes, 1, frontier.revertClock,
+    ).lastOrNull() ?: return null
+    return if (hasBindingAt(frontier, entry.index, config)) (entry.commit as LlmRequestMeta).totalTokens else null
+}
 
 /**
  * Estimates active context tokens for auto-compaction by starting from the last
@@ -1114,15 +1298,16 @@ private suspend fun KodexAgentStorage.usageAt(frontier: MainTrackFrontier): LlmR
  */
 private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     frontier: MainTrackFrontier,
-    knownUsage: Long?,
-    project: (List<AgentCommit>) -> List<ResponseItem.HistoryItem>,
+    headIndex: Int,
+    config: AgentProviderConfig.Responses,
+    protocol: OpenAiResponsesProtocol,
+    usageStart: Int,
 ): Long? {
-    val headIndex = contentHeadAt(frontier)
-    if (headIndex < 0) return knownUsage
+    if (headIndex < 0) return null
     val compactionIndex = getLastCommitsIn(
         0..headIndex, AgentCommitType.CompactionCheckpointTypes, 1, frontier.revertClock,
     ).lastOrNull()?.index ?: -1
-    val searchStart = maxOf(0, compactionIndex)
+    val searchStart = maxOf(usageStart, compactionIndex)
     val metas = if (searchStart <= frontier.mainTrackIndex) {
         getCommitsIn(
             searchStart..frontier.mainTrackIndex, AgentCommitType.LlmRequestMetaTypes, frontier.revertClock,
@@ -1131,7 +1316,7 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
         emptyList()
     }
     var baselineIndex = compactionIndex
-    var baselineTokens = if (compactionIndex >= 0) 0L else knownUsage
+    var baselineTokens: Long? = null
     for (i in metas.lastIndex downTo 0) {
         val entry = metas[i]
         val meta = entry.commit as LlmRequestMeta
@@ -1142,27 +1327,28 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
                 val previousTotal = metas.getOrNull(i - 1)?.let { (it.commit as LlmRequestMeta).totalTokens } ?: 0L
                 meta.totalTokens > 0L && meta.totalTokens != previousTotal
             }
-            is LlmRequestMeta.Usage,
+            is LlmRequestMeta.Usage -> true
             is LlmRequestMeta.Compaction,
             is LlmRequestMeta.Initialization,
-            -> true
+            -> false
         }
         if (isAuthoritative) {
+            if (!hasBindingAt(frontier, entry.index, config)) return null
             baselineIndex = entry.index
             baselineTokens = meta.totalTokens
             break
         }
     }
+    val base = baselineTokens ?: return null
     val deltaStart = baselineIndex + 1
     val deltaTokens = if (deltaStart <= headIndex) {
         val deltaCommits = getCommitsIn(
             deltaStart..headIndex, AgentCommitType.CleanEventTypes, frontier.revertClock,
         ).map { it.commit }
-        estimateHistoryItemsTokens(project(deltaCommits))
+        estimateResponsesSuffixTokens(deltaCommits, protocol)
     } else {
         0L
     }
-    val base = baselineTokens ?: if (deltaTokens > 0L) 0L else return null
     return if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
 }
 
@@ -1224,6 +1410,7 @@ private data class CompletedAttempt(
 
     fun requestMeta(
         settings: KodexAgentSettings, runner: AgentRunnerSettings.Responses, previousTotal: Long?, retries: Int,
+        summary: ResponsesRequestDiagnostics?,
     ): LlmRequestMeta? {
         val total = response.usage?.totalTokens ?: observed?.reportedTotalTokens
         val elapsed = observed?.elapsed?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
@@ -1249,17 +1436,34 @@ private data class CompletedAttempt(
                 turnStateReceived = headers?.turnState != null,
                 turnStateAdopted = requestTurnState == null && headers?.turnState != null,
                 reasoningRemovals = observed.reasoningRemovals?.takeIf { it.isNotEmpty() },
+                responses = summary,
             ),
             ttftNanoseconds = observed.ttftNanoseconds,
         )
     }
 }
 
-private fun responseCommits(items: List<ResponseItem.HistoryItem>): Pair<List<AgentCommit>, List<PendingToolDraft>> {
+internal fun responseCommits(
+    items: List<ResponseItem.HistoryItem>,
+    protocol: OpenAiResponsesProtocol,
+    tools: List<ToolSpec>,
+): Pair<List<AgentCommit>, List<PendingToolDraft>> {
     val commits = mutableListOf<AgentCommit>()
     val pending = mutableListOf<PendingToolDraft>()
     var search: ResponseItem.ServerToolSearchCall? = null
-    for (item in items) {
+    val deepSeek = protocol == OpenAiResponsesProtocol.DeepSeekResponses
+    for ((index, item) in items.withIndex()) {
+        if (deepSeek) when (item) {
+            is ResponseItem.ToolCall -> {
+                item.checkDeepSeekCall(index)
+                if (item is ResponseItem.CustomToolCall) {
+                    require(tools.any { it is FreeformTool && it.name == item.name }) { "Unadvertised custom tool." }
+                }
+            }
+            is ResponseItem.Reasoning -> Unit
+            is ResponseItem.Message -> require(item.role == MessageRole.Assistant) { "Unexpected DeepSeek output role." }
+            else -> error("Unsupported DeepSeek output at index $index.")
+        }
         when (item) {
             is ResponseItem.Message -> commits += when (item.role) {
                 MessageRole.User -> StableUserMessage(item.content)
@@ -1268,7 +1472,9 @@ private fun responseCommits(items: List<ResponseItem.HistoryItem>): Pair<List<Ag
                 MessageRole.Tool -> error("Unexpected tool-role message in Responses output.")
             }
             is ResponseItem.AgentMessage -> commits += StableAgentMessage(item.author, item.recipient, item.content)
-            is ResponseItem.Reasoning -> commits += StableReasoning(item)
+            is ResponseItem.Reasoning -> commits += StableReasoning(item.copy(
+                encryptedContent = item.encryptedContent?.takeIf { !deepSeek && it.isNotBlank() },
+            ))
             is ResponseItem.WebSearchCall -> commits += StableWebSearchCall(item)
             is ResponseItem.ImageGenerationCall -> commits += StableImageGenerationCall(item)
             is ResponseItem.ToolCall -> {

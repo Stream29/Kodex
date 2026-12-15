@@ -12,8 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
@@ -34,13 +32,12 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentSnapshot
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -219,6 +216,13 @@ internal class CloudCliBackend(
                     throw CliOperationRejected("InvalidWorkspace", "Ambiguous environment '${named.environmentName}'.")
             }
         } ?: previous.cwd
+        val responsesPatch = if (change.hasResponsesOptions) ExecutionConfigurationIntent.Patch.Responses(
+            cwd = cwd.takeIf { change.cwd != null },
+            providerId = change.providerId,
+            model = change.model,
+            reasoningEffort = change.reasoningEffort,
+            serviceTier = change.serviceTier,
+        ) else null
         val config = when {
             change.hasAcpOptions -> {
                 val oldAcp = old as? AgentProviderConfig.Acp
@@ -230,24 +234,14 @@ internal class CloudCliBackend(
                 }
                 AgentProviderConfig.Acp(id, overrides)
             }
-            change.hasResponsesOptions -> {
-                val base = (old as? AgentProviderConfig.Responses)?.toSelection()
-                    ?: (getSettings().newSession.providerConfig as? AgentProviderSelection.Responses)
-                    ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-                AgentProviderConfig.Responses(
-                    providerId = change.providerId ?: base.providerId ?: services.providerStore.defaultLlmProviderId()
-                        ?: throw CliOperationRejected("TargetUnavailable", "No Responses provider is configured."),
-                    model = change.model ?: base.model,
-                    reasoningEffort = change.reasoningEffort ?: base.reasoningEffort,
-                    serviceTier = change.serviceTier ?: base.serviceTier,
-                )
-            }
+            responsesPatch != null -> services.providerStore.resolveResponses(old as? AgentProviderConfig.Responses, responsesPatch)
+                ?: throw CliOperationRejected("Unsupported", "No available provider supports the requested Responses configuration.")
             else -> old
         }
         val validator = CloudExecutionTargetValidator(
             environmentBridge,
             findAcpClient = { id -> global.listAcpClientConfigs().firstOrNull { it.id == id } },
-            providerAvailable = { services.providerStore.resolveLlmExecutionTarget(it) != null },
+            resolveResponses = services.providerStore::resolveResponses,
         )
         val validated = when (val result = validator.validate(previous, cwd, config)) {
             is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
@@ -259,22 +253,14 @@ internal class CloudCliBackend(
             // including resolution against the current workspace for relative same-host paths.
             val targetCwd = cwd
             when {
-                !change.hasAcpOptions && !change.hasResponsesOptions -> ExecutionConfigurationIntent.Patch.Workspace(targetCwd)
+                responsesPatch != null -> responsesPatch
+                !change.hasAcpOptions -> ExecutionConfigurationIntent.Patch.Workspace(targetCwd)
                 change.cwd == null && change.acpClientId == null && change.hasAcpOptions ->
                     ExecutionConfigurationIntent.Patch.AcpOptions(change.acpOverrides)
-                else -> ExecutionConfigurationIntent.Target(targetCwd, when (val target = validated.normalizedConfig) {
-                    is AgentProviderConfig.Acp -> ExecutionRunnerTarget.Acp(target.clientConfigId, target.configOverrides)
-                    is AgentProviderConfig.Responses -> {
-                        val current = previous.runner as? AgentRunnerSettings.Responses
-                            ?: AgentRunnerSettings.Responses(target)
-                        ExecutionRunnerTarget.Responses(
-                            model = target.model, providerId = target.providerId,
-                            reasoning = current.reasoning.copy(effort = target.reasoningEffort), serviceTier = target.serviceTier,
-                            toolChoice = current.toolChoice, parallelToolCalls = current.parallelToolCalls, include = current.include,
-                            text = current.text, promptCacheKey = current.promptCacheKey,
-                        )
-                    }
-                })
+                else -> {
+                    val target = validated.normalizedConfig as AgentProviderConfig.Acp
+                    ExecutionConfigurationIntent.Target(targetCwd, ExecutionRunnerTarget.Acp(target.clientConfigId, target.configOverrides))
+                }
             }
         } finally {
             validated.releaseGuard?.invoke()
@@ -333,8 +319,8 @@ internal class CloudCliBackend(
 
     override suspend fun listProviders() = global.listProviders()
     override suspend fun getProviderCatalogs() = global.getProviderCatalogs()
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest) =
-        globalOutcome { global.upsertCodexApiProvider(request) }
+    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest) =
+        globalOutcome { global.upsertApiKeyProvider(request) }
     override suspend fun updateProvider(request: UpdateProviderRequest) =
         globalOutcome { global.updateProvider(request) }
     override suspend fun deleteProvider(providerId: String) =

@@ -34,6 +34,14 @@ import kotlinx.rpc.RpcCall
 import kotlin.test.*
 import kotlin.time.Instant
 
+private fun selectionModels(vararg ids: String): List<ModelInfo> = ids.map { id ->
+    ModelInfo(OpenAiModelId(id), id, ReasoningEffort.High, listOf(ReasoningEffortPreset(ReasoningEffort.High, "High")))
+}
+
+private suspend fun RpcGlobalSettings.catalogWith(id: String): String =
+    providerCatalogs.first { entries -> entries.any { it.availableReasoningEfforts(OpenAiModelId(id)).isNotEmpty() } }
+        .first { it.availableReasoningEfforts(OpenAiModelId(id)).isNotEmpty() }.provider.id
+
 private fun queueHook(page: RpcGlobalEditor, hook: NotificationHook, frontend: Boolean = false) {
     val child = if (frontend) page.frontendErrorHooks else page.hookSettings
     child.add()
@@ -339,10 +347,11 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
     test("defaults editor observes CAS changes and rejects delayed local revisions") {
-        frontend {
+        frontend(fixtureModels = selectionModels("another-model")) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val vm = RpcNewSessionSettings(global, this)
             try {
+                global.catalogWith("another-model")
                 val initial = vm.state.value
                 vm.updateModel(initial.revision, OpenAiModelId("another-model"))
                 vm.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("another-model") }
@@ -355,11 +364,12 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
     test("global page uses backend-managed frontend preferences and preserves unrelated concurrent fields") {
-        frontend {
+        frontend(fixtureModels = selectionModels("title-model")) {
             val global = RpcGlobalSettings.open(services.global, this, 120)
             val page = RpcGlobalEditor(global, services.global, this)
             try {
-                page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
+                val providerId = global.catalogWith("title-model")
+                page.sessionTitleSettings.setProviderId(providerId)
                 page.applicationPreferences.setNewLineKey(NewLineKey.Enter)
                 page.applicationPreferences.setLeftWidth(19)
                 page.sessionTitleSettings.state.first {
@@ -373,10 +383,11 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val loaded = services.global.getFrontendSettings()
                 assertEquals(NewLineKey.Enter, loaded.newLineKey)
                 assertEquals(listOf(hook), loaded.hooks)
-                assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
+                val expectedTitle = SessionTitleSettings(providerId, OpenAiModelId("title-model"), ReasoningEffort.High)
+                assertEquals(expectedTitle, services.global.getSettings().sessionTitle)
                 page.close()
                 page.sessionTitleSettings.setModel(OpenAiModelId("ignored-after-close"))
-                assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
+                assertEquals(expectedTitle, services.global.getSettings().sessionTitle)
             } finally { page.close(); global.close(); global.join() }
         }
     }
@@ -384,7 +395,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
         var calls = 0
-        frontend(decorate = { delegate ->
+        frontend(fixtureModels = selectionModels("title-model"), decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
                     if (call.callableName == "compareAndSetSettings") {
@@ -399,13 +410,14 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcGlobalEditor(global, services.global, this)
             try {
-                page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
+                val providerId = global.catalogWith("title-model")
+                page.sessionTitleSettings.setProviderId(providerId)
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
                 global.settings.first { it.sessionTitle.model == OpenAiModelId("title-model") }
                 assertEquals(1, calls)
-                assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
+                assertEquals(SessionTitleSettings(providerId, OpenAiModelId("title-model"), ReasoningEffort.High), services.global.getSettings().sessionTitle)
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
@@ -460,7 +472,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("accepted new-session defaults survive popup close") {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
-        frontend(decorate = { delegate ->
+        frontend(fixtureModels = selectionModels("after-close"), decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
                     if (call.callableName == "compareAndSetSettings") {
@@ -474,6 +486,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcNewSessionSettings(global, this)
             try {
+                global.catalogWith("after-close")
                 page.updateModel(page.state.value.revision, OpenAiModelId("after-close"))
                 entered.await()
                 page.close()
@@ -629,7 +642,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
         var reject = true
-        frontend(decorate = { delegate ->
+        frontend(fixtureModels = selectionModels("title-model"), decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
                     if (call.callableName == "compareAndSetSettings" && reject) {
@@ -646,7 +659,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val page = RpcGlobalEditor(global, services.global, this)
             try {
                 val initialModel = global.settings.value.sessionTitle.model
-                page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
+                val providerId = global.catalogWith("title-model")
+                page.sessionTitleSettings.setProviderId(providerId)
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
@@ -654,7 +668,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val reopened = RpcGlobalEditor(global, services.global, this)
                 try {
                     assertNull(reopened.operationFailure.value)
-                    reopened.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
+                    reopened.sessionTitleSettings.setProviderId(providerId)
                     global.settings.first { it.sessionTitle.model == OpenAiModelId("title-model") }
                     global.operationFailure.first { it == null }
                     reopened.dismissOperationFailure()
@@ -664,7 +678,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
     test("new-session defaults write failures use the shared visible failure state") {
-        frontend(decorate = { delegate ->
+        frontend(fixtureModels = selectionModels("failed-default"), decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
                     if (call.callableName == "compareAndSetSettings") error("defaults write rejected")
@@ -675,6 +689,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcNewSessionSettings(global, this)
             try {
+                global.catalogWith("failed-default")
                 val originalModel = (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model
                 page.updateModel(page.state.value.revision, OpenAiModelId("failed-default"))
                 global.operationFailure.first { it != null }
@@ -700,7 +715,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
     test("draft configuration edits shared defaults and only the persisted Session can be renamed") {
-        frontend {
+        frontend(fixtureModels = selectionModels("shared")) {
+            global.catalogWith("shared")
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 draft.editResponses({ it.model }, { it.copy(model = OpenAiModelId("shared")) })

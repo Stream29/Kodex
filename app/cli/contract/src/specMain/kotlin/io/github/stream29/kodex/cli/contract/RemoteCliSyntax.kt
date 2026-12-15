@@ -37,7 +37,7 @@ internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("event") to "Wait for terminal exits, Agent events, question resolutions or schedule triggers.",
     listOf("hook") to "Manage notification hooks.",
     listOf("mcp") to "Inspect, configure, authenticate, or reconnect MCP servers.",
-    listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).",
+    listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth, Codex API and DeepSeek Responses).",
     listOf("provider", "models") to "Manage per-provider model catalogs.",
     listOf("schedule") to "Create, list, update, or delete persisted one-shot and recurring cron schedules.",
     listOf("session") to "List and manage independent Sessions.",
@@ -102,13 +102,15 @@ private val shellUpsert = listOf(
     flag("stdin", "Read derived shell handoff/init script from standard input."),
 )
 private val providerModelOptions = listOf(
-    opt("compaction", "MODE", "Compaction strategy: local_summary, remote_v2, or disabled."),
     opt("summary-model", "MODEL", "Summary model slug for local_summary compaction."),
-    opt("image-model", "MODEL", "Optional image generation model slug."),
     opt("extra-model", "ID", "Extra catalog model ID (repeatable; no '*' wildcards).", repeat = true),
     opt("model-override", "PATTERN:SPEC", "Model override rule (repeatable), e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeat = true),
     opt("model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
     opt("custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeat = true).copy(hidden = true),
+)
+private val fullProviderModelOptions = providerModelOptions + listOf(
+    opt("compaction", "MODE", "Compaction strategy: local_summary, remote_v2, or disabled (when supported)."),
+    opt("image-model", "MODEL", "Optional image generation model slug."),
 )
 private val providerSecretOptions = listOf(
     opt("api-key", "KEY", "API key secret. Use --stdin to avoid exposing it in process argv."),
@@ -314,20 +316,30 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("base-url", "URL", "Base URL of the Codex API / relay endpoint."),
         opt("capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeat = true),
-    ) + providerSecretOptions + providerModelOptions, stdin = secretStdin) {
+    ) + providerSecretOptions + fullProviderModelOptions, stdin = secretStdin) {
         required("--label", "--base-url")
         either("--api-key", "--stdin")
     },
+    CliLeaf(ProviderAddDeepSeekResponses, "Create a DeepSeek Responses Provider using an API key from stdin.", listOf(
+        opt("label", "LABEL", "Unique Provider label."),
+        opt("base-url", "URL", "Optional base URL for a DeepSeek Responses gateway. Defaults to the official endpoint."),
+        opt("capability", "CAP", "Repeatable capability (llm, web_search). Defaults to llm.", repeat = true),
+        opt("compaction", "MODE", "Compaction strategy: local_summary (default) or disabled."),
+        flag("stdin", "Read the API key secret from standard input."),
+    ) + providerModelOptions, stdin = secretStdin) {
+        required("--label", "--stdin")
+        nonBlank("--base-url")
+    },
     CliLeaf(ProviderUpdate, "Update Provider settings, capabilities, credentials, or model overrides.", listOf(
         opt("label", "LABEL", "New unique label."),
-        opt("base-url", "URL", "New base URL (Codex API providers only)."),
+        opt("base-url", "URL", "New base URL for API key providers."),
         opt("capability", "CAP", "Replace enabled capabilities (repeatable: llm, web_search, image).", repeat = true),
         flag("clear-image-model", "Clear custom image model override."),
         flag("clear-extra-models", "Clear all extra catalog model IDs."),
         flag("clear-model-overrides", "Clear all model override rules."),
         opt("expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
         flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
-    ) + providerSecretOptions + providerModelOptions, providerId, stdin = secretStdin) {
+    ) + providerSecretOptions + fullProviderModelOptions, providerId, stdin = secretStdin) {
         exclusive("--api-key", "--stdin")
         exclusive("--image-model", "--clear-image-model")
         exclusive("--extra-model", "--clear-extra-models")

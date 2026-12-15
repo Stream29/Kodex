@@ -29,10 +29,8 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -76,7 +74,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     settingsPersistence: UnifiedSettingsPersistence,
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
@@ -117,7 +115,7 @@ internal suspend fun <R> withBackendServicesCore(
     settingsPersistence: UnifiedSettingsPersistence,
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     createTitleGenerator: ((Client, BackendProviderStore) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
@@ -145,11 +143,7 @@ internal suspend fun <R> withBackendServicesCore(
         val unified = UnifiedSettingsStore.open(settingsPersistence, defaults)
         val store = unified.backendStore
         val loginClient = createLoginClient().also { login = it }
-        val fallbackAuthState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
-        val fallbackAuthStore = object : OpenAiAuthStore {
-            override val state: StateFlow<OpenAiAuthState> = fallbackAuthState.asStateFlow()
-        }
-        val api = createClient(fallbackAuthStore).also { client = it }
+        val api = createClient().also { client = it }
         val activeRepository = providerRepository ?: InMemoryProviderRepository()
         val providerStore = BackendProviderStore(
             owner = owner,
@@ -158,7 +152,6 @@ internal suspend fun <R> withBackendServicesCore(
             loginClient = loginClient,
             openAiClient = api,
             clock = clock,
-            fallbackAuthStateSink = fallbackAuthState,
         ).also {
             providers = it
             it.start()
@@ -216,6 +209,7 @@ internal suspend fun <R> withBackendServicesCore(
                 clock = clock,
                 turnStore = turnStore,
                 providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
+                resolveResponses = providerStore::resolveResponses,
                 modelResolver = { providerId, model -> providerStore.resolveModelInfo(providerId, model) },
             )
             var persistence: BackendPersistence? = null
@@ -240,10 +234,10 @@ internal suspend fun <R> withBackendServicesCore(
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
-                    ?: OpenAiSessionTitleGenerator(api, requireTarget = true, targetResolver = providerStore::resolveSessionTitleTarget)
+                    ?: OpenAiSessionTitleGenerator(api, targetResolver = providerStore::resolveSessionTitleTarget)
                 val creation = AgentCreationResolver(
                     defaults = { store.settings.value.newSession },
-                    resolveResponsesProvider = providerStore::resolveCreationLlmProviderId,
+                    resolveCatalog = providerStore::resolveCreationCatalog,
                     acpService = activePersistence.acpClientConfigService,
                     environments = activePersistence::getEnvironments,
                     validateDirectory = activePersistence::validateEnvironmentDirectory,

@@ -159,7 +159,10 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
     }
     for (defaults in listOf(false, true)) {
         test("command-local cancellation ends actual ${if (defaults) "defaults" else "global"} admission with parent alive") {
-            frontend {
+            frontend(fixtureModels = listOf(io.github.stream29.kodex.openai.ModelInfo(
+                OpenAiModelId("cancelled"), "Cancelled", ReasoningEffort.High,
+                listOf(io.github.stream29.kodex.openai.ReasoningEffortPreset(ReasoningEffort.High, "High")),
+            ))) {
                 val entered = CompletableDeferred<Unit>()
                 val cancelCommand = CompletableDeferred<Unit>()
                 var writes = 0
@@ -175,18 +178,21 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 val page = if (defaults) null else RpcGlobalEditor(observed, rpc, this)
                 val defaultPage = if (defaults) RpcNewSessionSettings(observed, this) else null
                 try {
+                    val id = observed.providerCatalogs.first { entries ->
+                        entries.any { entry -> entry.baseModels.any { it.slug.value == "cancelled" } }
+                    }.single().provider.id
                     if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("cancelled"))
-                    else page!!.sessionTitleSettings.setModel(OpenAiModelId("cancelled"))
+                    else page!!.sessionTitleSettings.setProviderId(id)
                     entered.await()
                     cancelCommand.complete(Unit)
                     yield(); yield()
                     assertTrue(coroutineContext[Job]!!.isActive)
-                    assertFalse(observed.operationFailure.value)
-                    if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("must-reject"))
-                    else page!!.sessionTitleSettings.setModel(OpenAiModelId("must-reject"))
-                    observed.operationFailure.first { it }
+                    assertNull(observed.operationFailure.value)
+                    if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("cancelled"))
+                    else page!!.sessionTitleSettings.setProviderId(id)
+                    observed.operationFailure.first { it != null }
                     assertEquals(1, writes, "Dead consumer must reject, not falsely admit a later write.")
-                    assertNotEquals(OpenAiModelId("must-reject"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
+                    assertNotEquals(OpenAiModelId("cancelled"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
                 } finally {
                     cancelCommand.complete(Unit)
                     page?.close(); defaultPage?.close(); observed.close(); observed.join()

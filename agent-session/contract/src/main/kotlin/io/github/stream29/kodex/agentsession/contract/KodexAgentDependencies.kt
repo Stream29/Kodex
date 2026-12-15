@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ToolSpec
@@ -40,6 +41,11 @@ public class KodexAgentDependencies(
     public val additionalToolSpecs: List<ToolSpec> = emptyList(),
     public val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
     public val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)? = null,
+    /** Resolve only the supplied fields against the current provider catalog at the control safe point. */
+    public val resolveResponses: (suspend (
+        previous: AgentProviderConfig.Responses?,
+        patch: ExecutionConfigurationIntent.Patch.Responses,
+    ) -> AgentProviderConfig.Responses?)? = null,
     public val modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
     /** Creates a resident ACP provider for a target binding, without attaching a remote session. */
     public val acpProviderFactory: AcpProviderFactory? = null,

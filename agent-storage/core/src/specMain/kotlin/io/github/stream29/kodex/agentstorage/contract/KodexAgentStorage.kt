@@ -422,6 +422,7 @@ public fun validateCommitBatch(commits: List<AgentCommit>) {
     for (commit in commits) {
         val key = when (val type = commit.commitType) {
             AgentCommitType.SettingsSnapshot,
+            AgentCommitType.SwitchHandoff,
             AgentCommitType.UnstableSnapshot,
             AgentCommitType.AskUserSnapshot,
             -> type

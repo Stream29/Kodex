@@ -2,6 +2,9 @@ package io.github.stream29.kodex.agentstate.contract
 
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 
 /** Compaction mode resolved from a provider's configuration. */
 public sealed interface ResponsesCompactionMode {
@@ -10,25 +13,17 @@ public sealed interface ResponsesCompactionMode {
     public data object Disabled : ResponsesCompactionMode
 }
 
-/** Explicit upstream protocol reported by the provider registry (never inferred from URLs). */
-public enum class ResponsesProviderProtocol {
-    /** Verified ChatGPT OAuth subscription protocol (`chatgpt_oauth`). */
-    ChatGptOAuth,
-
-    /** OpenAI-compatible API-key or relay protocol (`codex_api`). */
-    CodexApi,
-
-    /** Protocol evidence was not supplied; treated conservatively as stateless HTTP SSE (L0). */
-    Unknown,
-}
-
 /** Resolved upstream transport target + compaction mode for a `Responses` turn or compaction. */
 public data class ProviderExecutionTarget(
     public val providerId: String,
     public val target: ProviderTarget,
     public val compactionMode: ResponsesCompactionMode,
-    public val protocol: ResponsesProviderProtocol = ResponsesProviderProtocol.Unknown,
-)
+    /** Null only for callers without a catalog. An empty successful catalog is authoritative. */
+    public val baseModels: List<ModelInfo>? = null,
+    public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
+) {
+    public val protocol: OpenAiResponsesProtocol get() = target.protocol
+}
 
 /** Thrown when the bound LLM provider is unavailable or has its `llm` capability disabled. */
 public class ProviderUnavailableException(

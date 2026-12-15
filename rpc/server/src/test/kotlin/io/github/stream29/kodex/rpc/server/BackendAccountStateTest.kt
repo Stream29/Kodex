@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -32,7 +33,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
             val requests = mutableListOf<CodexRateLimitResetConsumeRequest>()
             var failReload = false
             val client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse()) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                 getCodexAccountUsage {
                     if (failReload) error("Synthetic usage refresh failure.")
                     OpenAiResult.Success(CodexAccountUsageResponse())
@@ -42,7 +43,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
                 }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
                 consumeCodexRateLimitResetCredit { request, account ->
-                    assertEquals("account-one", account.accountId)
+                    assertEquals("account-one", account.chatGptAccountId)
                     requests += request
                     failReload = true
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(CodexRateLimitResetConsumeCode.Reset))
@@ -70,7 +71,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
             val seen = mutableListOf<String?>()
             var result = CodexRateLimitResetConsumeCode.NoCredit
             val client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse()) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                 getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
@@ -102,7 +103,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
     test("per-provider account usage stays isolated across OAuth providers") {
         coroutineScope {
             val client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse()) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                 getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
@@ -128,7 +129,7 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
         coroutineScope {
             var requests = 0
             val client = mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse()) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
                 getCodexAccountUsage { requests++; OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 0)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }

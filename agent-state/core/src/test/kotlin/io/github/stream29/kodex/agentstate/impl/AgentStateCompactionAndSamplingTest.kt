@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.*
@@ -34,6 +37,8 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         val limitReqs = mutableListOf<ResponsesApiRequest>()
         val autoCompact = ResponseItem.Compaction(encryptedContent = "auto")
         val limitQ = testUserMessage("Finish.")
+        val prior = testAssistantMessage("Earlier work that can be compacted.")
+        limitStorage.appendTestCommits(prior)
         withTestExecution(limitStorage, mock = {
             createResponse { req ->
                 limitReqs += req
@@ -47,8 +52,9 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         }
         val limitInput = limitQ.toResponseHistoryItems()
         assertEquals(3, limitReqs.size)
-        assertEquals(limitInput, limitReqs[0].input.withoutRenderedPrefix())
-        assertEquals(limitInput + ResponseItem.CompactionTrigger, limitReqs[1].input)
+        val before = prior.toResponseHistoryItems() + limitInput
+        assertEquals(before, limitReqs[0].input.withoutRenderedPrefix())
+        assertEquals(before + ResponseItem.CompactionTrigger, limitReqs[1].input)
         assertEquals(limitInput + autoCompact, limitReqs[2].input.withoutRenderedPrefix())
         val limitRetry = assertIs<StableRetry>(limitStorage.recordsOf(AgentCommitType.Retry).single())
         assertEquals(1, limitRetry.attempt)
@@ -483,7 +489,7 @@ val responsesDefaultRetryScheduleTest by testSuite {
                 else flowOf(ResponsesStreamEvent.Completed(Response(id = "ok", endTurn = true)))
             }
         }.use { client ->
-            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
+            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client, providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) }).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
         }
         assertEquals(3, attempts)
         assertEquals(listOf(1, 2), storage.recordsOf(AgentCommitType.Retry).filterIsInstance<StableRetry>().map { it.attempt })

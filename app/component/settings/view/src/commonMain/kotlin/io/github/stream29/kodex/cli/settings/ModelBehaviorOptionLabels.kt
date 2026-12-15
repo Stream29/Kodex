@@ -4,22 +4,9 @@ import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
-import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
-import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
-
-internal val KnownReasoningEfforts: List<ReasoningEffort> = listOf(
-    ReasoningEffort.None,
-    ReasoningEffort.Minimal,
-    ReasoningEffort.Low,
-    ReasoningEffort.Medium,
-    ReasoningEffort.High,
-    ReasoningEffort.XHigh,
-    ReasoningEffort.Max,
-    ReasoningEffort.Auto,
-)
 
 internal fun ServiceTier.settingsLabel(): String = when (this) {
     ServiceTier.Default -> "default"
@@ -31,11 +18,6 @@ internal fun ServiceTier.settingsLabel(): String = when (this) {
 internal fun RequestUserInputMode.settingsLabel(): String = when (this) {
     RequestUserInputMode.AskUser -> "ask user"
     RequestUserInputMode.NoQuestion -> "no question"
-}
-
-internal fun ProviderProtocol.settingsLabel(): String = when (this) {
-    ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
-    ProviderProtocol.CodexApi -> "Codex API"
 }
 
 internal fun ProviderCapability.settingsLabel(): String = when (this) {
@@ -52,7 +34,7 @@ internal fun ProviderCompactionStrategy.settingsLabel(): String = when (this) {
 }
 
 internal fun CompactionStrategyKind.settingsLabel(): String = when (this) {
-    CompactionStrategyKind.RemoteV2 -> "Remote compaction"
+    CompactionStrategyKind.RemoteV2 -> "Remote V2"
     CompactionStrategyKind.LocalSummary -> "Local summary"
     CompactionStrategyKind.Disabled -> "Disabled"
 }

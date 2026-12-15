@@ -81,6 +81,11 @@ public data class OpenAiErrorResponse(
     public val message: String? = null,
     public val code: String? = null,
     public val type: String? = null,
+    /** HTTP diagnostics are local metadata, never part of the provider payload. */
+    @kotlinx.serialization.Transient
+    public val diagnostic: OpenAiFailureDiagnostic? = null,
+    @kotlinx.serialization.Transient
+    public val retryAfter: String? = null,
 ) {
     /**
      * Nullable because error payloads may omit every message-like field; `null`

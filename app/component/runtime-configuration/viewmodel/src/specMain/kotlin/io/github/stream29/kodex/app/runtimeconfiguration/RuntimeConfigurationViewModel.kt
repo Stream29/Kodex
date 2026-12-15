@@ -143,9 +143,8 @@ public interface RuntimeConfigurationDependencies {
 
 /**
  * One model's menu capabilities. Both lists are nonempty in ViewModel-produced state.
- * Efforts retain the first matching ModelInfo's advertised order (including custom values); when
- * absent/empty they contain only the CURRENT configuration's effort. Tiers use the canonical
- * ModelInfo.availableServiceTiers order, always including Default; missing metadata gives Default.
+ * Exact advertised efforts and tiers are constrained by the provider protocol. Missing
+ * capabilities do not inherit a saved value. A missing default requires explicit selection.
  * Capability choices never correct the saved configuration, even when it is not among them.
  * Ultrafast requires its exact id in the metadata; a menu capability is not account entitlement.
  */
@@ -153,6 +152,7 @@ public data class RuntimeConfigurationModelOption(
     public val model: OpenAiModelId,
     public val efforts: List<ReasoningEffort>,
     public val tiers: List<ServiceTier>,
+    public val defaultEffort: ReasoningEffort? = null,
 )
 
 /**
@@ -164,16 +164,15 @@ public data class RuntimeConfigurationProviderOption(
     public val protocol: ProviderProtocol,
     public val models: List<RuntimeConfigurationModelOption>,
     public val health: ProviderHealth = ProviderHealth.Active,
+    public val defaultModel: OpenAiModelId? = null,
 )
 
 /**
  * Pure projection of runner configuration and multi-provider catalog, plus local lifecycle.
  *
  * - [providerOptions] lists LLM-capable providers in catalog order (distinct by provider ID, first wins).
- * - Each provider's [RuntimeConfigurationProviderOption.models] is distinct by slug in first-occurrence order;
- *   for the currently bound provider, the current model is included in a nonempty catalog even if unlisted.
- * - [modelOptions] reflects the active Responses provider's models (or the current Responses model alone
- *   when the binding is absent from the catalog). Otherwise it is empty.
+ * - Each provider offers distinct executable models in catalog order. [modelOptions] is the
+ *   active provider's offer; missing saved values remain visible only via [runner].
  * - Only clients in [acpClients] matching [effectiveEnvironmentId] are eligible for the provider menu.
  *
  * [closed] freezes the last projection and emits no menu controls.

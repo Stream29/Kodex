@@ -16,19 +16,37 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+internal fun summaryCompletion(text: String): ResponsesStreamEvent.Completed = ResponsesStreamEvent.Completed(
+    Response(id = "summary", output = listOf(
+        ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText(text))),
+    )),
+)
+
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    val target = ProviderTarget("https://example.invalid", "test")
+
     test("requests a plaintext handoff summary in the conversation's language") {
         val summary = "已保留用户要求。"
         mockOpenAiClient {
             createResponse { request ->
                 assertContains(request.instructions, "plaintext handoff summary in the conversation's language.")
-                flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, summary))
+                flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "partial"), summaryCompletion(summary))
             }
         }.use { client ->
             assertEquals(summary, requestLocalCompactionSummary(
-                client, target = null, model = OpenAiModelId("fixture-model"),
+                client, target = target, model = OpenAiModelId("fixture-model"),
                 historyInput = listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("保留用户要求。")))),
             ))
+        }
+    }
+
+    test("a non-empty summary delta without completion cannot replace the window") {
+        mockOpenAiClient {
+            createResponse { flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "partial")) }
+        }.use { client ->
+            assertFailsWith<IllegalStateException> {
+                requestLocalCompactionSummary(client, target, OpenAiModelId("fixture"), emptyList())
+            }
         }
     }
 

@@ -29,7 +29,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -87,7 +87,7 @@ public interface GlobalBusiness {
     // --- Providers Registry, Per-Provider Catalog & Per-Provider Account Usage ---
     public suspend fun listProviders(): List<ProviderSummary>
     public fun getProvidersFlow(): Flow<List<ProviderSummary>>
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
     public suspend fun deleteProvider(providerId: String): Boolean
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult

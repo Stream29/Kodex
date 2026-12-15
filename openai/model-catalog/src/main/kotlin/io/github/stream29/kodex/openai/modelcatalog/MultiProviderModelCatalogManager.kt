@@ -5,6 +5,8 @@ import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.resolveModelInfo
@@ -29,10 +31,12 @@ import kotlin.time.TimeSource
  */
 public data class ProviderCatalogConfig(
     public val providerId: String,
-    public val target: ProviderTarget?,
+    public val target: ProviderTarget,
     public val extraModelIds: List<OpenAiModelId> = emptyList(),
-    public val enrichWithBuiltIn: Boolean = true,
-    public val fallbackModels: List<ModelInfo> = BuiltInModelCatalog,
+    public val enrichWithBuiltIn: Boolean = target.protocol != OpenAiResponsesProtocol.DeepSeekResponses,
+    public val fallbackModels: List<ModelInfo> = if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        target.protocol.builtInCatalog
+    } else BuiltInModelCatalog,
 ) {
     init {
         require(providerId.isNotBlank()) { "ProviderCatalogConfig providerId must not be blank." }
@@ -127,10 +131,11 @@ public class MultiProviderModelCatalogManager(
             val reordered = linkedMapOf<String, ManagedEntry>()
             for ((providerId, config) in desiredById) {
                 val existing = entries[providerId]
-                if (existing != null) {
+                if (existing != null && existing.configFlow.value.sameConnection(config)) {
                     existing.configFlow.value = config
                     reordered[providerId] = existing
                 } else {
+                    existing?.let(toClose::add)
                     reordered[providerId] = createManagedEntryLocked(config)
                 }
             }
@@ -143,16 +148,18 @@ public class MultiProviderModelCatalogManager(
 
     /** Creates or updates the managed catalog for [config.providerId]. */
     public fun upsertProvider(config: ProviderCatalogConfig) {
-        synchronized(entriesLock) {
+        val replaced = synchronized(entriesLock) {
             if (closed) return
             val existing = entries[config.providerId]
-            if (existing != null) {
+            if (existing != null && existing.configFlow.value.sameConnection(config)) {
                 existing.configFlow.value = config
-            } else {
-                entries[config.providerId] = createManagedEntryLocked(config)
+                return
             }
+            entries[config.providerId] = createManagedEntryLocked(config)
             rebuildSnapshotsLocked()
+            existing
         }
+        replaced?.let(::closeEntry)
     }
 
     /** Removes and closes the managed catalog for [providerId], if present. */
@@ -194,9 +201,8 @@ public class MultiProviderModelCatalogManager(
         val store = storeOrNull(providerId) ?: return null
         val result = store.refresh()
         synchronized(entriesLock) {
-            if (!closed && entries[providerId]?.store === store) {
-                rebuildSnapshotsLocked()
-            }
+            if (closed || entries[providerId]?.store !== store) return null
+            rebuildSnapshotsLocked()
         }
         return result
     }
@@ -264,6 +270,16 @@ public class MultiProviderModelCatalogManager(
         entry.observerJob?.cancel()
         entry.store.close()
     }
+}
+
+/** ManagedEntry identity is the connection generation. Never publish credentials or their hashes as keys. */
+internal fun ProviderCatalogConfig.sameConnection(next: ProviderCatalogConfig): Boolean {
+    val before = target
+    val after = next.target
+    if (before.protocol != after.protocol || before.baseUrl.trimEnd('/') != after.baseUrl.trimEnd('/') ||
+        before.chatGptAccountId != after.chatGptAccountId
+    ) return false
+    return before.protocol == OpenAiResponsesProtocol.ChatGptOAuth || before.bearerToken == after.bearerToken
 }
 
 /** Creates a [MultiProviderModelCatalogManager] owned by this scope. */

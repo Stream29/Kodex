@@ -19,14 +19,15 @@ public actual fun SessionTitleSettingsContent(
     key(viewModel) {
         UiColumn {
             renderer.Section(title = "Title generation") {
-                val selectedProviderId = state.providerId
+                val staged = state.pendingResponses
+                val selectedProviderId = staged?.providerId ?: state.providerId
                 val providerChoices = buildList {
                     add(UiChoiceOption("", "Disabled"))
                     state.providerOptions.forEach { provider ->
                         add(UiChoiceOption(provider.id, provider.choiceLabel()))
                     }
                     if (selectedProviderId != null && state.selectedProviderUnavailable) {
-                        add(UiChoiceOption(selectedProviderId, "Unavailable ($selectedProviderId)"))
+                        add(UiChoiceOption(selectedProviderId, "Unavailable ($selectedProviderId)", enabled = false))
                     }
                 }
                 renderer.Choice(
@@ -48,22 +49,22 @@ public actual fun SessionTitleSettingsContent(
                     fieldKey = TitleChoiceField.Model.name,
                     label = "Title model",
                     options = state.modelOptions.map { UiChoiceOption(it.value, it.value) },
-                    selectedKey = state.effectiveModel.value,
+                    selectedKey = (staged?.model ?: state.effectiveModel).value,
                     onSelect = { selected ->
                         state.modelOptions.firstOrNull { it.value == selected }?.let(viewModel::setModel)
                     },
-                    enabled = selectedProviderId != null,
+                    enabled = state.modelOptions.isNotEmpty(),
                     supportingText = null,
                 )
                 renderer.Choice(
                     fieldKey = TitleChoiceField.Reasoning.name,
                     label = "Title reasoning",
                     options = state.reasoningOptions.map { UiChoiceOption(it.wireName, it.wireName) },
-                    selectedKey = state.reasoningEffort.wireName,
+                    selectedKey = if (staged == null) state.reasoningEffort.wireName else "Choose effort",
                     onSelect = { selected ->
                         state.reasoningOptions.firstOrNull { it.wireName == selected }?.let(viewModel::setReasoningEffort)
                     },
-                    enabled = selectedProviderId != null,
+                    enabled = state.reasoningOptions.isNotEmpty(),
                     supportingText = "Reasoning effort used to generate automatic session titles.",
                 )
             }

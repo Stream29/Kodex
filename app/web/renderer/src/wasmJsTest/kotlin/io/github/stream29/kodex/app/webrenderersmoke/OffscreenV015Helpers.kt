@@ -8,6 +8,9 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -52,12 +55,29 @@ internal fun ExecutionRunnerTarget.toProviderConfig(current: AgentProviderConfig
     )
 }
 
-internal fun KodexAgentSettings.applyTestExecutionIntent(intent: ExecutionConfigurationIntent): KodexAgentSettings =
+internal fun KodexAgentSettings.applyTestExecutionIntent(
+    intent: ExecutionConfigurationIntent,
+    catalogs: List<ProviderCatalogEntry> = emptyList(),
+    defaultProviderId: String? = catalogs.firstOrNull { ProviderCapability.Llm in it.provider.capabilities }?.provider?.id,
+): KodexAgentSettings =
     when (intent) {
         is ExecutionConfigurationIntent.Target -> copy(
             cwd = intent.cwd,
             runner = AgentRunnerSettings.fresh(intent.runner.toProviderConfig(runner.providerConfig)),
         )
+        is ExecutionConfigurationIntent.Patch.Responses -> {
+            val current = runner as? AgentRunnerSettings.Responses
+            val old = current?.providerConfig
+            val id = requireNotNull(intent.providerId ?: old?.providerId ?: defaultProviderId) { "No Responses provider." }
+            val entry = requireNotNull(catalogs.firstOrNull { it.provider.id == id }) { "Missing catalog for $id." }
+            val selected = requireNotNull(entry.chooseResponses(
+                old?.toSelection(), intent.model, intent.reasoningEffort, intent.serviceTier,
+            )) { "Unsupported Responses configuration for $id." }.bind(id)
+            val next = if (current != null && old?.providerId == id && old.model == selected.model) {
+                current.copy(providerConfig = selected)
+            } else AgentRunnerSettings.Responses(selected)
+            copy(cwd = intent.cwd ?: cwd, runner = next)
+        }
         is ExecutionConfigurationIntent.Patch.Model -> {
             val current = runner as AgentRunnerSettings.Responses
             copy(runner = current.copy(providerConfig = current.providerConfig.copy(model = intent.value)))

@@ -335,20 +335,18 @@ public class BackendAgentService internal constructor(
         val record = access.record(agentId)
         val settings = access.storage(agentId).getSettingsAtOrNull(Int.MAX_VALUE) ?: throw AgentNotFound()
         val openAi = client ?: throw AgentProviderUnavailable("Web Search is not configured.")
-        val target = providerStore?.let {
-            it.resolveWebSearchTarget() ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
-        }
+        val route = providerStore?.resolveWebSearchTarget { throw AgentProviderUnavailable(it) }
+            ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
         val sessionId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
-        return openAi.searchForCli(commands, sessionId, target = target)
+        return openAi.searchForCli(commands, sessionId, route)
     }
 
     public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload {
         access.record(agentId)
         val openAi = client ?: throw AgentProviderUnavailable("Image Generation is not configured.")
-        val route = providerStore?.let {
-            it.resolveImageTarget() ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
-        }
-        return openAi.generateImageForCli(arguments, imageModel = route?.second, target = route?.first)
+        val (target, model) = providerStore?.resolveImageTarget()
+            ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
+        return openAi.generateImageForCli(arguments, imageModel = model, target = target)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

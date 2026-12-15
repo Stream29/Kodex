@@ -10,7 +10,7 @@ import kotlin.test.assertEquals
 private val json = OpenAiJsonCodec
 
 val modelCatalogModelsSerializationTest by testSuite {
-    test("normalizes legacy ultra reasoning metadata") {
+    test("retains raw alias metadata until the protocol is known") {
         val response = json.decodeFromString<ModelsResponse>(
             """
             {
@@ -30,20 +30,20 @@ val modelCatalogModelsSerializationTest by testSuite {
         )
 
         val model = response.models.single()
-        assertEquals(ReasoningEffort.Max, model.defaultReasoningLevel)
+        assertEquals(ReasoningEffort.Custom("ultra"), model.defaultReasoningLevel)
         assertEquals(
             listOf(
                 ReasoningEffort.Max,
-                ReasoningEffort.Max,
+                ReasoningEffort.Custom("ultra"),
                 ReasoningEffort.Custom("future"),
             ),
             model.supportedReasoningLevels.map(ReasoningEffortPreset::effort),
         )
 
         val encoded = json.parseToJsonElement(json.encodeToString(model)).jsonObject
-        assertEquals(JsonPrimitive("max"), encoded["default_reasoning_level"])
+        assertEquals(JsonPrimitive("ultra"), encoded["default_reasoning_level"])
         assertEquals(
-            listOf(JsonPrimitive("max"), JsonPrimitive("max"), JsonPrimitive("future")),
+            listOf(JsonPrimitive("max"), JsonPrimitive("ultra"), JsonPrimitive("future")),
             encoded.getValue("supported_reasoning_levels")
                 .jsonArray
                 .map { preset -> preset.jsonObject.getValue("effort") },
@@ -156,7 +156,7 @@ val modelCatalogModelsSerializationTest by testSuite {
         )
 
         val model = response.models.single()
-        assertEquals(ReasoningEffort.Auto, model.supportedReasoningLevels[6].effort)
+        assertEquals(ReasoningEffort.Custom("persistent"), model.supportedReasoningLevels[6].effort)
         assertEquals(ReasoningEffort.Custom("future"), model.supportedReasoningLevels.last().effort)
         assertEquals(
             listOf(
@@ -167,12 +167,12 @@ val modelCatalogModelsSerializationTest by testSuite {
                 ReasoningEffort.Max,
                 ReasoningEffort.Auto,
             ),
-            model.availableReasoningEfforts(),
+            model.availableReasoningEfforts(OpenAiResponsesProtocol.CodexApi),
         )
         val encodedEfforts = json.parseToJsonElement(json.encodeToString(model))
             .jsonObject.getValue("supported_reasoning_levels")
             .jsonArray.map { it.jsonObject.getValue("effort") }
-        assertEquals(JsonPrimitive("auto"), encodedEfforts[6])
+        assertEquals(JsonPrimitive("persistent"), encodedEfforts[6])
         assertEquals(JsonPrimitive("future"), encodedEfforts.last())
     }
 }

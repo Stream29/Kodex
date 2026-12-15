@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -10,7 +11,6 @@ import io.github.stream29.kodex.openai.IncompleteResponse
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.Response
@@ -22,7 +22,6 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.ktorclientext.SseCompatibility
 import io.ktor.client.HttpClient
@@ -341,7 +340,7 @@ private suspend fun collectChunkedObservedEvents(
                 {
                     obs.begin(
                         request = ResponsesApiRequest(model = OpenAiModelId("gpt-test"), input = emptyList()),
-                        target = null,
+                        target = ProviderTarget("https://chatgpt.com/backend-api/codex", "synthetic"),
                         operation = OpenAiOperation.Responses,
                         hasTurnState = false,
                     )
@@ -995,28 +994,19 @@ private suspend fun verifyFailedStreamCase(case: FailedStreamCase) {
                 observed.mapNotNull { it.completion }.isEmpty(),
                 "Failed/incomplete/truncated stream must never yield ObservedResponseCompletion (mode=${case.mode}).",
             )
-            val hasSpuriousCompleted = case.mode in setOf(
-                FailureStreamMode.ResponseFailedThenSpuriousCompleted,
-                FailureStreamMode.ResponseIncompleteThenSpuriousCompleted,
-                FailureStreamMode.DoneThenSpuriousCompleted,
+            assertTrue(
+                observed.none { it.event is ResponsesStreamEvent.Completed },
+                "Failed/incomplete/truncated stream must never emit Completed event (mode=${case.mode}).",
             )
-            if (!hasSpuriousCompleted) {
-                assertTrue(
-                    observed.none { it.event is ResponsesStreamEvent.Completed },
-                    "Failed/incomplete/truncated stream must never emit Completed event (mode=${case.mode}).",
-                )
-                assertTrue(
-                    observer.finalOutcome != OpenAiCallOutcome.Success,
-                    "Observer must never record Success for failed stream (mode=${case.mode}, got=${observer.finalOutcome}).",
-                )
-            }
-            if (case.mode != FailureStreamMode.DoneThenSpuriousCompleted) {
-                val reduced = reduceOrdinarySseEvents(observed.map { it.event })
-                assertNull(
-                    reduced.completedResponse,
-                    "Ordinary SSE reduction must never produce a completed response on ${case.mode}.",
-                )
-            }
+            assertTrue(
+                observer.finalOutcome != OpenAiCallOutcome.Success,
+                "Observer must never record Success for failed stream (mode=${case.mode}, got=${observer.finalOutcome}).",
+            )
+            val reduced = reduceOrdinarySseEvents(observed.map { it.event })
+            assertNull(
+                reduced.completedResponse,
+                "Ordinary SSE reduction must never produce a completed response on ${case.mode}.",
+            )
         }
 
         FailureStreamMode.ModerationFailedThenSpuriousCompleted -> {
@@ -1189,6 +1179,7 @@ private class SharedPromptCacheLoopbackFixture private constructor(
                 threadId = case.threadId,
                 turnId = case.turnId,
                 windowId = case.threadId?.let { "$it:0" },
+                target = ProviderTarget(client.clientConfig.baseUrl, "synthetic-cache-token"),
             ).toList()
             assertIs<ResponsesStreamEvent.Completed>(events.single())
         }
@@ -1224,9 +1215,6 @@ private class SharedPromptCacheLoopbackFixture private constructor(
             server.startSuspend()
             val port = server.engine.resolvedConnectors().single().port
             val client = OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(
-                    OpenAiSubscriptionAuthState(accessToken = "synthetic-cache-token", accountId = null),
-                ),
                 config = OpenAiClientConfig(
                     baseUrl = "http://127.0.0.1:$port",
                     retry = NoRetryConfig,

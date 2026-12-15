@@ -15,13 +15,11 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiClientRetryConfig
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
@@ -88,11 +86,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                 accountId = "acct-1",
                 updatedAt = Clock.System.now(),
             )
-            val authStore = object : OpenAiAuthStore {
-                override val state = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.CredentialsNotFound)
-            }
             val openAiClient = OpenAiClient(
-                authStore = authStore,
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = OpenAiClientRetryConfig(maxRetries = 0, baseDelayMillis = 1, maxDelayMillis = 1, randomizationMillis = 0),
@@ -217,10 +211,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                             assertEquals(1, upstreamHits.get())
 
                             // Switch to fresh account and return 200 OK remote catalog
-                            manager.upsertProvider(ProviderCatalogConfig(providerId = providerId, target = null))
-                            withTimeout(5.seconds) {
-                                manager.snapshots.first { it[providerId]?.status?.lastAttempt == null }
-                            }
+                            manager.removeProvider(providerId)
                             upstreamStatus.value = HttpStatusCode.OK
                             upstreamBody.value = """{"models":[{"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","context_window":500000,"max_context_window":872000}]}"""
                             manager.upsertProvider(

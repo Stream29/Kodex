@@ -2,11 +2,14 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -17,6 +20,18 @@ private val acp = AgentProviderConfig.Acp("client", mapOf("keep" to "x", "change
 private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.Acp(acp))
 
 val executionIntentTest by testSuite {
+    test("combined changes retain explicit fields and entering from ACP requires a real selection") {
+        val patch = Patch.Responses(cwd = testSettings.cwd.copy(path = "child"), reasoningEffort = ReasoningEffort.High)
+        val request = assertNotNull(testSettings.resolveIntent(patch, epoch, null))
+        assertEquals("/test/child", request.cwd.path)
+        assertEquals(ResponsesExplicitFields(false, false, true, false), request.explicit)
+        assertNull(acpSettings.resolveIntent(patch, epoch, null))
+        val entry = AgentProviderConfig.Responses("catalog", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
+        assertEquals(entry, acpSettings.resolveIntent(patch, epoch, null, entry)?.providerConfig)
+        assertEquals(ResponsesExplicitFields(true, false, false, false),
+            testSettings.resolveIntent(Patch.Provider("gateway"), epoch, null)?.explicit)
+    }
+
     test("working directory patches resolve relative paths and preserve the runner for both protocols") {
         for (settings in listOf(testSettings, acpSettings)) {
             for ((input, expected) in listOf("child" to "/test/child", "/absolute" to "/absolute", "~/home" to "~/home")) {

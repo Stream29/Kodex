@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdIn
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
+import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
@@ -49,6 +50,136 @@ private val switchNative = StableContextCompaction(encryptedContent = "checkpoin
 private val switchSummary = StableSummaryCompaction("legacy readable summary", retainedItems = listOf(switchUser))
 
 val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("clipping changes only the oldest closed result, keeps pairing and survives a fresh provider") {
+        val storage = InMemoryKodexAgentStorage(sourceSettings, AgentId(71))
+        val longResult = StableFallbackJsonTool(
+            "old", name = "lookup", arguments = JsonObject(emptyMap()), result = JsonPrimitive("x".repeat(80_000)),
+            success = true,
+        )
+        storage.appendTestCommits(switchUser, longResult, switchTool, switchAssistant)
+        val raw = storage.latestIndex()
+        val calls = mutableListOf<ResponsesApiRequest>()
+        withTestExecution(
+            storage, toolSpecs = emptyList(), contextBudgetTokens = { _, _ -> 10_000 },
+            mock = { createResponse { error("Clipping must not sample") } },
+        ) {
+            val result = assertIs<SwitchLlmResult.Applied>(state.switchLlm(
+                SwitchLlmRequest(sourceSettings.cwd, sourceConfig.copy(model = OpenAiModelId("smaller"))),
+                provider.switchCodec,
+            ))
+            assertFalse(result.compacted)
+            assertEquals(raw + 1, result.commitIndex)
+            val handoff = assertNotNull(storage.switchHandoffAt(result.commitIndex, storage.currentHead().revertClock))
+            assertEquals(SwitchMode.Clip, handoff.mode)
+            assertEquals(listOf(HistoryPosition(raw, 1)), handoff.clipped)
+            assertEquals(AgentState.AssistantFinal, storage.testState())
+            assertEquals(longResult, storage.groupAt(raw)[1])
+        }
+        withTestExecution(
+            storage, toolSpecs = emptyList(), contextBudgetTokens = { _, _ -> 10_000 },
+            mock = { createResponse { req ->
+                calls += req
+                flowOf(ResponsesStreamEvent.Completed(Response("clipped", endTurn = true)))
+            } },
+        ) {
+            request()
+            val history = calls.single().input.withoutRenderedPrefix()
+            assertEquals(switchUser.toResponseHistoryItems().first(), history.first())
+            assertEquals("old", assertIs<ResponseItem.FunctionCall>(history[1]).callId)
+            assertEquals("old", assertIs<ResponseItem.FunctionCallOutput>(history[2]).callId)
+            assertContains(history[2].toString(), "agent_commits")
+            assertEquals(switchTool.toResponseHistoryItems() + switchAssistant.toResponseHistoryItems(), history.drop(3))
+        }
+    }
+
+    test("summary uses the original work, preserves retained items and commits only a usable checkpoint") {
+        for (failed in listOf(false, true)) {
+            val storage = InMemoryKodexAgentStorage(acpSettings, AgentId(72))
+            val work = testAssistantMessage("handoff work ".repeat(10_000))
+            storage.appendTestCommits(switchUser, work)
+            val previous = storage.latestIndex()
+            val calls = mutableListOf<ResponsesApiRequest>()
+            val summaryModel = OpenAiModelId("configured-summary")
+            withTestExecution(
+                storage, toolSpecs = visibleToolSpecs(),
+                providerResolver = { id -> ProviderExecutionTarget(
+                    id, ProviderTarget("https://target.invalid/v1", "fixture"),
+                    ResponsesCompactionMode.LocalSummary(summaryModel),
+                ) },
+                contextBudgetTokens = { cfg, _ -> if (cfg.model == summaryModel) 100_000 else 15_000 },
+                mock = { createResponse { req ->
+                    calls += req
+                    if (req.model == summaryModel && failed) error("summary failed")
+                    if (req.model == summaryModel) flowOf(summaryCompletion("usable handoff"))
+                    else flowOf(ResponsesStreamEvent.Completed(Response("next", endTurn = true)))
+                } },
+            ) {
+                val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(
+                    SwitchLlmRequest(sourceSettings.cwd, sourceConfig), provider.switchCodec,
+                ))
+                assertTrue(switched.compacted)
+                assertEquals(previous + 1, switched.commitIndex)
+                assertEquals(summaryModel, calls.single().model)
+                assertTrue(work.toResponseHistoryItems().single() in calls.single().input)
+                val checkpoint = storage.groupAt(switched.commitIndex).filterIsInstance<StableSummaryCompaction>().single()
+                assertEquals(failed, checkpoint.handoff?.readHistory)
+                assertEquals(AgentState.AssistantFinal, storage.testState())
+                request()
+                assertEquals(2, calls.size)
+                val history = calls.last().input.withoutRenderedPrefix()
+                if (failed) {
+                    assertContains(history.single().toString(), "kodex agent sql --stdin")
+                } else {
+                    assertEquals(listOf(switchUser), checkpoint.retainedItems)
+                    assertEquals(checkpoint.toResponseHistoryItems(), history)
+                }
+            }
+        }
+    }
+
+    test("first explicit overflow after steer replaces only the old prefix and never resends rejected readback") {
+        val storage = InMemoryKodexAgentStorage(acpSettings, AgentId(73))
+        val old = testUserMessage("old ".repeat(8_000))
+        val fresh = testUserMessage("continue after the switch")
+        storage.appendTestCommits(old, StableAcpToolCall("old-call", "lookup", summary = "fact"))
+        val attempted = mutableListOf<ResponsesApiRequest>()
+        withTestExecution(
+            storage, toolSpecs = visibleToolSpecs(), contextBudgetTokens = { _, _ -> null },
+            mock = { createResponse { req ->
+                attempted += req
+                flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(
+                    "Context limit exceeded.", "context_length_exceeded", "invalid_request_error",
+                ))))
+            } },
+        ) {
+            val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(
+                SwitchLlmRequest(sourceSettings.cwd, sourceConfig), provider.switchCodec,
+            ))
+            val marker = storage.groupAt(switched.commitIndex).lastIndex
+            state.consumeSteer(listOf(fresh))
+            assertFailsWith<IllegalStateException> { request() }
+            assertEquals(2, attempted.size)
+            assertTrue(old.toResponseHistoryItems().single() in attempted.first().input)
+            val recovered = attempted.last().input.withoutRenderedPrefix()
+            assertEquals(2, recovered.size)
+            assertEquals(MessageRole.Developer, assertIs<ResponseItem.Message>(recovered.first()).role)
+            assertContains(recovered.first().toString(), "<(${switched.commitIndex},$marker)")
+            assertEquals(fresh.toResponseHistoryItems().single(), recovered.last())
+            assertEquals(AgentState.UserMessage, storage.testState())
+            val current = storage.latestIndex()
+            assertEquals(recovered, ModelHistoryProjection().project(storage.activeMessageWindowAt(current)))
+            assertEquals(listOf(fresh), storage.buildCompactionRetainedItems(current))
+            val progress = assertNotNull(storage.switchHandoffAt(current, storage.currentHead().revertClock))
+            assertEquals(MAX_RETRIES - 1, progress.retriesRemaining)
+            assertEquals(SwitchMode.ReadHistory, progress.mode)
+            assertTrue(progress.selecting)
+        }
+        withTestExecution(storage, mock = { createResponse { attempted += it; error("duplicate send") } }) {
+            assertFailsWith<IllegalStateException> { request() }
+            assertEquals(2, attempted.size)
+        }
+    }
+
     test("same-binding reasoning/tier retains cursor; model and alias switches replay full window across cursor x checkpoint matrix") {
         withSwitchFixture(before = listOf(switchUser, switchReasoning, switchTool, switchAssistant), cursor = responsesCursor, storeResponses = true) {
             val config = sourceConfig.copy(reasoningEffort = ReasoningEffort.XHigh, serviceTier = ServiceTier.Fast)
@@ -245,11 +376,15 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             Triple(150_000L, 170_000L, null),
             Triple(165_000L, 190_000L, SwitchReplayFailure.ContextBudgetExceeded),
         )) {
-            val codec = ResponsesSwitchCodec(null, { _, limit -> model.compactionThreshold(limit) }) { _, _, _ -> estimated }
-            assertEquals(
-                expectedFailure,
-                codec.validateReplay(SwitchReplayInput(emptyList()), req, sourceSettings.copy(runner = AgentRunnerSettings.Responses(targetCfg), autoCompactionTokenLimit = sessionLimit), null)?.reason,
-            )
+            mockOpenAiClient {}.use { client ->
+                val codec = testResponsesProvider(client, contextBudgetTokens = { _, limit -> model.compactionThreshold(limit) }).switchCodec
+                val settings = sourceSettings.copy(
+                    runner = AgentRunnerSettings.Responses(targetCfg), autoCompactionTokenLimit = sessionLimit,
+                    instructions = "a".repeat(estimated.toInt() * 4),
+                )
+                val decision = codec.validateReplay(SwitchReplayInput(emptyList()), req, settings, null)
+                assertEquals(expectedFailure, (decision as? SwitchReplayRejection)?.reason)
+            }
         }
     }
 
@@ -291,7 +426,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                     flowOf(
                         ResponsesStreamEvent.OutputTextDelta("msg-1", 0, 0, "Summary of "),
                         ResponsesStreamEvent.OutputTextDelta("msg-1", 0, 0, "work done."),
-                        ResponsesStreamEvent.Completed(Response(id = "sum-1", endTurn = true)),
+                        summaryCompletion("Summary of work done."),
                     )
                 }
             },
@@ -314,7 +449,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             val cwdB = AgentCwd("env-b", "/repo/b")
             val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(cwdB, dst, localStorage.currentHead().revertClock), provider.switchCodec))
             assertEquals(SwitchLlmResult.Applied(cursorIdx + 1, false, false), switched)
-            assertEquals(listOf(compacted.copy(cwd = cwdB, runner = AgentRunnerSettings.Responses(dst)), StableContinuationInvalid("switch_llm")), localStorage.groupAt(switched.commitIndex))
+            assertEquals(listOf(compacted.copy(cwd = cwdB, runner = AgentRunnerSettings.Responses(dst)), StableContinuationInvalid("switch_llm"), StableSwitchHandoff(SwitchMode.Replay, MAX_RETRIES)), localStorage.groupAt(switched.commitIndex))
             assertEquals(1, requests.size)
         }
 
@@ -347,7 +482,13 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
         assertFalse("opaque-openai-blob" in rendered || "Very early user request" in rendered)
         assertTrue("Earlier plaintext milestone" in rendered && "Build the handoff path" in rendered && "Now switch providers" in rendered)
 
-        withTestExecution(withSum) {
+        withTestExecution(
+            storage = withSum,
+            toolSpecs = emptyList(),
+            providerResolver = { id ->
+                ProviderExecutionTarget(id, ProviderTarget("https://$id.invalid/v1", "test"), ResponsesCompactionMode.Disabled)
+            },
+        ) {
             val before = withSum.currentMainTrackFrontier()
             val rejected = assertIs<SwitchLlmResult.Rejected>(state.switchLlm(SwitchLlmRequest(initSettings.cwd, openai.copy(providerId = "different-upstream")), provider.switchCodec))
             assertEquals(SwitchLlmRejection.MigrationFailed, rejected.reason)
@@ -493,8 +634,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             }
         }
 
-        // 3. R5: storeResponses = true with valid previousResponseId uses incremental suffix projection (dropping seen tool calls),
-        //    so a tight budget that would reject full W* still accepts a small incremental suffix.
+        // The service still has the prefix even if only the suffix travels over the wire.
         run {
             val storage = InMemoryKodexAgentStorage(sourceSettings)
             val host = TestProviderHost(storage).also { it.acquire() }
@@ -517,8 +657,10 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                     assertIs<SwitchLlmResult.Rejected>(stateNonStored.switchLlm(req, nonStoredProvider.switchCodec)).replayFailure,
                 )
                 val stateStored = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(storedProvider, host))
-                val applied = assertIs<SwitchLlmResult.Applied>(stateStored.switchLlm(req, storedProvider.switchCodec))
-                assertTrue(applied.continuationReused)
+                assertEquals(
+                    SwitchReplayFailure.ContextBudgetExceeded,
+                    assertIs<SwitchLlmResult.Rejected>(stateStored.switchLlm(req, storedProvider.switchCodec)).replayFailure,
+                )
             }
         }
 
@@ -533,9 +675,9 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest) = false
                 override suspend fun validateReplay(
                     replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-                ): SwitchReplayRejection? {
+                ): SwitchReplaySelection {
                     state.recordSubagentCreation(StableSubagentCreatedEvent(AgentId(77), "Concurrent"))
-                    return null
+                    return SwitchReplaySelection(false)
                 }
             }
             val rejected = assertIs<SwitchLlmResult.Rejected>(
@@ -548,10 +690,10 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest) = false
                 override suspend fun validateReplay(
                     replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-                ): SwitchReplayRejection? {
+                ): SwitchReplaySelection {
                     state.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Q", "Ok?"))))
                     storage.appendMessageCommit("unrelated note")
-                    return null
+                    return SwitchReplaySelection(false)
                 }
             }
             val appliedAfterAsk = assertIs<SwitchLlmResult.Applied>(

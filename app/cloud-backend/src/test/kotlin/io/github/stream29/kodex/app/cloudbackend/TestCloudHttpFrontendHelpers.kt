@@ -119,7 +119,7 @@ internal fun cloudResponsesSettings(
 
 internal suspend fun cloudTestProviderRepository(): io.github.stream29.kodex.cli.auth.InMemoryProviderRepository =
     io.github.stream29.kodex.cli.auth.InMemoryProviderRepository().apply {
-        upsertCodexApi(io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest(
+        upsertApiKey(io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest(
             label = "Test Responses Provider",
             baseUrl = "https://fixture.invalid/v1",
             apiKey = "sk-fixture-0000",

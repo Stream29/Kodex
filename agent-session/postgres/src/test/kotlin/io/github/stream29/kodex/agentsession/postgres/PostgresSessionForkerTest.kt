@@ -15,12 +15,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchBoundary
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -31,6 +36,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
+import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -126,6 +133,35 @@ private fun JdbcTransaction.forkRows(id: AgentId): List<ForkCommitRow> =
         }
 
 val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("fork across delayed switch recovery keeps readback history and delivers intervening input once") {
+        withIsolatedSessionPostgres { db ->
+            val settings = forkSettings(ForkResponses, "switch")
+            val source = db.seedForkSource(settings)
+            val time = Instant.fromEpochSeconds(100)
+            val original = forkMessage("original task")
+            val first = source.appendForkFixture(time, original)
+            source.appendForkFixture(time, StableSummaryCompaction("previous window"))
+            val prior = forkMessage("same group as switch")
+            val switched = source.appendForkFixture(time, prior, settings, StableSwitchHandoff(SwitchMode.Replay, 2))
+            val cutoff = HistoryPosition(switched, 2)
+            val input = forkMessage("new input")
+            source.appendForkFixture(time, settings, input)
+            val boundary = StableSummaryCompaction("read history", handoff = SwitchBoundary(cutoff, readHistory = true))
+            val recovered = source.appendForkFixture(
+                time, boundary, settings, StableSwitchHandoff(SwitchMode.ReadHistory, 1, through = cutoff),
+            )
+            source.appendForkFixture(time, StableSummaryCompaction("later independent window"))
+
+            val copy = db.transaction { assertNotNull(fork(source.agentId, untilExclusive = recovered + 1)) }
+            val target = PostgresAgentStorage.open(db, copy.targetAgent)
+            val history = target.getCommitsIn(first..switched, setOf(AgentCommitType.UserMessage))
+            assertEquals(listOf(original, prior), history.map { it.commit })
+            assertEquals(switched to 0, history.last().let { it.index to it.ordinal })
+            val instruction = target.historyReadInstruction(cutoff, target.currentHead().revertClock)
+            assertEquals(listOf(boundary.copy(summary = instruction), input), target.activeMessageWindowAt(recovered))
+        }
+    }
+
     test("ACP and Responses forks preserve grouped history with new row IDs and no source continuation") {
         withIsolatedSessionPostgres { db ->
             val acp = AgentProviderConfig.Acp("test-acp")

@@ -11,7 +11,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -67,8 +67,8 @@ private class HttpGlobalBusiness(
 
     override suspend fun listProviders(): List<ProviderSummary> = call(G.listProviders)
     override fun getProvidersFlow(): Flow<List<ProviderSummary>> = watch(G.getProvidersFlow)
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-        call(G.upsertCodexApiProvider, request)
+    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+        call(G.upsertApiKeyProvider, request)
     override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
         call(G.updateProvider, request)
     override suspend fun deleteProvider(providerId: String): Boolean =

@@ -10,10 +10,9 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Canonical persisted defaults, not a current draft or existing Session's configuration.
- * Responses model choices
- * dynamically reflect the selected provider's [ProviderCatalogEntry.models] plus the missing
- * current model; reasoning uses None/Minimal/Low/Medium/High/XHigh/Max, tier and questions
- * use enum entries. Stored custom effort remains displayable.
+ * Only exact, executable catalog rows appear in the menus. The saved value remains visible
+ * even after a catalog refresh withdraws its capabilities. [pendingResponses] holds a model
+ * awaiting an explicit effort when its catalog does not advertise a usable default.
  * [revision] advances on persisted or staged changes, never for catalog-only changes.
  * [active] false disables all fields/menus, retaining the last projection for passive display.
  *
@@ -28,6 +27,9 @@ public data class NewSessionSettingsState(
     public val active: Boolean = true,
     public val environments: List<EnvironmentDescriptor> = emptyList(),
     public val acpClients: List<AcpClientConfig> = emptyList(),
+    public val reasoningOptions: List<ReasoningEffort> = emptyList(),
+    public val serviceTierOptions: List<ServiceTier> = emptyList(),
+    public val pendingResponses: PendingResponsesChoice? = null,
     public val pendingEnvironment: PendingDefaultEnvironment? = null,
 ) {
     public val effectiveEnvironmentId: String?
@@ -38,20 +40,22 @@ public data class NewSessionSettingsState(
         require(modelOptions.distinct().size == modelOptions.size) {
             "New Session Settings model options must be unique."
         }
-        val responses = settings.providerConfig as? AgentProviderSelection.Responses
-        require(responses == null || responses.model in modelOptions) { "The default New Session model must be selectable." }
     }
 }
+
+/** A choice without a default effort is local until the user chooses an advertised effort. */
+public data class PendingResponsesChoice(
+    public val providerId: String,
+    public val model: OpenAiModelId,
+    public val automatic: Boolean = false,
+)
 
 /** A frontend-only environment edit awaiting a Provider choice. Null ID means Automatic. */
 public data class PendingDefaultEnvironment(public val environmentId: String?)
 
 /**
- * Typed field-admission ports, bound by the host to the original independent defaults queue.
- * Each admission freezes its `expected` field baseline and requested value before returning (true when
- * admitted, false when rejected for expired ownership/queue/field baseline); accepted work survives
- * component close. Adapter CAS merges only that field with latest backend settings and preserves
- * title/toolRouting/context/MCP and other fields. No optimistic persisted projection.
+ * Freeze the execution group or independent questions baseline on admission. The host queue
+ * preserves unrelated settings on CAS and drains admitted work even after component close.
  */
 public interface NewSessionDefaultsDependencies {
     /** Borrowed complete canonical defaults; no locally copied model defaults. */
@@ -67,28 +71,7 @@ public interface NewSessionDefaultsDependencies {
         expected: KodexNewSessionSettings,
         environmentId: String?,
         providerConfig: AgentProviderSelection,
-    ) { error("Updating the execution defaults is unavailable.") }
-
-    /**
-     * Freezes the model field baseline and admits into the host queue.
-     * @throws CancellationException if synchronous admission is cancelled.
-     * @throws Exception if synchronous admission fails.
-     */
-    public fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId)
-
-    /**
-     * Freezes the effort field baseline; fixed UI choices do not constrain programmatic stored values.
-     * @throws CancellationException if synchronous admission is cancelled.
-     * @throws Exception if synchronous admission fails.
-     */
-    public fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort)
-
-    /**
-     * Freezes the tier field baseline.
-     * @throws CancellationException if synchronous admission is cancelled.
-     * @throws Exception if synchronous admission fails.
-     */
-    public fun admitServiceTier(expected: ServiceTier, requested: ServiceTier)
+    ): Unit
 
     /**
      * Freezes the questions field baseline.
@@ -125,25 +108,25 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
 
     /**
-     * Admits a model change against the current field baseline.
+     * Admits a model and its protocol defaults together.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateModel(expectedRevision: Long, model: OpenAiModelId): Unit
 
     /**
-     * Admits an effort change against the current field baseline.
+     * Admits an effort change against the execution group baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort): Unit
 
     /**
-     * Admits a tier change against the current field baseline.
+     * Admits a tier change against the execution group baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier): Unit
 
     /**
-     * Admits a questions change against the current field baseline.
+     * Admits a questions change against the execution group baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode): Unit

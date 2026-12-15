@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -11,7 +12,8 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.cli.sessiontitle.DefaultSessionTitleModel
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -40,6 +42,7 @@ val cloudSessionTitleEndToEndTest by testSuite(compartment = { TestCompartment.R
         val releaseResponses = CompletableDeferred<Unit>()
         val responseStarted = CompletableDeferred<Unit>()
         val titleRequests = AtomicInteger()
+        val catalog = ModelsResponse(BuiltInModelCatalog + BuiltInModelCatalog.first().copy(slug = OpenAiModelId("test-model")))
         withTimeout(60.seconds) {
             withDualCloudBackend(
                 ManagedTwoPieceStack.fromEnvironment(),
@@ -47,7 +50,7 @@ val cloudSessionTitleEndToEndTest by testSuite(compartment = { TestCompartment.R
                 acpPeer = peer,
                 clientA = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(catalog) }
                         createResponse { request ->
                             assertEquals(DefaultSessionTitleModel, request.model)
                             flow {
@@ -61,7 +64,7 @@ val cloudSessionTitleEndToEndTest by testSuite(compartment = { TestCompartment.R
                 },
                 clientB = {
                     mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(catalog) }
                         createResponse {
                             flow {
                                 responseStarted.complete(Unit)

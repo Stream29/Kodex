@@ -3,8 +3,14 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
+import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
@@ -18,6 +24,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 
 val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
@@ -34,6 +41,54 @@ val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.Rea
         }.start()
         val output = process.inputStream.bufferedReader().use { it.readText() }
         return process.waitFor() to output
+    }
+
+    test("fresh and offline-migrated schemas accept DeepSeek and preserve old rows and check identity on restart") {
+        val pool = adminPool()
+        val request = UpsertApiKeyProviderRequest(
+            protocol = ProviderProtocol.DeepSeekResponses, label = "ds", apiKey = "synthetic-only",
+        )
+        val now = Clock.System.now()
+        withIsolatedCloudPostgresSchema(pool, schemaPrefix = "fresh_protocol") { db, _ ->
+            val repo = PostgresProviderRepository(db)
+            val fresh = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
+            assertEquals(ProviderProtocol.DeepSeekResponses, fresh.protocol)
+            assertTrue(repo.delete(fresh.id))
+        }
+
+        withIsolatedPostgresSchema(pool, schemaPrefix = "mig_protocol") { db, schema ->
+            db.transaction { installCloudFixtures(connection.connection as Connection) }
+            fun constraintId(): Long = db.transaction {
+                exec(
+                    """SELECT oid FROM pg_constraint WHERE conrelid='cloud_providers'::regclass
+                        AND conname='chk_cloud_providers_protocol' AND contype='c' AND convalidated""",
+                ) { rows -> check(rows.next()); rows.getLong(1) } ?: error("Missing validated protocol check")
+            }
+
+            val original = constraintId()
+            val old = assertNotNull(PostgresProviderRepository(db).findById("relay"))
+            assertEquals(ProviderProtocol.CodexApi, old.protocol)
+            val (code, output) = migrate(pool, schema)
+            assertEquals(0, code, output)
+            val upgraded = constraintId()
+            assertNotEquals(original, upgraded)
+
+            val repo = PostgresProviderRepository(db)
+            val ds = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
+            assertEquals(ProviderProtocol.DeepSeekResponses, ds.protocol)
+            assertIs<ProviderMutationResult.Invalid>(
+                repo.updateProvider(UpdateProviderRequest(ds.id, ds.generation, imageModel = ProviderImageModelPatch("img")), now),
+            )
+            assertIs<ProviderMutationResult.Invalid>(
+                repo.upsertApiKey(request.copy(id = old.id, expectedGeneration = old.generation, label = old.label), now),
+            )
+
+            ensureKodexPostgresSchema(db)
+            assertEquals(upgraded, constraintId())
+            val restarted = PostgresProviderRepository(db)
+            assertEquals(old, restarted.findById(old.id))
+            assertEquals(ds, restarted.findById(ds.id))
+        }
     }
 
     test("already migrated settings keep a replacement provider even when its label matches a deleted account") {

@@ -7,9 +7,7 @@ import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.longOrNull
 
 /** Translates one Responses attempt into the provider host's ordered output stream. */
 internal class ResponsesStreamEventMapper {
@@ -42,7 +40,14 @@ internal class ResponsesStreamEventMapper {
             listOf(AgentStreamEvent.ReasoningDelta(slot(event.outputIndex, TextKind.Reasoning, event.contentIndex), event.delta))
         is ResponsesStreamEvent.ReasoningTextDone ->
             listOf(AgentStreamEvent.ReasoningReplace(slot(event.outputIndex, TextKind.Reasoning, event.contentIndex), event.text))
-        is ResponsesStreamEvent.ToolCallInputDelta -> mapToolInput(event.itemId, event.callId, event.delta)
+        is ResponsesStreamEvent.ToolCallInputDelta ->
+            mapToolInput(event.itemId, event.callId, event.delta, event.outputIndex, "custom")
+        is ResponsesStreamEvent.FunctionCallArgumentsDelta ->
+            mapToolInput(event.itemId, event.callId, event.delta, event.outputIndex, "function")
+        is ResponsesStreamEvent.ToolCallInputDone ->
+            mapToolInput(event.itemId, event.callId, event.input, event.outputIndex, "custom", done = true)
+        is ResponsesStreamEvent.FunctionCallArgumentsDone ->
+            mapToolInput(event.itemId, event.callId, event.arguments, event.outputIndex, "function", done = true)
         is ResponsesStreamEvent.WebSearchCallInProgress -> webSearchStatus(event.outputIndex, event.itemId, "starting")
         is ResponsesStreamEvent.WebSearchCallSearching -> webSearchStatus(event.outputIndex, event.itemId, "searching")
         is ResponsesStreamEvent.WebSearchCallCompleted -> webSearchStatus(event.outputIndex, event.itemId, "completed")
@@ -122,13 +127,16 @@ internal class ResponsesStreamEventMapper {
         itemId: String?,
         callId: String?,
         delta: String,
-        outputIndex: Long? = null,
+        outputIndex: Long?,
+        kind: String,
+        done: Boolean = false,
     ): List<AgentStreamEvent> {
         if (itemId == null && callId == null && outputIndex == null) return emptyList()
         val tool = (if (outputIndex != null) tools[outputIndex] else tools.values.singleOrNull {
             if (callId != null) it.start.callId == callId else it.itemId == itemId
         }) ?: return emptyList()
         val key = tool.start.callId ?: return emptyList()
+        if (tool.start.kind != kind) return emptyList()
         if (callId != null && callId != key) return emptyList()
         if (itemId != null) {
             val knownItemId = tool.itemId
@@ -138,8 +146,13 @@ internal class ResponsesStreamEventMapper {
                 tool.itemId = itemId
             }
         }
-        tool.input.append(delta)
-        return listOf(AgentStreamEvent.ToolInputDelta(key, delta))
+        val suffix = if (done) {
+            if (!delta.startsWith(tool.input)) return emptyList()
+            delta.substring(tool.input.length)
+        } else delta
+        if (suffix.isEmpty()) return emptyList()
+        tool.input.append(suffix)
+        return listOf(AgentStreamEvent.ToolInputDelta(key, suffix))
     }
 
     // The host event has no status slot, so only emit when there is no competing tool.
@@ -151,21 +164,8 @@ internal class ResponsesStreamEventMapper {
 
     private fun mapOther(event: ResponsesStreamEvent.Other): List<AgentStreamEvent> {
         val payload = event.payload
-        val fields = payload as? JsonObject
-        if (fields != null && fields.string("type") == "response.function_call_arguments.delta") {
-            val delta = fields.string("delta") ?: return emptyList()
-            return mapToolInput(
-                itemId = fields.string("item_id"),
-                callId = fields.string("call_id"),
-                delta = delta,
-                outputIndex = (fields["output_index"] as? JsonPrimitive)?.longOrNull,
-            )
-        }
         return listOf(AgentStreamEvent.UnknownItem((payload as? JsonPrimitive)?.takeIf { it.isString }?.content ?: payload.toString()))
     }
-
-    private fun JsonObject.string(name: String): String? =
-        (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private fun ResponseItem.toTool(): Tool? = when (this) {
         is ResponseItem.FunctionCall -> Tool(id?.value, AgentStreamEvent.ToolCallStarted(

@@ -91,14 +91,16 @@ private fun buildResponsesRoot(
     responses: RuntimeRunnerConfiguration.Responses?,
 ): RuntimeMenuOption.Branch {
     val current = responses?.takeIf { it.providerId == provider.providerId }
-    val first = provider.models.firstOrNull()
+    val models = provider.models.filter { it.efforts.isNotEmpty() && it.tiers.isNotEmpty() }
+    val first = models.firstOrNull()
     return RuntimeMenuOption.Branch(
         key = provider.providerId,
         label = if (first == null) "${provider.label} (no models)" else provider.label,
         selected = current != null,
-        initialChildKey = current?.model?.takeIf { model -> provider.models.any { it.model == model } }
+        initialChildKey = current?.model?.takeIf { model -> models.any { it.model == model } }
+            ?: provider.defaultModel?.takeIf { model -> models.any { it.model == model } }
             ?: first?.model ?: provider.providerId,
-        children = { buildModelBranches(provider.providerId, provider.models, current) },
+        children = { buildModelBranches(provider.providerId, models, current) },
         enabled = first != null,
     )
 }
@@ -130,7 +132,8 @@ private fun buildModelBranches(
         key = model,
         label = model.value,
         selected = currentModel != null,
-        initialChildKey = currentModel?.reasoning?.takeIf { it in option.efforts } ?: option.efforts.first(),
+        initialChildKey = currentModel?.reasoning?.takeIf { it in option.efforts }
+            ?: option.defaultEffort?.takeIf { it in option.efforts } ?: option.efforts.first(),
         children = {
             option.efforts.map { effort ->
                 val currentEffort = currentModel?.takeIf { it.reasoning == effort }

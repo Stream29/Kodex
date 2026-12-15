@@ -24,6 +24,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.OpenAiOperation
 import io.github.stream29.kodex.openai.client.OpenAiOperationContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import kotlinx.coroutines.withContext
 
 private const val LocalCompactionInstructions: String =
@@ -34,13 +35,21 @@ private const val LocalCompactionInstructions: String =
 private const val LocalCompactionUserPrompt: String =
     "Summarize the conversation above into a concise, accurate handoff brief so work can resume seamlessly in a fresh context window."
 
+private val summaryPrompt = ResponseItem.Message(
+    role = MessageRole.User,
+    content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
+)
+
+internal fun estimateLocalSummaryTokens(items: List<ResponseItem.HistoryItem>): Long =
+    estimateResponsesInputTokens(items + summaryPrompt, LocalCompactionInstructions, emptyList())
+
 /**
  * Reads plaintext commits suitable for cross-provider / cross-runner handoff summarization.
  *
  * When the current active window begins with an upstream-exclusive encrypted [StableContextCompaction],
  * backtracks through persisted `agent_commits` (stopping at the most recent plaintext
  * [StableSummaryCompaction] if any, or index 0) and omits native checkpoints. This is
- * only for explicit summary compaction, not direct replay or switching.
+ * only for preparing a summary, never for direct replay.
  */
 public suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
@@ -133,16 +142,12 @@ public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): Strin
  */
 public suspend fun requestLocalCompactionSummary(
     client: OpenAiClient,
-    target: ProviderTarget?,
+    target: ProviderTarget,
     model: OpenAiModelId,
     historyInput: List<ResponseItem.HistoryItem>,
+    reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
 ): String {
-    val summaryPrompt = ResponseItem.Message(
-        role = MessageRole.User,
-        content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
-    )
-    val deltaBuf = StringBuilder()
-    var finalText: String? = null
+    var completed: ResponsesStreamEvent.Completed? = null
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
         client.createResponse(
@@ -151,22 +156,16 @@ public suspend fun requestLocalCompactionSummary(
             instructions = LocalCompactionInstructions,
             store = false,
             tools = emptyList(),
-            reasoning = Reasoning(effort = ReasoningEffort.Low),
+            reasoning = Reasoning(effort = reasoningEffort),
             target = target,
-        ).collect { event ->
-            when (event) {
-                is ResponsesStreamEvent.OutputTextDelta -> deltaBuf.append(event.delta)
-                is ResponsesStreamEvent.OutputTextDone -> {
-                    if (event.text.isNotBlank()) finalText = event.text
+        ).collectResponseEvents(target.protocol) { observed ->
+            when (val event = observed.event) {
+                is ResponsesStreamEvent.Completed -> {
+                    check(observed.outputAligned) { "Conflicting local summary output." }
+                    completed = event
                 }
-                is ResponsesStreamEvent.OutputItemDone -> {
-                    val msg = event.item as? ResponseItem.Message
-                    val text = msg?.content
-                        ?.filterIsInstance<ContentItem.OutputText>()
-                        ?.joinToString("\n") { it.text }
-                        ?.trim()
-                    if (!text.isNullOrBlank()) finalText = text
-                }
+                is ResponsesStreamEvent.Incomplete -> error("Incomplete local summary: ${event.response.incompleteDetails}")
+                is ResponsesStreamEvent.Error -> error("Local summary stream failed: ${event.error.message}")
                 is ResponsesStreamEvent.Failed -> {
                     val msg = event.response.error?.message ?: "Local compaction summary request failed."
                     throw IllegalStateException(msg)
@@ -176,7 +175,12 @@ public suspend fun requestLocalCompactionSummary(
         }
     }
 
-    val resolved = (finalText ?: deltaBuf.toString()).trim()
+    val output = checkNotNull(completed) { "Local summary stream ended before completion." }.response.output
+    check(output.all { it is ResponseItem.Reasoning || it is ResponseItem.Message && it.role == MessageRole.Assistant }) {
+        "Unexpected non-summary output."
+    }
+    val resolved = output.filterIsInstance<ResponseItem.Message>().flatMap { it.content }
+        .filterIsInstance<ContentItem.OutputText>().joinToString("\n") { it.text }.trim()
     require(resolved.isNotBlank()) { "Local compaction summary model returned an empty summary." }
     return resolved
 }

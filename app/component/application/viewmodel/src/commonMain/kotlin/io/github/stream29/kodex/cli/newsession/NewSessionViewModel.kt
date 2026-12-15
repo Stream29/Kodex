@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
@@ -180,24 +182,34 @@ private class DefaultNewSessionViewModel(
 
     override fun refreshAcpClients() = refresh.update { it + 1 }
 
-    override suspend fun updateModel(model: OpenAiModelId): Unit =
-        draft.editResponses({ it.model }, { it.copy(model = model) })
+    private suspend fun editResponses(
+        model: OpenAiModelId? = null,
+        effort: ReasoningEffort? = null,
+        tier: ServiceTier? = null,
+    ) = draft.editResponses({ it }) { current ->
+        val entry = providerCatalog.value.firstOrNull {
+            ProviderCapability.Llm in it.provider.capabilities && (current.providerId == null || it.provider.id == current.providerId)
+        }
+        val selected = requireNotNull(entry?.chooseResponses(
+            current.copy(providerId = entry.provider.id), model ?: current.model, effort, tier,
+        )) { "Choose a supported model, reasoning effort and service tier." }
+        selected.copy(providerId = current.providerId)
+    }
+
+    override suspend fun updateModel(model: OpenAiModelId): Unit = editResponses(model = model)
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         draft.updateWorkingDirectory(workingDirectory)
     override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit =
         draft.updateEnvironmentAndDirectory(environmentId, workingDirectory)
     override suspend fun selectEnvironment(environmentId: String): Unit = draft.selectEnvironment(environmentId)
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        draft.editResponses({ it.reasoningEffort }, { it.copy(reasoningEffort = reasoningEffort) })
+        editResponses(effort = reasoningEffort)
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
-        draft.editResponses({ it.serviceTier }, { it.copy(serviceTier = serviceTier) })
+        editResponses(tier = serviceTier)
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
         draft.editDefaults({ it.requestUserInputMode }, { it.copy(requestUserInputMode = mode) })
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier): Unit =
-        draft.editResponses(
-            { Triple(it.model, it.reasoningEffort, it.serviceTier) },
-            { it.copy(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier) },
-        )
+        editResponses(model, reasoningEffort, serviceTier)
 
     override suspend fun updateModelConfiguration(
         providerId: String?, model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
@@ -205,7 +217,11 @@ private class DefaultNewSessionViewModel(
         if (providerId == null) {
             updateModelConfiguration(model, reasoningEffort, serviceTier)
         } else {
-            draft.selectProvider(settings.value.cwd, AgentProviderConfig.Responses(providerId, model, reasoningEffort, serviceTier))
+            val entry = providerCatalog.value.firstOrNull { it.provider.id == providerId }
+            val selected = requireNotNull(entry?.chooseResponses(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier)) {
+                "The selected model, reasoning effort or service tier is no longer available."
+            }
+            draft.selectProvider(settings.value.cwd, selected.bind(providerId))
         }
     }
 

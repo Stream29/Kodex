@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
@@ -48,9 +51,8 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlinx.coroutines.CancellationException
@@ -438,8 +440,8 @@ val turnRunnerCompletionTest by testSuite {
         coroutineScope {
             // Case 1: Idle check skips because of an open AskUser and resets completedLlmFinish = false.
             InMemoryTurnStore().use { rawStore ->
-                mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                    ownedOpenAiModelCatalog(client).use { catalog ->
+                mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                    ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                         val askQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Wait", "Approve?")))
                         var samples = 0

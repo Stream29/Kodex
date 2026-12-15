@@ -46,8 +46,9 @@ internal fun ReconfigureAgentExecutionRequest.executionIntent(current: KodexAgen
     val target = when (val provider = targetProviderConfig) {
         is AgentProviderConfig.Acp -> ExecutionRunnerTarget.Acp(provider.clientConfigId, provider.configOverrides)
         is AgentProviderConfig.Responses -> {
-            val preferences = current.runner as? AgentRunnerSettings.Responses
-                ?: AgentRunnerSettings.Responses(provider)
+            val preferences = (current.runner as? AgentRunnerSettings.Responses)?.takeIf {
+                it.providerConfig.providerId == provider.providerId && it.providerConfig.model == provider.model
+            } ?: AgentRunnerSettings.Responses(provider)
             ExecutionRunnerTarget.Responses(
                 model = provider.model, providerId = provider.providerId,
                 reasoning = preferences.reasoning.copy(effort = provider.reasoningEffort),
@@ -170,6 +171,15 @@ private suspend fun KodexAgentSettings.matchesExecution(
             (acp == null || base.environmentId == intent.cwd.environmentId) && matchesDirectory(intent.cwd, base)
         }
         is Patch.Runner -> matchesRunner(intent.value)
+        is Patch.Responses -> {
+            val selected = responses?.providerConfig ?: return false
+            val requestedCwd = intent.cwd
+            (intent.providerId == null || selected.providerId == intent.providerId) &&
+                (intent.model == null || selected.model == intent.model) &&
+                (intent.reasoningEffort == null || selected.reasoningEffort == intent.reasoningEffort) &&
+                (intent.serviceTier == null || selected.serviceTier == intent.serviceTier) &&
+                (requestedCwd == null || cwd == requestedCwd || previousCwd()?.let { matchesDirectory(requestedCwd, it) } == true)
+        }
         is Patch.Model -> responses?.providerConfig?.model == intent.value
         is Patch.Provider -> responses != null && (intent.value == null || responses.providerConfig.providerId == intent.value)
         is Patch.ReasoningOptions -> responses?.reasoning == intent.value

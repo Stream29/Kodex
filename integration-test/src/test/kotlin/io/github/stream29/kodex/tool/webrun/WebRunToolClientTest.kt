@@ -11,7 +11,7 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.ResponsesTestModel
-import io.github.stream29.kodex.openai.client.kodexAuthStore
+import io.github.stream29.kodex.openai.client.kodexTarget
 import io.github.stream29.kodex.rpc.server.WebRunToolClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,11 +25,12 @@ private const val OpenAiCodexPage: String = "https://openai.com/index/introducin
 private fun testSessionId(): String =
     "kodex-web-run-test-${Random.nextLong().toString().replace('-', '0')}"
 
-private fun OpenAiClient.webRunClient(): WebRunToolClient =
+private suspend fun OpenAiClient.webRunClient(): WebRunToolClient =
     WebRunToolClient(
+        target = kodexTarget(),
         client = this,
         sessionId = testSessionId(),
-        modelProvider = { ResponsesTestModel },
+        model = ResponsesTestModel,
     )
 
 private suspend fun WebRunToolClient.runOutputOrFail(commands: SearchCommands): String {
@@ -47,7 +48,7 @@ private fun String.firstPageReference(): String =
         ?: fail("Expected a page reference in web.run output: ${take(500)}")
 
 val webRunToolClientTest by testSuite {
-    testFixture { OpenAiClient(authStore = kodexAuthStore()) } closeWith { close() } asParameterForEach {
+    testFixture { OpenAiClient() } closeWith { close() } asParameterForEach {
         test(
             "run calls the real web search endpoint",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 120.seconds),

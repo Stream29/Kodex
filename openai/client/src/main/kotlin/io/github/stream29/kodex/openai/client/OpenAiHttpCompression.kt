@@ -6,8 +6,7 @@ import com.github.luben.zstd.ZstdInputStream
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.ResponsesApiRequest
-import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.okhttp.OkHttp
@@ -232,14 +231,15 @@ internal data class CompressionPolicyDecision(
 )
 
 internal fun selectResponsesRequestCompression(
-    rawBaseUrl: String,
-    target: ProviderTarget?,
-    hasAuthenticatedSubscriptionAuthStore: Boolean,
+    target: ProviderTarget,
     overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression>,
     rejectedEndpoints: Set<OpenAiCompressionEndpoint>,
     zstdSupport: OpenAiZstdSupport,
 ): CompressionPolicyDecision {
-    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(rawBaseUrl)
+    if (target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        return CompressionPolicyDecision(OpenAiRequestCompression.Identity, downgradeReason = null)
+    }
+    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(target.baseUrl)
         ?: return CompressionPolicyDecision(OpenAiRequestCompression.Identity, downgradeReason = null)
 
     if (endpoint in rejectedEndpoints) {
@@ -265,11 +265,7 @@ internal fun selectResponsesRequestCompression(
         }
     }
 
-    val hasSubscriptionEvidence = if (target == null) {
-        hasAuthenticatedSubscriptionAuthStore
-    } else {
-        !target.chatGptAccountId.isNullOrBlank()
-    }
+    val hasSubscriptionEvidence = !target.chatGptAccountId.isNullOrBlank()
     if (endpoint == DefaultCodexResponsesEndpoint && hasSubscriptionEvidence) {
         return if (zstdSupport.isAvailable()) {
             CompressionPolicyDecision(OpenAiRequestCompression.Zstd, null)
@@ -298,41 +294,16 @@ internal class PreparedResponsesRequestBody internal constructor(
         get() = wireBytes.size.toLong()
 }
 
-internal fun prepareResponsesRequestBody(
-    request: ResponsesApiRequest,
-    rawBaseUrl: String,
-    target: ProviderTarget?,
-    hasAuthenticatedSubscriptionAuthStore: Boolean,
-    overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression>,
-    rejectedEndpoints: Set<OpenAiCompressionEndpoint>,
-    zstdSupport: OpenAiZstdSupport,
-): PreparedResponsesRequestBody {
-    val rawBytes = OpenAiJsonCodec.encodeToString(ResponsesApiRequest.serializer(), request).encodeToByteArray()
-    return prepareResponsesRequestBodyBytes(
-        rawBytes = rawBytes,
-        rawBaseUrl = rawBaseUrl,
-        target = target,
-        hasAuthenticatedSubscriptionAuthStore = hasAuthenticatedSubscriptionAuthStore,
-        overrides = overrides,
-        rejectedEndpoints = rejectedEndpoints,
-        zstdSupport = zstdSupport,
-    )
-}
-
 internal fun prepareResponsesRequestBodyBytes(
     rawBytes: ByteArray,
-    rawBaseUrl: String,
-    target: ProviderTarget?,
-    hasAuthenticatedSubscriptionAuthStore: Boolean,
+    target: ProviderTarget,
     overrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression>,
     rejectedEndpoints: Set<OpenAiCompressionEndpoint>,
     zstdSupport: OpenAiZstdSupport,
 ): PreparedResponsesRequestBody {
-    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(rawBaseUrl)
+    val endpoint = OpenAiCompressionEndpoint.tryParseForRouting(target.baseUrl)
     val decision = selectResponsesRequestCompression(
-        rawBaseUrl = rawBaseUrl,
         target = target,
-        hasAuthenticatedSubscriptionAuthStore = hasAuthenticatedSubscriptionAuthStore,
         overrides = overrides,
         rejectedEndpoints = rejectedEndpoints,
         zstdSupport = zstdSupport,
@@ -576,9 +547,12 @@ internal class OpenAiResponsesCompressionInterceptor(
         }
 
         val response = chain.proceed(outboundRequest)
-        val requestId = response.header("x-request-id")
-        val oaiRequestId = response.header("x-oai-request-id")
-        val cfRay = response.header("cf-ray")
+        val oaiRequestId = response.headers("x-oai-request-id").firstOrNull(String::isNotBlank)
+        val preferred = if (attemptToken.startsWith("ds:")) {
+            response.headers("x-ds-trace-id").firstOrNull(String::isNotBlank)
+        } else oaiRequestId
+        val requestId = preferred ?: response.headers("x-request-id").firstOrNull(String::isNotBlank)
+        val cfRay = response.headers("cf-ray").firstOrNull(String::isNotBlank)
 
         if (!response.promisesEntityBody()) {
             return response.newBuilder()

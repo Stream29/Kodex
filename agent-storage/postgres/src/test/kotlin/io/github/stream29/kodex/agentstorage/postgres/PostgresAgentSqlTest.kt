@@ -10,6 +10,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResponsesRequestDiagnostics
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TokenCountDiagnostics
+import io.github.stream29.kodex.openai.ResponsesAttemptDiagnostics
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -179,6 +183,36 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 val res = engine.query(example.sql)
                 assertNull(res.error, "Example '${example.title}' failed: ${res.error}")
             }
+        }
+    }
+
+    test("Responses SQL example preserves attempt order and distinguishes missing telemetry") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            val sample = StableResponsesObservation(TokenCountDiagnostics(responses = ResponsesRequestDiagnostics(
+                "logical-1", "test-provider", "2026-12-15T18:01:00Z", 140, "Cancelled", listOf(
+                    ResponsesAttemptDiagnostics(0, "ws_v2", "Fallback", "ResponseHeaders", "http_426", durationNs = 20),
+                    ResponsesAttemptDiagnostics(25, "http_sse", "Cancelled", "Send", submitNs = 8, durationNs = 110),
+                ),
+            )))
+            db.transaction {
+                insertTestAgent(12)
+                insertTestSession(12)
+                AgentCommitsTable.insert {
+                    it[agentId] = 12
+                    it[commitIndex] = 0
+                    it[type] = "responses_observation"
+                    it[createdAt] = Instant.parse("2026-12-15T18:01:00Z")
+                    it[payloadJson] = sample.encodePayloadJson()
+                }
+            }
+            val engine = PostgresAgentSql(db)
+            val example = engine.schema().examples.single { it.title.startsWith("Responses attempts") }
+            val result = engine.query(example.sql)
+            assertNull(result.error)
+            val columns = checkNotNull(result.columns)
+            val rows = checkNotNull(result.rows).map { columns.zip(it).toMap() }
+            assertEquals(listOf("ws_v2", "http_sse"), rows.map { it.getValue("transport").jsonPrimitive.content })
+            assertTrue(rows.all { it["request_id"] == JsonPrimitive("logical-1") && it["wait_ns"] == JsonNull })
         }
     }
 

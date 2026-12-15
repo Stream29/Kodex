@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -29,7 +30,6 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -381,8 +381,8 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
 private fun fixtureModelClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
 ) = mockOpenAiClient {
-    listModels {
-        OpenAiResult.Success(
+    fetchModelCatalog {
+        OpenAiModelCatalogFetchResult.Success(
             ModelsResponse(
                 listOf(
                     ModelInfo(

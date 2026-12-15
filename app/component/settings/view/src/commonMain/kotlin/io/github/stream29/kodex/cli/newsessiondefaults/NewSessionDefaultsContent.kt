@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
 import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.cli.settings.KnownReasoningEfforts
 import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
 import io.github.stream29.kodex.cli.settings.settingsDisplayLabel
@@ -23,8 +22,9 @@ public actual fun NewSessionDefaultsContent(
         UiColumn {
             renderer.Section("Model behavior") {
                 val responses = state.settings.providerConfig as? AgentProviderSelection.Responses
-                val unselected = state.pendingEnvironment != null
-                val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected }
+                val staged = state.pendingResponses
+                val unselected = state.pendingEnvironment != null && staged == null
+                val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected || staged != null }
                 val environmentId = state.effectiveEnvironmentId
                 renderer.Choice(
                     fieldKey = DefaultsChoiceField.DefaultEnvironment.name,
@@ -50,7 +50,7 @@ public actual fun NewSessionDefaultsContent(
                     fieldKey = DefaultsChoiceField.Provider.name,
                     providers = state.providerOptions,
                     acpClients = state.acpClients,
-                    responsesId = responses?.providerId,
+                    responsesId = if (staged == null) responses?.providerId else staged.providerId.takeUnless { staged.automatic },
                     acpId = acpId,
                     unselected = unselected,
                     boundUnavailable = state.selectedProviderUnavailable,
@@ -59,44 +59,44 @@ public actual fun NewSessionDefaultsContent(
                     selectAcp = { viewModel.selectAcpClient(state.revision, it) },
                     selectAutomatic = { viewModel.updateProvider(state.revision, null) },
                 )
-                if (responses != null) {
+                if (responses != null || staged != null) {
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Model.name,
                         label = "Model",
                         options = state.modelOptions.map { UiChoiceOption(it.value, it.value) },
-                        selectedKey = responses.model.value,
+                        selectedKey = (staged?.model ?: requireNotNull(responses).model).value,
                         onSelect = { selected ->
                             state.modelOptions.firstOrNull { it.value == selected }?.let {
                                 viewModel.updateModel(state.revision, it)
                             }
                         },
-                        enabled = state.active,
+                        enabled = state.active && state.modelOptions.isNotEmpty(),
                         supportingText = null,
                     )
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Reasoning.name,
                         label = "Reasoning",
-                        options = KnownReasoningEfforts.map { UiChoiceOption(it.wireName, it.wireName) },
-                        selectedKey = responses.reasoningEffort.wireName,
+                        options = state.reasoningOptions.map { UiChoiceOption(it.wireName, it.wireName) },
+                        selectedKey = if (staged == null) requireNotNull(responses).reasoningEffort.wireName else "Choose effort",
                         onSelect = { selected ->
-                            KnownReasoningEfforts.firstOrNull { it.wireName == selected }?.let {
+                            state.reasoningOptions.firstOrNull { it.wireName == selected }?.let {
                                 viewModel.updateReasoningEffort(state.revision, it)
                             }
                         },
-                        enabled = state.active,
+                        enabled = state.active && state.reasoningOptions.isNotEmpty(),
                         supportingText = null,
                     )
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.ServiceTier.name,
                         label = "Service tier",
-                        options = ServiceTier.entries.map { UiChoiceOption(it.name, it.settingsLabel()) },
-                        selectedKey = responses.serviceTier.name,
+                        options = state.serviceTierOptions.map { UiChoiceOption(it.name, it.settingsLabel()) },
+                        selectedKey = (if (staged == null) requireNotNull(responses).serviceTier else ServiceTier.Default).name,
                         onSelect = { selected ->
-                            ServiceTier.entries.firstOrNull { it.name == selected }?.let {
+                            state.serviceTierOptions.firstOrNull { it.name == selected }?.let {
                                 viewModel.updateServiceTier(state.revision, it)
                             }
                         },
-                        enabled = state.active,
+                        enabled = state.active && staged == null && state.serviceTierOptions.isNotEmpty(),
                         supportingText = null,
                     )
                 }

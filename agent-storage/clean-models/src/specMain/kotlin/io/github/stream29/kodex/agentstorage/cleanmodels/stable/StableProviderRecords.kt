@@ -83,6 +83,7 @@ public data class StableContextCompaction(
     public val encryptedContent: String,
     @SerialName("retained_items")
     override val retainedItems: List<CompactionRetainedItem> = emptyList(),
+    override val handoff: SwitchBoundary? = null,
 ) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.openai.modelcatalog
 
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -9,13 +12,9 @@ import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelServiceTier
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableServiceTiers
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -31,12 +30,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-private class CatalogAuth(initial: OpenAiAuthState) : OpenAiAuthStore {
-    override val state = MutableStateFlow(initial)
-}
 
-private fun authenticated(account: String, token: String = account): OpenAiAuthState.Authenticated =
-    OpenAiAuthState.Authenticated(OpenAiSubscriptionAuthState(token, accountId = account))
+
+private fun authenticated(id: String, token: String = id): ProviderCatalogConfig = ProviderCatalogConfig(
+    "test", ProviderTarget("https://example.invalid", token, id, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
+    enrichWithBuiltIn = false,
+)
 
 private fun remoteModel(ultrafast: Boolean = false, slug: String = "gpt-6.1-sol"): ModelInfo =
     ModelInfo(
@@ -52,35 +51,28 @@ private fun remoteModel(ultrafast: Boolean = false, slug: String = "gpt-6.1-sol"
 val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     test("login and account switches refresh tiers without reopening the catalog") {
         runTest {
-            val auth = CatalogAuth(OpenAiAuthState.Unavailable.CredentialsNotFound)
+            val auth = MutableStateFlow(authenticated("lite"))
             var calls = 0
             val client = mockOpenAiClient {
-                listModels {
+                fetchModelCatalog {
                     calls++
-                    val account = (auth.state.value as OpenAiAuthState.Authenticated).credentials.accountId
-                    OpenAiResult.Success(ModelsResponse(listOf(remoteModel(ultrafast = account == "max"))))
+                    val account = auth.value.target.chatGptAccountId
+                    OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(remoteModel(ultrafast = account == "max"))))
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalog(client, auth)
+            val catalog = backgroundScope.ownedProviderModelCatalog(client, auth)
             try {
                 runCurrent()
-                assertEquals(0, calls)
-                assertEquals(BuiltInModelCatalog, catalog.models.value)
-                auth.state.value = authenticated("lite")
-                runCurrent()
                 assertEquals(listOf(ServiceTier.Default), catalog.models.value.single().availableServiceTiers())
-                auth.state.value = authenticated("max")
+                auth.value = authenticated("max")
                 runCurrent()
                 assertEquals(
                     listOf(ServiceTier.Default, ServiceTier.Ultrafast),
                     catalog.models.value.single().availableServiceTiers(),
                 )
-                auth.state.value = authenticated("lite")
+                auth.value = authenticated("lite")
                 runCurrent()
                 assertEquals(listOf(ServiceTier.Default), catalog.models.value.single().availableServiceTiers())
-                auth.state.value = OpenAiAuthState.Unavailable.CredentialsNotFound
-                runCurrent()
-                assertEquals(BuiltInModelCatalog, catalog.models.value)
                 assertEquals(3, calls)
             } finally {
                 catalog.close()
@@ -90,25 +82,25 @@ val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope
 
     test("mapLatest cancels the previous account request and publishes the new catalog") {
         runTest {
-            val auth = CatalogAuth(authenticated("old"))
+            val auth = MutableStateFlow(authenticated("old"))
             val cancelled = CompletableDeferred<Unit>()
             val fresh = listOf(remoteModel(ultrafast = true))
             val client = mockOpenAiClient {
-                listModels {
-                    if ((auth.state.value as OpenAiAuthState.Authenticated).credentials.accountId == "old") {
+                fetchModelCatalog {
+                    if (auth.value.target.chatGptAccountId == "old") {
                         try {
                             awaitCancellation()
                         } finally {
                             cancelled.complete(Unit)
                         }
                     }
-                    OpenAiResult.Success(ModelsResponse(fresh))
+                    OpenAiModelCatalogFetchResult.Success(ModelsResponse(fresh))
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalog(client, auth)
+            val catalog = backgroundScope.ownedProviderModelCatalog(client, auth)
             try {
                 runCurrent()
-                auth.state.value = authenticated("new")
+                auth.value = authenticated("new")
                 runCurrent()
                 assertTrue(cancelled.isCompleted)
                 assertEquals(fresh, catalog.models.value)
@@ -120,32 +112,32 @@ val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope
 
     test("an obsolete request that returns after cancellation cannot publish its result") {
         runTest {
-            val auth = CatalogAuth(authenticated("old"))
+            val auth = MutableStateFlow(authenticated("old"))
             val releaseOld = CompletableDeferred<Unit>()
             val cancellationSeen = CompletableDeferred<Unit>()
             val old = listOf(remoteModel(slug = "obsolete-account"))
             val fresh = listOf(remoteModel(ultrafast = true))
             val client = mockOpenAiClient {
-                listModels {
-                    if ((auth.state.value as OpenAiAuthState.Authenticated).credentials.accountId == "old") {
+                fetchModelCatalog {
+                    if (auth.value.target.chatGptAccountId == "old") {
                         try {
                             awaitCancellation()
                         } catch (_: CancellationException) {
                             cancellationSeen.complete(Unit)
                             withContext(NonCancellable) { releaseOld.await() }
                         }
-                        OpenAiResult.Success(ModelsResponse(old))
+                        OpenAiModelCatalogFetchResult.Success(ModelsResponse(old))
                     } else {
-                        OpenAiResult.Success(ModelsResponse(fresh))
+                        OpenAiModelCatalogFetchResult.Success(ModelsResponse(fresh))
                     }
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalog(client, auth)
+            val catalog = backgroundScope.ownedProviderModelCatalog(client, auth)
             val observed = mutableListOf<List<ModelInfo>>()
             backgroundScope.launch { catalog.models.collect { observed += it } }
             try {
                 runCurrent()
-                auth.state.value = authenticated("new")
+                auth.value = authenticated("new")
                 runCurrent()
                 assertTrue(cancellationSeen.isCompleted)
                 releaseOld.complete(Unit)
@@ -161,38 +153,38 @@ val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope
 
     test("failure retains only the same account snapshot and does not end auth observation") {
         runTest {
-            val auth = CatalogAuth(authenticated("first"))
+            val auth = MutableStateFlow(authenticated("first"))
             val first = listOf(remoteModel(slug = "first-account"))
             val second = listOf(remoteModel(ultrafast = true))
             val nextFailure = CompletableDeferred<Unit>()
             val client = mockOpenAiClient {
-                listModels {
-                    val credentials = (auth.state.value as OpenAiAuthState.Authenticated).credentials
-                    when (credentials.accessToken) {
-                        "first" -> OpenAiResult.Success(ModelsResponse(first))
-                        "same-account-refresh" -> error("Synthetic same-account failure")
+                fetchModelCatalog {
+                    val credentials = auth.value.target
+                    when (credentials.bearerToken) {
+                        "first" -> OpenAiModelCatalogFetchResult.Success(ModelsResponse(first))
+                        "same-account-refresh" -> OpenAiModelCatalogFetchResult.HttpFailure(403)
                         "new-account-failure" -> {
                             nextFailure.await()
-                            error("Synthetic new-account failure")
+                            OpenAiModelCatalogFetchResult.HttpFailure(403)
                         }
-                        else -> OpenAiResult.Success(ModelsResponse(second))
+                        else -> OpenAiModelCatalogFetchResult.Success(ModelsResponse(second))
                     }
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalog(client, auth)
+            val catalog = backgroundScope.ownedProviderModelCatalog(client, auth)
             try {
                 runCurrent()
                 assertEquals(first, catalog.models.value)
-                auth.state.value = authenticated("first", "same-account-refresh")
+                auth.value = authenticated("first", "same-account-refresh")
                 runCurrent()
                 assertEquals(first, catalog.models.value)
-                auth.state.value = authenticated("second", "new-account-failure")
+                auth.value = authenticated("second", "new-account-failure")
                 runCurrent()
                 assertEquals(BuiltInModelCatalog, catalog.models.value)
                 nextFailure.complete(Unit)
                 runCurrent()
                 assertEquals(BuiltInModelCatalog, catalog.models.value)
-                auth.state.value = authenticated("second", "recovered")
+                auth.value = authenticated("second", "recovered")
                 runCurrent()
                 assertEquals(second, catalog.models.value)
             } finally {
@@ -204,11 +196,11 @@ val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope
 
     test("closing the catalog cancels its active request and stops authentication observation") {
         runTest {
-            val auth = CatalogAuth(authenticated("first"))
+            val auth = MutableStateFlow(authenticated("first"))
             val cancelled = CompletableDeferred<Unit>()
             var calls = 0
             val client = mockOpenAiClient {
-                listModels {
+                fetchModelCatalog {
                     calls++
                     try {
                         awaitCancellation()
@@ -217,13 +209,13 @@ val authenticatedModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                     }
                 }
             }
-            val catalog = backgroundScope.ownedOpenAiModelCatalog(client, auth)
+            val catalog = backgroundScope.ownedProviderModelCatalog(client, auth)
             try {
                 runCurrent()
                 catalog.close()
                 runCurrent()
                 assertTrue(cancelled.isCompleted)
-                auth.state.value = authenticated("second")
+                auth.value = authenticated("second")
                 runCurrent()
                 assertEquals(1, calls)
             } finally {

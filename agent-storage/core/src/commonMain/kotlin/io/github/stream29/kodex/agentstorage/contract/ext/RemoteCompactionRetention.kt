@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.position
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
@@ -43,7 +44,8 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
         expectedRevertClock = revertClock,
     ).lastOrNull()
     val previousCompaction = previousPoint?.commit as? CompactionCheckpoint
-    val lowerBound = previousPoint?.index ?: 0
+    val through = previousCompaction?.handoff?.through ?: previousPoint?.position
+    val lowerBound = through?.index ?: 0
 
     var usedTokens = 0L
     val retainedReversed = mutableListOf<CompactionRetainedItem>()
@@ -69,7 +71,7 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
         )
         if (page.isEmpty()) break
         for (record in page.asReversed()) {
-            if (previousPoint != null && record.index == previousPoint.index && record.ordinal <= previousPoint.ordinal) break
+            if (through != null && record.position <= through) break
             val item = record.commit as? CompactionRetainedItem ?: continue
             if (!tryRetain(item)) {
                 retainedReversed.reverse()

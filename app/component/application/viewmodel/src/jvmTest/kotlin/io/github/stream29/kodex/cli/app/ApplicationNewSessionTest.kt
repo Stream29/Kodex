@@ -201,6 +201,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val settings = vm.openSettingsPopup(null, SettingsPage.NewSession)
             val page = settings.viewModel.newSession
             val singleton = vm.newSession
+            page.state.first { it.modelOptions.any { it.value == "from-singleton" } }
             singleton.updateModelConfiguration(OpenAiModelId("from-singleton"), ReasoningEffort.Max, ServiceTier.Fast)
             singleton.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
             val projected = page.state.first {

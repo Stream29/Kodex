@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.server
 
-
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -13,12 +12,12 @@ import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -197,7 +196,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
     }
     test("model bootstrap preserves source order under the backend owner") {
         val expected = listOf("z-model", "a-model").map { ModelInfo(OpenAiModelId(it), it) }
-        val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(expected)) } }
+        val client = mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(expected)) } }
         withGlobalFixture(client) { global, _, _ ->
             assertEquals(expected, global.models.first { it == expected })
         }
@@ -206,7 +205,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         val entered = CompletableDeferred<Unit>()
         val cleaned = CompletableDeferred<Unit>()
         val client = mockOpenAiClient {
-            listModels {
+            fetchModelCatalog {
                 try { entered.complete(Unit); awaitCancellation() }
                 finally { cleaned.complete(Unit) }
             }
@@ -224,9 +223,9 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         ))
         val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), initial)
         kotlinx.coroutines.coroutineScope {
-            val catalog = ownedOpenAiModelCatalog(
-                client = mockOpenAiClient { listModels { awaitCancellation() } },
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+            val catalog = ownedProviderModelCatalog(
+                client = mockOpenAiClient { fetchModelCatalog { awaitCancellation() } },
+                config = testCatalogConfig,
             )
             try {
                 withBackendGlobalState(
@@ -336,8 +335,10 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
     }
 }
 
+private val testCatalogConfig = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))
+
 private suspend fun withGlobalFixture(
-    client: OpenAiClient = mockOpenAiClient { listModels { awaitCancellation() } },
+    client: OpenAiClient = mockOpenAiClient { fetchModelCatalog { awaitCancellation() } },
     isStdioEnvironmentAvailable: (suspend (String) -> Boolean)? = null,
     block: suspend (BackendGlobalState, GlobalTestMcpService, InMemoryUnifiedSettingsPersistence) -> Unit,
 ) {
@@ -345,10 +346,7 @@ private suspend fun withGlobalFixture(
     val service = GlobalTestMcpService()
     val unified = UnifiedSettingsStore.open(persistence, globalDefaults())
     kotlinx.coroutines.coroutineScope {
-        val catalog = ownedOpenAiModelCatalog(
-            client = client,
-            authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
-        )
+        val catalog = ownedProviderModelCatalog(client, testCatalogConfig)
         try {
             withBackendGlobalState(
                 unified, catalog,

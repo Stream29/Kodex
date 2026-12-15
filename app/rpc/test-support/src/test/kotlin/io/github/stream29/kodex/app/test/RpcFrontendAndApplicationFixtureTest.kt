@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -15,7 +16,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -131,8 +131,8 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 val phases = mutableListOf<ApplicationStartupPhase>()
                 val recordedHooks = MutableStateFlow<List<Pair<NotificationHook, String>>>(emptyList())
                 val mockClient = mockOpenAiClient {
-                    listModels {
-                        OpenAiResult.Success(
+                    fetchModelCatalog {
+                        OpenAiModelCatalogFetchResult.Success(
                             ModelsResponse(
                                 listOf(
                                     ModelInfo(

@@ -11,14 +11,13 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.auth.StoredProvider
-import io.github.stream29.kodex.cli.auth.validateProviderCapabilities
-import io.github.stream29.kodex.cli.auth.validateProviderModelConfig
+import io.github.stream29.kodex.cli.auth.validatePatch
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -152,12 +151,11 @@ internal class PostgresProviderRepository(
         it[updatedAt] = now
     }.singleOrNull()?.toStoredProvider()
 
-    override suspend fun upsertCodexApi(
-        request: UpsertCodexApiProviderRequest,
+    override suspend fun upsertApiKey(
+        request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult {
-        val protocol = ProviderProtocol.CodexApi
-        val baseUrl = request.baseUrl.trim()
+        val baseUrl = request.resolvedBaseUrl
         val existingId = request.id?.trim()
         val imageModel = request.imageModel?.trim()?.takeIf(String::isNotBlank)
         if (existingId != null) {
@@ -175,15 +173,15 @@ internal class PostgresProviderRepository(
                     modelOverrides = request.modelOverrides,
                 ),
                 now,
-                requiredProtocol = protocol,
+                requiredProtocol = request.protocol,
             )
         }
         val key = request.apiKey?.trim()?.takeIf(String::isNotBlank)
-            ?: return ProviderMutationResult.Invalid("API key is required when creating a CodexApi provider.")
+            ?: return ProviderMutationResult.Invalid("API key is required on creation.")
         return providerTransaction("Creating API provider") {
             val inserted = CloudProvidersTable.insertReturning(ignoreErrors = true) {
                 it[id] = Uuid.random().toString()
-                it[CloudProvidersTable.protocol] = protocol.dbValue
+                it[protocol] = request.protocol.dbValue
                 it.setConfiguration(
                     request.label.trim(), baseUrl, key, request.capabilities, request.compactionStrategy,
                     imageModel, request.extraModelIds, request.modelOverrides,
@@ -214,15 +212,10 @@ internal class PostgresProviderRepository(
             if (existing.generation != request.expectedGeneration) {
                 return@providerTransaction ProviderMutationResult.GenerationConflict
             }
+            existing.validatePatch(request)?.let { return@providerTransaction it }
             val nextCaps = request.capabilities ?: existing.capabilities
             val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
             val nextModelOverrides = request.modelOverrides ?: existing.modelOverrides
-            validateProviderCapabilities(existing.protocol, nextCaps)?.let {
-                return@providerTransaction ProviderMutationResult.Invalid(it)
-            }
-            validateProviderModelConfig(nextExtraModelIds, nextModelOverrides)?.let {
-                return@providerTransaction ProviderMutationResult.Invalid(it)
-            }
             if (existing.protocol == ProviderProtocol.ChatGptOAuth) {
                 if (request.baseUrl != null) {
                     return@providerTransaction ProviderMutationResult.Invalid("ChatGptOAuth providers do not support custom baseUrl.")
@@ -232,7 +225,7 @@ internal class PostgresProviderRepository(
                 }
             }
             val nextKey = request.apiKey?.trim()?.takeIf(String::isNotBlank) ?: existing.apiKey
-            if (existing.protocol != ProviderProtocol.ChatGptOAuth && nextKey.isNullOrBlank()) {
+            if (existing.protocol.isApiKey && nextKey.isNullOrBlank()) {
                 return@providerTransaction ProviderMutationResult.Invalid("API key must not be blank.")
             }
             val nextImageModel = when (val patch = request.imageModel) {

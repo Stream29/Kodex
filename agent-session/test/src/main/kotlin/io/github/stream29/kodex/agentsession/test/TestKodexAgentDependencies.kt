@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession.test
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
@@ -37,6 +40,7 @@ public fun testKodexAgentDependencies(
         maxContextWindow = 100_000L,
     )
     return KodexAgentDependencies(
+        providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
         client = client,
         modelCatalog = TestModelCatalogStore(model),
         contextSettings = TestAgentContextSettings,

@@ -73,7 +73,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupS
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
@@ -86,7 +86,6 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -143,8 +142,8 @@ internal val FixtureAgentSettings: KodexAgentSettings =
 
 internal suspend fun testLlmProviderRepository(): ProviderRepository =
     InMemoryProviderRepository().apply {
-        upsertCodexApi(
-            UpsertCodexApiProviderRequest(
+        upsertApiKey(
+            UpsertApiKeyProviderRequest(
                 label = "Test Fixture Provider",
                 baseUrl = "https://fixture.invalid/v1",
                 apiKey = "sk-fixture-0000",
@@ -1286,7 +1285,7 @@ internal suspend fun <R> withInMemoryBackendServices(
     settingsPersistence: InMemoryUnifiedSettingsPersistence = InMemoryUnifiedSettingsPersistence(),
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
-    createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
+    createClient: () -> Client = { OpenAiClient() },
     createTitleGenerator: ((Client) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,

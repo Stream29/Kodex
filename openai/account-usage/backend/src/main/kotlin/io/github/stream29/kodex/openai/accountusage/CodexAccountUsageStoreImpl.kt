@@ -6,14 +6,10 @@ import io.github.stream29.kodex.openai.CodexRateLimitResetConsumeRequest
 import io.github.stream29.kodex.openai.CodexRateLimitResetCreditsResponse
 import io.github.stream29.kodex.openai.CodexTokenUsageProfile
 import io.github.stream29.kodex.openai.CodexTokenUsageProfileStats
-import io.github.stream29.kodex.openai.OpenAiAuthState
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.getOrThrow
-import io.github.stream29.kodex.openai.unavailableMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -31,129 +27,36 @@ import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-internal sealed interface UsageAuthSource {
-    data class AuthStore(
-        val store: OpenAiAuthStore,
-        val targetForAccount: (OpenAiSubscriptionAuthState) -> ProviderTarget?,
-    ) : UsageAuthSource
-
-    data class Targets(
-        val flow: StateFlow<ProviderTarget?>,
-    ) : UsageAuthSource
-}
-
-private data class ResolvedUsageAuth(
-    val authState: OpenAiAuthState,
-    val target: ProviderTarget?,
-)
-
-private fun UsageAuthSource.current(): ResolvedUsageAuth = when (this) {
-    is UsageAuthSource.AuthStore -> {
-        val authState = store.state.value
-        val target = (authState as? OpenAiAuthState.Authenticated)?.credentials?.let(targetForAccount)
-        ResolvedUsageAuth(authState = authState, target = target)
-    }
-
-    is UsageAuthSource.Targets -> {
-        val target = flow.value
-        val authState = if (target != null) {
-            OpenAiAuthState.Authenticated(target.toSubscriptionAuthState())
-        } else {
-            OpenAiAuthState.Unavailable.NotSelected
-        }
-        ResolvedUsageAuth(authState = authState, target = target)
-    }
-}
-
-private fun ProviderTarget.toSubscriptionAuthState(): OpenAiSubscriptionAuthState =
-    OpenAiSubscriptionAuthState(
-        accessToken = bearerToken,
-        accountId = chatGptAccountId?.takeIf(String::isNotBlank),
-    )
-
 internal class CodexAccountUsageStoreImpl(
     private val client: OpenAiClient,
-    private val source: UsageAuthSource,
+    private val targetFlow: StateFlow<ProviderTarget>,
     private val scope: CoroutineScope,
 ) : CodexAccountUsageStore {
     private val operationMutex = Mutex()
-    private val attemptAccountKeys = linkedMapOf<String, AccountKey>()
+    private var pendingAttempt: CodexRateLimitResetAttempt? = null
     private var snapshotAccountKey: AccountKey? = null
 
     override val state: StateFlow<CodexAccountUsageState>
-        field = MutableStateFlow<CodexAccountUsageState>(
-            CodexAccountUsageState.Unavailable,
-        )
+        field = MutableStateFlow<CodexAccountUsageState>(CodexAccountUsageState.Loading())
 
     init {
         scope.launch {
             var observedAccountKey: AccountKey? = null
-            var observedAuth = false
-            suspend fun handleUpdate(resolved: ResolvedUsageAuth) {
-                val authState = resolved.authState
-                val accountKey = (authState as? OpenAiAuthState.Authenticated)
-                    ?.credentials
-                    ?.accountKey(resolved.target)
-                if (!observedAuth || accountKey != observedAccountKey) {
-                    observedAuth = true
-                    observedAccountKey = accountKey
-                    state.value = when (authState) {
-                        is OpenAiAuthState.Authenticated -> CodexAccountUsageState.Loading()
-                        is OpenAiAuthState.Unavailable ->
-                            CodexAccountUsageState.Unavailable
-                    }
-                }
-                when (authState) {
-                    is OpenAiAuthState.Authenticated ->
-                        refresh(authState.credentials, accountKey!!, resolved.target)
-
-                    is OpenAiAuthState.Unavailable -> operationMutex.withLock {
-                        snapshotAccountKey = null
-                        attemptAccountKeys.clear()
-                    }
-                }
-            }
-            when (source) {
-                is UsageAuthSource.AuthStore -> source.store.state.collectLatest { authState ->
-                    val target = (authState as? OpenAiAuthState.Authenticated)
-                        ?.credentials
-                        ?.let(source.targetForAccount)
-                    handleUpdate(ResolvedUsageAuth(authState = authState, target = target))
-                }
-
-                is UsageAuthSource.Targets -> source.flow.collectLatest { target ->
-                    val authState = if (target != null) {
-                        OpenAiAuthState.Authenticated(target.toSubscriptionAuthState())
-                    } else {
-                        OpenAiAuthState.Unavailable.NotSelected
-                    }
-                    handleUpdate(ResolvedUsageAuth(authState = authState, target = target))
-                }
+            targetFlow.collectLatest { target ->
+                val key = target.accountKey()
+                if (key != observedAccountKey) state.value = CodexAccountUsageState.Loading()
+                observedAccountKey = key
+                refresh(target)
             }
         }
     }
 
-    override suspend fun refresh() {
-        val resolved = source.current()
-        when (val authState = resolved.authState) {
-            is OpenAiAuthState.Authenticated ->
-                refresh(authState.credentials, authState.credentials.accountKey(resolved.target), resolved.target)
-
-            is OpenAiAuthState.Unavailable -> {
-                state.value = CodexAccountUsageState.Unavailable
-                operationMutex.withLock {
-                    snapshotAccountKey = null
-                    attemptAccountKeys.clear()
-                }
-            }
-        }
-    }
+    override suspend fun refresh() = refresh(targetFlow.value)
 
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun createResetAttempt(creditId: String?): CodexRateLimitResetAttempt =
         operationMutex.withLock {
-            val (auth, target) = requireAuthenticated()
-            val accountKey = auth.accountKey(target)
+            val accountKey = targetFlow.value.accountKey()
             check(
                 snapshotAccountKey == accountKey &&
                     state.value is CodexAccountUsageState.Available,
@@ -164,8 +67,7 @@ internal class CodexAccountUsageStoreImpl(
                 idempotencyKey = Uuid.generateV7().toString(),
                 creditId = creditId?.takeIf(String::isNotBlank),
             )
-            attemptAccountKeys.clear()
-            attemptAccountKeys[attempt.idempotencyKey] = accountKey
+            pendingAttempt = attempt
             attempt
         }
 
@@ -176,9 +78,9 @@ internal class CodexAccountUsageStoreImpl(
             require(attempt.idempotencyKey.isNotBlank()) {
                 "A reset attempt requires a non-blank idempotency key."
             }
-            val (account, target) = requireAuthenticated()
-            val accountKey = account.accountKey(target)
-            check(attemptAccountKeys[attempt.idempotencyKey] == accountKey) {
+            val target = targetFlow.value
+            val accountKey = target.accountKey()
+            check(pendingAttempt == attempt && snapshotAccountKey == accountKey) {
                 "This reset attempt does not belong to the current Codex account."
             }
             val previous = state.value.snapshotOrNull()
@@ -193,49 +95,48 @@ internal class CodexAccountUsageStoreImpl(
                         redeemRequestId = attempt.idempotencyKey,
                         creditId = attempt.creditId,
                     ),
-                    expectedAccount = account,
                     target = target,
                 ).getOrThrow()
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
-                if (currentAccountKey() == accountKey) {
+                if (targetFlow.value.accountKey() == accountKey) {
                     state.value = CodexAccountUsageState.Failed(
-                        message = "Couldn't use the usage limit reset. ${openAiFailureSummary(failure, account.accessToken)}",
+                        message = "Couldn't use the usage limit reset. ${openAiFailureSummary(failure, target.bearerToken)}",
                         previous = previous,
                     )
                 } else {
-                    transitionToCurrentAuth()
+                    discardPreviousAccount()
                 }
                 throw failure
             }
 
-            attemptAccountKeys.remove(attempt.idempotencyKey)
+            pendingAttempt = null
             val outcome = response.code.toOutcome()
-            if (currentAccountKey() != accountKey) {
-                transitionToCurrentAuth()
+            if (targetFlow.value.accountKey() != accountKey) {
+                discardPreviousAccount()
                 return@withLock outcome
             }
 
             try {
-                val snapshot = fetchSnapshot(target, account.accessToken)
-                if (currentAccountKey() == accountKey) {
+                val snapshot = fetchSnapshot(target)
+                if (targetFlow.value.accountKey() == accountKey) {
                     snapshotAccountKey = accountKey
                     state.value = CodexAccountUsageState.Available(snapshot)
                 } else {
-                    transitionToCurrentAuth()
+                    discardPreviousAccount()
                 }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
-                if (currentAccountKey() == accountKey) {
+                if (targetFlow.value.accountKey() == accountKey) {
                     state.value = CodexAccountUsageState.Failed(
                         message = "The reset result was received, but usage couldn't be refreshed. " +
-                            openAiFailureSummary(failure, account.accessToken),
+                            openAiFailureSummary(failure, target.bearerToken),
                         previous = previous,
                     )
                 } else {
-                    transitionToCurrentAuth()
+                    discardPreviousAccount()
                 }
             }
             outcome
@@ -243,42 +144,40 @@ internal class CodexAccountUsageStoreImpl(
 
     override fun close(): Unit = scope.cancel()
 
-    private suspend fun refresh(
-        account: OpenAiSubscriptionAuthState,
-        accountKey: AccountKey,
-        target: ProviderTarget?,
-    ) {
+    private suspend fun refresh(target: ProviderTarget) {
         operationMutex.withLock {
+            if (target != targetFlow.value) return
+            val accountKey = target.accountKey()
             if (snapshotAccountKey != null && snapshotAccountKey != accountKey) {
-                attemptAccountKeys.clear()
+                pendingAttempt = null
             }
             val previous = state.value.snapshotOrNull()
                 ?.takeIf { snapshotAccountKey == accountKey }
             state.value = CodexAccountUsageState.Loading(previous)
             try {
-                val snapshot = fetchSnapshot(target, account.accessToken)
-                if (source.current().matches(account, accountKey)) {
+                val snapshot = fetchSnapshot(target)
+                if (targetFlow.value == target) {
                     snapshotAccountKey = accountKey
                     state.value = CodexAccountUsageState.Available(snapshot)
                 } else {
-                    transitionToCurrentAuth()
+                    discardPreviousAccount()
                 }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
-                if (source.current().matches(account, accountKey)) {
+                if (targetFlow.value == target) {
                     state.value = CodexAccountUsageState.Failed(
-                        message = "Couldn't load Codex account usage. ${openAiFailureSummary(failure, account.accessToken)}",
+                        message = "Couldn't load Codex account usage. ${openAiFailureSummary(failure, target.bearerToken)}",
                         previous = previous,
                     )
                 } else {
-                    transitionToCurrentAuth()
+                    discardPreviousAccount()
                 }
             }
         }
     }
 
-    private suspend fun fetchSnapshot(target: ProviderTarget?, bearerToken: String): CodexAccountUsageSnapshot = coroutineScope {
+    private suspend fun fetchSnapshot(target: ProviderTarget): CodexAccountUsageSnapshot = coroutineScope {
         val usageRequest = async {
             client.getCodexAccountUsage(target = target).getOrThrow()
         }
@@ -298,10 +197,10 @@ internal class CodexAccountUsageStoreImpl(
         val tokenUsage = tokenUsageRequest.await()
         val sectionFailures = buildMap {
             resetCredits.exceptionOrNull()?.let {
-                put(CodexAccountUsageSection.ResetCreditDetails, openAiFailureSummary(it, target?.bearerToken ?: bearerToken))
+                put(CodexAccountUsageSection.ResetCreditDetails, openAiFailureSummary(it, target.bearerToken))
             }
             tokenUsage.exceptionOrNull()?.let {
-                put(CodexAccountUsageSection.TokenUsage, openAiFailureSummary(it, target?.bearerToken ?: bearerToken))
+                put(CodexAccountUsageSection.TokenUsage, openAiFailureSummary(it, target.bearerToken))
             }
         }
         buildAccountUsageSnapshot(
@@ -314,68 +213,22 @@ internal class CodexAccountUsageStoreImpl(
         )
     }
 
-    private fun requireAuthenticated(): Pair<OpenAiSubscriptionAuthState, ProviderTarget?> {
-        val resolved = source.current()
-        return when (val authState = resolved.authState) {
-            is OpenAiAuthState.Authenticated -> authState.credentials to resolved.target
-            is OpenAiAuthState.Unavailable ->
-                throw IllegalStateException(authState.unavailableMessage())
-        }
-    }
-
-    private fun currentAccountKey(): AccountKey? {
-        val resolved = source.current()
-        return (resolved.authState as? OpenAiAuthState.Authenticated)
-            ?.credentials
-            ?.accountKey(resolved.target)
-    }
-
-    private fun transitionToCurrentAuth() {
-        val resolved = source.current()
-        when (val authState = resolved.authState) {
-            is OpenAiAuthState.Authenticated -> {
-                if (authState.credentials.accountKey(resolved.target) != snapshotAccountKey) {
-                    snapshotAccountKey = null
-                    attemptAccountKeys.clear()
-                    state.value = CodexAccountUsageState.Loading()
-                }
-            }
-
-            is OpenAiAuthState.Unavailable -> {
-                snapshotAccountKey = null
-                attemptAccountKeys.clear()
-                state.value = CodexAccountUsageState.Unavailable
-            }
+    private fun discardPreviousAccount() {
+        if (targetFlow.value.accountKey() != snapshotAccountKey) {
+            snapshotAccountKey = null
+            pendingAttempt = null
+            state.value = CodexAccountUsageState.Loading()
         }
     }
 }
 
-/**
- * Creates a live, account-isolated Codex usage store owned by this scope.
- *
- * Supply [targetForAccount] to route usage requests through a per-provider
- * [ProviderTarget] derived from the authenticated account.
- */
+/** Follows the provider's current target. The owner closes the store on logout. */
 public fun CoroutineScope.ownedCodexAccountUsageStore(
     client: OpenAiClient,
-    authStore: OpenAiAuthStore,
-    targetForAccount: (OpenAiSubscriptionAuthState) -> ProviderTarget? = { null },
+    targetFlow: StateFlow<ProviderTarget>,
 ): CodexAccountUsageStore = CodexAccountUsageStoreImpl(
     client = client,
-    source = UsageAuthSource.AuthStore(store = authStore, targetForAccount = targetForAccount),
-    scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[kotlinx.coroutines.Job])),
-)
-
-/**
- * Creates a live, per-provider Codex usage store driven by [targetFlow] and owned
- * by this scope. Emitting `null` marks usage [CodexAccountUsageState.Unavailable].
- */
-public fun CoroutineScope.ownedCodexAccountUsageStore(
-    client: OpenAiClient,
-    targetFlow: StateFlow<ProviderTarget?>,
-): CodexAccountUsageStore = CodexAccountUsageStoreImpl(
-    client = client,
-    source = UsageAuthSource.Targets(flow = targetFlow),
+    targetFlow = targetFlow,
     scope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext[kotlinx.coroutines.Job])),
 )
 
@@ -503,26 +356,13 @@ private fun CodexRateLimitResetConsumeCode.toOutcome(): CodexRateLimitResetOutco
 private fun String.toInstantOrNull(): Instant? =
     runCatching { Instant.parse(this) }.getOrNull()
 
-private fun OpenAiSubscriptionAuthState.accountKey(target: ProviderTarget? = null): AccountKey =
-    AccountKey(
-        credentialId = credentialId?.takeIf(String::isNotBlank),
-        accountId = accountId?.takeIf(String::isNotBlank),
-        tokenFallback = accessToken.takeIf {
-            credentialId.isNullOrBlank() && accountId.isNullOrBlank()
-        },
-        accountBaseUrl = target?.accountBaseUrl?.trimEnd('/')?.takeIf(String::isNotBlank),
-    )
-
-private fun ResolvedUsageAuth.matches(
-    expectedAccount: OpenAiSubscriptionAuthState,
-    expectedKey: AccountKey,
-): Boolean =
-    authState is OpenAiAuthState.Authenticated &&
-        authState.credentials.accountKey(target) == expectedKey &&
-        authState.credentials.accessToken == expectedAccount.accessToken
+private fun ProviderTarget.accountKey(): AccountKey = AccountKey(
+    accountId = chatGptAccountId?.takeIf(String::isNotBlank),
+    tokenFallback = bearerToken.takeIf { chatGptAccountId.isNullOrBlank() },
+    accountBaseUrl = accountBaseUrl?.trimEnd('/')?.takeIf(String::isNotBlank),
+)
 
 private data class AccountKey(
-    val credentialId: String?,
     val accountId: String?,
     val tokenFallback: String?,
     val accountBaseUrl: String?,

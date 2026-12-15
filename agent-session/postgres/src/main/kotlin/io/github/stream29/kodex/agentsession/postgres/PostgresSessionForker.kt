@@ -119,15 +119,20 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .single()[AgentCommitsTable.payloadJson]
 
     val checkpointTypes = AgentCommitType.CompactionCheckpointTypes.map { it.wireName }
+    // A switch boundary can cover an earlier prefix and still require the original history
+    // for readback. It also cannot replace the preceding execution state.
     val checkpoint = AgentCommitsTable
-        .select(maxIdxExpr)
+        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.type)
         .where {
             (AgentCommitsTable.agentId eq source) and
                 (AgentCommitsTable.type inList checkpointTypes) and
                 (AgentCommitsTable.commitIndex lessEq last)
         }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
+        .limit(1)
         .singleOrNull()
-        ?.get(maxIdxExpr) ?: 0
+        ?.takeUnless { it[AgentCommitsTable.type] == AgentCommitType.SwitchBoundary.wireName }
+        ?.get(AgentCommitsTable.commitIndex) ?: 0
 
     val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
     val sourceTitle = if (checkNotNull(get(sourceAgentId)).parentAgentId == null) {
