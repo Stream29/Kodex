@@ -14,6 +14,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.viewinterop.HtmlElementView
+import io.github.stream29.kodex.app.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.focusCanvas
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.nativeFocused
@@ -74,6 +76,7 @@ internal fun WorkspaceHtmlOverlay(
     placement: WorkspaceHtmlPlacement,
     visible: Boolean,
 ) {
+    val host = LocalBrowserFocusHost.current
     val bounds = placement.bounds().takeIf { visible }
     val source = remember(srcdoc) { "data:text/html;charset=utf-8;base64,${Base64.encode(srcdoc.encodeToByteArray())}" }
     HtmlElementView(
@@ -90,9 +93,9 @@ internal fun WorkspaceHtmlOverlay(
             frame.title = title
             // Do not reassign src on geometry, title or visibility updates: it reloads the page.
             if (frame.getAttribute("src") != source) frame.src = source
-            frame.showWorkspaceFrame(bounds != null)
+            frame.showWorkspaceFrame(bounds != null, host)
         },
-        onRelease = { it.releaseWorkspaceFocus() },
+        onRelease = { it.releaseWorkspaceFocus(host) },
     )
 }
 
@@ -106,14 +109,14 @@ internal fun workspaceFrameModifier(bounds: IntRect?, origin: Offset): Modifier 
     }.size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() })
 }
 
-internal fun HTMLIFrameElement.releaseWorkspaceFocus() {
+internal fun HTMLIFrameElement.releaseWorkspaceFocus(host: BrowserFocusHost? = null) {
     if (!isConnected || !nativeFocused()) return
-    focusCanvas()
+    if (host != null) host.relinquishFrame(this) else focusCanvas()
     if (nativeFocused()) blur()
 }
 
-internal fun HTMLIFrameElement.showWorkspaceFrame(visible: Boolean) {
-    if (!visible) releaseWorkspaceFocus()
+internal fun HTMLIFrameElement.showWorkspaceFrame(visible: Boolean, host: BrowserFocusHost? = null) {
+    if (!visible) releaseWorkspaceFocus(host)
     style.visibility = if (visible) "visible" else "hidden"
     tabIndex = if (visible) 0 else -1
     fun HTMLElement.setInteractive() {

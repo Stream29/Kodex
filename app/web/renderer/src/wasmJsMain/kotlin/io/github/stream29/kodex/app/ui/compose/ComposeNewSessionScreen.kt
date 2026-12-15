@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,6 +19,8 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.app.ui.deepActiveElement
+import io.github.stream29.kodex.app.ui.focusWithoutScroll
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft
@@ -27,8 +28,11 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import org.w3c.dom.HTMLTextAreaElement
+import kotlin.js.js
 
 @Composable
 internal fun ComposeNewSessionScreen(
@@ -150,7 +154,7 @@ internal fun ComposeDaemonOnboarding(
     Text("No execution daemons are online", style = MaterialTheme.typography.titleMedium)
     Text("Use the environment ID and daemon token from your administrator. Register on the execution machine:")
     val mono = browserMonospaceFontFamily()
-    SelectionContainer {
+    KodexSelectionContainer {
         Text(registrationCommand, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = mono))
     }
     CompactTextButton(onClick = {
@@ -173,28 +177,47 @@ internal fun ComposeDaemonOnboarding(
     Text("Then run kodex daemon run on the execution machine.")
 }
 
+private fun copyDaemonRegistrationCommand(command: String, done: (Boolean) -> Unit) {
+    copyRegistrationText(command, done) { copyRegistrationFallback(command) }
+}
+
+internal fun copyRegistrationFallback(
+    command: String,
+    copy: () -> Boolean = ::copySelection,
+): Boolean {
+    val previous = deepActiveElement()
+    val field = document.createElement("textarea") as HTMLTextAreaElement
+    field.value = command
+    field.style.cssText = "position: fixed; opacity: 0;"
+    checkNotNull(document.body).appendChild(field)
+    try {
+        focusWithoutScroll(field)
+        if (deepActiveElement() !== field) return false
+        field.select()
+        return copy()
+    } finally {
+        // A copy handler can move focus itself. Check before remove() drops it to body.
+        val restore = deepActiveElement() === field
+        field.remove()
+        if (restore && previous != null && previous.isConnected && document.hasFocus()) {
+            focusWithoutScroll(previous)
+        }
+    }
+}
+
+private fun copySelection(): Boolean = js("document.execCommand('copy')")
+
 @JsFun(
-    """(command, done) => {
+    """(command, done, fallback) => {
         try {
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(command).then(() => done(true), () => done(false));
                 return;
             }
-            const field = document.createElement('textarea');
-            field.value = command;
-            field.style.cssText = 'position: fixed; opacity: 0;';
-            const focus = document.activeElement;
-            document.body.appendChild(field);
-            try {
-                field.select();
-                done(document.execCommand('copy'));
-            } finally {
-                field.remove();
-                if (focus instanceof HTMLElement) focus.focus({preventScroll: true});
-            }
+            done(fallback());
         } catch (_) {
             done(false);
         }
     }""",
 )
-private external fun copyDaemonRegistrationCommand(command: String, done: (Boolean) -> Unit)
+private external fun copyRegistrationText(command: String, done: (Boolean) -> Unit, fallback: () -> Boolean)

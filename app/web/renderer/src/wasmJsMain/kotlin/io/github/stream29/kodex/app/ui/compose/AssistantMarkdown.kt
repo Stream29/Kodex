@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.appendInlineContent
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -164,8 +163,9 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
-        SelectionContainer(if (raw || frame == null) Modifier else rememberMarkdownSelectionFocus()) {
-            if (raw || frame == null) {
+        val selection = if (frame == null) null else remember { MarkdownSelectionFocus() }
+        KodexSelectionContainer(selection?.container ?: Modifier) {
+            if (frame == null || selection == null) {
                 Text(
                     value,
                     Modifier.fillMaxWidth(),
@@ -201,7 +201,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                     ),
                     components = rememberAssistantMarkdownComponents(math),
                     annotator = assistantMarkdownBaseAnnotator,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = selection.content.fillMaxWidth(),
                     imageTransformer = NoOpImageTransformerImpl(),
                 )
             }
@@ -209,24 +209,24 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     }
 }
 
-@Composable
-private fun rememberMarkdownSelectionFocus(): Modifier = remember {
-    val requester = FocusRequester()
-    var childFocused = false
-    Modifier.focusRequester(requester)
+private class MarkdownSelectionFocus {
+    private val requester = FocusRequester()
+    private var childFocused = false
+    val container = Modifier.focusRequester(requester)
         .onFocusChanged { childFocused = it.hasFocus && !it.isFocused }
-        .pointerInput(requester) {
-            awaitPointerEventScope {
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                    // Complete the transfer from a toolbar button before BasicText starts
-                    // selection in Main. Losing descendant focus can clear a new selection.
-                    if (childFocused && event.type == PointerEventType.Press && event.buttons.isPrimaryPressed) {
-                        requester.requestFocus()
-                    }
+
+    // The parent arms focus in Initial. Transfer it from the toolbar here, before
+    // BasicText starts selection in Main, so a late focus loss cannot clear the drag.
+    val content = Modifier.pointerInput(requester) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                if (childFocused && event.type == PointerEventType.Press && event.buttons.isPrimaryPressed) {
+                    requester.requestFocus()
                 }
             }
         }
+    }
 }
 
 private data class AssistantMarkdownMathItem(

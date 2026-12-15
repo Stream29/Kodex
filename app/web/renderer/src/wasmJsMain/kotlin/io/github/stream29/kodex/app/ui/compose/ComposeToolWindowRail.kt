@@ -100,7 +100,7 @@ internal fun ComposeToolWindowRail(
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                 ToolWindowIconButton(
                     label, icon, { onToggle(id) },
-                    modifier = itemModifier,
+                    modifier = itemModifier.sceneFocusAnchor(enabled = id == ordered.first(), fallback = true),
                     size = 32.dp,
                     selected = id == active,
                     tooltipSide = side,

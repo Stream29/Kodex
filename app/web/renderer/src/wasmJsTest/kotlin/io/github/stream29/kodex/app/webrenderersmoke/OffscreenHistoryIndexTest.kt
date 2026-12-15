@@ -299,7 +299,9 @@ val offscreenHistoryIndexTest by testSuite {
         model.setDetail(1, HistoryIndexEntryDetail(HistoryIndexEntryKind.AgentMessage, content))
         var opening by mutableStateOf<HistoryIndexMenuOpening?>(null)
         var hovering by mutableStateOf<HistoryIndexInteraction?>(null)
+        lateinit var ownerFocus: androidx.compose.ui.focus.FocusManager
         val scene = OffscreenScene.create(width = 640, height = 500) {
+            ownerFocus = androidx.compose.ui.platform.LocalFocusManager.current
             val renderer = rememberComposeHistoryIndexRenderer(
                 onHoverChanged = { origin, entered -> if (entered) hovering = origin },
                 onOpenMenu = { opening = it; hovering = null },
@@ -342,6 +344,12 @@ val offscreenHistoryIndexTest by testSuite {
             scene.settle { scene.hasText("Go to") }
             assertFalse(scene.hasText(content))
             assertFalse(scene.hasText("Details"))
+            // A separate popup can otherwise leave the row focused for the entire test.
+            ownerFocus.clearFocus()
+            scene.settle { scene.overlayTextFocused("Go to") && scene.nodes().none {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History index 1") == true &&
+                    it.config.getOrNull(SemanticsProperties.Focused) == true
+            } }
             scene.escape()
             scene.settle { opening == null &&
                 scene.nodes().any {

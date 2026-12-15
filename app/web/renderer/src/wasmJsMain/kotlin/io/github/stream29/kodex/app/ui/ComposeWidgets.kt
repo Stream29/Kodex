@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -27,12 +26,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.ui.compose.FocusRingTone
+import io.github.stream29.kodex.app.ui.compose.KodexSelectionContainer
+import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
+import io.github.stream29.kodex.app.ui.compose.sceneFocusAnchor
 import io.github.stream29.kodex.app.ui.compose.kodexFocusBorder
 import io.github.stream29.kodex.app.ui.compose.rememberInitialFocusModifier
 
 @Composable
 internal fun BrowserUiProse(text: String, role: UiTextRole) {
-    SelectionContainer { UiText(text, role) }
+    KodexSelectionContainer { UiText(text, role) }
 }
 
 @Composable
@@ -83,7 +85,9 @@ internal fun BrowserUiAction(
         UiActionRole.Destructive -> FocusRingTone.Error
         else -> FocusRingTone.Primary
     })
-    val modifier = rememberInitialFocusModifier(autoFocus, enabled).then(focus)
+    val modifier = rememberInitialFocusModifier(autoFocus, enabled)
+        .sceneFocusAnchor(enabled && (autoFocus || LocalSceneFocusScope.current?.root == false), fallback = !autoFocus)
+        .then(focus)
     val buttonShape = RoundedCornerShape(6.dp)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
       when (role) {

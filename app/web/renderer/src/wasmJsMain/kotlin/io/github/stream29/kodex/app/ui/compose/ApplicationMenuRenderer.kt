@@ -63,7 +63,7 @@ private class ComposeApplicationMenuRenderer(private val restoration: RowMenuFoc
                     paragraphs.forEach { Text(it) }
                     FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        CompactTextButton(onCancel, cancel) { Text(cancelLabel) }
+                        CompactTextButton(onCancel, cancel.sceneFocusAnchor()) { Text(cancelLabel) }
                         CompactTextButton(onConfirm, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                             Text(confirmLabel)
                         }

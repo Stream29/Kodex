@@ -5,6 +5,8 @@
 
 package io.github.stream29.kodex.app.ui.browser
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -16,7 +18,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
@@ -199,15 +206,45 @@ internal fun BrowserThemeScaffold(
 
 @Composable
 private fun BrowserFontFailure(cause: Throwable, retry: () -> Unit) {
+    val retryFocus = remember { FocusRequester() }
+    var retryFocused by remember { mutableStateOf(false) }
+    var diagnosticFocused by remember { mutableStateOf(false) }
+    var pressed by remember { mutableStateOf(false) }
+    LaunchedEffect(retryFocus) { retryFocus.requestFocus() }
     Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
         Column(
-            Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+            Modifier.widthIn(max = 540.dp).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Could not load packaged fonts", style = MaterialTheme.typography.titleMedium)
-            Button(onClick = retry) { Text("Retry font loading") }
-            SelectionContainer {
-                Text(remember(cause) { cause.fontDiagnostic() }, color = MaterialTheme.colorScheme.error)
+            Button(
+                onClick = retry,
+                modifier = Modifier.focusRequester(retryFocus).onFocusChanged { retryFocused = it.isFocused },
+                border = if (retryFocused) BorderStroke(1.5.dp, MaterialTheme.colorScheme.onPrimary) else null,
+            ) { Text("Retry font loading") }
+            SelectionContainer(
+                Modifier.pointerInput(Unit) {
+                    try {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                pressed = event.changes.any {
+                                    it.pressed && (it.type == PointerType.Touch || event.buttons.isPrimaryPressed)
+                                }
+                            }
+                        }
+                    } finally {
+                        pressed = false
+                    }
+                }.focusProperties { canFocus = pressed || diagnosticFocused }
+                    .onFocusChanged { diagnosticFocused = it.isFocused }
+                    .then(if (diagnosticFocused) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp)) else Modifier),
+            ) {
+                Text(
+                    remember(cause) { cause.fontDiagnostic() },
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }

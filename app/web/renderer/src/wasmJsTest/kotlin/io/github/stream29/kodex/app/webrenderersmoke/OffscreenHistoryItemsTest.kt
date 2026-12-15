@@ -6,11 +6,11 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -18,8 +18,11 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.scene.ComposeScenePointer
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -43,6 +46,9 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.CompactTextButton
+import io.github.stream29.kodex.app.ui.compose.KodexSelectionContainer
+import io.github.stream29.kodex.app.ui.compose.WorkspacePatchDiff
+import io.github.stream29.kodex.app.ui.compose.sceneFocusAnchor
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.LocalHistoryNestingDepth
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
@@ -67,6 +73,100 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val offscreenHistoryItemsTest by testSuite {
+    test("read-only text skips keyboard traversal but its embedded action stays reachable") { offscreenTest {
+        val scene = OffscreenScene.create {
+            CompactTextButton({}, Modifier.sceneFocusAnchor()) { Text("Before") }
+            KodexSelectionContainer {
+                Column {
+                    Text("Selectable")
+                    CompactTextButton({}) { Text("Nested") }
+                }
+            }
+            CompactTextButton({}) { Text("After") }
+        }
+        try {
+            scene.settle { scene.overlayTextFocused("Before") }
+            scene.key(Key.Tab)
+            scene.settle { scene.overlayTextFocused("Nested") }
+            scene.key(Key.Tab)
+            scene.settle { scene.overlayTextFocused("After") }
+            scene.click("Selectable")
+            scene.click("Nested")
+            scene.settle { scene.overlayTextFocused("Nested") }
+            scene.key(Key.Tab, shift = true)
+            scene.settle { scene.overlayTextFocused("Before") }
+            scene.key(Key.DirectionDown)
+            scene.settle { scene.overlayTextFocused("Nested") }
+        } finally { scene.close() }
+    } }
+
+    test("one patch selection spans differently positioned diff lines") { offscreenTest {
+        val target = document.createElement("div") as HTMLElement
+        val patch = StablePatch("copy", diff = Patch("", listOf(AddFileHunk("a", "alpha\nbeta"))),
+            result = StablePatchToolExecutionResult.Failure("fixture"))
+        val scene = OffscreenScene.create {
+            CompositionLocalProvider(LocalActiveClipEventsTarget provides { target }) {
+                WorkspacePatchDiff(listOf(patch), "a")
+            }
+        }
+        try {
+            scene.settle { scene.hasText("+ alpha") && scene.hasText("+ beta") }
+            val first = scene.text("+ alpha").boundsInWindow
+            val last = scene.text("+ beta").boundsInWindow
+            val start = Offset(first.left + 0.5f, first.center.y)
+            val end = Offset(last.right - 0.5f, last.center.y)
+            val buttons = PointerButtons(isPrimaryPressed = true)
+            scene.scene.sendPointerEvent(PointerEventType.Press, start, buttons = buttons, button = PointerButton.Primary)
+            scene.scene.sendPointerEvent(PointerEventType.Move, first.center, buttons = buttons)
+            scene.scene.sendPointerEvent(PointerEventType.Move, end, buttons = buttons)
+            scene.scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
+            scene.settle { scene.overlayTextFocused("+ alpha") }
+            scene.key(Key.C, ctrl = true)
+            val copied = dispatchHistoryCopy(target)
+            assertTrue(copied.contains("+ alpha") && copied.contains("+ beta"), copied)
+        } finally { scene.close() }
+    } }
+
+    for (touch in listOf(false, true)) {
+        test("double click or long press arms selection until focus leaves (touch=$touch)") { offscreenTest {
+            val target = document.createElement("div") as HTMLElement
+            val scene = OffscreenScene.create {
+                CompositionLocalProvider(LocalActiveClipEventsTarget provides { target }) {
+                    KodexSelectionContainer { Text("word") }
+                    // Touch selection handles extend below the word into the next row.
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                        CompactTextButton({}) { Text("Next") }
+                    }
+                }
+            }
+            try {
+                scene.settle { scene.hasText("word") }
+                if (touch) {
+                    val point = scene.text("word").boundsInWindow.center
+                    fun finger(pressed: Boolean) = ComposeScenePointer(
+                        id = PointerId(1L), position = point, pressed = pressed, type = PointerType.Touch,
+                    )
+                    scene.scene.sendPointerEvent(PointerEventType.Press, pointers = listOf(finger(true)))
+                    try {
+                        scene.settle("long press focuses the word before release") { scene.overlayTextFocused("word") }
+                    } finally {
+                        scene.scene.sendPointerEvent(PointerEventType.Release, pointers = listOf(finger(false)))
+                    }
+                } else {
+                    repeat(2) { scene.click("word") }
+                }
+                scene.settle("selection retains focus after release") { scene.overlayTextFocused("word") }
+                scene.key(Key.C, ctrl = true)
+                assertEquals("word", dispatchHistoryCopy(target))
+                scene.click("Next")
+                scene.settle("Next takes focus from the selection") { scene.overlayTextFocused("Next") }
+                scene.key(Key.Tab, shift = true)
+                scene.advance()
+                assertFalse(scene.overlayTextFocused("word"))
+            } finally { scene.close() }
+        } }
+    }
+
     test("history focus is local to its target and does not steal native drag selection or copy") { offscreenTest {
         val text = "Copy exactly this history text"
         val clipboardTarget = document.createElement("div") as HTMLElement
@@ -79,7 +179,7 @@ val offscreenHistoryItemsTest by testSuite {
                 val item = remember { ReasoningHistoryItemViewModel(0, Duration.ZERO, "") }
                 renderer.Entry(item, 0) {
                     Column {
-                        SelectionContainer { Text(text) }
+                        KodexSelectionContainer { Text(text) }
                         CompactTextButton({ clicks++ }) { Text("Child action") }
                     }
                 }
@@ -113,6 +213,8 @@ val offscreenHistoryItemsTest by testSuite {
             scene.scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
             scene.settle { !scene.overlayTextFocused("Child action") }
             assertFalse(rowFocused(), "SelectionContainer, not the history row, owns drag focus")
+            assertFalse(rowRing())
+            assertTrue(primary in scene.pixels(bounds.center.x.toInt(), bounds.top.toInt()..(bounds.top.toInt() + 1)))
             scene.key(Key.C, ctrl = true)
             assertEquals(text, dispatchHistoryCopy(clipboardTarget))
             assertEquals(1, clicks)

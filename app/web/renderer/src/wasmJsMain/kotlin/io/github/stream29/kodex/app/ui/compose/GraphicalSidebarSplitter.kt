@@ -85,7 +85,8 @@ internal fun GraphicalSidebarSplitter(
 
     val columns = widthPixels / columnPixels
     val atLimit = widthPixels == minimumPixels || widthPixels == maximumPixels
-    val highlight = focused || (adjustable && hovered) || input.active
+    val showFocus = focused && allowsFocusProjection()
+    val highlight = showFocus || (adjustable && hovered) || input.active
     val colors = MaterialTheme.colorScheme
     val line = when {
         !highlight -> colors.outlineVariant
@@ -99,7 +100,7 @@ internal fun GraphicalSidebarSplitter(
                 val x = (size.width.toInt() / 2).toFloat()
                 drawRect(line, Offset(x, 0f), Size(1f, size.height))
                 if (highlight) {
-                    val gripWidth = (if (focused || atLimit) 5.dp else 3.dp).toPx()
+                    val gripWidth = (if (showFocus || atLimit) 5.dp else 3.dp).toPx()
                     val gripHeight = minOf(28.dp.toPx(), size.height)
                     drawRoundRect(
                         line, Offset(x + 0.5f - gripWidth / 2, (size.height - gripHeight) / 2),

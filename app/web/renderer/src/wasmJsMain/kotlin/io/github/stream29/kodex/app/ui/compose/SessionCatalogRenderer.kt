@@ -186,12 +186,21 @@ internal fun CatalogMenuPopup(
                         Modifier.focusRequester(requester).onFocusChanged { if (it.isFocused) focusedKey = key }
                     } ?: Modifier
                 }
+                if (enabledKeys.isEmpty()) {
+                    CompactTextButton(onDismiss, rememberInitialFocusModifier(true, true).sceneFocusAnchor()) {
+                        Text("Close")
+                    }
+                }
             }
         }
         NavigationBackHandler(rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = onDismiss)
     }
     LaunchedEffect(opening, enabledKeys) {
-        if (focusedKey in enabledKeys || enabledKeys.isEmpty()) return@LaunchedEffect
+        if (enabledKeys.isEmpty()) {
+            focusedKey = null
+            return@LaunchedEffect
+        }
+        if (focusedKey in enabledKeys) return@LaunchedEffect
         repeat(3) {
             withFrameNanos { }
             if (focusIndex(0)) return@LaunchedEffect

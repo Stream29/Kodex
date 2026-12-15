@@ -1,24 +1,26 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -72,6 +74,11 @@ public actual fun ComposeApplicationScreen(
         }
     }
 }
+
+internal fun Modifier.workspaceBackground(occluded: Boolean, focused: MutableState<Boolean>): Modifier =
+    onFocusChanged { focused.value = it.hasFocus }
+        .focusProperties { if (occluded) onEnter = { cancelFocusChange() } }
+        .focusGroup()
 
 @Composable
 private fun GraphicalApplication(
@@ -183,7 +190,7 @@ private fun GraphicalApplication(
     val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
     val overlayBack = remember { InSceneOverlayBack() }
     val touchContextMenu = remember { TouchContextMenuCoordinator() }
-    var workspaceHasFocus by remember { mutableStateOf(false) }
+    val scene = LocalSceneFocusScope.current
     Surface(Modifier.fillMaxSize()) {
         CompositionLocalProvider(
             LocalMermaidCache provides mermaidCache,
@@ -197,8 +204,7 @@ private fun GraphicalApplication(
         ) {
         Box(Modifier.fillMaxSize().touchContextMenuRoot(touchContextMenu)) {
             Column(
-                Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent)
-                    .onFocusChanged { workspaceHasFocus = it.hasFocus }.focusGroup(),
+                Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent),
             ) {
                 WorkspaceTopBar({ openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } }) { tabMaximum ->
                     ApplicationTabBarContent(
@@ -269,6 +275,8 @@ private fun GraphicalApplication(
                     }
                     val activeEnlarged: EnlargedPreview? = if (enlargedHtml) EnlargedHtml else mermaid
                     val hasEnlargedPreview = activeEnlarged != null
+                    val workspaceFocused = remember { mutableStateOf(false) }
+                    val pageFocused = remember { mutableStateOf(false) }
                     // The button is remounted at a different call site when the preview moves.
                     val previewFocusPending = remember(preview, previewFile?.target, htmlPreviewShown) {
                         mutableStateOf(false)
@@ -338,9 +346,9 @@ private fun GraphicalApplication(
                         model.toggleExpanded()
                         previewFocusPending.value = true
                     }
-                    val modalCovered by rememberUpdatedState(isCoveredByModalSceneOverlay())
+                    val modalCovered = scene?.isTop == false
                     fun stillCurrent(): Boolean = viewModel.navigation.value.selectedTab === tab &&
-                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null && !modalCovered
+                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null && scene?.isTop != false
                     var restore by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
                         mutableStateOf<Pair<EnlargedMermaid, HTMLElement>?>(null)
                     }
@@ -372,7 +380,7 @@ private fun GraphicalApplication(
                         restore = null
                         // A new Compose target can own the very same canvas after the viewer detaches.
                         val (returning, host) = pending
-                        if (!stillCurrent() || mermaid != null || workspaceHasFocus || workspaceFocusHost() !== host) {
+                        if (!stillCurrent() || mermaid != null || scene?.hasFocus == true || workspaceFocusHost() !== host) {
                             return@LaunchedEffect
                         }
                         val origin = returning.previewOrigin
@@ -398,8 +406,8 @@ private fun GraphicalApplication(
                                         else collapsePanel(ToolWindowSide.Right)
                                     },
                                     onToggleExpanded = ::togglePreviewExpansion,
-                                    focusExpansionButton = activeEnlarged !is EnlargedMermaid && overlaysUncovered &&
-                                        (previewFocusPending.value || enlargedHtml && !workspaceHasFocus),
+                                    focusExpansionButton = activeEnlarged !is EnlargedMermaid && overlaysUncovered && !modalCovered &&
+                                        (previewFocusPending.value || enlargedHtml && (workspaceFocused.value || scene?.hasFocus != true)),
                                     onExpansionButtonFocused = { previewFocusPending.value = false },
                                 )
                             }
@@ -548,6 +556,7 @@ private fun GraphicalApplication(
                             }
                         }
                     }
+                    Box(Modifier.fillMaxSize().workspaceBackground(hasEnlargedPreview, workspaceFocused)) {
                     Row(Modifier.fillMaxSize()) {
                         ComposeToolWindowRail(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
@@ -568,6 +577,7 @@ private fun GraphicalApplication(
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
+                            Box(Modifier.fillMaxSize().workspaceBackground(drawerSide != null, pageFocused)) {
                             ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
                                 newSession = { draft, submit ->
@@ -648,18 +658,19 @@ private fun GraphicalApplication(
                                         val lifecycle = frame.navigation.selectedTab?.lifecycle?.collectAsState()?.value
                                         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                                             if (lifecycle is PersistedSessionLifecycleState.Failed) {
-                                                SelectionContainer { Text(detail, color = MaterialTheme.colorScheme.error) }
+                                                KodexSelectionContainer { Text(detail, color = MaterialTheme.colorScheme.error) }
                                             } else {
                                                 Text(detail)
                                             }
                                             if (onRetry != null) {
                                                 val (focus, border) = kodexFocusBorder(tone = FocusRingTone.OnPrimary)
-                                                Button(onClick = onRetry, modifier = focus, border = border) { Text("Retry") }
+                                                Button(onClick = onRetry, modifier = focus.sceneFocusAnchor(), border = border) { Text("Retry") }
                                             }
                                         }
                                     })
                                 },
                             )
+                            }
                             if (drawerSide != null) {
                                 val isLeft = drawerSide == ToolWindowSide.Left
                                 val columns = if (isLeft) configuration.leftWidth else configuration.rightWidth
@@ -672,21 +683,25 @@ private fun GraphicalApplication(
                                         enabled = enabled,
                                         onClose = { collapsePanel(drawerSide) },
                                     )
-                                    val dismissFocus = remember { FocusRequester() }
-                                    // A Canvas with no focused Compose child bypasses onKeyEvent.
-                                    LaunchedEffect(enabled, workspaceHasFocus, restore) {
-                                        if (enabled && !workspaceHasFocus && restore == null) {
+                                    val active = if (isLeft) configuration.activeLeft else configuration.activeRight
+                                    fun shouldTransfer() = enabled && restore == null && mermaid == null &&
+                                        stillCurrent() && (pageFocused.value || scene?.hasFocus != true)
+                                    val transfer = shouldTransfer()
+                                    LaunchedEffect(transfer, drawerSide, active) {
+                                        if (transfer) {
                                             withFrameNanos { }
-                                            if (!workspaceHasFocus && restore == null && stillCurrent() && mermaid == null) {
-                                                dismissFocus.requestFocus()
+                                            if (shouldTransfer()) {
+                                                focusRail(drawerSide, active)
                                             }
                                         }
                                     }
                                     Box(
                                         Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f))
-                                            .focusRequester(dismissFocus)
-                                            .clickable(onClickLabel = "Dismiss sidebar") { collapsePanel(drawerSide) }
-                                            .semantics { contentDescription = "Dismiss sidebar" },
+                                            .pointerInput(drawerSide) { detectTapGestures { collapsePanel(drawerSide) } }
+                                            .semantics {
+                                                contentDescription = "Dismiss sidebar"
+                                                onClick { collapsePanel(drawerSide); true }
+                                            },
                                     )
                                     Surface(
                                         Modifier.align(if (isLeft) Alignment.CenterStart else Alignment.CenterEnd)
@@ -734,6 +749,7 @@ private fun GraphicalApplication(
                     if (rightDocked) Splitter(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
+                    }
                     if (activeEnlarged != null) {
                         // A Drawer introduced by a viewport resize still belongs below the preview.
                         key(drawerSide != null) {
@@ -750,8 +766,8 @@ private fun GraphicalApplication(
                                     onClose = close,
                                 )
                                 Surface(
-                                    Modifier.matchParentSize().zIndex(2f)
-                                        .clickable(interactionSource = null, indication = null, onClick = {}),
+                                    // The non-clickable Material surface intercepts background hits.
+                                    Modifier.matchParentSize().zIndex(2f),
                                     color = MaterialTheme.colorScheme.surfaceContainer,
                                 ) {
                                     when (activeEnlarged) {

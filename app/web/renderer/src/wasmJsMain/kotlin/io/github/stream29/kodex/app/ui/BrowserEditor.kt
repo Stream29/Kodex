@@ -34,6 +34,9 @@ import androidx.compose.ui.viewinterop.HtmlElementView
 import androidx.navigationevent.DirectNavigationEventInput
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import io.github.stream29.kodex.app.ui.browser.BrowserInputFontFamily
+import io.github.stream29.kodex.app.ui.compose.LocalSceneFocusScope
+import io.github.stream29.kodex.app.ui.compose.SceneFocusScope
+import io.github.stream29.kodex.app.ui.compose.allowsFocusProjection
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.browser.document
 import kotlinx.browser.window
@@ -70,7 +73,8 @@ internal fun BrowserUiEditor(
     val interactive = enabled && !obscured
     val sendHint = LocalBrowserEditorSendHint.current
     val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline, submitKey, sendHint))
-    val bridge = remember { BrowserEditorBridge() }
+    val scene = LocalSceneFocusScope.current
+    val bridge = remember { BrowserEditorBridge(scene) }
     val focus = remember { FocusRequester() }
     BindUiEditorFocus {
         if (!policy.enabled) false else try { focus.requestFocus() } catch (_: IllegalStateException) { false }
@@ -125,10 +129,23 @@ internal fun BrowserUiEditor(
     val interactions = remember { MutableInteractionSource() }
     var focusInteraction by remember { mutableStateOf<FocusInteraction.Focus?>(null) }
     val focusObserver by rememberUpdatedState(LocalEditorFocusChanged.current)
-    DisposableEffect(Unit) { onDispose { focusObserver?.invoke(false) } }
+    DisposableEffect(scene) {
+        if (scene != null) scene.editorCount++
+        onDispose {
+            if (scene != null) {
+                scene.editorCount--
+                if (bridge.composeFocused) scene.editorFocused = false
+            }
+            focusObserver?.invoke(false)
+        }
+    }
     Box(
         Modifier.fillMaxWidth().padding(top = if (label.isEmpty()) 0.dp else 8.dp)
             .focusRequester(focus).onFocusChanged {
+                if (scene != null && bridge.composeFocused != it.isFocused) {
+                    scene.editorFocused = it.isFocused
+                    if (it.isFocused) scene.host.advance()
+                }
                 bridge.composeFocus(it.isFocused)
                 focusObserver?.invoke(it.isFocused)
                 if (it.isFocused && focusInteraction == null) {
@@ -165,8 +182,7 @@ internal fun BrowserUiEditor(
                             if (!bridge.composeFocused) focus.requestFocus()
                         }
                         onblur = {
-                            bridge.releaseEnter()
-                            if (bridge.composeFocused) focusManager.clearFocus(force = true)
+                            bridge.nativeBlur(this) { focusManager.clearFocus() }
                         }
                         oninput = {
                             bridge.releaseEnter()
@@ -207,6 +223,7 @@ internal fun BrowserUiEditor(
                     }
                 },
                 update = { input ->
+                    if (!interactive) bridge.deactivate()
                     configureBrowserEditorInteraction(input, enabled, obscured, sendHint)
                     input.readOnly = readOnly
                     input.rows = rows
@@ -243,6 +260,9 @@ internal fun BrowserUiEditor(
             OutlinedTextFieldDefaults.DecorationBox(
                 value = text, enabled = enabled, singleLine = !multiline,
                 visualTransformation = VisualTransformation.None, interactionSource = interactions,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = if (allowsFocusProjection()) colors.primary else colors.outline,
+                ),
                 contentPadding = browserEditorContentPadding(adaptive = adaptive, multiline = multiline),
                 label = if (label.isEmpty()) null else { { Text(label) } },
                 innerTextField = innerField,
@@ -324,7 +344,7 @@ private class EditorMeasurementFrame {
 private data class EditorProjection(val text: String, val cursor: Int, val revision: Long?)
 
 /** The DOM owns editing; this bridge only tracks projection/acknowledgment and mount lifetime. */
-internal class BrowserEditorBridge {
+internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     var composing = false
     private var alive = true
     private var enterReleaseTask: Int? = null
@@ -332,6 +352,9 @@ internal class BrowserEditorBridge {
     private var acceptedRevision: Long? = null
     private var published: Pair<String, Int>? = null
     private var autoFocused = false
+    private var focusEpoch = 0L
+    private var awaitingNativeMount = false
+    private var pendingMountFocus: (() -> Unit)? = null
     private var focusFrame: Int? = null
     private var focusBinding: ((Boolean) -> Unit)? = null
     private var canvasFocusTask: Int? = null
@@ -340,21 +363,60 @@ internal class BrowserEditorBridge {
         private set
 
     fun bindFocus(handler: (Boolean) -> Unit) { focusBinding = handler }
+
+    fun deactivate() {
+        focusEpoch++
+        awaitingNativeMount = false
+        pendingMountFocus = null
+        focusFrame?.let(window::cancelAnimationFrame)
+        focusFrame = null
+        canvasFocusTask?.let(window::clearTimeout)
+        canvasFocusTask = null
+    }
+
+    private fun whileCurrent(action: () -> Unit): () -> Unit {
+        val epoch = focusEpoch
+        val generation = scene?.generation
+        return {
+            if (alive && epoch == focusEpoch && generation == scene?.generation) action()
+        }
+    }
+
     fun rememberCanvasForRelease(input: HTMLTextAreaElement) {
+        deactivate()
         val canvas = editorCanvas(input) ?: return
         releaseCanvasFocus = { restoreReleasedEditorCanvas(canvas, input) }
     }
+
+    fun nativeBlur(input: HTMLTextAreaElement, windowFocused: Boolean = document.hasFocus(), clearFocus: () -> Unit) {
+        releaseEnter()
+        deactivate()
+        // An inactive window can still own the editor and its IME selection.
+        if (!windowFocused && input.nativeFocused()) return
+        if (!composeFocused) return
+        // A page-local focus transfer finishes after blur. Never clear its new owner.
+        editorMicrotask(whileCurrent {
+            if (composeFocused && !input.nativeFocused()) clearFocus()
+        })
+    }
+
     fun composeFocus(focused: Boolean) {
-        if (!alive) return
+        if (!alive || composeFocused == focused) return
+        deactivate()
         composeFocused = focused
+        awaitingNativeMount = focused
         focusBinding?.invoke(focused)
     }
 
     fun restoreCanvasAfterFocusChange(input: HTMLTextAreaElement) {
+        if (!alive || !input.nativeFocused() || !document.hasFocus()) return
         canvasFocusTask?.let(window::clearTimeout)
+        val restore = whileCurrent {
+            if (!composeFocused && input.nativeFocused() && document.hasFocus()) input.focusCanvas()
+        }
         canvasFocusTask = window.setTimeout({
             canvasFocusTask = null
-            if (alive && !composeFocused && input.nativeFocused()) input.focusCanvas()
+            restore()
             null
         }, 0)
     }
@@ -466,41 +528,64 @@ internal class BrowserEditorBridge {
     }
 
     fun focus(input: HTMLTextAreaElement, requested: Boolean) {
-        if (composeFocused && !input.disabled) focusNative(input)
+        if (!alive) return
+        if (awaitingNativeMount && !input.disabled) {
+            // HtmlElementView may finish placement after the frame requested by the
+            // Compose focus callback. Retry the same request, never mint a newer intent.
+            pendingMountFocus?.invoke() ?: focusNative(input)
+        }
         if (!requested || autoFocused) return
         autoFocused = true
-        if (input.disabled || input.nativeFocused()) return
+        if (input.disabled || input.nativeFocused() || composeFocused) return
         // Consume the initial request on this mount. Revealing an editor is not a focus action.
-        focusFrame?.let(window::cancelAnimationFrame)
-        focusFrame = window.requestAnimationFrame {
-            focusFrame = null
-            if (alive && input.isConnected && !input.disabled) input.focus()
-        }
+        scheduleNativeFocus(input)
     }
 
     fun focusNative(input: HTMLTextAreaElement) {
-        if (!alive || !composeFocused || input.nativeFocused()) return
-        if (input.isConnected && !input.disabled) input.focus()
-        if (!input.nativeFocused() && focusFrame == null) {
-            focusFrame = window.requestAnimationFrame {
-                focusFrame = null
-                if (alive && composeFocused && input.isConnected && !input.disabled && !input.nativeFocused()) {
-                    input.focus()
-                }
+        if (!alive || !composeFocused) return
+        // The first explicit focus request can itself give an embedded document focus.
+        if (!input.nativeFocused() && input.isConnected && !input.disabled) focusWithoutScroll(input)
+        if (input.nativeFocused()) {
+            awaitingNativeMount = false
+        } else if (composeFocused && focusFrame == null) {
+            scheduleNativeFocus(input)
+        }
+    }
+
+    private fun scheduleNativeFocus(input: HTMLTextAreaElement) {
+        val previous = deepActiveElement()
+        val windowFocused = document.hasFocus()
+        val explicit = composeFocused
+        val request = whileCurrent {
+            val active = deepActiveElement()
+            // ComposeViewport can acquire its own canvas between the initial SideEffect
+            // and attachment of the HTML leaf. A different input always wins.
+            val sameOwner = active === previous || explicit && active != null &&
+                (previous === document.body || previous == null) && active === editorCanvas(input)
+            if (input.isConnected && !input.disabled && (!windowFocused || document.hasFocus()) &&
+                scene?.isTop != false && scene?.host?.browser?.hostAllowsProjection != false &&
+                sameOwner
+            ) {
+                focusWithoutScroll(input)
+                if (input.nativeFocused()) deactivate()
+            } else if (!sameOwner) {
+                deactivate()
             }
+        }
+        if (explicit) pendingMountFocus = request
+        focusFrame = window.requestAnimationFrame {
+            focusFrame = null
+            request()
         }
     }
 
     fun release() {
         alive = false
+        deactivate()
         releaseEnter()
         releaseCanvasFocus?.invoke()
         releaseCanvasFocus = null
-        focusFrame?.let(window::cancelAnimationFrame)
-        focusFrame = null
         focusBinding = null
-        canvasFocusTask?.let(window::clearTimeout)
-        canvasFocusTask = null
     }
 }
 
@@ -615,11 +700,13 @@ internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
 
 internal fun HTMLElement.nativeFocused(): Boolean = nativeInputFocused(this)
 
+private fun editorMicrotask(action: () -> Unit): Unit = js("queueMicrotask(action)")
+
 private fun nativeInputFocused(input: HTMLElement): Boolean =
     js("input.getRootNode().activeElement === input")
 
 internal fun HTMLElement.focusCanvas() {
-    editorCanvas(this)?.focus()
+    if (document.hasFocus()) editorCanvas(this)?.let(::focusWithoutScroll)
 }
 
 private fun editorCanvas(input: HTMLElement): HTMLElement? = js("""{
@@ -645,12 +732,13 @@ private fun editorCanvas(input: HTMLElement): HTMLElement? = js("""{
     return null;
 }""")
 
-private fun restoreReleasedEditorCanvas(canvas: HTMLElement, input: HTMLTextAreaElement): Unit = js("""{
-    if (canvas.isConnected &&
-        (input.getRootNode().activeElement === input || document.activeElement === document.body)) {
-        canvas.focus();
+private fun restoreReleasedEditorCanvas(canvas: HTMLElement, input: HTMLTextAreaElement) {
+    if (document.hasFocus() && canvas.isConnected &&
+        (input.nativeFocused() || deepActiveElement() === document.body)
+    ) {
+        focusWithoutScroll(canvas)
     }
-}""")
+}
 
 private fun Color.css(): String =
     "rgba(${(red * 255).roundToInt()},${(green * 255).roundToInt()},${(blue * 255).roundToInt()},$alpha)"

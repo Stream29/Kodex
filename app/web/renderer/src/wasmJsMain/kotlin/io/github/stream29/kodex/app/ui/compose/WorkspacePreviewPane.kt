@@ -6,7 +6,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -177,7 +176,7 @@ internal fun WorkspacePreviewPane(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Text(if (review != null) "Review details" else "Preview details", style = MaterialTheme.typography.titleSmall)
-                    SelectionContainer {
+                    KodexSelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (location != null) Text(location)
                             if (payload != null) {
@@ -198,7 +197,7 @@ internal fun WorkspacePreviewPane(
                             }
                         }
                     }
-                    CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End)) { Text("Close") }
+                    CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End).sceneFocusAnchor()) { Text("Close") }
                 }
             }
         }
@@ -270,6 +269,7 @@ private fun WorkspaceReviewSelector(
                         },
                         onClick = { expanded = false; onSelect(index) },
                         modifier = (if (isSelected) Modifier.background(colors.secondaryContainer, shape) else Modifier)
+                            .sceneFocusAnchor(expanded && isSelected)
                             .kodexFocusRing(shape).semantics { this.selected = isSelected },
                     )
                 }
@@ -396,7 +396,7 @@ private fun WorkspaceTextPreview(text: String?) {
         Row(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
             Text(numbers, Modifier.padding(end = 10.dp), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Box(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                SelectionContainer { Text(text, style = style, softWrap = false) }
+                KodexSelectionContainer { Text(text, style = style, softWrap = false) }
             }
         }
     }
