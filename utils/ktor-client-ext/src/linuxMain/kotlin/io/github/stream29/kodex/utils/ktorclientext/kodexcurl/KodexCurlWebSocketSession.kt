@@ -9,14 +9,14 @@ package io.github.stream29.kodex.utils.ktorclientext.kodexcurl
 import io.ktor.utils.io.*
 import io.ktor.utils.io.core.*
 import io.ktor.websocket.*
-import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
-import kotlinx.coroutines.launch
 import libcurl.*
 import kotlin.coroutines.CoroutineContext
 
@@ -27,9 +27,7 @@ internal class KodexCurlWebSocketSession(
     outgoingFramesConfig: ChannelConfig,
     private val curlProcessor: KodexCurlProcessor,
 ) : WebSocketSession, Closeable {
-    private val closed = atomic(false)
     private val socketJob = Job(callContext[Job])
-    private val outgoingChannel = Channel.from<Frame>(outgoingFramesConfig)
 
     override val coroutineContext: CoroutineContext = callContext + socketJob + CoroutineName("kodex-curl-ws")
     override var masking: Boolean
@@ -45,29 +43,18 @@ internal class KodexCurlWebSocketSession(
     override val incoming: ReceiveChannel<Frame>
         get() = websocket.incoming
 
-    override val outgoing: SendChannel<Frame>
-        get() = outgoingChannel
+    override val outgoing: SendChannel<Frame> = curlWebSocketOutgoing(
+        frames = Channel.from(outgoingFramesConfig),
+        onCompletion = { cause ->
+            websocket.close(cause)
+            curlProcessor.cancelWebSocket(websocket)
+            if (cause == null) socketJob.complete() else socketJob.completeExceptionally(cause)
+        },
+        write = ::sendNextFrame,
+    )
 
     override val extensions: List<WebSocketExtension<*>>
         get() = emptyList()
-
-    init {
-        socketJob.invokeOnCompletion { close(it) }
-        launch(CoroutineName("kodex-curl-ws-outgoing")) {
-            try {
-                while (!closed.value) {
-                    sendNextFrame(outgoingChannel.receive())
-                }
-            } catch (cause: Throwable) {
-                close(cause)
-                socketJob.completeExceptionally(cause)
-                if (cause !is CancellationException) {
-                    // Already propagated to socketJob / incoming; avoid leaking unhandled exception
-                    // out of the session scope without closing the peer.
-                }
-            }
-        }
-    }
 
     private suspend fun sendNextFrame(frame: Frame) {
         val flags = if (frame.fin) 0 else CURLWS_CONT
@@ -76,11 +63,7 @@ internal class KodexCurlWebSocketSession(
             FrameType.TEXT -> sendFrame(CURLWS_TEXT or flags, frame.data)
             FrameType.PING -> sendFrame(CURLWS_PING or flags, frame.data)
             FrameType.PONG -> sendFrame(CURLWS_PONG or flags, frame.data)
-            FrameType.CLOSE -> {
-                sendFrame(CURLWS_CLOSE or flags, frame.data)
-                close(null)
-                socketJob.complete()
-            }
+            FrameType.CLOSE -> sendFrame(CURLWS_CLOSE or flags, frame.data)
         }
     }
 
@@ -100,13 +83,35 @@ internal class KodexCurlWebSocketSession(
     }
 
     override fun close() {
-        socketJob.complete()
+        outgoing.close()
     }
+}
 
-    private fun close(cause: Throwable?) {
-        if (!closed.compareAndSet(expect = false, update = true)) return
-        websocket.close(cause)
-        outgoingChannel.cancel()
-        curlProcessor.cancelWebSocket(websocket)
+internal fun CoroutineScope.curlWebSocketOutgoing(
+    frames: Channel<Frame>,
+    onCompletion: (Throwable?) -> Unit,
+    write: suspend (Frame) -> Unit,
+): SendChannel<Frame> {
+    val writer = async(CoroutineName("kodex-curl-ws-outgoing")) {
+        for (frame in frames) {
+            write(frame)
+            if (frame is Frame.Close) return@async frame
+        }
+        null
+    }
+    writer.invokeOnCompletion { cause ->
+        frames.close(cause)
+        frames.cancel()
+        onCompletion(cause)
+    }
+    return object : SendChannel<Frame> by frames {
+        override suspend fun send(element: Frame) {
+            frames.send(element)
+            // Ktor sends Close directly to raw.outgoing before cancelling the raw session.
+            // Await only the FIFO writer, never the session job that owns it.
+            if (element is Frame.Close) {
+                check(writer.await() === element) { "WebSocket writer exited before sending this Close" }
+            }
+        }
     }
 }

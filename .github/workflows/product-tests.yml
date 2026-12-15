@@ -136,6 +136,50 @@ jobs:
       - name: Run and audit real-service suites
         run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --no-build-cache testStorageIntegration -PauditProductTests
 
+  # Kotlin/Native can target Linux ARM64 but cannot compile on the ARM64 runner.
+  link-linux-arm64:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev
+      - run: bash scripts/gradlew-retry-429.sh --no-configuration-cache packageLinuxArm64Tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-tests
+          path: build/distributions/linuxArm64-tests.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  test-linux-arm64:
+    needs: link-linux-arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-arm64-tests
+          path: build/distributions
+      - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: Run and audit cross-linked tests on ARM64
+        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache testNativeHost -PauditProductTests -PproductTestPython=python
+
   platform:
     if: github.event_name == 'workflow_dispatch'
     strategy:
@@ -143,8 +187,8 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            tasks: testNativeHost testWebWasm
-          - runner: ubuntu-24.04-arm
+            tasks: testWebWasm
+          - runner: ubuntu-24.04
             tasks: testNativeHost
           - runner: macos-15
             tasks: testNativeHost

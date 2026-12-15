@@ -286,7 +286,19 @@ internal class ClientAgentFileOperations(
         return withContext(NonCancellable) {
             fs.useSink(output.path, mustCreate = true) { sink ->
                 output.owned = true
-                withContext(caller) { transfer.get(operation.transferId, sink, operation.maxBytes) }
+                withContext(caller) {
+                    try {
+                        transfer.get(operation.transferId, sink, operation.maxBytes)
+                    } catch (failure: Exception) {
+                        // A cancelled transport can report an I/O error, and a broken response
+                        // can cancel its own channel without cancelling the dispatched call.
+                        caller.ensureActive()
+                        if (failure is CancellationException) {
+                            throw IllegalStateException("File download interrupted", failure)
+                        }
+                        throw failure
+                    }
+                }
             }
         }
     }

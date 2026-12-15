@@ -79,6 +79,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -275,26 +276,33 @@ private val stalePart = listOf(
 private class Consumer(private val side: String, val agent: RpcAgentViewModel, private val owner: Job, scope: CoroutineScope) {
     val presentation = assertNotNull(agent.history.presentation)
     private val observed = ConcurrentLinkedQueue<HistoryPresentation>()
+    private val recorded = MutableSharedFlow<HistoryPresentation>(replay = 1)
 
     init {
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { presentation.collect { observed += it } }
+        // A separate StateFlow.first could advance the script and close this consumer before recording the frame.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            presentation.collect {
+                observed += it
+                recorded.emit(it)
+            }
+        }
     }
 
     suspend fun awaitPreview(stream: TurnStream, parts: List<HistoryStreamingPart>) {
         val expected = HistoryStreamingOutput(stream, parts)
-        val frame = checkpoint("$side preview $expected") { presentation.first { it.preview() == expected } }
+        val frame = checkpoint("$side preview $expected") { recorded.first { it.preview() == expected } }
         assertEquals(listOf(prompt), frame.messages(), "Preview must not appear alongside a committed copy")
     }
 
     suspend fun awaitRows(epoch: Long, newestFirst: List<AgentCommit>, withoutPreview: Boolean = false) {
         val frame = checkpoint("$side rows $newestFirst at epoch $epoch") {
-            presentation.first { it.window.generation == epoch && it.messages() == newestFirst }
+            recorded.first { it.window.generation == epoch && it.messages() == newestFirst }
         }
         if (withoutPreview) assertNull(frame.streaming, "Committed and preview rows must hand off atomically")
     }
 
     suspend fun awaitRetirementBeforeCommit() {
-        val frame = checkpoint("$side stream retires before commit") { presentation.first { it.streaming == null } }
+        val frame = checkpoint("$side stream retires before commit") { recorded.first { it.streaming == null } }
         assertEquals(listOf(prompt), frame.messages(), "No assistant row is durable yet")
     }
 

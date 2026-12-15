@@ -34,10 +34,17 @@ kotlin {
             }
             val executable = binaries.getExecutable("debug").linkTaskProvider
             val testName = "${name}Test"
+            val crossLinked = testName == "linuxArm64Test" && "unpackLinuxArm64Tests" in rootProject.tasks.names
             tasks.withType<KotlinNativeTest>().matching { it.name == testName }.configureEach {
-                dependsOn(executable)
-                inputs.file(executable.flatMap { it.outputFile })
-                environment("KODEX_TEST_LAUNCHER", executable.flatMap { it.outputFile }.get().absolutePath)
+                val launcher = if (crossLinked) {
+                    dependsOn(":unpackLinuxArm64Tests")
+                    rootProject.layout.buildDirectory.file("linuxArm64-tests/app-launcher/kodex.kexe").get().asFile
+                } else {
+                    dependsOn(executable)
+                    executable.flatMap { it.outputFile }.get()
+                }
+                inputs.file(launcher)
+                environment("KODEX_TEST_LAUNCHER", launcher.absolutePath)
             }
         }
     }

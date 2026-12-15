@@ -46,6 +46,13 @@ WEBGL_REGRESSIONS = {
     "zeroBoxDefersAttachment",
     "queuedFrameCannotRetargetScene",
 }
+FOCUS_HYGIENE_REGRESSIONS = {
+    "clipTargetReturnsCanvasOnlyWhenStillFocused",
+    "clipTargetFallbackCleansUpWithoutClipboardEvent",
+    "clipTargetDoesNotStealFocusMovedToExternalTextarea",
+    "backingDomInputDisposeReturnsFocusToCanvasAndIsIdempotent",
+    "backingDomInputFocusRafCancelledOnDisposeOrBlur",
+}
 # Legacy alias preserved for callers referencing the original 4 AX regressions.
 REGRESSIONS = AX_REGRESSIONS
 
@@ -64,7 +71,7 @@ LEAVES = {
             "-kotlin_resources.kotlin_resources.zip",
         ),
         "allowedUsages": ("kotlin-api", "kotlin-runtime", "kotlin-multiplatformresourcesjs"),
-        "requiredTests": AX_REGRESSIONS | TEXT_REGRESSIONS | WEBGL_REGRESSIONS,
+        "requiredTests": AX_REGRESSIONS | TEXT_REGRESSIONS | WEBGL_REGRESSIONS | FOCUS_HYGIENE_REGRESSIONS,
     },
     "ui-text": {
         "leaf": "ui-text",
@@ -88,30 +95,30 @@ ACTIVE_RECIPE = {
     "leaf": "ui",
     "pinnedUiWasmVersion": PINNED_UI_WASM_VERSION,
     "pinnedUiTextWasmVersion": PINNED_UI_TEXT_WASM_VERSION,
-    "authorizedCommit": "349392cfc1fe99e82b2859b51292bb03ec43ae1f",
+    "authorizedCommit": "b4093f1e8807a9f38207a060c1c85c462806e038",
     "authorizedFiles": {
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe-kotlin_resources.kotlin_resources.zip": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-kotlin_resources.kotlin_resources.zip": {
             "size": 342,
             "sha256": "ed05e3212875af365fb5ad391fd3ec04864c3d79e868d038f683ff58551dcbaa",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe-sources.jar": {
-            "size": 854788,
-            "sha256": "ec0b7a746f0baf3d8ebc83aabaf0f864bfda9ba49c6e4d0ddf1b3f541eb1dde1",
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807-sources.jar": {
+            "size": 855793,
+            "sha256": "fac9b60060865a1c906418980c608c3e509c7bb42047db1e52be2b82c75d3bcd",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.klib": {
-            "size": 2466194,
-            "sha256": "d16a2e09cc8ef2a42477c6df1b25e0b340a72d08487ac2e503f5488577c24121",
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.klib": {
+            "size": 2471473,
+            "sha256": "eb0426f87951138fd2a700e0b0305defc68d797179fc34d4c894f99185a1c748",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.module": {
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.module": {
             "size": 15189,
-            "sha256": "5ee6f418649548194c9e9377217a918895b2571934825b3cd793ba5fdf39579d",
+            "sha256": "c399d4b861ff16987bf172ac12cf5bfda459c70059459cbadbb537d63265db29",
         },
-        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.349392cfc1fe/ui-wasm-js-1.11.1-kodex.349392cfc1fe.pom": {
-            "size": 6124,
-            "sha256": "8c4036cce3e5e13d1fb651766cf1e4b9bb07e826f8270d0f9f524c5a6f1654ef",
+        "org/jetbrains/compose/ui/ui-wasm-js/1.11.1-kodex.b4093f1e8807/ui-wasm-js-1.11.1-kodex.b4093f1e8807.pom": {
+            "size": 6142,
+            "sha256": "1cbdd6954267a0c3b9f57bd69b1bad16ba1230b0acf7f6e4252588fa6972c9da",
         },
     },
-    "authorizedPayloadSha256": "44d62b0b9973add3b5e4fd822f3c9767d6dc518688845dcb02b9805b31ba46c3",
+    "authorizedPayloadSha256": "7c5b30a81da6583b213a8f5dc2fccaec999e490ade21200550e1ebab818debed",
 }
 
 

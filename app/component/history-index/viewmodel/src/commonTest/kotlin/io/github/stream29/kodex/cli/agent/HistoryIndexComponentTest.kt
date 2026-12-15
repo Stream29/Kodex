@@ -222,10 +222,13 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
         deps.timeline.rangeRead = { throw failure }
         val uncaught = mutableListOf<Throwable>()
         val owner = SupervisorJob()
-        val vm = createHistoryIndexViewModel(deps, CoroutineScope(
+        val ownerScope = CoroutineScope(
             Dispatchers.Unconfined + owner + CoroutineExceptionHandler { _, error -> uncaught += error },
-        ))
+        )
+        val vm = createHistoryIndexViewModel(deps, ownerScope)
         try {
+            // Keep the same live scan active between the one-shot failure and window observations.
+            ownerScope.launch(start = CoroutineStart.UNDISPATCHED) { vm.window.collect {} }
             val initialFailure = withTimeout(5_000) { checkNotNull(vm.loadFailure.first { it != null }) }
             assertEquals("scan failed", initialFailure.message)
             assertIs<IllegalStateException>(initialFailure.cause)

@@ -199,23 +199,20 @@ class ComposePublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Refusing to republish"):
             compose.verify_authorized_digests(wanted_text, {}, recipe=recipe_text)
 
-    def test_requires_all_16_ax_text_and_webgl_regressions_for_ui(self):
+    def test_requires_all_21_ax_text_webgl_and_focus_regressions_for_ui(self):
         required = compose.LEAVES["ui"]["requiredTests"]
         self.assertEqual(len(compose.AX_REGRESSIONS), 4)
         self.assertEqual(len(compose.TEXT_REGRESSIONS), 5)
         self.assertEqual(len(compose.WEBGL_REGRESSIONS), 7)
-        self.assertEqual(len(required), 16)
+        self.assertEqual(len(compose.FOCUS_HYGIENE_REGRESSIONS), 5)
+        self.assertEqual(len(required), 21)
+        self.assertEqual(compose.LEAVES["ui-text"]["requiredTests"], compose.AX_REGRESSIONS | compose.TEXT_REGRESSIONS)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.write_report(root, required)
             self.assertEqual({"tests.xml"}, set(compose.verify_regressions(root, required)))
 
-            # Missing any single WebGL, Text, or AX regression must fail.
-            for probe_name in (
-                next(iter(compose.WEBGL_REGRESSIONS)),
-                next(iter(compose.TEXT_REGRESSIONS)),
-                next(iter(compose.AX_REGRESSIONS)),
-            ):
+            for probe_name in sorted(required):
                 with self.subTest(missing=probe_name):
                     self.write_report(root, required - {probe_name})
                     with self.assertRaisesRegex(ValueError, "required binary regressions"):

@@ -14,6 +14,7 @@ import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.ktor.client.utils.HttpResponseReceived
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -217,6 +218,7 @@ class ClientAgentFileOperationsTest {
         val received = Channel<String>(Channel.UNLIMITED)
         val allowPending = CompletableDeferred<Unit>()
         val allowCancelled = CompletableDeferred<Unit>()
+        val partialResponses = listOf("truncated", "cancel", "cancel-create").associateWith { CompletableDeferred<Unit>() }
         val firstChunk = "new".encodeToByteArray()
         val server = MockBackendWsServer(getFile = { call ->
             val id = call.parameters["transferId"].orEmpty()
@@ -230,16 +232,26 @@ class ClientAgentFileOperationsTest {
                 when (id) {
                     "pending" -> allowPending.await()
                     "cancel", "cancel-create" -> allowCancelled.await()
-                    "truncated" -> error("Injected HTTP disconnect")
+                    "truncated" -> {
+                        partialResponses.getValue(id).await()
+                        error("Injected HTTP disconnect")
+                    }
                     else -> Unit
                 }
             }
         })
+        val http = createClientAgentHttpClient()
         try {
             val backend = server.start()
             val envId = EnvironmentId("vfs-atomics")
+            // Server flush only queues data. Interrupt an observed response, not a pending GET
+            // which a native HTTP stack can transparently reissue after a disconnect.
+            http.monitor.subscribe(HttpResponseReceived) { response ->
+                response.call.request.url.segments.lastOrNull()?.let { partialResponses[it]?.complete(Unit) }
+            }
             val daemon = ClientAgentDaemon(
                 ClientAgentConfig(backend, "vfs-token", envId, "VFS atomics", allowInsecureLoopback = true),
+                httpClient = http,
                 protocolVersion = TestDaemonProtocolVersion,
             )
             try {
@@ -289,6 +301,7 @@ class ClientAgentFileOperationsTest {
                     val callId = dispatch(id, operation)
                     expectRequest(id)
                     if (id.startsWith("cancel")) {
+                        withTimeout(5_000L) { partialResponses.getValue(id).await() }
                         server.cancelCall(envId, callId, "test cancellation")
                         assertIs<EnvironmentCallOutcome.Cancelled>(outcome(callId))
                     } else {
@@ -300,9 +313,11 @@ class ClientAgentFileOperationsTest {
             } finally {
                 allowPending.complete(Unit)
                 allowCancelled.complete(Unit)
+                partialResponses.values.forEach { it.cancel() }
                 daemon.shutdown()
             }
         } finally {
+            http.close()
             server.close()
             deleteRecursively(dir)
         }
