@@ -3,12 +3,15 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.agentstorage.postgres.CorePrivateSequences
+import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlQueryResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlSchemaResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.app.cloudbackend.CloudAuthTables
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
@@ -35,12 +38,9 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
-internal val AgentSqlPrivateRelations: Set<String> = setOf(
-    "event_promises",
-    "await_select_groups",
-    "pending_event_waiters",
-    "pg_wakeup_outbox",
-)
+internal val AgentSqlPrivateRelations: Set<String> =
+    (CorePrivateTables + CorePrivateSequences + CloudAuthTables.map { it.tableName })
+        .mapTo(LinkedHashSet()) { it.lowercase() }
 
 private val AllowedLeadingSqlKeywords: Set<String> = setOf(
     "select",

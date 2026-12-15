@@ -124,7 +124,11 @@ val postgresSchemaTest by testSuite {
                     "agent_commits",
                     "acp_client_configs",
                     "sessions",
+                    "scheduled_jobs",
                     "schedules",
+                    "dynamic_events",
+                    "event_awaits",
+                    "event_interests",
                     "pg_wakeup_outbox",
                 ),
                 tables,
@@ -152,7 +156,10 @@ val postgresSchemaTest by testSuite {
                 val agentRow = AgentsTable.select(
                     AgentsTable.cacheNonce,
                     AgentsTable.completionStatus,
+                    AgentsTable.completionEpoch,
                     AgentsTable.turnClock,
+                    AgentsTable.stoppedThrough,
+                    AgentsTable.activeLeaseId,
                     AgentsTable.frontierKind,
                     AgentsTable.lastErrorTurnClock,
                     AgentsTable.hasPendingAsk,
@@ -161,7 +168,10 @@ val postgresSchemaTest by testSuite {
                     .single()
                 assertEquals(1L, agentRow[AgentsTable.cacheNonce])
                 assertEquals(null, agentRow[AgentsTable.completionStatus])
+                assertEquals(0L, agentRow[AgentsTable.completionEpoch])
                 assertEquals(0L, agentRow[AgentsTable.turnClock])
+                assertEquals(0L, agentRow[AgentsTable.stoppedThrough])
+                assertNull(agentRow[AgentsTable.activeLeaseId])
                 assertEquals(ExecutionFrontierKind.Empty.wireName, agentRow[AgentsTable.frontierKind])
                 assertNull(agentRow[AgentsTable.lastErrorTurnClock])
                 assertFalse(agentRow[AgentsTable.hasPendingAsk])
@@ -554,6 +564,153 @@ val postgresSchemaTest by testSuite {
             db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_root_no_completion_check") }
             val missingRootCompletionCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
             assertTrue(missingRootCompletionCheck.message.orEmpty().contains("agents_root_no_completion_check"))
+        }
+    }
+
+    test("v10 constraints, NO CYCLE sequences, and verifyReadOnlySqlRole strict privilege audit reject leaked grants") {
+        withIsolatedPostgresDatabase(initializeSchema = false, withReadOnlyPool = true) { db ->
+            val role = readPgTestEnv().roCredentials.username
+            val schemaIdent = quotePostgresIdentifier(db.config.schema)
+            val roleIdent = quotePostgresIdentifier(role)
+
+            // Broad PUBLIC defaults prior to schema init must still be locked down by init + grantReadOnlySqlRole.
+            db.transaction {
+                exec("ALTER DEFAULT PRIVILEGES IN SCHEMA $schemaIdent GRANT SELECT ON TABLES TO PUBLIC")
+                exec("ALTER DEFAULT PRIVILEGES IN SCHEMA $schemaIdent GRANT USAGE, SELECT ON SEQUENCES TO PUBLIC")
+            }
+            initializeKodexPostgresSchema(db)
+            assertEquals(10, db.transaction {
+                exec("SELECT version FROM schema_version WHERE singleton") { rs -> check(rs.next()); rs.getInt(1) }
+            })
+            assertTrue(canGrantReadOnlySqlRole(db, role, enforceReadOnlyRole = false))
+            grantReadOnlySqlRole(db, role, enforceReadOnlyRole = false)
+            verifyReadOnlySqlRole(db, role)
+
+            // Verify all three independent NO CYCLE BIGINT sequences exist.
+            val sequences = db.transaction {
+                exec(
+                    """
+                    SELECT c.relname, s.seqcycle
+                    FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_catalog.pg_sequence s ON s.seqrelid = c.oid
+                    WHERE n.nspname = ? AND c.relkind = 'S'
+                      AND c.relname IN ('scheduler_ticket_seq', 'terminal_ref_seq', 'event_await_id_seq')
+                    ORDER BY c.relname
+                    """.trimIndent(),
+                    listOf(VarCharColumnType() to db.config.schema),
+                ) { rs ->
+                    buildMap {
+                        while (rs.next()) put(rs.getString(1), rs.getBoolean(2))
+                    }
+                }.orEmpty()
+            }
+            assertEquals(
+                mapOf(
+                    "event_await_id_seq" to false,
+                    "scheduler_ticket_seq" to false,
+                    "terminal_ref_seq" to false,
+                ),
+                sequences,
+            )
+
+            // Verify v10 CHECK constraints: agents_turn_barrier_check, dynamic_events_shape_check, event_interests_shape_check.
+            db.transaction { rootAgent(1) }
+            fun rejectCheck(sql: String) =
+                assertEquals("23514", assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState, sql)
+            rejectCheck("UPDATE agents SET turn_clock = 1, stopped_through = 0, active_lease_id = NULL WHERE agent_id = 1")
+            rejectCheck("UPDATE agents SET turn_clock = 1, stopped_through = 1, active_lease_id = 'lease-1' WHERE agent_id = 1")
+            rejectCheck("UPDATE agents SET turn_clock = 2, stopped_through = 0, active_lease_id = 'lease-1' WHERE agent_id = 1")
+            rejectCheck("UPDATE agents SET completion_epoch = -1 WHERE agent_id = 1")
+            rejectCheck("INSERT INTO dynamic_events (event_id, payload_json, occurred_at, deadline) VALUES ('agent:1:stopped:1', '{}', NULL, now())")
+            rejectCheck("INSERT INTO dynamic_events (event_id, payload_json) VALUES ('agent:1:stopped:1', '{}')")
+            db.transaction {
+                exec("""INSERT INTO dynamic_events (event_id, payload_json) VALUES ('terminal:running:exited', '{"dispatchTicket":"t"}')""")
+            }
+            for (binding in listOf("""{"attachmentGeneration":1}""", """{"invocationId":"inv"}""", """{"invocationId":"inv","attachmentGeneration":0.5}""")) {
+                rejectCheck(
+                    """INSERT INTO event_awaits (await_id,mode,principal,host_binding,agent_id,epoch,turn_clock,lease_id,prompt_seq,expires_at,attach_seq,attached_until)
+                       VALUES (101,'acp','agent','$binding',1,1,1,'lease',1,now(),1,now())""",
+                )
+            }
+            for (binding in listOf("{}", """{"invocationId":null}""", """{"invocationId":" "}""", """{"invocationId":1}""")) {
+                rejectCheck(
+                    """INSERT INTO event_awaits (await_id,mode,principal,host_binding,agent_id,epoch,ask_id,attach_seq,attached_until)
+                       VALUES (102,'ask_creator','agent','$binding',1,1,1,1,now())""",
+                )
+            }
+            rejectCheck("INSERT INTO dynamic_events (event_id, payload_json, occurred_at, deadline) VALUES ('agent:1:stopped:1', '{}', now(), now() - interval '1 second')")
+            rejectCheck("INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, claim_token, created_at) VALUES (1, 'bad-claim', '{}', 'tok-only', now())")
+
+            for (grantee in listOf(roleIdent, "PUBLIC")) {
+                for ((table, privilege) in listOf("dynamic_events" to "SELECT(payload_json)", "agents" to "UPDATE(turn_clock)")) {
+                    db.transaction { exec("GRANT $privilege ON TABLE $schemaIdent.$table TO $grantee") }
+                    val err = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+                    assertTrue(table in err.message.orEmpty() && "column" in err.message.orEmpty(), err.message)
+                    if (grantee == "PUBLIC") assertTrue("PUBLIC" in err.message.orEmpty(), err.message)
+                    db.transaction { exec("REVOKE $privilege ON TABLE $schemaIdent.$table FROM $grantee") }
+                    verifyReadOnlySqlRole(db, role)
+                }
+            }
+
+            // 1. Leaked private table SELECT to RO role -> verifyReadOnlySqlRole rejects startup.
+            for (privateTable in CorePrivateTables + "schema_version") {
+                val tbl = "$schemaIdent.${quotePostgresIdentifier(privateTable)}"
+                db.transaction { exec("GRANT SELECT ON TABLE $tbl TO $roleIdent") }
+                val err = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+                assertTrue(privateTable in err.message.orEmpty(), err.message)
+                db.transaction { exec("REVOKE SELECT ON TABLE $tbl FROM $roleIdent") }
+            }
+            verifyReadOnlySqlRole(db, role)
+
+            // 2. Leaked private table SELECT to PUBLIC -> verifyReadOnlySqlRole rejects startup.
+            db.transaction { exec("GRANT SELECT ON TABLE $schemaIdent.dynamic_events TO PUBLIC") }
+            val publicTableErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue("PUBLIC" in publicTableErr.message.orEmpty() && "dynamic_events" in publicTableErr.message.orEmpty(), publicTableErr.message)
+            db.transaction { exec("REVOKE SELECT ON TABLE $schemaIdent.dynamic_events FROM PUBLIC") }
+            verifyReadOnlySqlRole(db, role)
+
+            // 3. Leaked sequence privilege to RO role or PUBLIC -> verifyReadOnlySqlRole rejects startup.
+            for (seq in listOf("terminal_ref_seq", "event_await_id_seq", "scheduler_ticket_seq")) {
+                db.transaction { exec("GRANT USAGE ON SEQUENCE $schemaIdent.$seq TO $roleIdent") }
+                val seqErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+                assertTrue(seq in seqErr.message.orEmpty(), seqErr.message)
+                db.transaction { exec("REVOKE USAGE ON SEQUENCE $schemaIdent.$seq FROM $roleIdent") }
+            }
+            db.transaction { exec("GRANT SELECT ON SEQUENCE $schemaIdent.terminal_ref_seq TO PUBLIC") }
+            val publicSeqErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue("PUBLIC" in publicSeqErr.message.orEmpty() && "terminal_ref_seq" in publicSeqErr.message.orEmpty(), publicSeqErr.message)
+            db.transaction { exec("REVOKE SELECT ON SEQUENCE $schemaIdent.terminal_ref_seq FROM PUBLIC") }
+            verifyReadOnlySqlRole(db, role)
+
+            // 4. Leaked CREATE on schema or write privilege on public relation -> rejected.
+            db.transaction { exec("GRANT CREATE ON SCHEMA $schemaIdent TO $roleIdent") }
+            val createErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue("CREATE" in createErr.message.orEmpty(), createErr.message)
+            db.transaction { exec("REVOKE CREATE ON SCHEMA $schemaIdent FROM $roleIdent") }
+
+            db.transaction { exec("GRANT INSERT ON TABLE $schemaIdent.agents TO $roleIdent") }
+            val writeErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue("INSERT" in writeErr.message.orEmpty(), writeErr.message)
+            db.transaction { exec("REVOKE INSERT ON TABLE $schemaIdent.agents FROM $roleIdent") }
+
+            // PUBLIC access must be rejected even while the read-only role has its own grant.
+            db.transaction { exec("GRANT SELECT ON TABLE $schemaIdent.session_catalog_view TO PUBLIC") }
+            val publicViewErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue(
+                "PUBLIC" in publicViewErr.message.orEmpty() && "session_catalog_view" in publicViewErr.message.orEmpty(),
+                publicViewErr.message,
+            )
+            grantReadOnlySqlRole(db, role, enforceReadOnlyRole = false)
+            verifyReadOnlySqlRole(db, role)
+
+            // Missing required SELECT on a public relation -> rejected.
+            db.transaction { exec("REVOKE SELECT ON TABLE $schemaIdent.session_catalog_view FROM $roleIdent") }
+            val missingErr = assertFailsWith<IllegalStateException> { verifyReadOnlySqlRole(db, role) }
+            assertTrue("session_catalog_view" in missingErr.message.orEmpty(), missingErr.message)
+            db.transaction { exec("GRANT SELECT ON TABLE $schemaIdent.session_catalog_view TO $roleIdent") }
+
+            verifyReadOnlySqlRole(db, role)
         }
     }
 }

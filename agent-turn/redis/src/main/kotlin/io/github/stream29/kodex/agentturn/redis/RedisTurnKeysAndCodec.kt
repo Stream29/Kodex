@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -47,32 +49,72 @@ internal class RedisTurnKeys(
     val watchdogClaimsKey: String = "$prefix:watchdog:claims"
 }
 
-// Lua reads these top-level clocks without rounding Int64s through cjson's double representation.
-private fun JsonObject.mapClock(field: String, convert: (String) -> JsonPrimitive): JsonObject =
+// Lua reads these top-level Int64 fields without rounding through cjson's double representation.
+private fun JsonObject.mapInt64Field(field: String, convert: (String) -> JsonPrimitive): JsonObject =
     get(field)?.let { JsonObject(this + (field to convert(it.jsonPrimitive.content))) } ?: this
 
 internal fun encodeTurn(state: TurnState.Active): String =
-    TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject.mapClock("turnClock", ::JsonPrimitive)
+    TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject
+        .mapInt64Field("turnClock", ::JsonPrimitive)
         .toString()
 
 internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.Active =
     decodeStoredRecord("turn lease", agentId, key) {
         val state = TurnControlJson.decodeFromJsonElement(
             TurnState.serializer(),
-            TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("turnClock") { JsonPrimitive(it.toLong()) },
+            TurnControlJson.parseToJsonElement(raw).jsonObject
+                .mapInt64Field("turnClock") { JsonPrimitive(it.toLong()) },
         )
         state as? TurnState.Active ?: throw SerializationException("Expected an active turn lease.")
     }
 
 internal fun encodeControl(control: TurnControl): String =
     TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control).jsonObject
-        .mapClock("targetEpoch", ::JsonPrimitive).toString()
+        .mapInt64Field("targetEpoch", ::JsonPrimitive)
+        .mapInt64Field("await_id", ::JsonPrimitive)
+        .toString()
 
-internal fun decodeControl(raw: String, agentId: AgentId, key: String): TurnControl = decodeStoredRecord("turn control", agentId, key) {
-    TurnControlJson.decodeFromJsonElement(
-        TurnControl.serializer(),
-        TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("targetEpoch") { JsonPrimitive(it.toLong()) },
-    ).also(::requireValidControl)
+internal fun decodeControl(raw: String, agentId: AgentId, key: String): TurnControl =
+    decodeStoredRecord("turn control", agentId, key) {
+        TurnControlJson.decodeFromJsonElement(
+            TurnControl.serializer(),
+            TurnControlJson.parseToJsonElement(raw).jsonObject
+                .mapInt64Field("targetEpoch") { JsonPrimitive(it.toLong()) }
+                .mapInt64Field("await_id") { JsonPrimitive(it.toLong()) },
+        ).also(::requireValidControl)
+    }
+
+internal fun decodeQueuedControlEntry(
+    raw: String,
+    index: Int,
+    agentId: AgentId,
+    key: String,
+): QueuedControlEntry = try {
+    QueuedControlEntry.Valid(rawToken = raw, index = index, control = decodeControl(raw, agentId, key))
+} catch (cause: RuntimeException) {
+    val parsedObj = runCatching { TurnControlJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+    val commandId = runCatching { parsedObj?.get("commandId")?.jsonPrimitive?.content }
+        .getOrNull()?.takeIf { it.isNotBlank() }
+    val awaitId = runCatching {
+        parsedObj?.get("await_id")?.jsonPrimitive?.content?.toLongOrNull()?.takeIf { it > 0L }?.let(::AwaitId)
+    }.getOrNull() ?: extractAwaitIdFromCommandId(commandId)
+    QueuedControlEntry.Corrupted(
+        rawToken = raw,
+        index = index,
+        errorMessage = cause.message ?: cause::class.simpleName.orEmpty(),
+        commandId = commandId,
+        awaitId = awaitId,
+    )
+}
+
+private fun extractAwaitIdFromCommandId(commandId: String?): AwaitId? {
+    if (commandId == null) return null
+    val rawId = when {
+        commandId.startsWith("wait:") -> commandId.removePrefix("wait:")
+        commandId.startsWith("wait-retry:") -> commandId.removePrefix("wait-retry:").substringBefore(':')
+        else -> return null
+    }
+    return rawId.toLongOrNull()?.takeIf { it > 0L }?.let(::AwaitId)
 }
 
 private inline fun <T> decodeStoredRecord(kind: String, agentId: AgentId, key: String, decode: () -> T): T =

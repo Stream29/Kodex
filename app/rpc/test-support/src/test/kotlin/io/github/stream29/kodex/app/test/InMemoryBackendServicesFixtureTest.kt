@@ -273,11 +273,13 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         )
                         val awaited = async { backend.agent.awaitAskUserAnswer(rootId, ask.askId, askEpoch) }
                         val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-                        stateless.submitAskUserAnswer(
+                        val answered = stateless.submitAskUserAnswer(
                             rootId,
                             ask.askId,
-                            TurnControlRequests.SubmitAskUserAnswer("cmd-ask-1", response),
+                            BusinessRequests.SubmitAnswer(askEpoch, response),
                         )
+                        assertEquals(ask.askId, answered.askId)
+                        assertEquals(askEpoch, answered.answer?.resolvedEpoch)
                         assertEquals(response, awaited.await())
                         assertTrue(notifications.any { it is Notification.AskUserCreated && it.entry.askId == ask.askId })
 

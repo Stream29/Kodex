@@ -68,11 +68,11 @@ public interface BackendPersistence {
 
     /** Persists the AskUser answer and any Turn wakeup atomically. Returns after commit. */
     public val answerTransaction: AskUserAnswerTransaction
-        get() = AskUserAnswerTransaction { storage, askId, response ->
+        get() = AskUserAnswerTransaction { storage, askId, response, expectedRevertClock ->
             val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {
                 "Agent ${storage.agentId} storage is read-only."
             }
-            mutable.answerAskUser(askId, response)
+            mutable.answerAskUser(askId, response, expectedRevertClock = expectedRevertClock)
         }
 
     /** Live typed single-stream reader supplied by the hosting backend (e.g., RedisStreamingStore). */

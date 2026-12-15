@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlinx.serialization.EncodeDefault
@@ -88,6 +90,12 @@ public sealed interface TurnControl {
         public val events: List<AgentCommit.Steerable>,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("source_event_id") public val sourceEventId: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("owner_agent_id") public val ownerAgentId: AgentId? = null,
     ) : TurnControl
 
     @Serializable
@@ -106,12 +114,26 @@ public sealed interface TurnControl {
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
+    /** Historical v9 await timeout control; retained for read-only decoding during cutover. */
     @Serializable
     @SerialName("await_timeout")
     public data class AwaitTimeout(
         override val commandId: String,
         override val targetEpoch: RevertClock,
         @SerialName("call_id") public val callId: String,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
+    /** Managed built-in await delivery (`wait:<awaitId>` or single derived retry) with frozen outcome. */
+    @Serializable
+    @SerialName("builtin_await_event")
+    public data class BuiltinAwaitEvent(
+        override val commandId: String,
+        override val targetEpoch: RevertClock,
+        @SerialName("await_id") public val awaitId: AwaitId,
+        @SerialName("call_id") public val callId: String,
+        public val outcome: EventOutcome,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
@@ -185,6 +207,7 @@ public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpoc
     is TurnControl.Steer -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Resume -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.AwaitTimeout -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.BuiltinAwaitEvent -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.ReconfigureExecution -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)

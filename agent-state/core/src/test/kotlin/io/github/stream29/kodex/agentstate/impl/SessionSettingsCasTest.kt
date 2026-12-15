@@ -469,10 +469,10 @@ private class GatedSettingsStorage(
 
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,
-        timestamp: Instant, transform: (KodexAgentSettings) -> KodexAgentSettings?,
+        timestamp: Instant, expectedLeaseId: String?, transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Int? {
         beforeWrite()
-        val index = backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
+        val index = backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform)
         if (index != null) postCommitGate?.also { postCommitGate = null; it.first.complete(Unit); it.second.await() }
         return index
     }

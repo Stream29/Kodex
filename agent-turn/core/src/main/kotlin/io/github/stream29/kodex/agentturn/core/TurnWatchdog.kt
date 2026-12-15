@@ -15,12 +15,13 @@ public enum class WatchdogAgentPhase {
     NeedsResume,
 }
 
-/** Read-only projection at [frontier]. A missing Agent is represented by no snapshot. */
+/** Read-only projection at [frontier] plus optional PG-sealed turn clock matched by lease ID. */
 public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
     public val phase: WatchdogAgentPhase,
     public val isError: Boolean = false,
     public val lastErrorTurnClock: TurnClock? = null,
+    public val sealedTurnClock: TurnClock? = null,
 )
 
 /**

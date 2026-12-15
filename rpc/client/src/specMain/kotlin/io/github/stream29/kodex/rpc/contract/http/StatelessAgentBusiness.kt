@@ -55,8 +55,8 @@ public interface StatelessAgentBusiness {
 
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
     public suspend fun submitAskUserAnswer(
-        agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer,
-    ): TurnControlAccepted
+        agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
+    ): AskUserEntry
     public suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
     public suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted
     public suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted

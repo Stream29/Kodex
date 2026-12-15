@@ -365,12 +365,14 @@ private class SafepointOracleModel(
             is TurnRunnerAction.InjectPendingTool -> {
                 if (!leaseHeld && action.callId !in pendingTools) {
                     pendingTools += action.callId
+                    if (turnClock > 0L) turnClock++
                 }
                 lastOutcome = StepOutcome.Ok
             }
             is TurnRunnerAction.InjectPendingAwait -> {
                 if (!leaseHeld && pendingAwait == null) {
                     pendingAwait = action.callId
+                    if (turnClock > 0L) turnClock++
                 }
                 lastOutcome = StepOutcome.Ok
             }
@@ -621,7 +623,16 @@ private class TurnRunnerSut(
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
                     val current = storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty()
                     if (current.none { it is PendingPlanUpdate && it.callId == action.callId }) {
-                        storage.append(UnstableSnapshot(current + pendingPlanForTest(action.callId)))
+                        val snapshot = UnstableSnapshot(current + pendingPlanForTest(action.callId))
+                        val frontier = storage.currentMainTrackFrontier()
+                        if (frontier.turnClock.value == 0L) {
+                            storage.append(snapshot)
+                        } else {
+                            val lease = "inject-tool-${action.callId}-${frontier.turnClock.value}"
+                            val (_, nextFrontier) = storage.beginTurn(lease)
+                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot), expectedLeaseId = lease)
+                            storage.stopTurn(nextFrontier.turnClock, lease)
+                        }
                     }
                 }
                 lastOutcome = StepOutcome.Ok
@@ -630,7 +641,16 @@ private class TurnRunnerSut(
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
                     val current = storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty()
                     if (current.none { it is PendingAwait }) {
-                        storage.append(UnstableSnapshot(current + pendingAwait(action.callId)))
+                        val snapshot = UnstableSnapshot(current + pendingAwait(action.callId))
+                        val frontier = storage.currentMainTrackFrontier()
+                        if (frontier.turnClock.value == 0L) {
+                            storage.append(snapshot)
+                        } else {
+                            val lease = "inject-await-${action.callId}-${frontier.turnClock.value}"
+                            val (_, nextFrontier) = storage.beginTurn(lease)
+                            storage.commitIfAt(nextFrontier.revertClock, nextFrontier.turnClock, nextFrontier.mainTrackIndex, listOf(snapshot), expectedLeaseId = lease)
+                            storage.stopTurn(nextFrontier.turnClock, lease)
+                        }
                     }
                 }
                 lastOutcome = StepOutcome.Ok
@@ -673,7 +693,11 @@ private class TurnRunnerSut(
                 lastOutcome = when {
                     claims.isEmpty() -> StepOutcome.WatchdogNoEntry
                     claims.single().expiredTurn != null -> StepOutcome.WatchdogEvictedLease
-                    else -> StepOutcome.WatchdogClaimedQueued
+                    else -> {
+                        // Complete queued-only Watchdog handoff so subsequent Drain can acquire a turn lease.
+                        rawStore.wakeWatchdogWorkIfClaimed(claims.single())
+                        StepOutcome.WatchdogClaimedQueued
+                    }
                 }
             }
         }

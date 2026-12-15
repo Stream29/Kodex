@@ -127,7 +127,7 @@ class BusinessV015GoldenTest {
             ser,
             AgentStateSnapshot.AwaitPending(awaits),
             """{"type":"await_pending","events":[""" +
-                """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt","armed_for_agent_id":null,"toolName":"await_event","toolNamespace":null},""" +
+                """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt","toolName":"await_event","toolNamespace":null},""" +
                 """{"type":"spawn_terminal_await","call_id":"spawn","item_id":null,"arguments":{"cmd":"echo done","name":"fixture","timeout":"5","notify_on_exit":true,"workdir":null,"shell":null,"max_output_tokens":"10000"},"terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","started_at":"$startedAt","timeout_at":"$timeoutAt"}]}""",
         )
         val invalid = PendingInvalidToolCall(

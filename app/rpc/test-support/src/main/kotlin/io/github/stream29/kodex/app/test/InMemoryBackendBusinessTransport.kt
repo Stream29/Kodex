@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -238,7 +241,7 @@ private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: Backend
 
     // 202 Accepted turn controls
     control(S.submit) { p, body -> agent.submit(p.agentId, body) }
-    control(S.submitAskUserAnswer) { p, body -> agent.submitAskUserAnswer(p.agentId, p.askId, body) }
+    unary(S.submitAskUserAnswer) { p, body -> agent.submitAskUserAnswer(p.agentId, p.askId, body) }
     control(S.resume) { p, body -> agent.resume(p.agentId, body) }
     control(S.compact) { p, body -> agent.compact(p.agentId, body) }
     control(S.switchLlm) { p, body -> agent.switchLlm(p.agentId, body) }
@@ -496,9 +499,18 @@ private fun classifyError(
             code to BusinessEffect.NotApplied
         }
         failure is AskAnswerRejected -> {
-            val code = if (failure.alreadyAnswered) BusinessErrorCode.ASK_ALREADY_ANSWERED else BusinessErrorCode.ASK_NOT_FOUND
+            val code = when {
+                failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
+                failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
+                else -> BusinessErrorCode.ASK_NOT_FOUND
+            }
             code to BusinessEffect.NotApplied
         }
+        failure is AskUserEntryNotFound -> BusinessErrorCode.ASK_NOT_FOUND to BusinessEffect.NotApplied
+        failure is AskUserAlreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
+        failure is AskUserAlreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED to BusinessEffect.NotApplied
+        failure is IllegalStateException && failure.message?.startsWith("GENERATION_EXHAUSTED:") == true ->
+            BusinessErrorCode.GENERATION_EXHAUSTED to BusinessEffect.NotApplied
         failure is AgentAskDisabled -> BusinessErrorCode.ASK_DISABLED to BusinessEffect.NotApplied
         failure is AgentTurnBusy -> BusinessErrorCode.TURN_BUSY to BusinessEffect.NotApplied
         failure is AgentHistoryBoundaryInvalid -> BusinessErrorCode.INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied

@@ -288,7 +288,7 @@ val fileTransferHubTest by testSuite(compartment = { TestCompartment.RealTime })
             }
             wsClient.webSocket("ws://localhost/workspace-daemon/${id.value}") {
                 send(Frame.Text(
-                    """{"frame_type":"agent_hello","protocolVersion":"${CloudBackendBuildInfo.version}","expectedBackendInstanceId":"${hub.backendInstanceId.value}","environmentId":"${id.value}","displayName":"Current","osPlatform":"Linux","hostname":"current","capabilities":{"maxConcurrentCalls":32},"kodexHome":"/tmp/.kodex"}""",
+                    """{"frame_type":"agent_hello","protocolVersion":"$TestBusinessProtocolVersion","expectedBackendInstanceId":"${hub.backendInstanceId.value}","environmentId":"${id.value}","displayName":"Current","osPlatform":"Linux","hostname":"current","capabilities":{"maxConcurrentCalls":32},"kodexHome":"/tmp/.kodex"}""",
                 ))
                 val rejected = assertIs<EnvironmentControlFrame.HandshakeRejected>(receiveControl())
                 assertEquals(HandshakeErrorCode.INVALID_HELLO, rejected.code)

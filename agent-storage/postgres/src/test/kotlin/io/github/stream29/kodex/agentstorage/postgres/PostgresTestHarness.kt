@@ -136,7 +136,7 @@ internal class PostgresTestDatabase(
 
     // These ordinary cases seed fixed IDs; reset rows, not the initialized schema or its pools.
     suspend fun <T> withCleanAgentData(block: suspend (PostgresDatabase) -> T): T = useLock.withLock {
-        database.transaction { exec("TRUNCATE agents, sessions RESTART IDENTITY CASCADE") }
+        database.transaction { exec("TRUNCATE agents, sessions, dynamic_events, scheduled_jobs RESTART IDENTITY CASCADE") }
         block(database)
     }
 

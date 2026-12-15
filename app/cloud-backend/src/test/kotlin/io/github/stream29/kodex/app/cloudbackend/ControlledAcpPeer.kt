@@ -74,7 +74,7 @@ internal class ControlledAcpPeer(
             }) {
                 socket = this
                 sendControl(EnvironmentControlFrame.AgentHello(
-                    CloudBackendBuildInfo.version, handle.backendInstanceId, id,
+                    TestBusinessProtocolVersion, handle.backendInstanceId, id,
                     "Controlled ACP peer", OsPlatform.Linux, "fixture", FixtureKodexHome,
                 ))
                 val welcome = receiveControl() as EnvironmentControlFrame.BackendWelcome

@@ -108,7 +108,8 @@ val continuationMigrationTest by testSuite {
             assertTrue(retryCode != 0 && "Expected PostgreSQL schema_version = 6, found 7" in retryOutput, retryOutput)
             db.migrate(v7ToV8Migration)
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
             val expected = mapOf(

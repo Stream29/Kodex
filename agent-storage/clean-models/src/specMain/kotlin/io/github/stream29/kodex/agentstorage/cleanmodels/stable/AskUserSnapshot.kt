@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.EncodeDefault
@@ -32,6 +33,10 @@ public data class AskUserAnswer(
     public val response: RequestUserInputResponse,
     @SerialName("answered_at")
     public val answeredAt: Instant,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("resolved_epoch")
+    public val resolvedEpoch: RevertClock? = null,
 )
 
 @Serializable
@@ -42,6 +47,9 @@ public enum class AskUserCancellationReason {
 
     @SerialName("waiter_disconnected")
     WaiterDisconnected,
+
+    @SerialName("reverted")
+    Reverted,
 }
 
 @Serializable
@@ -49,6 +57,10 @@ public data class AskUserCancellation(
     public val reason: AskUserCancellationReason,
     @SerialName("cancelled_at")
     public val cancelledAt: Instant,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("resolved_epoch")
+    public val resolvedEpoch: RevertClock? = null,
 )
 
 /**

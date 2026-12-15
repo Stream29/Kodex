@@ -20,9 +20,13 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.canGrantReadOnlySqlRole
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.OpenAiClient
@@ -450,7 +454,20 @@ internal open class ServeCommand(
                 ensureKodexCloudPostgresSchema(database)
                 runBlocking { migrateCloudProvidersAndSettingsBeforeLoad(database) }
                 pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
-                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
+                    val cloudPrivateTables = CloudAuthTables.mapTo(linkedSetOf()) { it.tableName }
+                    if (canGrantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)) {
+                        grantReadOnlySqlRole(
+                            database = database,
+                            roleName = roUser,
+                            enforceReadOnlyRole = false,
+                            additionalPrivateTables = cloudPrivateTables,
+                        )
+                    }
+                    verifyReadOnlySqlRole(
+                        database = database,
+                        roleName = roUser,
+                        additionalPrivateTables = cloudPrivateTables,
+                    )
                 }
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val oauthHub = CloudOAuthCallbackHub()
@@ -476,6 +493,7 @@ internal open class ServeCommand(
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
+                                    database = database,
                                 )
                                 val streamingStore = RedisStreamingStore(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
@@ -489,6 +507,7 @@ internal open class ServeCommand(
                                     )
                                 }
                                 var acpBridges: AcpBridgeRegistry? = null
+                                var listenHub: PostgresListenHub? = null
                                 try {
                                     withBackendServicesWithPersistence(
                                         createClient = effectiveCreateClient,
@@ -512,11 +531,14 @@ internal open class ServeCommand(
                                                 environmentBridge = environmentBridge,
                                                 injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
                                                 streamPublisher = streaming,
-                                            ).also { acpBridges = it.acpBridgeRegistry }
+                                            ).also { persistence ->
+                                                acpBridges = persistence.acpBridgeRegistry
+                                                listenHub = (persistence as? PostgresBackendPersistence)?.listenHub
+                                            }
                                         },
                                     ) { services ->
                                         withCloudBackendServerInternal(
-                                            protocolVersion = CloudBackendBuildInfo.version,
+                                            protocolVersion = businessProtocolVersion(CloudBackendBuildInfo.version),
                                             config = serverConfig,
                                             database = database,
                                             tokenStore = tokenStore,
@@ -533,6 +555,7 @@ internal open class ServeCommand(
                                             drainSessionsOnShutdown = services::shutdownSessions,
                                             acpBridges = acpBridges,
                                             turnStreaming = streaming,
+                                            listenHub = listenHub,
                                         ) { handle ->
                                             cliLogger.info {
                                                 "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"

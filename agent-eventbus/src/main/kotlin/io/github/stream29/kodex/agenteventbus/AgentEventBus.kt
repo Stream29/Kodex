@@ -6,22 +6,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 
 /** Stateless ingress for external Agent events. Admission never creates an execution owner. */
 public interface AgentEventBus {
-    /** Queue ingress, including [AgentControlSubmission.submitTerminalExited] for terminal outbox delivery. */
+    /** Queue ingress for interactive and system controls. */
     public val controlSubmission: AgentControlSubmission
 
     /** An empty [content] is a no-op. */
     public suspend fun submitUserMessage(agentId: AgentId, content: List<ContentItem>)
 
-    /** Queues a completion notice for [parentAgentId] regardless of completion status. */
-    public suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId)
-
-    /** Writes only the parallel AskUser track; does not enqueue a control or interrupt a turn. */
+    /** Writes only the parallel AskUser track (and registers `Resolved` Pending/Owner); does not interrupt a turn. */
     public suspend fun createAskUser(
         agentId: AgentId,
         questions: RequestUserInputArgs,
@@ -29,14 +27,16 @@ public interface AgentEventBus {
     ): AskUserEntry
 
     /**
-     * Atomically records the first answer. Only an asynchronous
-     * ([AskUserDeliveryMode.SteerTurn]) question records a continuation control in the outbox.
+     * Atomically records the first answer via the unified `Resolved` ledger transition. Only an
+     * asynchronous ([AskUserDeliveryMode.SteerTurn]) question records an Owner outbox wakeup.
      *
      * @throws AskUserEntryNotFound if [askId] does not exist in the current generation.
      * @throws AskUserAlreadyAnswered if [askId] has already been answered.
      */
-    public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
-
-    /** Queues a fired schedule trigger for [agentId]. */
-    public suspend fun submitScheduleTrigger(agentId: AgentId, scheduleId: Long, description: String)
+    public suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+        expectedRevertClock: RevertClock? = null,
+    ): AskUserEntry
 }

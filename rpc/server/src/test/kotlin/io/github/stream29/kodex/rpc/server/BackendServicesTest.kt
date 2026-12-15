@@ -16,6 +16,8 @@ import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -206,9 +208,12 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(global.archiveSession(AgentId(90)).lifecycle.isArchived)
             assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.lifecycle.isArchived }.map { it.rootAgentId })
             assertEquals(listOf(AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId })
-            agent.completeAgent(AgentId(91), BusinessRequests.CompleteAgent())
+            val completed = agent.completeAgent(AgentId(91), BusinessRequests.CompleteAgent())
+            assertEquals(DynamicEventId.Completed(AgentId(91), 0L).encode(), completed.completionEventId)
             assertTrue(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
-            assertTrue(agent.reopenAgent(AgentId(91)).reopened)
+            val reopened = agent.reopenAgent(AgentId(91))
+            assertTrue(reopened.reopened)
+            assertEquals(DynamicEventId.Completed(AgentId(91), 1L).encode(), reopened.completionEventId)
             assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(91))!!.completed)
             assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == AgentId(90) }.lifecycle.isArchived)
             assertFalse(global.unarchiveSession(AgentId(90)).lifecycle.isArchived)
@@ -542,10 +547,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val now = Clock.System.now()
             val created = services.schedules.create(
                 agentId = index,
-                triggerAt = now,
-                cron = null,
+                trigger = ScheduleTriggerSpec.At(now),
                 description = "daily check-in",
-                createdAt = now,
             )
             withTimeout(5.seconds) {
                 while (services.schedules.list(index).isNotEmpty()) delay(10)
@@ -578,10 +581,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val now = Clock.System.now()
             services.schedules.create(
                 agentId = AgentId(index.value + 9999),
-                triggerAt = now,
-                cron = null,
+                trigger = ScheduleTriggerSpec.At(now),
                 description = "orphan",
-                createdAt = now,
             )
             withTimeout(5.seconds) {
                 while (services.schedules.list(AgentId(index.value + 9999)).isNotEmpty()) delay(10)
@@ -590,17 +591,13 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val firstDueAt = Clock.System.now() + 80.milliseconds
             val firstCreated = services.schedules.create(
                 agentId = index,
-                triggerAt = firstDueAt,
-                cron = null,
+                trigger = ScheduleTriggerSpec.At(firstDueAt),
                 description = "retained-on-transient-failure",
-                createdAt = now,
             )
             val secondCreated = services.schedules.create(
                 agentId = index,
-                triggerAt = firstDueAt + 5.milliseconds,
-                cron = null,
+                trigger = ScheduleTriggerSpec.At(firstDueAt + 5.milliseconds),
                 description = "second-due-without-duplicate",
-                createdAt = now,
             )
             callsSinceArmed = 0
             failDeliveryCallsRemaining = 1
@@ -650,9 +647,32 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
 
             val future = Clock.System.now() + 3600.seconds
             val created = global.createSchedule(root, ScheduleTriggerSpec.At(future), "initial")
+            assertEquals(DynamicEventId.Fired(created.scheduleId, 1L).encode(), created.nextFireEventId)
             val updated = global.updateSchedule(created.scheduleId, description = "edited")
             assertEquals("edited", updated.description)
+            assertEquals(created.nextFireEventId, updated.nextFireEventId)
             assertEquals(updated, services.getSchedule(created.scheduleId))
+            val invalidCron = assertFailsWith<IllegalArgumentException> {
+                global.createSchedule(root, ScheduleTriggerSpec.Cron("not a cron"), "bad cron")
+            }
+            assertEquals(
+                BusinessErrorCode.INVALID_SCHEDULE,
+                generateSequence<Throwable>(invalidCron) { it.cause }.filterIsInstance<GlobalOperationRejected>().single().code,
+            )
+            val invalidUpdate = assertFailsWith<IllegalArgumentException> {
+                global.updateSchedule(created.scheduleId, trigger = ScheduleTriggerSpec.Cron("bad"))
+            }
+            assertEquals(
+                BusinessErrorCode.INVALID_SCHEDULE,
+                generateSequence<Throwable>(invalidUpdate) { it.cause }.filterIsInstance<GlobalOperationRejected>().single().code,
+            )
+            val missingSchedule = assertFailsWith<IllegalArgumentException> {
+                global.updateSchedule(created.scheduleId + 9999L, description = "missing")
+            }
+            assertEquals(
+                BusinessErrorCode.SCHEDULE_NOT_FOUND,
+                generateSequence<Throwable>(missingSchedule) { it.cause }.filterIsInstance<GlobalOperationRejected>().single().code,
+            )
             assertTrue(global.deleteSchedule(created.scheduleId))
             assertNull(services.getSchedule(created.scheduleId))
 

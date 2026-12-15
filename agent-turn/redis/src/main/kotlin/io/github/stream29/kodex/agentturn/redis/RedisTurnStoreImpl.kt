@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.PeekedControlEntry
+import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -18,6 +20,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
@@ -73,9 +77,25 @@ internal class RedisTurnStoreImpl(
     override val activeSubscribedChannelCount: Int get() = pubSubBus.activeChannelCount
     override val activeLocalSubscriberCount: Int get() = pubSubBus.activeSubscriberCount
 
+    override val deduplicationTtlMs: Long
+        get() = dedupTtlMs
+
+    override suspend fun currentTimeMs(): Long {
+        checkOpen()
+        return requireNotNull(
+            getConnection().evalLuaScript<String, String, Long>(
+                LUA_CURRENT_TIME_MS,
+                ScriptOutputType.INTEGER,
+                emptyArray(),
+                arrayOf(clockOverride()),
+            ),
+        )
+    }
+
     override suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease {
         val deadline = runTurnScript<Long>(agentId, LUA_START_TURN, ScriptOutputType.INTEGER, encodeTurn(TurnState.Active(leaseId)))
         if (deadline == 0L) throw TurnAlreadyActiveException()
+        if (deadline == -1L) throw TurnRecoveryPendingException()
         return TurnLease(leaseId, deadline, leaseTtlMs)
     }
 
@@ -94,10 +114,18 @@ internal class RedisTurnStoreImpl(
             else -> error("Unexpected finishTurnIfIdle result: $result")
         }
 
-    override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleasePhase =
-        when (val result = runTurnScript<String>(agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE, leaseId.value, "wake")) {
+    override suspend fun releaseAndWake(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stopSettled: Boolean,
+    ): TurnReleasePhase =
+        when (val result = runTurnScript<String>(
+            agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
+            leaseId.value, "wake", if (stopSettled) "1" else "0",
+        )) {
             "OK_ACTIVE" -> TurnReleasePhase.Active
             "OK_CANCELLING" -> TurnReleasePhase.Cancelling
+            "CANCELLING_UNSETTLED" -> throw TurnCancellingException("Turn is cancelling without durable stop settlement")
             "INVALID_TURN" -> throw TurnInvalidException()
             else -> error("Unexpected releaseAndWake result: $result")
         }
@@ -144,15 +172,28 @@ internal class RedisTurnStoreImpl(
         agentId: AgentId,
         control: TurnControl,
         deduplicationScope: ControlDeduplicationScope,
+        notAfterMs: Long?,
     ): ControlAdmission =
         ControlAdmission.valueOf(
             runTurnScript(
                 agentId, LUA_ENQUEUE_CONTROL, ScriptOutputType.VALUE,
-                encodeControl(control), controlFingerprint(control),
+                encodeControl(control), controlFingerprint(control), notAfterMs?.toString().orEmpty(),
                 commandId = control.commandId,
                 deduplicationScope = deduplicationScope,
             ),
         )
+
+    override suspend fun hasAdmissionRecord(
+        agentId: AgentId,
+        deduplicationScope: ControlDeduplicationScope,
+        commandId: String,
+    ): Boolean = runTurnScript<Long>(
+        agentId,
+        LUA_HAS_ADMISSION_RECORD,
+        ScriptOutputType.INTEGER,
+        commandId = commandId,
+        deduplicationScope = deduplicationScope,
+    ) == 1L
 
     override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? {
         val result = runTurnScript<List<String>>(
@@ -161,10 +202,48 @@ internal class RedisTurnStoreImpl(
         checkOwnedResult(result.first())
         val controlsKey = keys.controlsKey(agentId)
         var last: TurnControl? = null
+        var lastRaw = ""
         // A malformed leading Steer or non-selected blocker must not look like no eligible work.
-        for (i in 3 until result.size) last = decodeControl(result[i], agentId, controlsKey)
+        for (i in 3 until result.size) {
+            lastRaw = result[i]
+            last = decodeControl(lastRaw, agentId, controlsKey)
+        }
         if (result[2] == "0") return null
-        return ControlClaim(checkNotNull(last), result[1].toLong(), selection)
+        return ControlClaim(checkNotNull(last), result[1].toLong(), selection, rawToken = lastRaw)
+    }
+
+    override suspend fun peekHeadEntry(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        selection: ControlSelection,
+        allowCancellingForFailTurn: Boolean,
+    ): PeekedControlEntry? {
+        val result = runTurnScript<List<String>>(
+            agentId, LUA_PEEK_HEAD_ENTRY, ScriptOutputType.MULTI,
+            leaseId.value, selection.name, if (allowCancellingForFailTurn) "1" else "0",
+        )
+        checkOwnedResult(result.first())
+        if (result[2] == "0") return null
+        val version = result[1].toLong()
+        val index = result[3].toInt()
+        val raw = result[4]
+        val entry = decodeQueuedControlEntry(raw, index, agentId, keys.controlsKey(agentId))
+        return PeekedControlEntry(entry = entry, version = version, selection = selection)
+    }
+
+    override suspend fun ackControl(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        rawToken: String,
+        expectedVersion: Long?,
+    ): Boolean {
+        val result = runTurnScript<List<String>>(
+            agentId, LUA_ACK_CONTROL, ScriptOutputType.MULTI,
+            leaseId.value, rawToken, expectedVersion?.toString().orEmpty(),
+        )
+        if (result.single() == "CHANGED") return false
+        checkOwnedResult(result.single())
+        return true
     }
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
@@ -201,6 +280,22 @@ internal class RedisTurnStoreImpl(
         val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
         val key = keys.controlsKey(agentId)
         return ControlsSnapshot(result.first().toLong(), result.drop(1).map { decodeControl(it, agentId, key) })
+    }
+
+    override suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot {
+        val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
+        val key = keys.controlsKey(agentId)
+        val version = result.first().toLong()
+        val entries = result.drop(1).mapIndexed { idx, raw -> decodeQueuedControlEntry(raw, idx, agentId, key) }
+        return RawControlsSnapshot(version = version, entries = entries)
+    }
+
+    override suspend fun inspectTurnRecoveryState(agentId: AgentId): TurnRecoveryStatus {
+        val result = runTurnScript<List<String>>(agentId, LUA_INSPECT_TURN_RECOVERY_STATE, ScriptOutputType.MULTI)
+        val live = result[0].takeIf { it.isNotEmpty() }?.let { decodeTurn(it, agentId, keys.turnKey(agentId)) }
+        val retained = result[1].takeIf { it.isNotEmpty() }?.let { decodeTurn(it, agentId, keys.watchdogStatesKey) }
+        val claimed = result[2] == "1"
+        return TurnRecoveryStatus(liveTurn = live, retainedState = retained, hasActiveClaim = claimed)
     }
 
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> =

@@ -74,7 +74,11 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
 private object TestExecClient : SpawnTerminalClient {
     override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = MutableStateFlow(emptyMap())
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart =
         error("This test did not configure daemon command execution.")
 
     override fun close(): Unit = Unit

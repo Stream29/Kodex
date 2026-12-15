@@ -170,8 +170,24 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(AskGet, "Get one AskUserSnapshot entry by its local ask-id.", listOf(agent), askId) {
         validateAskId(positionals.single())
     },
-    CliLeaf(AskAnswer, "Submit a structured answer to an Agent question.", listOf(agent, json, stdin), askId, stdin = textStdin) {
+    CliLeaf(
+        AskAnswer,
+        "Submit a structured answer to an Agent question.",
+        listOf(
+            agent,
+            opt("expected-epoch", "EPOCH", "Expected Agent revert clock epoch for CAS fencing."),
+            json,
+            stdin,
+        ),
+        askId,
+        stdin = textStdin,
+    ) {
         validateAskId(positionals.single())
+        required("--expected-epoch")
+        val rawEpoch = option("--expected-epoch")
+        requireSyntax(rawEpoch != null && rawEpoch.toLongOrNull()?.let { it >= 0L } == true) {
+            "--expected-epoch must be a non-negative integer."
+        }
         either("--json", "--stdin")
     },
     CliLeaf(AskWait, "Wait for an existing AskUser prompt to be answered.", listOf(

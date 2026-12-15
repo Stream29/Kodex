@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -20,6 +22,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
@@ -78,7 +87,9 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -283,40 +294,72 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         val target = selfOrOperatorTarget(args)
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
-        val created = backend.createAskUser(target, parsed, AskUserDeliveryMode.SteerTurn)
-        cliJson(AskUserEntry.serializer(), created)
+        val (created, epoch) = backend.createAskUserWithEpoch(target, parsed, AskUserDeliveryMode.SteerTurn)
+        cliJson(projectAskUserEntryJson(target, created, epoch))
     }
 
     command(CliCommandId.AskList) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
-        cliJson(ListSerializer(AskUserEntry.serializer()), backend.listAskUsers(target))
+        val (entries, epoch) = backend.listAskUsersWithEpoch(target)
+        cliJson(JsonArray(entries.map { projectAskUserEntryJson(target, it, epoch) }))
     }
 
     command(CliCommandId.AskGet) { args ->
         args.operands(1)
         val target = agentOrDefaultTarget(args)
         val askId = parseAskId(args.operand(0, "ask-id"))
-        val entry = backend.listAskUsers(target).firstOrNull { it.askId == askId }
+        val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
-        cliJson(AskUserEntry.serializer(), entry)
+        cliJson(projectAskUserEntryJson(target, entry, epoch))
     }
 
     command(CliCommandId.AskAnswer) { args ->
         args.operands(1)
         val target = agentOrDefaultTarget(args)
         val askId = parseAskId(args.operand(0, "ask-id"))
+        val rawEpoch = args.option("--expected-epoch") ?: cliUsage("Missing required --expected-epoch.")
+        val expectedEpochValue = rawEpoch.toLongOrNull()?.takeIf { it >= 0L }
+            ?: cliUsage("--expected-epoch must be a non-negative integer.")
+        val expectedEpoch = RevertClock(expectedEpochValue)
         val payload = requireJsonObject(args)
         val response = decodeStrictJson(RequestUserInputResponse.serializer(), payload, "Invalid AskUser answer JSON.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "answer") {
-            val accepted = backend.submitAskUserAnswer(target, askId, Uuid.generateV7().toString(), response)
+            val answered = backend.submitAskUserAnswer(target, askId, expectedEpoch, response)
+            val resolvedEventId = answered.answer?.resolvedEpoch?.let {
+                DynamicEventId.Resolved(target, it, answered.askId).encode()
+            }
             buildJsonObject {
                 put("agent_id", target.value)
-                put("ask_id", askId.value)
-                put("command_id", accepted.commandId)
-                put("accepted", true)
+                put("ask_id", answered.askId.value)
+                put("expected_epoch", expectedEpoch.value)
+                if (resolvedEventId == null) put("resolved_event_id", JsonNull) else put("resolved_event_id", resolvedEventId)
+                put("entry", CliJson.encodeToJsonElement(AskUserEntry.serializer(), answered))
             }
         }
+    }
+}
+
+private fun projectAskUserEntryJson(
+    agentId: AgentId,
+    entry: AskUserEntry,
+    currentRevertClock: RevertClock,
+): JsonObject {
+    val base = CliJson.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
+    val resolvedEventId: String? = when {
+        entry.isPending -> DynamicEventId.Resolved(agentId, currentRevertClock, entry.askId).encode()
+        entry.answer != null -> entry.answer?.resolvedEpoch?.let {
+            DynamicEventId.Resolved(agentId, it, entry.askId).encode()
+        }
+        entry.cancelled != null -> entry.cancelled?.resolvedEpoch?.let {
+            DynamicEventId.Resolved(agentId, it, entry.askId).encode()
+        }
+        else -> null
+    }
+    return buildJsonObject {
+        for ((key, value) in base) put(key, value)
+        put("expected_epoch", currentRevertClock.value)
+        if (resolvedEventId != null) put("resolved_event_id", resolvedEventId) else put("resolved_event_id", JsonNull)
     }
 }
 
@@ -512,6 +555,7 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     put("parent_agent_id", reply.parentAgentId.value)
                     put("agent_id", reply.agentId.value)
                     put("submitted", true)
+                    put("completion_event_id", reply.completionEventId ?: DynamicEventId.Completed(reply.agentId, 0L).encode())
                 }
                 is SubagentSpawnResult.Rejected -> throw mapSubagentSpawnRejection(reply.reason)
                 is SubagentSpawnResult.Partial -> throw CliSubagentPartialException(reply)
@@ -692,6 +736,11 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
                 put("outcome", receipt.outcome.wireName)
+                if (receipt.completionEventId != null) {
+                    put("completion_event_id", receipt.completionEventId)
+                } else {
+                    put("completion_event_id", JsonNull)
+                }
             }
         }
     }
@@ -711,6 +760,11 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
                 put("reopened", receipt.reopened)
+                if (receipt.completionEventId != null) {
+                    put("completion_event_id", receipt.completionEventId)
+                } else {
+                    put("completion_event_id", JsonNull)
+                }
             }
         }
     }
@@ -952,6 +1006,12 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         serviceTier = responses?.serviceTier,
         requestUserInputMode = settings.requestUserInputMode,
         running = snapshot.running,
+        active = snapshot.active,
+        turnClock = snapshot.turnClock,
+        currentStopEventId = snapshot.currentStopEventId,
+        lastStopEventId = snapshot.lastStopEventId,
+        nextStopEventId = snapshot.nextStopEventId,
+        completionEventId = if (snapshot.lifecycle != null) null else snapshot.completionEventId,
         lifecycle = snapshot.lifecycle,
         completionStatus = snapshot.completionStatus,
         hasError = snapshot.hasError,
@@ -1123,12 +1183,42 @@ private suspend fun executeSessionAgentEnvelope(
             status = HttpStatusCode.Conflict,
         )
     } catch (ask: AskAnswerRejected) {
-        val (code, msg) = if (ask.alreadyAnswered) {
-            "already_answered" to "The question has already been answered."
-        } else {
-            "ask_not_found" to "The question does not exist on the target Agent."
+        val (code, msg, status) = when {
+            ask.alreadyAnswered -> Triple("already_answered", "The question has already been answered.", HttpStatusCode.Conflict)
+            ask.alreadyCancelled -> Triple("already_cancelled", "The question has already been cancelled.", HttpStatusCode.Conflict)
+            else -> Triple("ask_not_found", "The question does not exist on the target Agent.", HttpStatusCode.NotFound)
         }
-        operationFailure(code, msg, phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
+        operationFailure(code, msg, phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = status)
+    } catch (_: AskUserAlreadyAnswered) {
+        operationFailure("already_answered", "The question has already been answered.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.Conflict)
+    } catch (_: AskUserAlreadyCancelled) {
+        operationFailure("already_cancelled", "The question has already been cancelled.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.Conflict)
+    } catch (_: AskUserEntryNotFound) {
+        operationFailure("ask_not_found", "The question does not exist on the target Agent.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.NotFound)
+    } catch (_: RevertClockMismatchException) {
+        operationFailure(
+            "revert_clock_mismatch",
+            "The expected Agent revert clock epoch does not match the current timeline.",
+            phase,
+            CliOperationOutcome.Rejected,
+            agentId,
+            rootAgentId,
+            status = HttpStatusCode.Conflict,
+        )
+    } catch (eventFailure: DynamicEventException) {
+        if (eventFailure.code == DynamicEventErrorCode.GenerationExhausted) {
+            operationFailure(
+                "generation_exhausted",
+                eventFailure.message ?: "Generation counter exhausted.",
+                phase,
+                CliOperationOutcome.Rejected,
+                agentId,
+                rootAgentId,
+                status = HttpStatusCode.Conflict,
+            )
+        } else {
+            throw eventFailure
+        }
     } catch (_: SubagentCompletionNoticeFailed) {
         operationFailure(
             "completion_notice_failed",

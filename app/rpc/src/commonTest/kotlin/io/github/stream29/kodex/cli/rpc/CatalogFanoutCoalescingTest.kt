@@ -1078,7 +1078,7 @@ private class TestStatelessRuntime(
     override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = emptyFlow()
     override fun observeTurnErrors(agentId: AgentId): Flow<TurnError> = emptyFlow()
     override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted = error("Unused")
-    override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted = error("Unused")
+    override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry = error("Unused")
     override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")
     override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted = error("Unused")

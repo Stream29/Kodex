@@ -23,6 +23,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentCompletion
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ownerEventCommandId
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerBuiltinWaitLockedInTx
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -59,9 +62,16 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             storage.initialize(completionSettings("child"))
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Proceed?")))
             val ask = storage.createAskUser(questions)
+            val eventId = "agent:${child.value}:completed:0"
             val pending = terminalAwait("keep-pending")
-            storage.append(UnstableSnapshot(listOf(pending)))
-            val timeoutId = "await-timeout:1:keep-pending"
+            val wait = db.transaction {
+                registerBuiltinWaitLockedInTx(
+                    db.config.schema, child, RevertClock(1), pending.callId,
+                    emptyList(), pending.timeoutAt, pgClockTimestamp(),
+                ).first
+            }
+            storage.append(UnstableSnapshot(listOf(pending.copy(awaitId = wait))))
+            val countExpiry = "SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire' AND job_key = '${wait.value}'"
             val channel = outboxReadyChannel(db.config.schema)
             db.jdbcDataSource.connection.use { listener ->
                 listener.createStatement().use { it.execute("LISTEN $channel") }
@@ -76,13 +86,13 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                     }
                     db.transaction {
                         assertFalse(assertNotNull(get(child)).completed)
-                        assertEquals(1, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE command_id = '$timeoutId'") { it.next(); it.getInt(1) })
+                        assertEquals(1, exec(countExpiry) { it.next(); it.getInt(1) })
                         exec("ALTER TABLE pg_wakeup_outbox DROP CONSTRAINT reject_parent_wake")
                     }
                     assertFailsWith<IllegalStateException> {
                         db.transaction {
                             assertEquals(
-                                PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true),
+                                PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true, completionEventId = eventId),
                                 markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null),
                             )
                             error("Roll back after enqueue and notify")
@@ -91,16 +101,16 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                     assertTrue(pg.getNotifications(100).orEmpty().isEmpty())
                     assertEquals(ask, storage.getAskUsersAt(Int.MAX_VALUE).single())
                     assertEquals(1, db.transaction {
-                        exec("SELECT count(*) FROM pg_wakeup_outbox WHERE command_id = '$timeoutId'") { it.next(); it.getInt(1) }
+                        exec(countExpiry) { it.next(); it.getInt(1) }
                     })
 
                     assertEquals(
-                        PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true),
+                        PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true, completionEventId = eventId),
                         db.transaction { markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null) },
                     )
                     // Monotonic terminal state: a repeat completion (even with the opposite outcome) does not overwrite or re-notify.
                     assertEquals(
-                        PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = false),
+                        PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = false, completionEventId = eventId),
                         db.transaction { markAgentCompletedInTransaction(child, AgentCompletionOutcome.Failure, "ignored") },
                     )
                     // Pending AskUser and await-timeout remain intact; zero ClearPending or completion-guard rows are written.
@@ -109,7 +119,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(listOf(channel to ""), pg.getNotifications(5_000).orEmpty().map { it.name to it.parameter })
                     db.transaction {
                         assertEquals(AgentCompletionOutcome.Success, assertNotNull(get(child)).completionStatus)
-                        assertEquals(1, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = ${child.value} AND command_id = '$timeoutId'") {
+                        assertEquals(1, exec(countExpiry) {
                             it.next(); it.getInt(1)
                         })
                         assertEquals(0, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE command_id LIKE 'completion-guard:%' OR command_id LIKE 'complete-clear-pending:%'") {
@@ -119,13 +129,13 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                             assertTrue(it.next())
                             assertEquals(parent.value, it.getInt(1))
                             val commandId = it.getString(2)
-                            assertTrue(commandId.startsWith("agent:${child.value}:completed:"))
+                            assertEquals(ownerEventCommandId(eventId, parent), commandId)
                             val command = assertIs<TurnControl.Steer>(
                                 TurnControlJson.decodeFromString(TurnControl.serializer(), it.getString(3)),
                             )
                             assertEquals(commandId, command.commandId)
                             assertEquals(RevertClock(7), command.targetEpoch)
-                            assertEquals(listOf(StableSubagentCompletedEvent(child)), command.events)
+                            assertEquals(listOf(StableSubagentCompletedEvent(child, completionEventId = eventId)), command.events)
                             assertFalse(it.next())
                         }
                     }
@@ -134,7 +144,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                         assertTrue(reopenAgent(child))
                         assertFalse(reopenAgent(child))
                         assertEquals(
-                            PostgresAgentCompletion(AgentCompletionOutcome.Failure, transitioned = true),
+                            PostgresAgentCompletion(AgentCompletionOutcome.Failure, true, 1, "agent:${child.value}:completed:1"),
                             markAgentCompletedInTransaction(child, AgentCompletionOutcome.Failure, "failed after reopen"),
                         )
                         assertEquals(2, exec("SELECT count(DISTINCT command_id) FROM pg_wakeup_outbox WHERE agent_id = ${parent.value}") {
@@ -181,7 +191,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             childStorage.append(UnstableSnapshot(listOf(terminalAwait("child-term"))))
 
             assertEquals(
-                PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true),
+                PostgresAgentCompletion(AgentCompletionOutcome.Success, true, 0, "agent:${child.value}:completed:0"),
                 db.transaction { markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null) },
             )
 
@@ -213,7 +223,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                 }.orEmpty()
                 assertEquals(2, notices.size)
                 assertEquals(
-                    listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "failure after reopen")),
+                    listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "failure after reopen", "agent:${child.value}:completed:1")),
                     notices.last().events,
                 )
             }
@@ -246,7 +256,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
 
             db.transaction {
                 assertEquals(
-                    PostgresAgentCompletion(AgentCompletionOutcome.Success, transitioned = true),
+                    PostgresAgentCompletion(AgentCompletionOutcome.Success, true, 0, "agent:${child.value}:completed:0"),
                     markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null),
                 )
             }
@@ -261,7 +271,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             assertEquals(root, grandchild.rootAgentId)
 
             val rewound = storage.rewind(at)
-            assertEquals(at, rewound.headIndex)
+            assertTrue(rewound.headIndex > at)
             db.transaction {
                 assertEquals(AgentCompletionOutcome.Success, assertNotNull(get(child)).completionStatus)
                 assertEquals(0, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE command_id LIKE 'completion-guard:%' OR command_id LIKE 'complete-clear-pending:%'") {

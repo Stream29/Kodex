@@ -1,11 +1,37 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@file:OptIn(
+    kotlin.time.ExperimentalTime::class,
+    kotlinx.coroutines.ExperimentalCoroutinesApi::class,
+    kotlin.uuid.ExperimentalUuidApi::class,
+)
 
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.agentstorage.cleanmodels.parseDynamicEventIdOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
+import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
+import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeLocks
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventJson
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EmitDynamicEventResult
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.TerminalPreparingPayload
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.confirmTerminalStartedInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.emitDynamicEventInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scanExpiredTerminalPreparingTickets
+import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
+import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
@@ -25,12 +51,14 @@ import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.lettuce.core.Limit
 import io.lettuce.core.Range
 import io.lettuce.core.ScanArgs
 import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
@@ -39,17 +67,28 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.sql.Connection
+import java.time.ZoneOffset
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.toJavaInstant
+import kotlin.uuid.Uuid
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
 private const val ExpiryWakeupSlackMs = 250L
 private const val MinExpiryWakeupMs = 25L
 private const val IndexZsetExpiryPaddingMillis: Long = 60_000L
+private const val FrozenTicketRetentionMillis: Long = 24L * 60L * 60L * 1000L
+private const val ReapBatchSize: Long = 64L
+
+private val TerminalOutboxJson: Json = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+}
 
 internal data class StoredTerminalRecord(
     val summary: EnvironmentTerminalSummary,
@@ -99,12 +138,17 @@ internal sealed interface TerminalHttpReportResult {
 
 @Serializable
 private data class TerminalOutboxEvent(
-    val agentId: Int,
-    val terminalId: EnvironmentTerminalRef,
-    val name: String,
-    val command: String,
+    val ref: EnvironmentTerminalRef,
+    val dispatchTicket: String,
+    val version: Long,
+    val environmentId: String = "",
+    val ownerAgentId: Int? = null,
+    val rootAgentId: Int? = null,
+    val notifyOnExit: Boolean = false,
+    val name: String = "",
+    val command: String = "",
     val status: StableTerminalExitedEvent.Status,
-    val exitCode: Int?,
+    val exitCode: Int? = null,
 )
 
 /**
@@ -145,6 +189,9 @@ internal class EnvironmentTerminalStore(
     private fun envZsetPrefix() = "${prefix()}:env:"
     private fun sessionZsetPrefix() = "${prefix()}:session:"
     private fun leasesKey() = "${prefix()}:leases".encodeToByteArray()
+    private fun hardDeadlinesKey() = "${prefix()}:hard-deadlines".encodeToByteArray()
+    private fun provenanceKey() = "${prefix()}:provenance".encodeToByteArray()
+    private fun frozenTicketKey(ref: EnvironmentTerminalRef) = "${prefix()}:ticket-frozen:${ref.value}".encodeToByteArray()
     private fun pendingEventsKey() = "${prefix()}:terminal-event-outbox".encodeToByteArray()
     private fun channel(ref: EnvironmentTerminalRef) = "${prefix()}:ch:${ref.value}"
     private fun changesPrefix() = "${prefix()}:changes:"
@@ -171,21 +218,27 @@ internal class EnvironmentTerminalStore(
     }
 
     /**
-     * Pre-registers a terminal in `running` state with a 60s rolling lease BEFORE dispatching
-     * `SpawnTerminal` over WSS so immediate HTTP output reports never race with registration.
+     * Reserves a terminal preparing ticket (`ticket_state = "reserved"`) and immutable exit
+     * provenance in Redis WITHOUT adding it to the active lease ZSET or emitting any exit fact.
+     *
+     * Rejects late reservations if the ticket was already frozen or claimed/terminated.
      */
-    suspend fun createPendingRunning(
-        ref: EnvironmentTerminalRef = EnvironmentTerminalRef.random(),
+    suspend fun reserveTerminalTicket(
+        ref: EnvironmentTerminalRef,
+        dispatchTicket: String,
         environmentId: EnvironmentId,
         environmentName: String,
         agentId: AgentId? = null,
+        rootAgentId: AgentId? = null,
+        notifyOnExit: Boolean = true,
         name: String = "",
         command: String,
         cwd: String,
         shell: String? = null,
         ttlSeconds: Long? = null,
-        notifyOnExit: Boolean = true,
+        prepareDeadlineEpochMs: Long? = null,
     ): EnvironmentTerminalSummary {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
         val now = clock.now()
         val nowMs = now.toEpochMilliseconds()
         val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
@@ -194,21 +247,24 @@ internal class EnvironmentTerminalStore(
             ?: command.takeIf(String::isValidIntentName) ?: "Terminal command"
         val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
 
-        conn().evalLuaScript<ByteArray, ByteArray, Long>(
-            LUA_CREATE_PENDING,
+        val rc = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_RESERVE_TICKET,
             ScriptOutputType.INTEGER,
             arrayOf(
                 metaKey(ref),
                 allZsetKey(),
                 envZsetKey(environmentId),
                 sessionKey,
-                leasesKey(),
+                provenanceKey(),
+                frozenTicketKey(ref),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
+                dispatchTicket.encodeToByteArray(),
                 environmentId.value.encodeToByteArray(),
                 environmentName.encodeToByteArray(),
                 (agentId?.value?.toString() ?: "").encodeToByteArray(),
+                (rootAgentId?.value?.toString() ?: "").encodeToByteArray(),
                 resolvedName.encodeToByteArray(),
                 command.encodeToByteArray(),
                 cwd.encodeToByteArray(),
@@ -219,8 +275,17 @@ internal class EnvironmentTerminalStore(
                 (if (notifyOnExit) "1" else "0").encodeToByteArray(),
                 changesPrefix().encodeToByteArray(),
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
+                prepareDeadlineEpochMs?.toString().orEmpty().encodeToByteArray(),
             ),
-        )
+        ) ?: -1L
+        when (rc) {
+            1L -> Unit
+            -1L -> throw IllegalStateException("Terminal preparing ticket for ${ref.value} is frozen and cannot be reserved.")
+            -2L -> throw IllegalStateException("Terminal ticket for ${ref.value} is already dispatching or terminated.")
+            -3L -> throw IllegalStateException("Terminal ticket mismatch while reserving ${ref.value}.")
+            -4L -> throw IllegalStateException("Terminal preparing ticket for ${ref.value} expired.")
+            else -> throw IllegalStateException("Unexpected Redis ticket reservation outcome ($rc) for ${ref.value}.")
+        }
 
         return EnvironmentTerminalSummary(
             ref = ref,
@@ -238,14 +303,113 @@ internal class EnvironmentTerminalStore(
     }
 
     /**
+     * Atomically transitions a prepared terminal ticket from `reserved -> dispatching` and arms
+     * its rolling active lease (and optional `--ttl` hard deadline). Returns `false` if the ticket
+     * is frozen, missing, already claimed/terminated, or carries a different [dispatchTicket].
+     */
+    suspend fun claimDispatchTicket(
+        ref: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        prepareDeadlineEpochMs: Long? = null,
+    ): Boolean {
+        val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
+        return conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_CLAIM_DISPATCH_TICKET,
+            ScriptOutputType.INTEGER,
+            arrayOf(
+                provenanceKey(),
+                frozenTicketKey(ref),
+                metaKey(ref),
+                leasesKey(),
+                hardDeadlinesKey(),
+            ),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                dispatchTicket.encodeToByteArray(),
+                prepareDeadlineEpochMs?.toString().orEmpty().encodeToByteArray(),
+                activeLeaseMs.toString().encodeToByteArray(),
+            ),
+        ) == 1L
+    }
+
+    /**
+     * Atomically freezes an un-dispatched preparing ticket (`absent | reserved -> frozen`) so
+     * concurrent or late callers cannot reserve or dispatch it before PG deletes the preparing row.
+     * Returns `false` if [claimDispatchTicket] already transitioned the ticket to `dispatching`
+     * or if a different ticket owns [ref].
+     */
+    suspend fun freezePreparingTicket(
+        ref: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): Boolean = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+        LUA_FREEZE_PREPARING_TICKET,
+        ScriptOutputType.INTEGER,
+        arrayOf(
+            provenanceKey(),
+            frozenTicketKey(ref),
+            metaKey(ref),
+            bufKey(ref),
+            allZsetKey(),
+            leasesKey(),
+            hardDeadlinesKey(),
+        ),
+        arrayOf(
+            ref.value.encodeToByteArray(),
+            dispatchTicket.encodeToByteArray(),
+            FrozenTicketRetentionMillis.toString().encodeToByteArray(),
+            channel(ref).encodeToByteArray(),
+            changesPrefix().encodeToByteArray(),
+            envZsetPrefix().encodeToByteArray(),
+            sessionZsetPrefix().encodeToByteArray(),
+        ),
+    ) == 1L
+
+    /**
+     * Convenience wrapper for non-PG unit/buffer tests: reserves a random ticket and immediately
+     * claims it into `dispatching` with a 60s rolling lease. Production paths use the two-step PG
+     * preparing ledger + [reserveTerminalTicket] + [claimDispatchTicket].
+     */
+    suspend fun createPendingRunning(
+        ref: EnvironmentTerminalRef = EnvironmentTerminalRef.random(),
+        environmentId: EnvironmentId,
+        environmentName: String,
+        agentId: AgentId? = null,
+        name: String = "",
+        command: String,
+        cwd: String,
+        shell: String? = null,
+        ttlSeconds: Long? = null,
+        notifyOnExit: Boolean = true,
+    ): EnvironmentTerminalSummary {
+        val ticket = Uuid.generateV7().toString()
+        val summary = reserveTerminalTicket(
+            ref = ref,
+            dispatchTicket = ticket,
+            environmentId = environmentId,
+            environmentName = environmentName,
+            agentId = agentId,
+            rootAgentId = null,
+            notifyOnExit = notifyOnExit,
+            name = name,
+            command = command,
+            cwd = cwd,
+            shell = shell,
+            ttlSeconds = ttlSeconds,
+        )
+        check(claimDispatchTicket(ref, ticket)) { "Failed to claim freshly reserved terminal ticket ${ref.value}." }
+        return summary
+    }
+
+    /**
      * Rolls back a pre-registered pending terminal when `SpawnTerminal` fails cleanly before
-     * starting (e.g. offline, bad cwd, tool error). Emits no exit outbox event and revokes any
-     * issued terminal CLI credential.
+     * starting (e.g. offline, bad cwd, tool error). Emits no exit outbox event, freezes the
+     * ticket if supplied, clears provenance/lease, and revokes any issued terminal CLI credential.
      */
     suspend fun rollbackSpawn(
         ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
         agentId: AgentId? = null,
+        dispatchTicket: String? = null,
     ) {
         val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
@@ -258,6 +422,10 @@ internal class EnvironmentTerminalStore(
                 envZsetKey(environmentId),
                 sessionKey,
                 leasesKey(),
+                hardDeadlinesKey(),
+                provenanceKey(),
+                frozenTicketKey(ref),
+                pendingEventsKey(),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
@@ -265,6 +433,8 @@ internal class EnvironmentTerminalStore(
                 environmentId.value.encodeToByteArray(),
                 (agentId?.value?.toString() ?: "").encodeToByteArray(),
                 channel(ref).encodeToByteArray(),
+                (dispatchTicket ?: "").encodeToByteArray(),
+                FrozenTicketRetentionMillis.toString().encodeToByteArray(),
             ),
         )
         onTerminalTerminated(ref)
@@ -275,7 +445,8 @@ internal class EnvironmentTerminalStore(
      *
      * Verifies environment ownership, checks `killed` / `exited` tombstones and `--ttl` hard deadlines,
      * enforces monotonic `offset`, applies idempotent overlap-safe 256 KiB UTF-8-safe head/tail buffering,
-     * refreshes the 60s rolling lease (or seals `exited` with 1m retention), and enqueues exit outbox events.
+     * refreshes the 60s rolling lease (or seals `exited` with 1m retention), and atomically writes ALL
+     * terminal exits (including `notifyOnExit = false` and ownerless terminals) to `terminal-event-outbox`.
      */
     suspend fun acceptHttpReport(
         ref: EnvironmentTerminalRef,
@@ -296,7 +467,9 @@ internal class EnvironmentTerminalStore(
                 allZsetKey(),
                 envZsetKey(callerEnvironmentId),
                 leasesKey(),
+                hardDeadlinesKey(),
                 pendingEventsKey(),
+                provenanceKey(),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
@@ -340,7 +513,8 @@ internal class EnvironmentTerminalStore(
 
     /**
      * Authoritatively transitions a `running` terminal to `killed` with 1m retention tombstone
-     * so subsequent HTTP reports immediately receive `410 Gone` and kill the remote process tree.
+     * so subsequent HTTP reports immediately receive `410 Gone` and kill the remote process tree,
+     * while unconditionally recording the `Killed` fact in `terminal-event-outbox`.
      */
     suspend fun markKilled(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? {
         val nowMs = clock.now().toEpochMilliseconds()
@@ -353,7 +527,9 @@ internal class EnvironmentTerminalStore(
                 bufKey(ref),
                 allZsetKey(),
                 leasesKey(),
+                hardDeadlinesKey(),
                 pendingEventsKey(),
+                provenanceKey(),
             ),
             arrayOf(
                 ref.value.encodeToByteArray(),
@@ -376,15 +552,15 @@ internal class EnvironmentTerminalStore(
     }
 
     /**
-     * Disables future background exit/kill outbox notifications for a running terminal.
-     * Used when a `spawn_terminal` wait settles while still running and `notify_on_exit` is `false`.
+     * Disables future Owner steer notifications for a running terminal (while keeping `Exited`
+     * fact emission intact for any waiting `event_awaits`).
      */
     suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_DISABLE_NOTIFY,
             ScriptOutputType.INTEGER,
-            arrayOf(metaKey(ref)),
-            emptyArray(),
+            arrayOf(metaKey(ref), provenanceKey()),
+            arrayOf(ref.value.encodeToByteArray()),
         )
     }
 
@@ -412,47 +588,257 @@ internal class EnvironmentTerminalStore(
     }
 
     /**
-     * Replays committed terminal outcomes, including after terminal metadata expires.
-     * Retries and concurrent drainers use the same mailbox command ID and payload.
+     * Sole terminal-to-PG exit bridge (§四.4): drains Redis `terminal-event-outbox` into
+     * PostgreSQL `dynamic_events` via [emitDynamicEventInTx] in strict §四.1 lock order
+     * (Owner Tree Shared -> Owner Agent KeyShare -> `dynamic_events`), then atomically ACKs the
+     * outbox entry, `HDEL`s provenance, and removes any residual lease entries.
+     *
+     * Emits for ALL terminal final states (`Exited`, `Killed`, `Disconnected`), setting
+     * `ownerAgentId = null` when `notifyOnExit = false` or when no live owner exists. Never
+     * resurrects retired or GC'd rows (`allowInsertOnEmit = false`).
      */
-    suspend fun deliverPendingTerminalEvents(submission: AgentControlSubmission): Int =
-        deliveryLock.withLock {
-            val async = conn().async()
-            var cursor: ScanCursor = ScanCursor.INITIAL
-            var delivered = 0
-            do {
-                val page = async.hscan(pendingEventsKey(), cursor, ScanArgs.Builder.limit(64))
-                    .awaitRedisCancellable() ?: break
-                for ((ref, payload) in page.map) {
-                    try {
-                        val event = Json.decodeFromString<TerminalOutboxEvent>(payload.decodeToString())
-                        val admission = submission.submitTerminalExited(
-                            AgentId(event.agentId),
-                            "terminal-exit:${event.terminalId.value}",
-                            StableTerminalExitedEvent(
-                                terminalId = event.terminalId,
-                                name = event.name,
-                                command = event.command,
-                                status = event.status,
-                                exitCode = event.exitCode,
-                            ),
+    suspend fun drainTerminalExitOutbox(
+        database: PostgresDatabase,
+        dispatcher: CoroutineDispatcher = database.ioDispatcher,
+    ): Int = deliveryLock.withLock {
+        val async = conn().async()
+        var cursor: ScanCursor = ScanCursor.INITIAL
+        var drained = 0
+        do {
+            val page = async.hscan(pendingEventsKey(), cursor, ScanArgs.Builder.limit(64))
+                .awaitRedisCancellable() ?: break
+            for ((refBytes, payloadBytes) in page.map) {
+                val rawRef = refBytes.decodeToString()
+                try {
+                    val event = try {
+                        TerminalOutboxJson.decodeFromString(
+                            TerminalOutboxEvent.serializer(), payloadBytes.decodeToString(throwOnInvalidSequence = true),
                         )
-                        check(admission == null || admission.isAccepted) {
-                            "Conflicting terminal exit command ${event.terminalId.value}."
+                    } catch (invalid: Exception) {
+                        terminalStoreLogger.error(invalid) { "Invalid exit payload for $rawRef; isolating original entry." }
+                        ackTerminalOutbox(refBytes, payloadBytes, null)
+                        continue
+                    }
+                    if (event.ref.value != rawRef || event.dispatchTicket.isBlank() || event.version < 2 ||
+                        (event.status == StableTerminalExitedEvent.Status.Exited) != (event.exitCode != null)
+                    ) {
+                        terminalStoreLogger.error { "Invalid exit identity, version or status for $rawRef; isolating entry." }
+                        ackTerminalOutbox(refBytes, payloadBytes, null)
+                        continue
+                    }
+                    val verified = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+                        LUA_VERIFY_OUTBOX, ScriptOutputType.INTEGER,
+                        arrayOf(pendingEventsKey(), provenanceKey()),
+                        arrayOf(refBytes, payloadBytes, event.dispatchTicket.encodeToByteArray(), event.version.toString().encodeToByteArray()),
+                    )
+                    if (verified != 1L) {
+                        if (verified == -1L) {
+                            terminalStoreLogger.error { "Exit provenance mismatch for $rawRef; isolating entry." }
+                            ackTerminalOutbox(refBytes, payloadBytes, null)
                         }
-                        // A missing owner is acknowledged without entering a mailbox; completed subagents still receive terminal exits.
-                        async.hdel(pendingEventsKey(), ref).awaitRedisCancellable()
-                        delivered++
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        terminalStoreLogger.warn(failure) { "Terminal event remains pending for ${ref.decodeToString()}" }
+                        continue
+                    }
+                    val eventId = DynamicEventId.Exited(event.ref).encode()
+                    val safeName = event.name.takeIf(String::isValidIntentName)
+                        ?: event.command.takeIf(String::isValidIntentName)
+                        ?: "Terminal command"
+                    val emitResult = database.suspendTransactionRetryingDrift(dispatcher) {
+                        val candidateOwner = event.ownerAgentId?.let(::AgentId)
+                        val preRootId = candidateOwner?.let { lookupRootAgentId(it) }
+                        if (preRootId != null) {
+                            acquireSessionTreeLocks(mapOf(preRootId to TreeLockMode.Shared))
+                        }
+                        val lockedOwner = if (candidateOwner != null && preRootId != null) {
+                            lockAgentsAscending(mapOf(candidateOwner to RowLockMode.KeyShare))[candidateOwner]?.also {
+                                if (it.rootAgentId != preRootId) {
+                                    throw LockOrderDriftException(
+                                        "Terminal ${event.ref.value} owner $candidateOwner root drifted from $preRootId to ${it.rootAgentId}.",
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                        val effectiveOwner = lockedOwner?.agentId?.takeIf { event.notifyOnExit }
+                        val authRootId = lockedOwner?.rootAgentId ?: event.rootAgentId?.let(::AgentId)
+                        val pgNow = pgClockTimestamp()
+                        emitDynamicEventInTx(
+                            schema = database.config.schema,
+                            eventId = eventId,
+                            payload = DynamicEventRecordPayload(
+                                ownerAgentId = effectiveOwner,
+                                authScope = DynamicEventAuthScope(
+                                    rootAgentId = authRootId,
+                                    agentId = candidateOwner,
+                                    parentAgentId = lockedOwner?.parentAgentId,
+                                    environmentId = event.environmentId.takeIf(String::isNotBlank),
+                                ),
+                                body = DynamicEventBody.TerminalExited(
+                                    terminalId = event.ref,
+                                    name = safeName,
+                                    command = event.command,
+                                    status = event.status,
+                                    exitCode = event.exitCode,
+                                ),
+                            ),
+                            now = pgNow,
+                            allowInsertOnEmit = false,
+                            expectedDispatchTicket = event.dispatchTicket,
+                            epochlessOwnerSteer = true,
+                        )
+                    }
+                    val clearProvenance = when (emitResult) {
+                        is EmitDynamicEventResult.Transitioned,
+                        is EmitDynamicEventResult.AlreadyOccurred,
+                        EmitDynamicEventResult.RetiredOrMissing,
+                        -> true
+                        is EmitDynamicEventResult.TicketMismatch -> {
+                            terminalStoreLogger.error { "PG dispatch ticket mismatch for $rawRef; isolating exit." }
+                            false
+                        }
+                    }
+                    ackTerminalOutbox(refBytes, payloadBytes, event.takeIf { clearProvenance })
+                    if (clearProvenance) drained++
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    terminalStoreLogger.warn(failure) { "Terminal exit event remains pending in outbox for $rawRef" }
+                }
+            }
+            cursor = page
+        } while (!cursor.isFinished)
+        drained
+    }
+
+    /**
+     * Reaps terminals whose rolling active lease in [leasesKey] has expired, atomically freezing
+     * a `Disconnected` exit fact into `terminal-event-outbox` before cleaning up Redis metadata,
+     * and then drains the outbox into PostgreSQL via [drainTerminalExitOutbox].
+     */
+    suspend fun reapExpiredTerminals(
+        database: PostgresDatabase,
+        dispatcher: CoroutineDispatcher = database.ioDispatcher,
+    ): Int {
+        val nowMs = clock.now().toEpochMilliseconds()
+        val async = conn().async()
+        var totalReaped = 0
+        while (true) {
+            val due = async.zrangebyscore(
+                leasesKey(),
+                Range.create(Double.NEGATIVE_INFINITY, nowMs.toDouble()),
+                Limit.create(0L, ReapBatchSize),
+            ).awaitRedisCancellable().orEmpty()
+            if (due.isEmpty()) break
+            var reapedThisPass = 0
+            for (raw in due) {
+                val rawStr = raw.decodeToString()
+                val ref = runCatching { EnvironmentTerminalRef(rawStr) }.getOrNull()
+                if (ref == null) {
+                    runCatching { async.zrem(leasesKey(), raw).awaitRedisCancellable() }
+                    continue
+                }
+                val reaped = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+                    LUA_REAP_LEASE,
+                    ScriptOutputType.INTEGER,
+                    arrayOf(
+                        metaKey(ref),
+                        bufKey(ref),
+                        allZsetKey(),
+                        leasesKey(),
+                        hardDeadlinesKey(),
+                        provenanceKey(),
+                        pendingEventsKey(),
+                    ),
+                    arrayOf(
+                        ref.value.encodeToByteArray(),
+                        nowMs.toString().encodeToByteArray(),
+                        channel(ref).encodeToByteArray(),
+                        changesPrefix().encodeToByteArray(),
+                        envZsetPrefix().encodeToByteArray(),
+                        sessionZsetPrefix().encodeToByteArray(),
+                    ),
+                ) == 1L
+                if (reaped) {
+                    onTerminalTerminated(ref)
+                    reapedThisPass++
+                    totalReaped++
+                }
+            }
+            if (reapedThisPass == 0 || due.size < ReapBatchSize.toInt()) break
+        }
+        drainTerminalExitOutbox(database, dispatcher)
+        return totalReaped
+    }
+
+    /**
+     * Scans expired terminal preparing rows in PostgreSQL (`idx_terminal_preparing`), atomically
+     * CAS-freezes each ticket in Redis via [freezePreparingTicket] FIRST, and only upon confirmed
+     * freeze retires the PG row via [retireEventsInStrictOrder] with `allowDeleteTerminalPreparing = true`.
+     * Tickets that already won [claimDispatchTicket] (`dispatching`) are skipped untouched.
+     */
+    suspend fun scanExpiredPreparingTickets(
+        database: PostgresDatabase,
+        dispatcher: CoroutineDispatcher = database.ioDispatcher,
+    ): Int {
+        val cutoff = database.suspendTransaction(dispatcher) { pgClockTimestamp() }
+        var afterDeadline: Instant? = null
+        var afterEventId: String? = null
+        var retired = 0
+        do {
+            val expired = database.suspendTransaction(dispatcher) {
+                scanExpiredTerminalPreparingTickets(cutoff, ReapBatchSize.toInt(), afterDeadline, afterEventId)
+            }
+            if (expired.isEmpty()) break
+            afterDeadline = expired.last().deadline
+            afterEventId = expired.last().eventId
+            for (ticket in expired) {
+                val parsed = parseDynamicEventIdOrNull(ticket.eventId) as? DynamicEventId.Exited ?: continue
+                try {
+                    if (!freezePreparingTicket(parsed.ref, ticket.payload.dispatchTicket)) continue
+                    val didRetire = database.suspendTransactionRetryingDrift(dispatcher) {
+                        retireEventsInStrictOrder(
+                            schema = database.config.schema,
+                            retiringEventIds = setOf(ticket.eventId),
+                            reason = "TERMINAL_PREPARING_EXPIRED",
+                            now = pgClockTimestamp(),
+                            allowDeleteTerminalPreparing = true,
+                        )
+                    }
+                    if (didRetire) retired++
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    terminalStoreLogger.warn(failure) {
+                        "Failed to freeze or retire expired preparing ticket ${ticket.eventId}; will retry."
                     }
                 }
-                cursor = page
-            } while (!cursor.isFinished)
-            delivered
-        }
+            }
+        } while (expired.size == ReapBatchSize.toInt())
+        return retired
+    }
+
+    private suspend fun ackTerminalOutbox(
+        ref: ByteArray,
+        rawPayload: ByteArray,
+        verified: TerminalOutboxEvent?,
+    ) {
+        conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_ACK_OUTBOX,
+            ScriptOutputType.INTEGER,
+            arrayOf(
+                pendingEventsKey(),
+                provenanceKey(),
+                leasesKey(),
+                hardDeadlinesKey(),
+            ),
+            arrayOf(
+                ref,
+                rawPayload,
+                verified?.dispatchTicket.orEmpty().encodeToByteArray(),
+                verified?.version?.toString().orEmpty().encodeToByteArray(),
+            ),
+        )
+    }
 
     private suspend fun readMeta(ref: EnvironmentTerminalRef): Map<String, String> =
         conn().async().hgetall(metaKey(ref)).awaitRedisCancellable().orEmpty().decodeFields()
@@ -608,7 +994,7 @@ internal class EnvironmentTerminalStore(
 
     suspend fun dueHardDeadlines(now: Instant): List<EnvironmentTerminalSummary> {
         val async = conn().async()
-        val rawList = async.zrangebyscore(leasesKey(), Range.create(Double.NEGATIVE_INFINITY, now.toEpochMilliseconds().toDouble()))
+        val rawList = async.zrangebyscore(hardDeadlinesKey(), Range.create(Double.NEGATIVE_INFINITY, now.toEpochMilliseconds().toDouble()))
             .awaitRedisCancellable().orEmpty()
         val stale = mutableListOf<ByteArray>()
         val due = mutableListOf<EnvironmentTerminalSummary>()
@@ -616,7 +1002,7 @@ internal class EnvironmentTerminalStore(
             val summary = runCatching { EnvironmentTerminalRef(raw.decodeToString()) }.getOrNull()?.let { get(it) }
             if (summary == null || summary.lifecycle != TerminalLifecycle.Running) stale += raw else due += summary
         }
-        if (stale.isNotEmpty()) runCatching { async.zrem(leasesKey(), *stale.toTypedArray()).awaitRedisCancellable() }
+        if (stale.isNotEmpty()) runCatching { async.zrem(hardDeadlinesKey(), *stale.toTypedArray()).awaitRedisCancellable() }
         return due
     }
 
@@ -737,23 +1123,107 @@ internal class EnvironmentTerminalStore(
             end
         """.trimIndent()
 
-        private val LUA_CREATE_PENDING = RedisLuaScript(
-            LUA_PUBLISH_CHANGES + "\n" + """
-            local nowMs = tonumber(ARGV[9])
-            local activeLeaseMs = math.floor(tonumber(ARGV[10]))
+        private val LUA_JSON_HELPERS = """
+            local function isPresent(v)
+                return v ~= nil and v ~= cjson.null and v ~= ''
+            end
+            local function intStringOrEmpty(v)
+                if not isPresent(v) then return '' end
+                local n = tonumber(v)
+                if n then return tostring(math.floor(n)) end
+                return tostring(v)
+            end
+            local function buildOutboxPayload(ref, metaKey, provKey, finalStatus, finalExitCode)
+                local rawProv = redis.call('HGET', provKey, ref)
+                local p = rawProv and cjson.decode(rawProv) or nil
+                local dispatchTicket = (p and isPresent(p.dispatchTicket)) and p.dispatchTicket or redis.call('HGET', metaKey, 'dispatchTicket')
+                if not isPresent(dispatchTicket) then dispatchTicket = cjson.null end
+                local version = (p and tonumber(p.version)) or 1
+                local envId = (p and isPresent(p.environmentId)) and tostring(p.environmentId) or (redis.call('HGET', metaKey, 'environmentId') or '')
+                local ownerRaw = (p and isPresent(p.ownerAgentId)) and p.ownerAgentId or redis.call('HGET', metaKey, 'agentId')
+                local ownerNum = isPresent(ownerRaw) and tonumber(ownerRaw) or cjson.null
+                local rootRaw = (p and isPresent(p.rootAgentId)) and p.rootAgentId or redis.call('HGET', metaKey, 'rootAgentId')
+                local rootNum = isPresent(rootRaw) and tonumber(rootRaw) or cjson.null
+                local notifyBool
+                if p and p.notifyOnExit ~= nil and p.notifyOnExit ~= cjson.null then
+                    notifyBool = (p.notifyOnExit == true)
+                else
+                    notifyBool = (redis.call('HGET', metaKey, 'notifyOnExit') == '1')
+                end
+                local name = (p and isPresent(p.name)) and tostring(p.name) or (redis.call('HGET', metaKey, 'name') or '')
+                local command = (p and isPresent(p.command)) and tostring(p.command) or (redis.call('HGET', metaKey, 'command') or '')
+                local payload = cjson.encode({
+                    ref = ref,
+                    dispatchTicket = dispatchTicket,
+                    version = version,
+                    environmentId = envId,
+                    ownerAgentId = ownerNum,
+                    rootAgentId = rootNum,
+                    notifyOnExit = notifyBool,
+                    name = name,
+                    command = command,
+                    status = finalStatus,
+                    exitCode = finalExitCode ~= nil and finalExitCode or cjson.null,
+                })
+                if p and p.ticketState == 'dispatching' then
+                    p.ticketState = 'terminated'
+                    p.exitPayload = payload
+                    redis.call('HSET', provKey, ref, cjson.encode(p))
+                end
+                return payload
+            end
+        """.trimIndent()
+
+        private val LUA_RESERVE_TICKET = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
+            local t = redis.call('TIME')
+            local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
+            if ARGV[17] ~= '' and nowMs >= tonumber(ARGV[17]) then return -4 end
+            if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
+            local existingProv = redis.call('HGET', KEYS[5], ARGV[1])
+            if existingProv then
+                local p = cjson.decode(existingProv)
+                if p.ticketState == 'frozen' then return -1 end
+                if p.dispatchTicket ~= ARGV[2] then return -3 end
+                if p.ticketState ~= 'reserved' then return -2 end
+                if p.prepareDeadlineEpochMs ~= ARGV[17] then return -3 end
+                if redis.call('PTTL', KEYS[1]) <= 0 then return -4 end
+                return 1
+            end
+            local activeLeaseMs = math.floor(tonumber(ARGV[12]))
             local leaseExpireAt = nowMs + activeLeaseMs
-            local hardDeadline = tonumber(ARGV[11])
-            local paddingMs = math.floor(tonumber(ARGV[14]))
+            local hardDeadline = tonumber(ARGV[13])
+            local paddingMs = math.floor(tonumber(ARGV[16]))
             local keyTtl = activeLeaseMs + paddingMs
+            local ownerNum = ARGV[5] ~= '' and tonumber(ARGV[5]) or cjson.null
+            local rootNum = ARGV[6] ~= '' and tonumber(ARGV[6]) or cjson.null
+            local prov = cjson.encode({
+                ticketState = 'reserved',
+                prepareDeadlineEpochMs = ARGV[17],
+                dispatchTicket = ARGV[2],
+                version = 1,
+                environmentId = ARGV[3],
+                ownerAgentId = ownerNum,
+                rootAgentId = rootNum,
+                notifyOnExit = (ARGV[14] == '1'),
+                name = ARGV[7],
+                command = ARGV[8],
+                cwd = ARGV[9],
+                shell = ARGV[10],
+                hardDeadlineMs = hardDeadline or cjson.null,
+            })
+            redis.call('HSET', KEYS[5], ARGV[1], prov)
             redis.call('HSET', KEYS[1],
-                'ref', ARGV[1], 'environmentId', ARGV[2], 'environmentName', ARGV[3],
-                'agentId', ARGV[4], 'name', ARGV[5], 'command', ARGV[6],
-                'cwd', ARGV[7], 'shell', ARGV[8],
+                'ref', ARGV[1], 'dispatchTicket', ARGV[2],
+                'environmentId', ARGV[3], 'environmentName', ARGV[4],
+                'agentId', ARGV[5], 'rootAgentId', ARGV[6],
+                'name', ARGV[7], 'command', ARGV[8],
+                'cwd', ARGV[9], 'shell', ARGV[10],
                 'status', 'running', 'exitCode', '',
                 'totalByteCount', 0, 'headEnd', 0, 'tailStart', 0, 'retainedStartOffset', 0,
-                'createdAtMs', ARGV[9], 'updatedAtMs', ARGV[9],
-                'expiresAtMs', tostring(leaseExpireAt), 'hardDeadlineMs', ARGV[11],
-                'notifyOnExit', ARGV[12])
+                'createdAtMs', ARGV[11], 'updatedAtMs', ARGV[11],
+                'expiresAtMs', tostring(leaseExpireAt), 'hardDeadlineMs', ARGV[13],
+                'notifyOnExit', ARGV[14])
             redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
             local function touchZset(zkey)
                 if zkey ~= '' then
@@ -764,19 +1234,95 @@ internal class EnvironmentTerminalStore(
             touchZset(KEYS[2])
             touchZset(KEYS[3])
             touchZset(KEYS[4])
-            if hardDeadline then redis.call('ZADD', KEYS[5], hardDeadline, ARGV[1]) end
-            publishChanges(ARGV[13], ARGV[2], ARGV[4])
+            publishChanges(ARGV[15], ARGV[3], ARGV[5])
+            return 1
+            """.trimIndent(),
+        )
+
+        private val LUA_CLAIM_DISPATCH_TICKET = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + """
+            local t = redis.call('TIME')
+            local nowMs = t[1] * 1000 + math.floor(t[2] / 1000)
+            if ARGV[3] ~= '' and nowMs >= tonumber(ARGV[3]) then return 0 end
+            if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+            if redis.call('PTTL', KEYS[3]) <= 0 then return 0 end
+            local m = redis.call('HMGET', KEYS[3], 'ref', 'dispatchTicket', 'status', 'expiresAtMs', 'environmentId', 'hardDeadlineMs')
+            if m[1] ~= ARGV[1] or m[2] ~= ARGV[2] or m[3] ~= 'running' then return 0 end
+            if (tonumber(m[4]) or 0) <= nowMs then return 0 end
+            if m[6] ~= '' and (tonumber(m[6]) or 0) <= nowMs then return 0 end
+            local rawProv = redis.call('HGET', KEYS[1], ARGV[1])
+            if not rawProv then return 0 end
+            local p = cjson.decode(rawProv)
+            if p.ticketState ~= 'reserved' or p.dispatchTicket ~= ARGV[2] then return 0 end
+            if p.prepareDeadlineEpochMs ~= ARGV[3] or p.environmentId ~= m[5] or p.version ~= 1 then return 0 end
+            p.ticketState = 'dispatching'
+            p.version = (tonumber(p.version) or 1) + 1
+            redis.call('HSET', KEYS[1], ARGV[1], cjson.encode(p))
+            local activeLeaseMs = math.floor(tonumber(ARGV[4]))
+            local leaseExpireAt = nowMs + activeLeaseMs
+            redis.call('ZADD', KEYS[4], leaseExpireAt, ARGV[1])
+            if isPresent(p.hardDeadlineMs) then
+                local hd = tonumber(p.hardDeadlineMs)
+                if hd then redis.call('ZADD', KEYS[5], hd, ARGV[1]) end
+            end
+            redis.call('HSET', KEYS[3], 'updatedAtMs', tostring(nowMs), 'expiresAtMs', tostring(leaseExpireAt))
+            redis.call('PEXPIRE', KEYS[3], activeLeaseMs)
+            return 1
+            """.trimIndent(),
+        )
+
+        private val LUA_FREEZE_PREPARING_TICKET = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
+            local frozenTtl = math.floor(tonumber(ARGV[3]))
+            if redis.call('EXISTS', KEYS[2]) == 1 then
+                local existing = redis.call('GET', KEYS[2])
+                if existing == ARGV[2] then return 1 else return 0 end
+            end
+            local rawProv = redis.call('HGET', KEYS[1], ARGV[1])
+            if not rawProv then
+                redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
+                return 1
+            end
+            local p = cjson.decode(rawProv)
+            if p.dispatchTicket ~= ARGV[2] then return 0 end
+            if p.ticketState == 'frozen' then
+                redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
+                redis.call('HDEL', KEYS[1], ARGV[1])
+                return 1
+            end
+            if p.ticketState ~= 'reserved' then return 0 end
+            redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
+            redis.call('HDEL', KEYS[1], ARGV[1])
+            local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[3], 'environmentId') or '')
+            local agentId = intStringOrEmpty(p.ownerAgentId)
+            if agentId == '' then agentId = redis.call('HGET', KEYS[3], 'agentId') or '' end
+            local removed = redis.call('DEL', KEYS[3], KEYS[4])
+            removed = removed + redis.call('ZREM', KEYS[5], ARGV[1])
+            if envId ~= '' then removed = removed + redis.call('ZREM', ARGV[6] .. envId .. ':terminals', ARGV[1]) end
+            if agentId ~= '' then removed = removed + redis.call('ZREM', ARGV[7] .. agentId .. ':terminals', ARGV[1]) end
+            redis.call('ZREM', KEYS[6], ARGV[1])
+            redis.call('ZREM', KEYS[7], ARGV[1])
+            if removed > 0 then
+                redis.call('PUBLISH', ARGV[4], 'removed')
+                publishChanges(ARGV[5], envId, agentId)
+            end
             return 1
             """.trimIndent(),
         )
 
         private val LUA_ROLLBACK = RedisLuaScript(
             LUA_PUBLISH_CHANGES + "\n" + """
+            if redis.call('HEXISTS', KEYS[10], ARGV[1]) == 1 then return 0 end
+            if ARGV[6] ~= '' then
+                redis.call('SET', KEYS[9], ARGV[6], 'PX', math.floor(tonumber(ARGV[7])))
+            end
+            redis.call('HDEL', KEYS[8], ARGV[1])
             local removed = redis.call('DEL', KEYS[1], KEYS[2])
             removed = removed + redis.call('ZREM', KEYS[3], ARGV[1])
             removed = removed + redis.call('ZREM', KEYS[4], ARGV[1])
             if KEYS[5] ~= '' then removed = removed + redis.call('ZREM', KEYS[5], ARGV[1]) end
             redis.call('ZREM', KEYS[6], ARGV[1])
+            redis.call('ZREM', KEYS[7], ARGV[1])
             if removed > 0 then
                 redis.call('PUBLISH', ARGV[5], 'removed')
                 publishChanges(ARGV[2], ARGV[3], ARGV[4])
@@ -786,7 +1332,7 @@ internal class EnvironmentTerminalStore(
         )
 
         private val LUA_REPORT = RedisLuaScript(
-            LUA_BUFFER_LAYOUT + "\n" + LUA_STORE_OUTPUT + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
+            LUA_JSON_HELPERS + "\n" + LUA_BUFFER_LAYOUT + "\n" + LUA_STORE_OUTPUT + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
             local status = redis.call('HGET', KEYS[1], 'status')
             if not status then return {410, 0, 0} end
             local envId = redis.call('HGET', KEYS[1], 'environmentId')
@@ -813,34 +1359,25 @@ internal class EnvironmentTerminalStore(
                     if redis.call('PTTL', sessionKey) < keyTtl then redis.call('PEXPIRE', sessionKey, keyTtl) end
                 end
             end
-            local function enqueueOutboxIfNeeded(finalStatus, finalExitCode)
-                if agentId ~= '' and redis.call('HGET', KEYS[1], 'notifyOnExit') == '1' then
-                    local payload = cjson.encode({
-                        agentId = tonumber(agentId),
-                        terminalId = ARGV[1],
-                        name = redis.call('HGET', KEYS[1], 'name') or '',
-                        command = redis.call('HGET', KEYS[1], 'command') or '',
-                        status = finalStatus,
-                        exitCode = finalExitCode or cjson.null
-                    })
-                    redis.call('HSET', KEYS[6], ARGV[1], payload)
-                    return 1
-                end
-                return 0
+            local function enqueueOutbox(finalStatus, finalExitCode)
+                local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[8], finalStatus, finalExitCode)
+                redis.call('HSETNX', KEYS[7], ARGV[1], payload)
+                return 1
             end
             local hardDeadline = tonumber(redis.call('HGET', KEYS[1], 'hardDeadlineMs'))
             if hardDeadline and nowMs >= hardDeadline then
                 local expireAt = nowMs + retentionMs
-                local enqueued = enqueueOutboxIfNeeded('killed', nil)
+                enqueueOutbox('killed', nil)
                 redis.call('HSET', KEYS[1], 'status', 'killed', 'exitCode', '',
                     'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(expireAt))
                 redis.call('PEXPIRE', KEYS[1], retentionMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
                 touchZsets(expireAt, retentionMs)
                 redis.call('ZREM', KEYS[5], ARGV[1])
+                redis.call('ZREM', KEYS[6], ARGV[1])
                 redis.call('PUBLISH', ARGV[11], 'killed')
                 publishChanges(ARGV[12], envId, agentId)
-                return {410, total, enqueued == 1 and 2 or 1}
+                return {410, total, 2}
             end
             local offset = tonumber(ARGV[3])
             if offset > total then return {409, total, 0} end
@@ -853,22 +1390,24 @@ internal class EnvironmentTerminalStore(
             if ARGV[5] ~= '' then
                 local exitCodeNum = tonumber(ARGV[5])
                 local expireAt = nowMs + retentionMs
-                local enqueued = enqueueOutboxIfNeeded('exited', exitCodeNum)
+                enqueueOutbox('exited', exitCodeNum)
                 redis.call('HSET', KEYS[1], 'status', 'exited', 'exitCode', ARGV[5],
                     'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(expireAt))
                 redis.call('PEXPIRE', KEYS[1], retentionMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
                 touchZsets(expireAt, retentionMs)
                 redis.call('ZREM', KEYS[5], ARGV[1])
+                redis.call('ZREM', KEYS[6], ARGV[1])
                 redis.call('PUBLISH', ARGV[11], 'exited')
                 publishChanges(ARGV[12], envId, agentId)
-                return {200, total, enqueued == 1 and 2 or 1}
+                return {200, total, 2}
             else
                 local leaseExpireAt = nowMs + activeLeaseMs
                 redis.call('HSET', KEYS[1], 'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(leaseExpireAt))
                 redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], activeLeaseMs) end
                 touchZsets(leaseExpireAt, activeLeaseMs)
+                redis.call('ZADD', KEYS[5], leaseExpireAt, ARGV[1])
                 if appended then redis.call('PUBLISH', ARGV[11], 'o') end
                 return {200, total, 0}
             end
@@ -876,7 +1415,7 @@ internal class EnvironmentTerminalStore(
         )
 
         private val LUA_KILL = RedisLuaScript(
-            LUA_PUBLISH_CHANGES + "\n" + """
+            LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
             if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
             local nowMs = tonumber(ARGV[2])
             local retentionMs = math.floor(tonumber(ARGV[3]))
@@ -885,18 +1424,8 @@ internal class EnvironmentTerminalStore(
             local keyTtl = retentionMs + paddingMs
             local envId = redis.call('HGET', KEYS[1], 'environmentId') or ''
             local agentId = redis.call('HGET', KEYS[1], 'agentId') or ''
-            local enqueue = agentId ~= '' and redis.call('HGET', KEYS[1], 'notifyOnExit') == '1'
-            if enqueue then
-                local payload = cjson.encode({
-                    agentId = tonumber(agentId),
-                    terminalId = ARGV[1],
-                    name = redis.call('HGET', KEYS[1], 'name') or '',
-                    command = redis.call('HGET', KEYS[1], 'command') or '',
-                    status = 'killed',
-                    exitCode = cjson.null
-                })
-                redis.call('HSET', KEYS[5], ARGV[1], payload)
-            end
+            local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[7], 'killed', nil)
+            redis.call('HSETNX', KEYS[6], ARGV[1], payload)
             redis.call('HSET', KEYS[1], 'status', 'killed', 'exitCode', '',
                 'updatedAtMs', ARGV[2], 'expiresAtMs', tostring(expireAt))
             redis.call('PEXPIRE', KEYS[1], retentionMs)
@@ -914,16 +1443,102 @@ internal class EnvironmentTerminalStore(
                 if redis.call('PTTL', sessionKey) < keyTtl then redis.call('PEXPIRE', sessionKey, keyTtl) end
             end
             redis.call('ZREM', KEYS[4], ARGV[1])
+            redis.call('ZREM', KEYS[5], ARGV[1])
             redis.call('PUBLISH', ARGV[4], 'killed')
             publishChanges(ARGV[5], envId, agentId)
-            return enqueue and 2 or 1
+            return 2
             """.trimIndent(),
         )
 
         private val LUA_DISABLE_NOTIFY = RedisLuaScript(
-            """
-            if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
-            redis.call('HSET', KEYS[1], 'notifyOnExit', '0')
+            LUA_JSON_HELPERS + "\n" + """
+            local changed = 0
+            if redis.call('HGET', KEYS[1], 'status') == 'running' then
+                redis.call('HSET', KEYS[1], 'notifyOnExit', '0')
+                changed = 1
+            end
+            local rawProv = redis.call('HGET', KEYS[2], ARGV[1])
+            if rawProv then
+                local p = cjson.decode(rawProv)
+                if p.ticketState ~= 'terminated' and p.notifyOnExit == true then
+                    p.notifyOnExit = false
+                    redis.call('HSET', KEYS[2], ARGV[1], cjson.encode(p))
+                    changed = 1
+                end
+            end
+            return changed
+            """.trimIndent(),
+        )
+
+        private val LUA_REAP_LEASE = RedisLuaScript(
+            LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
+            local score = redis.call('ZSCORE', KEYS[4], ARGV[1])
+            local nowMs = tonumber(ARGV[2])
+            if not score or tonumber(score) > nowMs then return 0 end
+            local status = redis.call('HGET', KEYS[1], 'status')
+            if status == 'exited' or status == 'killed' then
+                redis.call('ZREM', KEYS[4], ARGV[1])
+                redis.call('ZREM', KEYS[5], ARGV[1])
+                return 0
+            end
+            local rawProv = redis.call('HGET', KEYS[6], ARGV[1])
+            if not rawProv then
+                redis.call('ZREM', KEYS[4], ARGV[1])
+                redis.call('ZREM', KEYS[5], ARGV[1])
+                return 0
+            end
+            local p = cjson.decode(rawProv)
+            if p.ticketState ~= 'dispatching' then
+                redis.call('ZREM', KEYS[4], ARGV[1])
+                redis.call('ZREM', KEYS[5], ARGV[1])
+                return 0
+            end
+            local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[6], 'disconnected', nil)
+            redis.call('HSETNX', KEYS[7], ARGV[1], payload)
+            redis.call('ZREM', KEYS[4], ARGV[1])
+            redis.call('ZREM', KEYS[5], ARGV[1])
+            local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[1], 'environmentId') or '')
+            local agentId = intStringOrEmpty(p.ownerAgentId)
+            if agentId == '' then agentId = redis.call('HGET', KEYS[1], 'agentId') or '' end
+            local removed = redis.call('DEL', KEYS[1], KEYS[2])
+            removed = removed + redis.call('ZREM', KEYS[3], ARGV[1])
+            if envId ~= '' then removed = removed + redis.call('ZREM', ARGV[5] .. envId .. ':terminals', ARGV[1]) end
+            if agentId ~= '' then removed = removed + redis.call('ZREM', ARGV[6] .. agentId .. ':terminals', ARGV[1]) end
+            redis.call('PUBLISH', ARGV[3], 'disconnected')
+            if removed > 0 then publishChanges(ARGV[4], envId, agentId) end
+            return 1
+            """.trimIndent(),
+        )
+
+        private val LUA_VERIFY_EXIT = """
+            local function verified()
+                local raw = redis.call('HGET', KEYS[2], ARGV[1])
+                if not raw then return false end
+                local ok, p = pcall(cjson.decode, raw)
+                return ok and type(p) == 'table' and p.ticketState == 'terminated'
+                    and p.dispatchTicket == ARGV[3] and p.version == tonumber(ARGV[4])
+                    and p.exitPayload == ARGV[2]
+            end
+        """.trimIndent()
+
+        private val LUA_VERIFY_OUTBOX = RedisLuaScript(
+            LUA_VERIFY_EXIT + "\n" + """
+            if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+            if verified() then return 1 end
+            return -1
+            """.trimIndent(),
+        )
+
+        private val LUA_ACK_OUTBOX = RedisLuaScript(
+            LUA_VERIFY_EXIT + "\n" + """
+            local current = redis.call('HGET', KEYS[1], ARGV[1])
+            if current ~= ARGV[2] then return 0 end
+            redis.call('HDEL', KEYS[1], ARGV[1])
+            if ARGV[3] ~= '' and verified() then
+                redis.call('HDEL', KEYS[2], ARGV[1])
+                redis.call('ZREM', KEYS[3], ARGV[1])
+                redis.call('ZREM', KEYS[4], ARGV[1])
+            end
             return 1
             """.trimIndent(),
         )
@@ -984,6 +1599,63 @@ internal class EnvironmentTerminalStore(
             if omitted == 0 then head, tail = head .. tail, '' end
             return result(head, tail, omitted, offset, cursor)
             """.trimIndent(),
+        )
+    }
+}
+
+internal suspend fun confirmTerminalStartedInPg(
+    database: PostgresDatabase,
+    ref: EnvironmentTerminalRef,
+    dispatchTicket: String,
+): Boolean = database.suspendTransactionRetryingDrift { confirmTerminalStartedInTx(ref, dispatchTicket) }
+
+internal fun terminalExitBody(ref: EnvironmentTerminalRef, payload: String): DynamicEventBody.TerminalExited {
+    val body = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payload).body
+    check(body is DynamicEventBody.TerminalExited && body.terminalId == ref) { "Unexpected exit payload for ${ref.value}" }
+    return body
+}
+
+/**
+ * Immediately retires an un-dispatched terminal preparing ticket in PostgreSQL after Redis has
+ * already frozen or rolled back [dispatchTicket]. Expires `deadline` to `pgClockTimestamp()` in
+ * Level 6 first, then runs [retireEventsInStrictOrder] with `allowDeleteTerminalPreparing = true`.
+ */
+internal suspend fun retireTerminalPreparingInPg(
+    database: PostgresDatabase,
+    ref: EnvironmentTerminalRef,
+    dispatchTicket: String,
+    reason: String = "TERMINAL_SPAWN_FAILED",
+    dispatcher: CoroutineDispatcher = database.ioDispatcher,
+): Boolean {
+    val eventId = DynamicEventId.Exited(ref).encode()
+    val markedExpired = database.suspendTransactionRetryingDrift(dispatcher) {
+        val row = lockDynamicEventsAscending(listOf(eventId))[eventId] ?: return@suspendTransactionRetryingDrift false
+        val rawPayload = row.payloadJson
+        if (!row.isTerminalPreparing || rawPayload == null) return@suspendTransactionRetryingDrift false
+        val preparing = DynamicEventJson.decodeFromString(TerminalPreparingPayload.serializer(), rawPayload)
+        if (preparing.dispatchTicket != dispatchTicket) return@suspendTransactionRetryingDrift false
+        val pgNow = pgClockTimestamp()
+        val jdbc = connection.connection as Connection
+        jdbc.prepareStatement(
+            """
+            UPDATE dynamic_events
+            SET deadline = LEAST(deadline, ?)
+            WHERE event_id = ? AND occurred_at IS NULL AND deadline IS NOT NULL
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setObject(1, pgNow.toJavaInstant().atOffset(ZoneOffset.UTC))
+            stmt.setString(2, eventId)
+            stmt.executeUpdate() == 1
+        }
+    }
+    if (!markedExpired) return false
+    return database.suspendTransactionRetryingDrift(dispatcher) {
+        retireEventsInStrictOrder(
+            schema = database.config.schema,
+            retiringEventIds = setOf(eventId),
+            reason = reason,
+            now = pgClockTimestamp(),
+            allowDeleteTerminalPreparing = true,
         )
     }
 }

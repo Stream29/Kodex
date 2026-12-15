@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -103,10 +104,19 @@ public object StatelessAgentRoutes {
         agent("A57", "submit", "/messages", BusinessScope.AgentInvocation, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.Submit.serializer(), BusinessBudget.WX)
 
-    public val submitAskUserAnswer: TurnControlRoute<BusinessParameters.Ask, TurnControlRequests.SubmitAskUserAnswer> =
-        agent("A58", "submitAskUserAnswer", "/asks/{askId}/answer", BusinessScope.Ask,
-            ASK_NOT_FOUND, ASK_ALREADY_ANSWERED, CONTROL_PAYLOAD_CONFLICT)
-            .accept(askUrl, TurnControlRequests.SubmitAskUserAnswer.serializer(), BusinessBudget.WX)
+    /** Typed durable AskUser answer (moved out of TurnControlRoute; fenced by expectedEpoch, returns persisted entry). */
+    public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, AskUserEntry> =
+        agent(
+            "A58",
+            "submitAskUserAnswer",
+            "/asks/{askId}/answer",
+            BusinessScope.Ask,
+            ASK_NOT_FOUND,
+            ASK_ALREADY_ANSWERED,
+            ASK_ALREADY_CANCELLED,
+            REVERT_CLOCK_MISMATCH,
+            GENERATION_EXHAUSTED,
+        ).post(askUrl, BusinessRequests.SubmitAnswer.serializer(), AskUserEntry.serializer(), BusinessBudget.WX)
 
     public val resume: TurnControlRoute<BusinessParameters.Agent, TurnControlRequests.AtEpoch> =
         turnControl("A59", "resume", "/turn/resume").accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
@@ -126,7 +136,7 @@ public object StatelessAgentRoutes {
             .accept(agentUrl, TurnControlRequests.AtEpoch.serializer())
 
     public val controls: List<TurnControlRoute<*, *>> =
-        listOf(submit, submitAskUserAnswer, resume, compact, switchLlm, revertTo, clearPending)
+        listOf(submit, resume, compact, switchLlm, revertTo, clearPending)
 
     /** Subagent-only completion; root Sessions are rejected with [BusinessErrorCode.INVALID_REQUEST]. */
     public val completeAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompleteAgent, AgentCompletionReceipt> =
@@ -142,7 +152,8 @@ public object StatelessAgentRoutes {
         agent("A66", "reopenAgent", "/reopen", BusinessScope.PersistentAgent, INVALID_REQUEST)
             .post(agentUrl, AgentReopenReceipt.serializer(), BusinessBudget.W)
 
-    public val routes: List<BusinessHttpRoute<*, *, *>> = listOf(head, stateAt, completeAgent, stop, reopenAgent) + subscriptions
+    public val routes: List<BusinessHttpRoute<*, *, *>> =
+        listOf(head, stateAt, submitAskUserAnswer, completeAgent, stop, reopenAgent) + subscriptions
 }
 
 private val statePositionUrl = BusinessUrl(

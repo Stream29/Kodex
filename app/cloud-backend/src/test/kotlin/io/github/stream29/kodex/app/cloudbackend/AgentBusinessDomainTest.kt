@@ -3,8 +3,12 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
@@ -14,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
@@ -21,10 +26,12 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
@@ -33,6 +40,10 @@ import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -83,6 +94,7 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.Notification
@@ -101,6 +113,12 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
 import io.ktor.client.request.request
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
@@ -131,6 +149,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -164,9 +185,10 @@ private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
         agentId: AgentId,
         control: TurnControl,
         deduplicationScope: ControlDeduplicationScope,
+        notAfterMs: Long?,
     ): ControlAdmission {
         onEnqueue(agentId, control)
-        return actual.enqueueControl(agentId, control, deduplicationScope)
+        return actual.enqueueControl(agentId, control, deduplicationScope, notAfterMs)
     }
 }
 
@@ -327,7 +349,7 @@ private suspend fun withRealAgentHttp(
                             token = environment.plaintextToken, displayName = "FHP-05 fixture",
                             expectedBackendInstanceId = cloud.backendInstanceId, allowInsecureLoopback = true,
                         ), executor,
-                        protocolVersion = CloudBackendBuildInfo.version,
+                        protocolVersion = TestBusinessProtocolVersion,
                     )
                     val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                     val drop = AtomicReference<String?>()
@@ -370,7 +392,7 @@ private suspend fun withRealAgentHttp(
                                 },
                             ) {
                                 registerAgentDomains(services)
-                                registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, checkNotNull(hub.terminalStore)))
+                                registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, checkNotNull(hub.terminalStore), lease.database))
                             }
                         }
                     }
@@ -683,7 +705,11 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 unconfirmed { a.stop(id, AgentControlStopRequest(replacement)) }
                 assertEquals(TurnPhase.Cancelling, assertIs<TurnState.Active>(f.turns.actual.getTurnState(id)).phase)
                 assertEquals(StopResult.AlreadyRequested, a.stop(id, AgentControlStopRequest(replacement)))
-                f.turns.actual.releaseAndWake(id, replacement)
+                assertFailsWith<TurnCancellingException> { f.turns.actual.releaseAndWake(id, replacement) }
+                assertEquals(
+                    TurnReleasePhase.Cancelling,
+                    f.turns.actual.releaseAndWake(id, replacement, stopSettled = true),
+                )
                 assertEquals(StopResult.NoActiveLease, a.stop(id, AgentControlStopRequest(null)))
                 assertEquals(TurnState.NotActive, a.observeTurnState(id).first())
                 rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
@@ -725,6 +751,47 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals(StopResult.Requested, a.stop(id, AgentControlStopRequest(lease)))
                 stopped.await()
                 a.observeTurnState(id).first { it == TurnState.NotActive }
+            }
+        }
+    }
+
+    test("A58 persists an answer at the expected epoch and rejects legacy clients, stale epochs and cancelled asks") {
+        withAgentHttp { f ->
+            val id = f.root()
+            val agent = f.services.agent
+            val epoch = agent.getHead(id).revertClock
+            val request = BusinessRequests.CreateAsk(questions, AskUserDeliveryMode.SynchronousCli)
+            val pending = agent.createAskUser(id, request)
+            HttpClient(CIO).use { client ->
+                // Only the production listener runs the BusinessWire compatibility gate.
+                suspend fun submit(ask: AskId, expected: RevertClock = epoch, version: String = TestBusinessProtocolVersion) =
+                    client.post("${f.cliUrl}/api/agents/${id.value}/asks/${ask.value}/answer") {
+                        bearerAuth(f.operator)
+                        header(BusinessProtocolHeader, version)
+                        header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
+                        contentType(ContentType.Application.Json)
+                        setBody(BusinessJson.encode(BusinessRequests.SubmitAnswer.serializer(), BusinessRequests.SubmitAnswer(expected, answer)))
+                    }
+
+                assertEquals(HttpStatusCode.UpgradeRequired, submit(pending.askId, version = TestApplicationVersion).status)
+                val stale = submit(pending.askId, RevertClock(epoch.value + 1))
+                assertEquals(HttpStatusCode.Conflict, stale.status)
+                assertEquals(REVERT_CLOCK_MISMATCH, BusinessJson.decode(BusinessError.serializer(), stale.bodyAsText()).code)
+
+                val accepted = submit(pending.askId)
+                assertEquals(HttpStatusCode.OK, accepted.status)
+                val entry = BusinessJson.decode(AskUserEntry.serializer(), accepted.bodyAsText())
+                assertEquals(pending.askId, entry.askId)
+                assertEquals(answer, entry.answer?.response)
+                assertEquals(epoch, entry.answer?.resolvedEpoch)
+                val storage = f.storage(id)
+                assertEquals(entry, storage.getAskUsersAt(storage.latestIndex()).single())
+
+                val cancelled = agent.createAskUser(id, request)
+                assertNotNull(agent.cancelAskUser(id, cancelled.askId, AskUserCancellationReason.WaiterDisconnected, epoch))
+                val late = submit(cancelled.askId)
+                assertEquals(HttpStatusCode.Conflict, late.status)
+                assertEquals(ASK_ALREADY_CANCELLED, BusinessJson.decode(BusinessError.serializer(), late.bodyAsText()).code)
             }
         }
     }
@@ -801,7 +868,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertFailsWith<AgentAskDisabled> {
                     f.services.agent.createAskUser(other, BusinessRequests.CreateAsk(questions, AskUserDeliveryMode.SteerTurn))
                 }
-                val reply = TurnControlRequests.SubmitAskUserAnswer("answer", answer)
+                val currentEpoch = turns.getHead(id).revertClock
+                val reply = BusinessRequests.SubmitAnswer(currentEpoch, answer)
                 rejected(ASK_NOT_FOUND, BusinessEffect.NotApplied) { turns.submitAskUserAnswer(id, AskId(0), reply) }
                 val askCreated = async(start = CoroutineStart.UNDISPATCHED) {
                     f.services.notifications.first { it is Notification.AskUserCreated }
@@ -809,15 +877,25 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 f.business(cli) { own ->
                     assertEquals(turns.getHead(id), own.turns.getHead(id))
                     assertEquals(turns.getHead(other), own.turns.getHead(other))
-                    val entry = f.withLiveCli(id) { commands ->
+                    val createdAskBody = f.withLiveCli(id) { commands ->
                         commands.run(
                             "ask", "create", "--json", Json.encodeToString(RequestUserInputArgs.serializer(), questions),
-                        ).decode(AskUserEntry.serializer())
+                        ).requireSuccess()
                     }
+                    val createdAskJson = Json.parseToJsonElement(createdAskBody).jsonObject
+                    val entry = LenientAskJson.decodeFromString(AskUserEntry.serializer(), createdAskBody)
+                    assertEquals(currentEpoch.value, createdAskJson["expected_epoch"]?.jsonPrimitive?.long)
+                    assertEquals(
+                        DynamicEventId.Resolved(id, currentEpoch, entry.askId).encode(),
+                        createdAskJson["resolved_event_id"]?.jsonPrimitive?.content,
+                    )
                     assertEquals(entry.askId, assertIs<Notification.AskUserCreated>(askCreated.await()).entry.askId)
-                    assertEquals(reply.commandId, turns.submitAskUserAnswer(id, entry.askId, reply).commandId)
+                    val answered = turns.submitAskUserAnswer(id, entry.askId, reply)
+                    assertEquals(entry.askId, answered.askId)
+                    assertEquals(answer, answered.answer?.response)
+                    assertEquals(currentEpoch, answered.answer?.resolvedEpoch)
                     rejected(ASK_ALREADY_ANSWERED, BusinessEffect.NotApplied) {
-                        turns.submitAskUserAnswer(id, entry.askId, reply.copy(commandId = "second-answer"))
+                        turns.submitAskUserAnswer(id, entry.askId, reply)
                     }
                 }
                 for (invalid in listOf(staleCli, wrongGeneration)) {
@@ -839,6 +917,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             f.global(f.cli(id)) { g ->
                 val exec = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo isolated input", timeout = 0, notifyOnExit = false),
+                    EnvironmentTerminalRef.random(),
+                    UUID.randomUUID().toString(),
                 )
                 val terminalId = exec.terminalId
                 val first = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
@@ -866,6 +946,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
 
                 val second = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("cat", "Echo second isolated input", timeout = 0, notifyOnExit = false),
+                    EnvironmentTerminalRef.random(),
+                    UUID.randomUUID().toString(),
                 ).terminalId
                 val secondSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == second }
@@ -884,6 +966,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
 
                 val third = runtime.spawnTerminalClient.spawnTerminal(
                     SpawnTerminalArguments("printf 'retained\\n'; cat", "Keep final isolated output", timeout = 0, notifyOnExit = false),
+                    EnvironmentTerminalRef.random(),
+                    UUID.randomUUID().toString(),
                 ).terminalId
                 val thirdSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == third }
@@ -1227,3 +1311,5 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         }
     }
 }
+
+private val LenientAskJson = Json { ignoreUnknownKeys = true }

@@ -205,7 +205,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 ))
             }
 
-            val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = ::inspectInMemorySnapshot)
+            val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry -> inspectInMemorySnapshot(entry.agentId) })
             try {
                 // 1. Start ACP turn and disconnect the bridge mid-turn while marking the environment offline.
                 steer("initial", "Deploy v0.12.1")
@@ -359,8 +359,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     recoverInterruptedTurns = true,
                     acpBridgeRegistry = bridges,
                 )
-            val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
-                if (id == agentId) storage.watchdogSnapshot() else null
+            val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry ->
+                if (entry.agentId == agentId) storage.watchdogSnapshot() else null
             })
             suspend fun currentState(): AgentState = storage.currentMainTrackFrontier().let {
                 storage.getStateAt(it.revertClock, it.mainTrackIndex)
@@ -491,8 +491,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         recoverInterruptedTurns = true,
                         acpBridgeRegistry = bridges,
                     )
-                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
-                    if (id == agentId) storage.watchdogSnapshot() else null
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry ->
+                    if (entry.agentId == agentId) storage.watchdogSnapshot() else null
                 })
                 try {
                     turnStore.enqueueControl(
@@ -611,8 +611,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         recoverInterruptedTurns = true,
                         acpBridgeRegistry = bridges,
                     )
-                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
-                    if (id == agentId) storage.watchdogSnapshot() else null
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry ->
+                    if (entry.agentId == agentId) storage.watchdogSnapshot() else null
                 })
                 try {
                     turnStore.enqueueControl(
@@ -932,8 +932,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         recoverInterruptedTurns = true,
                         acpBridgeRegistry = bridges,
                     )
-                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
-                    if (id == agentId) storage.watchdogSnapshot() else null
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry ->
+                    if (entry.agentId == agentId) storage.watchdogSnapshot() else null
                 })
                 suspend fun currentState(): AgentState = storage.currentMainTrackFrontier().let {
                     storage.getStateAt(it.revertClock, it.mainTrackIndex)
@@ -1080,8 +1080,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                         recoverInterruptedTurns = true,
                         acpBridgeRegistry = bridges,
                     )
-                val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = { id ->
-                    if (id == agentId) storage.watchdogSnapshot() else null
+                val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { entry ->
+                    if (entry.agentId == agentId) storage.watchdogSnapshot() else null
                 })
                 try {
                     turnStore.enqueueControl(
@@ -1263,7 +1263,11 @@ private class EndToEndAcpTransport(
 
 private class UnusedSpawnTerminalClient : SpawnTerminalClient {
     override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = MutableStateFlow(emptyMap())
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart =
         error("Unused in ACP E2E recovery test")
     override fun close() = Unit
 }

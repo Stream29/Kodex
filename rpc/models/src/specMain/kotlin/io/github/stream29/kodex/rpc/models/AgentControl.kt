@@ -6,7 +6,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** HTTP 202: admission only. Queue disappearance without evidence does not establish a result. */
@@ -15,12 +17,26 @@ public data class TurnControlAccepted(public val commandId: String)
 
 /** Synchronous success: the addressed agent's completion has been committed. */
 @Serializable
-public data class AgentCompletionReceipt(public val agentId: AgentId, public val outcome: AgentCompletionOutcome) {
-    public constructor(agentId: AgentId) : this(agentId, AgentCompletionOutcome.Success)
+@OptIn(ExperimentalSerializationApi::class)
+public data class AgentCompletionReceipt(
+    public val agentId: AgentId,
+    public val outcome: AgentCompletionOutcome,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("completion_event_id")
+    public val completionEventId: String? = null,
+) {
+    public constructor(agentId: AgentId) : this(agentId, AgentCompletionOutcome.Success, null)
 }
 
 @Serializable
-public data class AgentReopenReceipt(public val agentId: AgentId, public val reopened: Boolean)
+@OptIn(ExperimentalSerializationApi::class)
+public data class AgentReopenReceipt(
+    public val agentId: AgentId,
+    public val reopened: Boolean,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("completion_event_id")
+    public val completionEventId: String? = null,
+)
 
 /**
  * The caller supplies one stable command ID per intent from admission through reconciliation.
@@ -35,12 +51,6 @@ public object TurnControlRequests {
         public val content: List<ContentItem>,
         public val targetEpoch: RevertClock? = null,
         public val expectedInvocationId: String? = null,
-    )
-
-    @Serializable
-    public data class SubmitAskUserAnswer(
-        public val commandId: String,
-        public val response: RequestUserInputResponse,
     )
 
     @Serializable

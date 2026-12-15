@@ -3,7 +3,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleTriggerAndRecord
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -30,6 +31,21 @@ import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -42,9 +58,10 @@ import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.not
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.sql.Connection
 import java.time.OffsetDateTime
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.toKotlinInstant
 
@@ -95,7 +112,54 @@ internal class PostgresUnifiedSessionCatalog(
     private val dispatcher: CoroutineDispatcher,
     private val sessions: PostgresKodexSessionRepository,
     private val bridge: CloudEnvironmentRuntimeBridge,
-) {
+    scope: CoroutineScope? = null,
+    catalogWakeups: Flow<Unit>? = null,
+    private val fallbackRefreshInterval: Duration = DefaultCatalogFallbackRefreshInterval,
+) : AutoCloseable {
+    init {
+        require(fallbackRefreshInterval.isPositive()) {
+            "fallbackRefreshInterval must be positive: $fallbackRefreshInterval"
+        }
+    }
+
+    private val mutableChangesNonce = MutableStateFlow(0L)
+    val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
+
+    private val wakeCollectorJob: Job? = if (scope != null && catalogWakeups != null) {
+        val signals = Channel<Unit>(Channel.CONFLATED)
+        scope.launch(CoroutineName("cloud-catalog-wakeups")) {
+            val forwarder = launch(CoroutineName("cloud-catalog-wakeup-forwarder")) {
+                catalogWakeups.collect { signals.trySend(Unit) }
+            }
+            try {
+                while (isActive) {
+                    val signalled = if (fallbackRefreshInterval.isFinite()) {
+                        withTimeoutOrNull(fallbackRefreshInterval) { signals.receive() }
+                    } else {
+                        signals.receive()
+                    }
+                    if (signalled != null || fallbackRefreshInterval.isFinite()) {
+                        mutableChangesNonce.update { it + 1L }
+                    }
+                }
+            } finally {
+                forwarder.cancel()
+            }
+        }
+    } else {
+        null
+    }
+
+    suspend fun closeAndJoin() {
+        withContext(NonCancellable) {
+            wakeCollectorJob?.cancelAndJoin()
+        }
+    }
+
+    override fun close() {
+        wakeCollectorJob?.cancel()
+    }
+
     suspend fun groupHeads(): List<UnifiedSessionGroupSummary> {
         val running = sessions.readRunningAgents()
         return database.suspendTransaction(dispatcher) { readGroupHeads(running) }
@@ -178,10 +242,7 @@ internal class PostgresUnifiedSessionCatalog(
         val running = sessions.readRunningAgents()
         val online = onlineEnvironments()
         val rows = database.suspendTransaction(dispatcher) {
-            CatalogAgents.join(SchedulesTable, JoinType.INNER, SessionsTable.rootAgentId, SchedulesTable.rootAgentId)
-                .selectAll()
-                .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
-                .map { decodeScheduleRow(it) to it.catalogRow(hasSchedule = true) }
+            readManagedScheduleRows()
         }
         return rows.map { (record, row) ->
             val session = row.toUnifiedEntry(running, online)
@@ -208,6 +269,66 @@ internal class PostgresUnifiedSessionCatalog(
 }
 
 private const val DefaultIdleLimit = 20
+private val DefaultCatalogFallbackRefreshInterval: Duration = 15.seconds
+
+private fun JdbcTransaction.readManagedScheduleRows(): List<Pair<ScheduleRecord, CatalogRow>> {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
+        """
+        SELECT sc.schedule_id,
+               sc.root_agent_id,
+               sc.description,
+               sc.created_at,
+               j.scheduled_at,
+               j.cron,
+               j.zone_id,
+               j.fire_seq,
+               j.status,
+               j.last_error,
+               a.provider_config,
+               s.cwd_environment,
+               s.cwd_path,
+               s.name,
+               s.archived_at,
+               a.frontier_kind,
+               a.has_pending_ask,
+               s.created_at AS session_created_at,
+               s.updated_at
+        FROM schedules sc
+        JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = sc.schedule_id::text
+        JOIN sessions s ON s.root_agent_id = sc.root_agent_id
+        JOIN agents a ON a.agent_id = s.root_agent_id
+        ORDER BY j.scheduled_at ASC, sc.schedule_id ASC
+        """.trimIndent(),
+    ).use { statement ->
+        statement.executeQuery().use { rows ->
+            buildList {
+                while (rows.next()) {
+                    val record = decodeScheduleTriggerAndRecord(rows)
+                    val provider = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(11))
+                    val archivedAt = rows.getObject(15, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant()
+                    val catalogRow = CatalogRow(
+                        rootAgentId = record.agentId,
+                        runnerKind = when (provider) {
+                            is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
+                            is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
+                        },
+                        environmentId = rows.getString(12),
+                        cwd = rows.getString(13),
+                        name = rows.getString(14),
+                        lifecycle = SessionLifecycle.fromFacts(archivedAt, hasSchedule = true),
+                        frontierKind = ExecutionFrontierKind.fromWireName(rows.getString(16)),
+                        hasPendingAsk = rows.getBoolean(17),
+                        createdAt = rows.getObject(18, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+                        updatedAt = rows.getObject(19, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
+                        clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId,
+                    )
+                    add(record to catalogRow)
+                }
+            }
+        }
+    }
+}
 
 private fun JdbcTransaction.readGroupHeads(running: Set<AgentId>): List<UnifiedSessionGroupSummary> {
     val jdbc = connection.connection as Connection

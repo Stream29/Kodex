@@ -5,6 +5,7 @@ package io.github.stream29.kodex.agentsession.inmemory
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
@@ -138,7 +139,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                 .filterIsInstance<TurnControl.Steer>()
                 .flatMap { it.events }
                 .filterIsInstance<StableSubagentCompletedEvent>()
-            assertEquals(listOf(StableSubagentCompletedEvent(grandchild)), noticesToChild)
+            assertEquals(
+                listOf(StableSubagentCompletedEvent(grandchild, completionEventId = "agent:${grandchild.value}:completed:0")),
+                noticesToChild,
+            )
         }
 
         test("a timeout enqueued by one host wakes only its original Agent on another host") {
@@ -428,7 +432,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(completed, repository.getAgentRecord(child.agentId))
             assertEquals(completed, repository.completeAgent(child.agentId))
             val notice = assertIs<TurnControl.Steer>(repository.turnStore.listControlsWithVersion(root).commands.single())
-            assertEquals(listOf(StableSubagentCompletedEvent(child.agentId)), notice.events)
+            assertEquals(
+                listOf(StableSubagentCompletedEvent(child.agentId, completionEventId = "agent:${child.agentId.value}:completed:0")),
+                notice.events,
+            )
             assertEquals(parentStorage.currentHead().revertClock, notice.targetEpoch)
             assertEquals(TurnState.NotActive, repository.turnStore.getTurnState(root))
             assertEquals(ControlAdmission.Accepted,
@@ -639,7 +646,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                 assertNotNull(repository.storageOrNull(errorId)).append(StableError("root failed"))
                 assertNull(repository.getAgentRecord(errorId)?.completionStatus)
                 val now = Instant.parse("2026-12-11T00:00:00Z")
-                val schedule = schedules.create(askingId, now + 60.seconds, null, "Check reply", now)
+                val schedule = schedules.create(askingId, ScheduleTriggerSpec.At(now + 60.seconds), "Check reply")
 
                 val initialSeen = CompletableDeferred<Long>()
                 val afterLeaseSeen = CompletableDeferred<Long>()
@@ -704,7 +711,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
 
             // Archiving a scheduled session is rejected; creating a schedule unarchives an archived session.
             val now = Clock.System.now()
-            val firstSchedule = schedules.create(root, now + 60.seconds, null, "check", now)
+            val firstSchedule = schedules.create(root, ScheduleTriggerSpec.At(now + 60.seconds), "check")
             assertEquals(SessionLifecycle.Scheduled, repository.getEntry(root).lifecycle)
             assertFailsWith<SchedulesPreventArchiving> { repository.archiveSession(root) }
             assertTrue(schedules.delete(firstSchedule.scheduleId))
@@ -715,7 +722,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertIs<SessionLifecycle.Archived>(archived.lifecycle)
             assertFalse(assertNotNull(repository.archiveSession(root)).changed)
 
-            val secondSchedule = schedules.create(root, now + 120.seconds, null, "revive", now)
+            val secondSchedule = schedules.create(root, ScheduleTriggerSpec.At(now + 120.seconds), "revive")
             assertEquals(SessionLifecycle.Scheduled, repository.getEntry(root).lifecycle)
             assertTrue(schedules.delete(secondSchedule.scheduleId))
             assertNotNull(repository.archiveSession(root))

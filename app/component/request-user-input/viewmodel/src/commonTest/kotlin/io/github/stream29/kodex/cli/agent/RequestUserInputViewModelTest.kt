@@ -8,7 +8,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.app.agent.contract.AskUserTrackSnapshot
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
@@ -17,8 +18,6 @@ import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.agent.contract.freeFormText
 import io.github.stream29.kodex.app.agent.contract.isOptionSelected
 import io.github.stream29.kodex.app.agent.contract.isOtherSelected
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
@@ -30,7 +29,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -187,10 +185,7 @@ val requestUserInputViewModelTest by testSuite {
             gate.complete(Unit)
             submission.await()
             val accepted = model.pending()
-            assertEquals(
-                ports.commandIds.single(),
-                assertIs<RequestUserInputSubmissionState.Accepted>(accepted.submission).commandId,
-            )
+            assertIs<RequestUserInputSubmissionState.Accepted>(accepted.submission)
             assertFalse(accepted.canEdit)
             assertFalse(accepted.canSubmit)
             assertFalse(model.selectOther(accepted.askId, "scope"))
@@ -248,16 +243,13 @@ val requestUserInputViewModelTest by testSuite {
             assertFailsWith<CancellationException> { submit.await() }
             val recovered = model.pending()
             val failed = assertIs<RequestUserInputSubmissionState.Failed>(recovered.submission)
-            val command = ports.commandIds.single()
             assertContains(failed.message, "socket interrupted before receipt")
-            assertContains(failed.message, command)
-            assertEquals(command, failed.retryCommandId)
             assertEquals(editing.answers, recovered.answers)
             assertTrue(recovered.canSubmit)
             assertEquals(listOf("submit"), ports.order)
             ports.submissionHook = {}
             model.submit(recovered.askId, recovered.revision)
-            assertEquals(listOf(command, command), ports.commandIds)
+            assertEquals(2, ports.submitted.size)
             assertIs<RequestUserInputSubmissionState.Accepted>(model.pending().submission)
             model.close()
         }
@@ -270,7 +262,6 @@ val requestUserInputViewModelTest by testSuite {
             val model = createRequestUserInputViewModel(ports, backgroundScope)
             runCurrent()
             assertEquals(1, ports.askUserUpdates.subscriptionCount.value)
-            assertEquals(1, ports.turnErrors.subscriptionCount.value)
             model.selectOption(AskId(1), "scope", "Current module")
             val waiting = async { model.submit(AskId(1), model.pending().revision) }
             runCurrent()
@@ -279,7 +270,6 @@ val requestUserInputViewModelTest by testSuite {
             model.close()
             runCurrent()
             assertEquals(0, ports.askUserUpdates.subscriptionCount.value)
-            assertEquals(0, ports.turnErrors.subscriptionCount.value)
             assertFalse(model.selectOther(AskId(1), "scope"))
             assertIs<RequestUserInputState.Idle>(model.state.value)
             gate.complete(Unit)
@@ -337,7 +327,6 @@ val requestUserInputViewModelTest by testSuite {
             assertFailsWith<CancellationException> { waiting.await() }
             assertIs<RequestUserInputState.Idle>(model.state.value)
             assertEquals(0, ports.askUserUpdates.subscriptionCount.value)
-            assertEquals(0, ports.turnErrors.subscriptionCount.value)
             assertEquals(listOf("submit"), ports.order)
         }
     }
@@ -351,7 +340,7 @@ val requestUserInputViewModelTest by testSuite {
         assertFailsWith<IllegalStateException> { state.nextRevision() }
     }
 
-    test("a blank admission failure retains a retryable draft and reuses its command ID") {
+    test("a blank submission failure retains a retryable draft") {
         runTest {
             val ports = RequestPorts().apply { submissionHook = { throw IllegalStateException("") } }
             val model = createRequestUserInputViewModel(ports, backgroundScope)
@@ -362,8 +351,7 @@ val requestUserInputViewModelTest by testSuite {
             assertTrue(failed.message.isNotBlank())
             ports.submissionHook = {}
             model.submit(AskId(1), model.pending().revision)
-            assertEquals(2, ports.commandIds.size)
-            assertEquals(ports.commandIds.first(), ports.commandIds.last())
+            assertEquals(2, ports.submitted.size)
             assertIs<RequestUserInputSubmissionState.Accepted>(model.pending().submission)
             model.close()
         }
@@ -374,7 +362,7 @@ val requestUserInputViewModelTest by testSuite {
             val ports = RequestPorts()
             val model = createRequestUserInputViewModel(ports, backgroundScope)
             runCurrent()
-            ports.askUserUpdates.value = null
+            ports.askUserUpdates.value = AskUserTrackSnapshot(RevertClock(1), null)
             runCurrent()
             assertIs<RequestUserInputState.Idle>(model.state.value)
             model.submit(AskId(1), 0)
@@ -522,7 +510,7 @@ val requestUserInputViewModelTest by testSuite {
             runCurrent()
             model.selectOption(request.askId, "scope", "Current module")
             val previous = model.pending()
-            ports.askUserUpdates.value = null
+            ports.askUserUpdates.value = AskUserTrackSnapshot(RevertClock(1), null)
             runCurrent()
             ports.publish(request)
             runCurrent()
@@ -536,76 +524,73 @@ val requestUserInputViewModelTest by testSuite {
         }
     }
 
-    listOf(true, false).forEach { beforeReceipt ->
-        test("an offline-capable answer handles a correlated live error beforeReceipt=$beforeReceipt") {
-            runTest {
-                val gate = CompletableDeferred<Unit>()
-                val ports = RequestPorts().apply {
-                    if (beforeReceipt) submissionHook = { gate.await() }
-                }
-                val model = createRequestUserInputViewModel(ports, backgroundScope)
-                runCurrent()
-                model.selectOption(AskId(1), "scope", "Current module")
-                val editing = model.pending()
-                val submit = async { model.submit(editing.askId, editing.revision) }
-                runCurrent()
-                val admitted = model.pending().submission
-                val command = ports.commandIds.single()
-                if (beforeReceipt) {
-                    assertIs<RequestUserInputSubmissionState.Submitting>(admitted)
-                } else {
-                    assertIs<RequestUserInputSubmissionState.Accepted>(admitted)
-                }
-                ports.turnErrors.emit(TurnError("unrelated", "steer", "REJECTED", "Other command failed"))
-                runCurrent()
-                assertEquals(admitted, model.pending().submission)
-                ports.turnErrors.emit(TurnError(command, "submit_ask_user_answer", "REJECTED", "Answer rejected"))
-                runCurrent()
-                gate.complete(Unit)
-                submit.await()
-                val failed = model.pending()
-                assertEquals(editing.answers, failed.answers)
-                assertTrue(failed.canSubmit)
-                assertEquals(
-                    "Ask #1, command $command (submit_ask_user_answer, REJECTED): Answer rejected",
-                    assertIs<RequestUserInputSubmissionState.Failed>(failed.submission).message,
-                )
-                ports.submissionHook = {}
-                model.submit(failed.askId, failed.revision)
-                assertEquals(2, ports.commandIds.distinct().size)
-                assertIs<RequestUserInputSubmissionState.Accepted>(model.pending().submission)
-                model.close()
-            }
+    test("submit forwards snapshot expectedEpoch and revertClock change re-anchors the pending draft") {
+        runTest {
+            val request = requestEntry()
+            val ports = RequestPorts(request, initialEpoch = RevertClock(3))
+            val model = createRequestUserInputViewModel(ports, backgroundScope)
+            runCurrent()
+            val beforeRevert = model.pending()
+            assertEquals(RevertClock(3), beforeRevert.expectedEpoch)
+            model.selectOption(request.askId, "scope", "Current module")
+            val staleRevision = model.pending().revision
+
+            // Same entry retained after a revert advances revertClock -> must re-anchor expectedEpoch & bump revision.
+            ports.publishAt(RevertClock(4), request)
+            runCurrent()
+            val afterRevert = model.pending()
+            assertEquals(RevertClock(4), afterRevert.expectedEpoch)
+            assertTrue(afterRevert.revision > staleRevision)
+            assertTrue(afterRevert.answers.isEmpty())
+
+            model.submit(request.askId, staleRevision)
+            assertTrue(ports.submitted.isEmpty())
+
+            model.selectOption(request.askId, "scope", "Whole workspace")
+            model.submit(request.askId, model.pending().revision)
+            assertEquals(listOf(RevertClock(4)), ports.submittedEpochs)
+            assertIs<RequestUserInputSubmissionState.Accepted>(model.pending().submission)
+            model.close()
         }
     }
 }
 
-private class RequestPorts(initial: AskUserEntry = requestEntry()) :
-    RequestUserInputDependencies {
-    override val askUserUpdates = MutableStateFlow<AskUserSnapshot?>(AskUserSnapshot(listOf(initial)))
-    override val turnErrors = MutableSharedFlow<TurnError>()
+private class RequestPorts(
+    initial: AskUserEntry = requestEntry(),
+    initialEpoch: RevertClock = RevertClock(1),
+) : RequestUserInputDependencies {
+    override val askUserUpdates = MutableStateFlow(AskUserTrackSnapshot(initialEpoch, AskUserSnapshot(listOf(initial))))
     val submitted = mutableListOf<Pair<AskId, RequestUserInputResponse>>()
-    val commandIds = mutableListOf<String>()
+    val submittedEpochs = mutableListOf<RevertClock>()
     val order = mutableListOf<String>()
     var submissionHook: suspend () -> Unit = {}
 
     override suspend fun submitAnswer(
         askId: AskId,
-        request: TurnControlRequests.SubmitAskUserAnswer,
-    ): TurnControlAccepted {
+        expectedEpoch: RevertClock,
+        response: RequestUserInputResponse,
+    ): AskUserEntry {
         order += "submit"
-        submitted += askId to request.response
-        commandIds += request.commandId
+        submitted += askId to response
+        submittedEpochs += expectedEpoch
         submissionHook()
-        return TurnControlAccepted(request.commandId)
+        val entry = askUserUpdates.value.snapshot?.entries?.firstOrNull { it.askId == askId } ?: requestEntry(askId)
+        return entry.copy(
+            answer = AskUserAnswer(response, Instant.fromEpochMilliseconds(3000), resolvedEpoch = expectedEpoch),
+        )
     }
 
     fun publish(vararg entries: AskUserEntry) {
-        askUserUpdates.value = AskUserSnapshot(entries.toList())
+        publishAt(askUserUpdates.value.revertClock, *entries)
+    }
+
+    fun publishAt(epoch: RevertClock, vararg entries: AskUserEntry) {
+        askUserUpdates.value = AskUserTrackSnapshot(epoch, AskUserSnapshot(entries.toList()))
     }
 
     fun recordAnswer(entry: AskUserEntry, vararg remaining: AskUserEntry) {
-        val answer = AskUserAnswer(submitted.last().second, Instant.fromEpochMilliseconds(3000))
+        val epoch = askUserUpdates.value.revertClock
+        val answer = AskUserAnswer(submitted.last().second, Instant.fromEpochMilliseconds(3000), resolvedEpoch = epoch)
         publish(entry.copy(answer = answer), *remaining)
     }
 }

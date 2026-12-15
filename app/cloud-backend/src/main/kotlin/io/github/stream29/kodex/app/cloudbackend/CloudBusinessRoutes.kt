@@ -6,7 +6,13 @@ import io.opentelemetry.context.Context
 import io.opentelemetry.extension.kotlin.asContextElement
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -746,13 +752,26 @@ internal fun classifyBusinessException(
     unconfirmedCommand: Boolean = false,
 ): BusinessError {
     val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
-    val code = when (failure) {
-        is BusinessRejected -> failure.code
-        is BusinessSubscriptionStopped -> failure.reason.code
-        is PostgresFailure -> BusinessErrorCode.UNAVAILABLE
-        else -> rejection?.code ?: BusinessErrorCode.INTERNAL
+    val (code, domainEffect) = when (failure) {
+        is BusinessRejected -> failure.code to failure.effect
+        is BusinessSubscriptionStopped -> failure.reason.code to null
+        is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to null
+        is AskAnswerRejected -> when {
+            failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
+            failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
+            else -> BusinessErrorCode.ASK_NOT_FOUND
+        } to BusinessEffect.NotApplied
+        is AskUserEntryNotFound -> BusinessErrorCode.ASK_NOT_FOUND to BusinessEffect.NotApplied
+        is AskUserAlreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
+        is AskUserAlreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED to BusinessEffect.NotApplied
+        is DynamicEventException -> if (failure.code == DynamicEventErrorCode.GenerationExhausted) {
+            BusinessErrorCode.GENERATION_EXHAUSTED to BusinessEffect.NotApplied
+        } else {
+            BusinessErrorCode.INTERNAL to null
+        }
+        else -> (rejection?.code ?: BusinessErrorCode.INTERNAL) to rejection?.effect
     }
-    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else (failure as? BusinessRejected)?.effect ?: rejection?.effect
+    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else domainEffect
     val rejected = failure as? BusinessRejected
     val wireFailure = (rejected?.cause ?: failure) as? BusinessWireException
     val message = (rejected?.details ?: failure.message ?: code.name.lowercase().replace('_', ' '))

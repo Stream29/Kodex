@@ -90,7 +90,8 @@ val responsesProviderIdSchemaTest by testSuite {
             db.migrate(v6ToV7Migration)
             db.migrate(v7ToV8Migration)
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             for ((agent, id) in listOf(10 to "explicit-backfill", 99 to "must-keep")) {
                 val bound = PostgresAgentStorage(db, AgentId(agent)).getSettingsAt(0).runner.providerConfig
                 assertEquals(id, (bound as AgentProviderConfig.Responses).providerId)

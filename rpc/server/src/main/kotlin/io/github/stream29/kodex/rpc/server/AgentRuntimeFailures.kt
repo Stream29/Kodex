@@ -18,7 +18,7 @@ internal suspend inline fun <T> mapRevertMismatch(
 ): T = try {
     block()
 } catch (failure: RevertClockMismatchException) {
-    throw AgentOperationRejected(code, checkNotNull(failure.message))
+    throw AgentOperationRejected(code, checkNotNull(failure.message)).apply { initCause(failure) }
 }
 
 /** A rejection from the actual runtime admission boundary, not from an HTTP preflight. */

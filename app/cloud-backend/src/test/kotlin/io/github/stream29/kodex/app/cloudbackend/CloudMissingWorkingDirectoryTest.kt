@@ -17,6 +17,7 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
@@ -35,6 +36,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import java.io.File
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -121,12 +123,16 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     terminalStoreProvider = { hub.terminalStore },
                                 )
                                 exec.use {
-                                    val terminal = exec.spawnTerminal(SpawnTerminalArguments(
-                                        cmd = """printf 'before-removal\n'; while IFS= read -r line; do printf 'echo:%s\n' "${'$'}line"; done""",
-                                        name = "keep terminal alive across removal",
-                                        timeout = 0,
-                                        notifyOnExit = false,
-                                    )).terminalId
+                                    val terminal = exec.spawnTerminal(
+                                        SpawnTerminalArguments(
+                                            cmd = """printf 'before-removal\n'; while IFS= read -r line; do printf 'echo:%s\n' "${'$'}line"; done""",
+                                            name = "keep terminal alive across removal",
+                                            timeout = 0,
+                                            notifyOnExit = false,
+                                        ),
+                                        EnvironmentTerminalRef.random(),
+                                        UUID.randomUUID().toString(),
+                                    ).terminalId
                                     val before = api.global.getEnvironmentTerminalDetails(terminal)
                                     api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "before-removal" in it.slice.renderedBytes().decodeToString() }
                                     assertTrue(workspace.deleteRecursively())
@@ -142,7 +148,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     assertEquals(binding, api.agent.getWorkspace(id))
 
                                     suspend fun runToExit(args: SpawnTerminalArguments): SpawnTerminalOutput {
-                                        val started = exec.spawnTerminal(args)
+                                        val started = exec.spawnTerminal(args, EnvironmentTerminalRef.random(), UUID.randomUUID().toString())
                                         val done = started.immediateResult?.takeIf { it.status != TerminalExecutionStatus.Running }
                                         if (done != null) return done
                                         val store = checkNotNull(hub.terminalStore)
@@ -157,7 +163,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     )
                                     for (workdir in listOf(null, "child")) {
                                         val rejected = assertFailsWith<SpawnTerminalToolException> {
-                                            exec.spawnTerminal(command.copy(workdir = workdir))
+                                            exec.spawnTerminal(command.copy(workdir = workdir), EnvironmentTerminalRef.random(), UUID.randomUUID().toString())
                                         }
                                         assertContains(rejected.message.orEmpty(), "Command was not executed")
                                     }

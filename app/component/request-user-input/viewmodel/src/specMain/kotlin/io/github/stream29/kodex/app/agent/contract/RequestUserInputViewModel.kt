@@ -1,15 +1,21 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnError
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+
+/** Atomic AskUser track snapshot paired with the branch [RevertClock] it was read from. */
+public data class AskUserTrackSnapshot(
+    public val revertClock: RevertClock,
+    public val snapshot: AskUserSnapshot?,
+)
 
 /** One draft answer for a pending `ask_user` question. */
 public sealed interface RequestUserInputDraftAnswer {
@@ -54,10 +60,10 @@ public sealed interface RequestUserInputSubmissionState {
     public data object Editing : RequestUserInputSubmissionState
 
     /** The answer is in flight; editing and repeat submission are disabled. */
-    public data class Submitting(public val commandId: String) : RequestUserInputSubmissionState
+    public data object Submitting : RequestUserInputSubmissionState
 
-    /** HTTP 202 received. The answer is not confirmed until the parallel AskUser track updates. */
-    public data class Accepted(public val commandId: String) : RequestUserInputSubmissionState
+    /** HTTP 200 persisted AskUserEntry received; frozen until the parallel AskUser track updates. */
+    public data object Accepted : RequestUserInputSubmissionState
 
     /**
      * Render the message and retained draft; editing clears the failure, retry is explicit.
@@ -65,8 +71,6 @@ public sealed interface RequestUserInputSubmissionState {
      */
     public data class Failed(
         public val message: String,
-        /** Preserve the command identity for an unchanged retry if admission could not be confirmed. */
-        public val retryCommandId: String? = null,
     ) : RequestUserInputSubmissionState {
         init {
             require(message.isNotBlank()) {
@@ -90,6 +94,7 @@ public sealed interface RequestUserInputState {
         public val askId: AskId,
         public val arguments: RequestUserInputArgs,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
+        public val expectedEpoch: RevertClock = RevertClock(1),
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
             RequestUserInputSubmissionState.Editing,
@@ -171,16 +176,16 @@ public interface RequestUserInputViewModel : AutoCloseable {
 
     /**
      * Checks [askId], revision, active submission, and completeness before freezing an answer snapshot.
-     * Executes [RequestUserInputDependencies.submitAnswer] in the supplied owner scope.
+     * Executes [RequestUserInputDependencies.submitAnswer] in the supplied owner scope with the
+     * [RequestUserInputState.Pending.expectedEpoch] captured from the displayed snapshot.
      * Free-form text is trimmed and prefixed with `user_note: `; options pass unchanged.
-     * HTTP 202 freezes the draft until a parallel AskUser update or a matching live error.
+     * HTTP 200 freezes the draft until the parallel AskUser track publishes the persisted answer.
      * This never waits for a Turn or for a queued Steer to settle.
      *
      * Cancelling the caller only stops awaiting owner work. Owner/dependency cancellation
      * propagates and releases Submitting: the owner closes the view model, or the still-current
-     * draft becomes Failed with its command ID available for unchanged retry. Ordinary failure
-     * also retains the current draft as Failed. Late completions cannot replace a newer
-     * snapshot. There is no automatic retry.
+     * draft becomes Failed for explicit retry. Ordinary failure also retains the current draft
+     * as Failed. Late completions cannot replace a newer snapshot. There is no automatic retry.
      *
      * @throws CancellationException if the caller, owner or dependency is cancelled.
      * @throws IllegalStateException if an admitted transition exhausts revisions.
@@ -203,25 +208,22 @@ public interface RequestUserInputViewModel : AutoCloseable {
  */
 public interface RequestUserInputDependencies {
     /**
-     * Initial snapshot and subsequent updates to the parallel AskUser track, including while
-     * a Turn is idle or an ACP peer is offline. A null snapshot means the track has no entries.
+     * Initial snapshot and subsequent updates to the parallel AskUser track paired with the
+     * branch [RevertClock] they were observed on, including while a Turn is idle or an ACP peer is offline.
      */
-    public val askUserUpdates: Flow<AskUserSnapshot?>
-
-    /** Live non-replayed errors for this Agent, not a durable settlement stream. */
-    public val turnErrors: Flow<TurnError>
+    public val askUserUpdates: Flow<AskUserTrackSnapshot>
 
     /**
-     * Submits via v0.15 `submitAskUserAnswer` without requiring an active Turn or online ACP peer.
-     * The backend selects delivery from the stored ask: release a synchronous waiter without
-     * a Steer, or record an async answer with durable wakeup. The receipt is admission only.
+     * Persists the answer for [askId] under write-lock CAS against [expectedEpoch], returning the
+     * persisted [AskUserEntry] without requiring an active Turn or online ACP peer.
      * @throws CancellationException if the bound wait/operation is cancelled.
      * @throws Exception if submission fails.
      */
     public suspend fun submitAnswer(
         askId: AskId,
-        request: TurnControlRequests.SubmitAskUserAnswer,
-    ): TurnControlAccepted
+        expectedEpoch: RevertClock,
+        response: RequestUserInputResponse,
+    ): AskUserEntry
 }
 
 /** Whether [label] is currently selected in this draft (single- or multi-select). */

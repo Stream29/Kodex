@@ -33,7 +33,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
@@ -314,7 +316,19 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 val payload = WakeupOutboxTable.select(WakeupOutboxTable.payloadJson)
                     .where { WakeupOutboxTable.agentId eq 0 }.single()[WakeupOutboxTable.payloadJson]
                 val notification = TurnControlJson.decodeFromString(TurnControl.serializer(), payload) as TurnControl.Steer
-                assertEquals(listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, reason)), notification.events)
+                assertEquals("agent:1:completed:0", notification.sourceEventId)
+                assertEquals(AgentId(0), notification.ownerAgentId)
+                assertEquals(
+                    listOf(
+                        StableSubagentCompletedEvent(
+                            child,
+                            AgentCompletionOutcome.Failure,
+                            reason,
+                            completionEventId = "agent:1:completed:0",
+                        ),
+                    ),
+                    notification.events,
+                )
             }
 
             // A subsequent StableError on an already-completed subagent keeps its terminal outcome and sends no duplicate parent notice.
@@ -331,13 +345,22 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             storage.commitIfAt(thirdTurn.revertClock, thirdTurn.turnClock, null, listOf(StableError("after reopen")))
             db.transaction {
                 assertEquals("failure", AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq child.value }.single()[AgentsTable.completionStatus])
+                assertEquals(1L, AgentsTable.select(AgentsTable.completionEpoch).where { AgentsTable.agentId eq child.value }.single()[AgentsTable.completionEpoch])
                 val payloads = WakeupOutboxTable.select(WakeupOutboxTable.payloadJson)
                     .where { WakeupOutboxTable.agentId eq 0 }
                     .orderBy(WakeupOutboxTable.id to SortOrder.ASC)
                     .map { TurnControlJson.decodeFromString(TurnControl.serializer(), it[WakeupOutboxTable.payloadJson]) as TurnControl.Steer }
                 assertEquals(2, payloads.size)
+                assertEquals("agent:1:completed:1", payloads.last().sourceEventId)
                 assertEquals(
-                    listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, "after reopen")),
+                    listOf(
+                        StableSubagentCompletedEvent(
+                            child,
+                            AgentCompletionOutcome.Failure,
+                            "after reopen",
+                            completionEventId = "agent:1:completed:1",
+                        ),
+                    ),
                     payloads.last().events,
                 )
             }
@@ -357,7 +380,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             notifications.clear()
             val reason = AskUserCancellationReason.AgentCompleted
             val timestamp = Instant.parse("2026-11-15T10:01:00Z")
-            val cancelled = pending.copy(cancelled = AskUserCancellation(reason, timestamp))
+            val cancelled = pending.copy(cancelled = AskUserCancellation(reason, timestamp, resolvedEpoch = RevertClock(1)))
 
             val failure = assertFailsWith<IllegalStateException> {
                 db.transaction {
@@ -799,16 +822,28 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("revert rolls back timeline truncation and clock advance if timeout cleanup fails") {
+    test("revert rolls back timeline truncation and clock advance if await cleanup fails") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            storage.commit(UnstableSnapshot(listOf(PendingAwait(
-                callId = "timer",
-                arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
-                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
-            ))))
+            val (_, frontier) = storage.beginTurn()
+            storage.commitIfAt(
+                revertClock = frontier.revertClock,
+                turnClock = frontier.turnClock,
+                mainTrackIndex = null,
+                commits = emptyList(),
+                pendingDrafts = listOf(
+                    PendingToolDraft.Await(
+                        PendingAwaitIntent(
+                            callId = "timer",
+                            arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
+                        ),
+                    ),
+                ),
+            )
             db.transaction {
+                assertEquals(1, exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND result_json IS NULL") { it.next(); it.getInt(1) })
+                assertEquals(1, exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) })
                 exec(
                     """
                     CREATE FUNCTION reject_timeout_delete() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -816,17 +851,22 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     $$
                     """.trimIndent(),
                 )
-                exec("CREATE TRIGGER reject_timeout_delete BEFORE DELETE ON pg_wakeup_outbox FOR EACH ROW EXECUTE FUNCTION reject_timeout_delete()")
+                exec("CREATE TRIGGER reject_timeout_delete BEFORE DELETE ON scheduled_jobs FOR EACH ROW EXECUTE FUNCTION reject_timeout_delete()")
             }
             assertFailsWith<PostgresFailure> { storage.revertKeeping(-1) }
             assertEquals(TimelineHead(RevertClock(1), 0), storage.currentHead())
             db.transaction {
-                assertEquals(1, exec("SELECT count(*) FROM pg_wakeup_outbox") { it.next(); it.getInt(1) })
-                exec("DROP TRIGGER reject_timeout_delete ON pg_wakeup_outbox")
+                assertEquals(1, exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND result_json IS NULL") { it.next(); it.getInt(1) })
+                assertEquals(1, exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) })
+                exec("DROP TRIGGER reject_timeout_delete ON scheduled_jobs")
+                exec("DROP FUNCTION reject_timeout_delete()")
             }
             assertEquals(TimelineHead(RevertClock(2), -1), storage.revertKeeping(-1))
             db.transaction {
-                assertEquals(0, exec("SELECT count(*) FROM pg_wakeup_outbox") { it.next(); it.getInt(1) })
+                assertEquals(0, exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND consumed_at IS NULL") { it.next(); it.getInt(1) })
+                assertEquals(0, exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) })
+                assertEquals(0, exec("SELECT count(*) FROM event_interests") { it.next(); it.getInt(1) })
+                assertEquals(0, exec("SELECT count(*) FROM dynamic_events WHERE starts_with(event_id, 'await:')") { it.next(); it.getInt(1) })
             }
         }
     }
@@ -903,10 +943,9 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 ) { null }
             }
             val patchPending = PendingPatch("call-p1", diff = Patch("*** Begin Patch\n*** End Patch", emptyList()))
-            val awaitPending = PendingAwait(
+            val awaitIntent = PendingAwaitIntent(
                 callId = "call-a1",
                 arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
-                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
             )
             rootStorage.addPendingIfAt(turn1.revertClock, turn1.turnClock, patchPending, Clock.System.now())
             assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, false), readAgentCols(root))
@@ -920,11 +959,19 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 )
             }
 
-            // Root StableError deletes await-timeout:*, records lastErrorTurnClock, does NOT complete/archive root or cancel pending AskUser.
-            rootStorage.addPendingIfAt(turn1.revertClock, turn1.turnClock, awaitPending, Clock.System.now())
+            // Root StableError terminates active built-in waits & expiry jobs, records lastErrorTurnClock, does NOT complete/archive root or cancel pending AskUser.
+            rootStorage.commitIfAt(
+                revertClock = turn1.revertClock,
+                turnClock = turn1.turnClock,
+                mainTrackIndex = null,
+                commits = emptyList(),
+                timestamp = Clock.System.now(),
+                pendingDrafts = listOf(PendingToolDraft.Ready(patchPending), PendingToolDraft.Await(awaitIntent)),
+            )
             val rootAsk = rootStorage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
             assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, true), readAgentCols(root))
-            assertEquals(1, db.transaction { exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 0") { it.next(); it.getInt(1) } })
+            assertEquals(1, db.transaction { exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND consumed_at IS NULL") { it.next(); it.getInt(1) } })
+            assertEquals(1, db.transaction { exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) } })
 
             val frontierBeforeError = rootStorage.currentMainTrackFrontier()
             rootStorage.commitIfAt(
@@ -936,7 +983,9 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             )
             assertEquals(turn1.turnClock, rootStorage.lastErrorTurnClock())
             assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, turn1.turnClock.value, true), readAgentCols(root))
-            assertEquals(0, db.transaction { exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 0") { it.next(); it.getInt(1) } })
+            assertEquals(0, db.transaction { exec("SELECT count(*) FROM event_awaits WHERE agent_id = 0 AND consumed_at IS NULL") { it.next(); it.getInt(1) } })
+            assertEquals(0, db.transaction { exec("SELECT count(*) FROM scheduled_jobs WHERE kind = 'await.expire'") { it.next(); it.getInt(1) } })
+            assertEquals(0, db.transaction { exec("SELECT count(*) FROM dynamic_events WHERE starts_with(event_id, 'await:')") { it.next(); it.getInt(1) } })
             assertTrue(rootStorage.getAskUsersAt(rootStorage.latestIndex()).single().isPending)
 
             // Resume(Error) -> addPending leaves Error (last_error_turn_clock = NULL) -> orphan settlePending re-exposes Error with last_error_turn_clock = NULL.
@@ -1051,35 +1100,52 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("commitIfAt with UnstableSnapshot atomically deletes only removed await-timeout rows and rolls back on cleanup failure") {
+    test("commitIfAt with UnstableSnapshot atomically terminates only removed built-in waits and rolls back on cleanup failure") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage.open(db, AgentId(0))
             val (_, turn) = storage.beginTurn()
             storage.commitInitial(turn.revertClock, listOf(pgSettings("before-switch")), Clock.System.now())
-            val first = PendingAwait(
-                callId = "await-a",
-                arguments = AwaitEventArguments("wait-a", timeoutSeconds = 60),
-                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
-            )
-            val second = PendingAwait(
-                callId = "await-b",
-                arguments = AwaitEventArguments("wait-b", timeoutSeconds = 120),
-                timeoutAt = Instant.parse("2040-01-02T00:00:00Z"),
-            )
             val pendingIdx = storage.commitIfAt(
-                turn.revertClock,
-                turn.turnClock,
-                0,
-                listOf(UnstableSnapshot(listOf(first, second))),
+                revertClock = turn.revertClock,
+                turnClock = turn.turnClock,
+                mainTrackIndex = 0,
+                commits = emptyList(),
+                pendingDrafts = listOf(
+                    PendingToolDraft.Await(
+                        PendingAwaitIntent(
+                            callId = "await-a",
+                            arguments = AwaitEventArguments("wait-a", timeoutSeconds = 60),
+                        ),
+                    ),
+                    PendingToolDraft.Await(
+                        PendingAwaitIntent(
+                            callId = "await-b",
+                            arguments = AwaitEventArguments("wait-b", timeoutSeconds = 120),
+                        ),
+                    ),
+                ),
             )
+            val materialized = (storage.getCommitExact(pendingIdx, setOf(AgentCommitType.UnstableSnapshot)).single().commit as UnstableSnapshot).events
+            val first = materialized[0] as PendingAwait
+            val second = materialized[1] as PendingAwait
+            val firstAwaitKey = checkNotNull(first.awaitId).value.toString()
+            val secondAwaitKey = checkNotNull(second.awaitId).value.toString()
+
             db.transaction {
                 exec(
                     """
-                    INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, deliver_after, created_at)
-                    VALUES (0, 'schedule-wakeup:keep-me', '{}', '2040-01-03T00:00:00Z', statement_timestamp())
+                    INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at)
+                    VALUES (0, 'schedule-wakeup:keep-me', '{}', statement_timestamp())
                     """.trimIndent(),
                 )
+            }
+            fun activeExpiryJobKeys(): Set<String> = db.transaction {
+                buildSet {
+                    exec("SELECT job_key FROM scheduled_jobs WHERE kind = 'await.expire'") { rs ->
+                        while (rs.next()) add(rs.getString(1))
+                    }
+                }
             }
             fun outboxCommandIds(): Set<String> = db.transaction {
                 buildSet {
@@ -1088,10 +1154,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     }
                 }
             }
-            assertEquals(
-                setOf("await-timeout:1:await-a", "await-timeout:1:await-b", "schedule-wakeup:keep-me"),
-                outboxCommandIds(),
-            )
+            assertEquals(setOf(firstAwaitKey, secondAwaitKey), activeExpiryJobKeys())
+            assertEquals(setOf("schedule-wakeup:keep-me"), outboxCommandIds())
 
             // Inject delete failure: entire switch-style commit batch must roll back atomically.
             db.transaction {
@@ -1102,7 +1166,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     $$
                     """.trimIndent(),
                 )
-                exec("CREATE TRIGGER reject_switch_timeout_delete BEFORE DELETE ON pg_wakeup_outbox FOR EACH ROW EXECUTE FUNCTION reject_switch_timeout_delete()")
+                exec("CREATE TRIGGER reject_switch_timeout_delete BEFORE DELETE ON scheduled_jobs FOR EACH ROW EXECUTE FUNCTION reject_switch_timeout_delete()")
             }
             assertFailsWith<PostgresFailure> {
                 storage.commitIfAt(
@@ -1114,14 +1178,11 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 )
             }
             assertEquals(TimelineHead(turn.revertClock, pendingIdx), storage.currentHead())
-            assertEquals(
-                setOf("await-timeout:1:await-a", "await-timeout:1:await-b", "schedule-wakeup:keep-me"),
-                outboxCommandIds(),
-            )
+            assertEquals(setOf(firstAwaitKey, secondAwaitKey), activeExpiryJobKeys())
 
-            // Drop trigger: partial replacement deletes only the removed await timeout while keeping remaining and unrelated tasks.
+            // Drop trigger: partial replacement closes only removed await-a while keeping await-b and unrelated outbox rows.
             db.transaction {
-                exec("DROP TRIGGER reject_switch_timeout_delete ON pg_wakeup_outbox")
+                exec("DROP TRIGGER reject_switch_timeout_delete ON scheduled_jobs")
                 exec("DROP FUNCTION reject_switch_timeout_delete()")
             }
             val partialIdx = storage.commitIfAt(
@@ -1131,12 +1192,10 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 listOf(UnstableSnapshot(listOf(second))),
                 replayThrough = pendingIdx,
             )
-            assertEquals(
-                setOf("await-timeout:1:await-b", "schedule-wakeup:keep-me"),
-                outboxCommandIds(),
-            )
+            assertEquals(setOf(secondAwaitKey), activeExpiryJobKeys())
+            assertEquals(setOf("schedule-wakeup:keep-me"), outboxCommandIds())
 
-            // Empty snapshot clears remaining await-b timeout in the same commit without touching unrelated schedule outbox rows.
+            // Empty snapshot clears remaining await-b without touching unrelated outbox rows.
             val clearedIdx = storage.commitIfAt(
                 turn.revertClock,
                 turn.turnClock,
@@ -1145,6 +1204,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 replayThrough = partialIdx,
             )
             assertEquals(partialIdx + 1, clearedIdx)
+            assertEquals(emptySet(), activeExpiryJobKeys())
             assertEquals(setOf("schedule-wakeup:keep-me"), outboxCommandIds())
         }
     }
@@ -1261,13 +1321,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 timestamp = Instant.fromEpochSeconds(1_700_000_008L, 123_456_789),
                 deliveryMode = AskUserDeliveryMode.SynchronousCli,
             )
-            val syncCancelRaw = Instant.fromEpochSeconds(1_700_000_009L, 987_654_999)
-            val syncCancelExpected = Instant.fromEpochSeconds(1_700_000_009L, 987_655_000)
-            val didCancelSync = db.transaction { cancelRetainedSynchronousAsks(0, timestamp = syncCancelRaw) }
-            assertTrue(didCancelSync)
-            val syncCancelCommit = storage.getCommitExact(storage.latestIndex(), setOf(AgentCommitType.AskUserSnapshot)).single()
+            val (headBeforeRevert, turnForRevert) = storage.beginTurn()
+            val reverted = storage.revertTo(headBeforeRevert.revertClock, turnForRevert.turnClock, headBeforeRevert.headIndex)
+            val syncCancelCommit = storage.getCommitExact(reverted.headIndex, setOf(AgentCommitType.AskUserSnapshot)).single()
             val cancelledSync = (syncCancelCommit.commit as AskUserSnapshot).entries.single { it.askId == syncAsk.askId }
-            assertEquals(syncCancelExpected, syncCancelCommit.createdAt)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, cancelledSync.cancelled?.reason)
+            assertEquals(reverted.revertClock, cancelledSync.cancelled?.resolvedEpoch)
             assertEquals(syncCancelCommit.createdAt, cancelledSync.cancelled?.cancelledAt)
             assertEquals(0, syncCancelCommit.createdAt.nanosecondsOfSecond % 1_000)
         }

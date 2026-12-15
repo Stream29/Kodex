@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
@@ -113,7 +114,7 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     withBearerBusinessHttpClient(
         normalizeCloudBackendUrl(backendUrl),
         validateBackendTokenValue(token),
-        protocolVersion = GeneratedKodexApplicationVersion,
+        protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
         createClient = ::createPlatformHttpClient,
         multiplexSubscriptions = multiplexSubscriptions,
         block = block,
@@ -138,7 +139,12 @@ internal suspend fun preflightCloudBackendSession(
     }
     try {
         withContext(Dispatchers.Default) {
-            checkCloudBackendSession(http, endpoint.httpBaseUrl, validatedToken, GeneratedKodexApplicationVersion)
+            checkCloudBackendSession(
+                http,
+                endpoint.httpBaseUrl,
+                validatedToken,
+                businessProtocolVersion(GeneratedKodexApplicationVersion),
+            )
         }
     } finally {
         withContext(NonCancellable) {

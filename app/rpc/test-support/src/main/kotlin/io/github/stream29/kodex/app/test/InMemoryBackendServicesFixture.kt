@@ -9,9 +9,6 @@ import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.scheduler.contract.CronExpression
-import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
-import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -26,6 +23,8 @@ import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.withTestToolSet
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -34,14 +33,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -380,6 +383,7 @@ internal class TestInMemoryBackendPersistence(
 
     private val sessionStore = InMemorySessionStore()
     private val schedules = InMemoryScheduleRepository(
+        clock = effectiveDependencies.clock,
         store = sessionStore,
         onSessionGroupsChanged = notifySessionGroupsChanged,
     )
@@ -406,9 +410,9 @@ internal class TestInMemoryBackendPersistence(
     private suspend fun readCompletionStatus(agentId: AgentId) = delegateSessions.getAgentRecord(agentId)?.completionStatus
 
     override val answerTransaction: AskUserAnswerTransaction =
-        AskUserAnswerTransaction { storage, askId, response ->
+        AskUserAnswerTransaction { storage, askId, response, expectedRevertClock ->
             val agentId = checkNotNull(storage.agentId) { "Agent storage has no AgentId." }
-            delegateSessions.answer(agentId, askId, response)
+            delegateSessions.answer(agentId, askId, response, expectedRevertClock = expectedRevertClock)
         }
 
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
@@ -523,15 +527,15 @@ internal class TestInMemoryBackendPersistence(
         scheduleRunnerJob = persistenceScope.launch {
             while (!stopping) {
                 try {
-                    val wakeTarget = schedules.nextTriggerAt.transformLatest { nextTrigger ->
-                        if (nextTrigger == null) return@transformLatest
+                    val wakeTarget = schedules.changesNonce.transformLatest {
+                        val nextTrigger = schedules.listAll().minOfOrNull { it.triggerAt } ?: return@transformLatest
                         val wait = nextTrigger - effectiveDependencies.clock.now()
                         if (wait.isPositive()) delay(wait)
                         emit(nextTrigger)
                     }.first()
                     if (stopping) break
                     val now = effectiveDependencies.clock.now()
-                    val due = schedules.listDue(now)
+                    val due = schedules.listAll().filter { it.triggerAt <= now }
                     if (due.isEmpty()) {
                         if (now < wakeTarget) delay(wakeTarget - now + 1.milliseconds)
                         continue
@@ -540,8 +544,27 @@ internal class TestInMemoryBackendPersistence(
                         if (stopping) break
                         val agentId = record.agentId
                         val delivered = try {
-                            eventBus.submitScheduleTrigger(agentId, record.scheduleId, record.description)
-                            true
+                            if (delegateSessions.getAgentRecord(agentId) == null) {
+                                schedules.delete(record.scheduleId)
+                                false
+                            } else {
+                                val eventId = record.nextFireEventId
+                                    ?: DynamicEventId.Fired(record.scheduleId, 1L).encode()
+                                val targetEpoch = eventBus.controlSubmission.targetEpoch(agentId)
+                                val admission = eventBus.controlSubmission.submitControl(
+                                    agentId = agentId,
+                                    command = TurnControl.Steer(
+                                        commandId = "event:$eventId:${agentId.value}",
+                                        targetEpoch = targetEpoch,
+                                        events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
+                                        sourceEventId = eventId,
+                                        ownerAgentId = agentId,
+                                    ),
+                                    deduplicationScope = ControlDeduplicationScope.System,
+                                )
+                                check(admission.isAccepted) { "Schedule trigger control admission rejected: $admission" }
+                                true
+                            }
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (_: Exception) {
@@ -551,14 +574,12 @@ internal class TestInMemoryBackendPersistence(
                             false
                         }
                         if (delivered) {
-                            val cron = record.cron
-                            if (cron == null) {
+                            try {
+                                schedules.fireNow(record.scheduleId, maxOf(now, record.triggerAt))
+                            } catch (cancellation: CancellationException) {
+                                throw cancellation
+                            } catch (_: Exception) {
                                 schedules.delete(record.scheduleId)
-                            } else {
-                                val nextAt = runCatching {
-                                    nextCronTriggerAt(CronExpression(cron), maxOf(now, record.triggerAt), TimeZone.currentSystemDefault())
-                                }.getOrNull()
-                                if (nextAt == null) schedules.delete(record.scheduleId) else schedules.advance(record.scheduleId, nextAt)
                             }
                         }
                     }
@@ -824,14 +845,21 @@ private class PublishingStorage(
         commits: List<AgentCommit>,
         timestamp: Instant,
         replayThrough: Int?,
-    ): Int = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also { publish() }
+        expectedLeaseId: String?,
+        pendingDrafts: List<PendingToolDraft>?,
+        sourceEventIds: Map<Int, String>,
+    ): Int = delegate.commitIfAt(
+        revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
+        expectedLeaseId, pendingDrafts, sourceEventIds,
+    ).also { publish() }
 
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
         pending: PendingRecord,
         timestamp: Instant,
-    ): Int = delegate.addPendingIfAt(revertClock, turnClock, pending, timestamp).also { publish() }
+        expectedLeaseId: String?,
+    ): Int = delegate.addPendingIfAt(revertClock, turnClock, pending, timestamp, expectedLeaseId).also { publish() }
 
     override suspend fun settlePendingIfAt(
         revertClock: RevertClock,
@@ -840,9 +868,13 @@ private class PublishingStorage(
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
         trailingCommits: List<AgentCommit>,
+        expectedLeaseId: String?,
+        sourceEventIds: Map<Int, String>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
-    ): Int = delegate.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
-        .also { publish() }
+    ): Int = delegate.settlePendingIfAt(
+        revertClock, turnClock, pending, completed, timestamp, trailingCommits,
+        expectedLeaseId, sourceEventIds, patchSettings,
+    ).also { publish() }
 
     override suspend fun replacePendingIfAt(
         revertClock: RevertClock,
@@ -850,22 +882,29 @@ private class PublishingStorage(
         oldPending: PendingRecord,
         newPending: PendingRecord,
         timestamp: Instant,
-    ): Int = delegate.replacePendingIfAt(revertClock, turnClock, oldPending, newPending, timestamp).also { publish() }
+        expectedLeaseId: String?,
+    ): Int = delegate.replacePendingIfAt(
+        revertClock, turnClock, oldPending, newPending, timestamp, expectedLeaseId,
+    ).also { publish() }
 
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock?,
         trailingCommits: List<AgentCommit>,
         timestamp: Instant,
+        expectedLeaseId: String?,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
-    ): Int? = delegate.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
-        .also { if (it != null) publish() }
+    ): Int? = delegate.patchSettingsIfAt(
+        expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform,
+    ).also { if (it != null) publish() }
 
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,
         commitIndex: Int,
-    ): TimelineHead = delegate.revertTo(expectedRevertClock, expectedTurnClock, commitIndex).also { publish() }
+        expectedLeaseId: String?,
+    ): TimelineHead = delegate.revertTo(expectedRevertClock, expectedTurnClock, commitIndex, expectedLeaseId)
+        .also { publish() }
 
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,

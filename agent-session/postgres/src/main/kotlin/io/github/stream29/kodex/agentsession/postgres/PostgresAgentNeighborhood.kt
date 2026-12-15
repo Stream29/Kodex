@@ -90,7 +90,8 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                    (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
                    selected.is_root,
                    selected.root_archived_at,
-                   selected.root_has_schedule
+                   selected.root_has_schedule,
+                   a.completion_epoch
             FROM selected
             LEFT JOIN chosen ON TRUE
             LEFT JOIN agents a ON a.agent_id = chosen.agent_id
@@ -151,6 +152,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                             AgentId(rows.getInt(2)),
                             parentId,
                             rows.getString(4)?.let(AgentCompletionOutcome::fromWireName),
+                            rows.getLong(18),
                         ),
                         name = if (parentId == null) {
                             rows.getString(8)?.takeIf(String::isNotBlank)

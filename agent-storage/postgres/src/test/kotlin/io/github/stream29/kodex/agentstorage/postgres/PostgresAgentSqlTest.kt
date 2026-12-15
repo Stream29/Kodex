@@ -125,12 +125,38 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val commits = schema.relations.single { it.name == "agent_commits" }
             assertEquals(listOf("id"), commits.primaryKey)
             assertTrue(commits.columns.contains(PostgresAgentSqlColumn("ordinal", "INTEGER", false)))
+            assertTrue(commits.columns.contains(PostgresAgentSqlColumn("source_event_id", "TEXT", true)))
             val agents = schema.relations.single { it.name == "agents" }
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("turn_clock", "BIGINT", false)))
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("completion_status", "TEXT", true)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("completion_epoch", "BIGINT", false)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("stopped_through", "BIGINT", false)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("active_lease_id", "TEXT", true)))
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("frontier_kind", "TEXT", false)))
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("last_error_turn_clock", "BIGINT", true)))
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("has_pending_ask", "BOOLEAN", false)))
+            val actualAgentsCols = db.transaction {
+                exec(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'agents'
+                    ORDER BY ordinal_position
+                    """.trimIndent(),
+                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+            }.orEmpty()
+            assertEquals(actualAgentsCols.toSet(), agents.columns.map { it.name }.toSet())
+            val actualCommitCols = db.transaction {
+                exec(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'agent_commits'
+                    ORDER BY ordinal_position
+                    """.trimIndent(),
+                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+            }.orEmpty()
+            assertEquals(actualCommitCols.toSet(), commits.columns.map { it.name }.toSet())
             val catalog = schema.relations.single { it.name == "session_catalog_view" }
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("archived_at", "TIMESTAMPTZ", true)))
             assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("session_lifecycle", "TEXT", false)))
@@ -186,7 +212,6 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 }
                 SchedulesTable.insert {
                     it[rootAgentId] = 12
-                    it[triggerAt] = Instant.parse("2026-11-28T00:00:00Z")
                     it[description] = "private-schedule"
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
                 }
@@ -214,10 +239,12 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 ok.rows,
             )
 
-            // PostgreSQL rejects these reads even when executed directly on the read-only pool.
+            // PostgreSQL rejects every core private table and schema_version even on the read-only pool directly.
             assertV7InternalReadsDenied(db)
-            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM schedules").error?.code)
-            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM sessions").error?.code)
+            for (privateTable in CorePrivateTables + "schema_version") {
+                assertTrue(engine.schema().relations.none { it.name == privateTable }, privateTable)
+                assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM $privateTable").error?.code, privateTable)
+            }
 
             // Reject DML writes & DDL
             assertEquals(

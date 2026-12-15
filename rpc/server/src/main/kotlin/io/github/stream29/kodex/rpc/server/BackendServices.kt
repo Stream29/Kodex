@@ -390,7 +390,6 @@ internal suspend fun <R> withBackendServicesCore(
                     sessions = management,
                     persistence = activePersistence,
                     client = api,
-                    clock = clock,
                 )
                 val services = BackendServices(
                     global = globalService,

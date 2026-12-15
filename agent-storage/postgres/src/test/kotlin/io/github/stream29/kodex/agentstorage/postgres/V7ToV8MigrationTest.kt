@@ -24,6 +24,7 @@ import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -78,8 +79,9 @@ val v7ToV8MigrationTest by testSuite {
             assertTrue("Expected PostgreSQL schema_version = 7, found 8" in retryOutput, retryOutput)
 
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
             assertEquals(9L, db.scalarLong("SELECT version FROM schema_version"))
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             assertEquals("tool_pending", db.transaction {
                 exec("SELECT frontier_kind FROM agents WHERE agent_id = 1") { it.next(); it.getString(1) }
             })

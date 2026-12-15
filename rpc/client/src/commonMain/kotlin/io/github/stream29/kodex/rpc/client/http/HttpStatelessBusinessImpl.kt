@@ -45,8 +45,8 @@ public actual fun httpStatelessAgentBusiness(client: BusinessHttpClient): Statel
 
         override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit) =
             client.accept(R.submit, P.Agent(agentId), request, request.commandId)
-        override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer) =
-            client.accept(R.submitAskUserAnswer, P.Ask(agentId, askId), request, request.commandId)
+        override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: B.SubmitAnswer) =
+            client.unary(R.submitAskUserAnswer, P.Ask(agentId, askId), request)
         override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch) =
             client.accept(R.resume, P.Agent(agentId), request, request.commandId)
         override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch) =

@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentturn.redis
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -10,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -17,6 +19,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -172,14 +176,21 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals(running, entry.expiredTurn)
                 assertFalse(store.wakeWatchdogWorkIfClaimed(entry, recovery = null))
 
-                // If durable PG history shows interrupted work, Watchdog injects one explicit recovery Resume.
+                // If durable PG history shows interrupted work, Watchdog injects one explicit recovery Resume and hands off.
                 val recovery = TurnControl.Resume("recover-1", targetEpoch = RevertClock(1), interruptedAtIndex = 1)
                 assertTrue(store.wakeWatchdogWorkIfClaimed(entry, recovery = recovery))
                 assertEquals(listOf(recovery), store.listControlsWithVersion(agent).commands)
 
-                // A second recovery attempt for the same epoch is covered by the existing Resume (no duplicate).
+                // The handed-off claim is no longer active so reusing it returns false without duplicating recovery.
                 val duplicateRecovery = TurnControl.Resume("recover-2", targetEpoch = RevertClock(1), interruptedAtIndex = 1)
-                assertTrue(store.wakeWatchdogWorkIfClaimed(entry, recovery = duplicateRecovery))
+                assertFalse(store.wakeWatchdogWorkIfClaimed(entry, recovery = duplicateRecovery))
+                assertEquals(listOf(recovery), store.listControlsWithVersion(agent).commands)
+
+                // A later Watchdog claim for the same epoch sees the existing Resume as already covered (no duplicate).
+                now.addAndGet(10_000L)
+                val reclaimed = store.claimExpiredWatchdog().single()
+                assertNull(reclaimed.expiredTurn)
+                assertTrue(store.wakeWatchdogWorkIfClaimed(reclaimed, recovery = duplicateRecovery))
                 assertEquals(listOf(recovery), store.listControlsWithVersion(agent).commands)
             }
         } finally {
@@ -187,7 +198,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("crash after PG commit before lease release lets new owner supersede Watchdog claim and fences zombie") {
+    test("crash after PG commit before lease release blocks concurrent startTurn until Watchdog handoff and fences zombie") {
         val client = sharedClient()
         val keys = faultKeys()
         val now = AtomicLong(3_000_000L)
@@ -208,10 +219,26 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 // Follow-up command arrives while owner-1 commits PG and then crashes before lease release.
                 assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, followUpCmd))
                 now.addAndGet(leaseTtlMs)
+                // Even before Watchdog claims, an unrecovered expired state blocks concurrent startTurn.
+                assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("owner-early")) }
+
                 val claimed = store.claimExpiredWatchdog().single()
                 assertEquals(committedPhase, claimed.expiredTurn)
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = committedPhase, hasActiveClaim = true),
+                    store.inspectTurnRecoveryState(agent),
+                )
+                // While Watchdog holds the expired turn claim, new owners are fenced with TurnRecoveryPendingException.
+                assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("owner-blocked")) }
 
-                // Replacement owner-2 acquires lease directly before Watchdog finalizes its claim.
+                // Watchdog hands off queued work atomically, clearing retained state & claim.
+                assertTrue(store.wakeWatchdogWorkIfClaimed(claimed))
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = null, hasActiveClaim = false),
+                    store.inspectTurnRecoveryState(agent),
+                )
+
+                // Replacement owner-2 acquires lease immediately after Watchdog handoff.
                 val lease2 = store.startTurn(agent, TurnLeaseId("owner-2")).leaseId
                 assertEquals(TurnState.Active(lease2), store.getTurnState(agent))
 
@@ -237,7 +264,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("missing Agent discard clears queue and Watchdog while concurrent new admission supersedes stale claim") {
+    test("missing Agent discard clears queue and Watchdog while concurrent admission preserves active claim for expiry reclaim") {
         val client = sharedClient()
         val keys = faultKeys()
         val now = AtomicLong(4_000_000L)
@@ -277,7 +304,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 now.addAndGet(claimTtlMs * 2)
                 assertTrue(store.claimExpiredWatchdog().isEmpty())
 
-                // Racing admission supersedes an in-flight Watchdog claim so discard cannot wipe newly admitted work.
+                // Concurrent admission while Watchdog holds a claim only enqueues without clearing the claim.
                 assertEquals(ControlAdmission.Accepted, store.enqueueControl(racingAgent, faultSteer("old-work")))
                 now.addAndGet(claimTtlMs)
                 val staleClaim = store.claimExpiredWatchdog().single()
@@ -285,18 +312,19 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
 
                 val freshCmd = faultSteer("fresh-work")
                 assertEquals(ControlAdmission.Accepted, store.enqueueControl(racingAgent, freshCmd))
-                assertFalse(
-                    store.discardWatchdogWorkIfClaimed(staleClaim),
-                    "Stale Watchdog claim must not discard controls after new admission superseded it",
-                )
+                // Queue is non-empty so disarm must refuse; controls remain intact.
+                assertFalse(store.removeWatchdogIfClaimed(staleClaim))
                 assertEquals(listOf(faultSteer("old-work"), freshCmd), store.listControlsWithVersion(racingAgent).commands)
 
-                // If a Watchdog worker crashes holding a claim, another worker reclaims it after claimTtlMs.
+                // If the Watchdog worker crashes holding staleClaim, another worker reclaims it after claimTtlMs,
+                // fencing out staleClaim from both discard and wake.
                 now.addAndGet(claimTtlMs)
                 val reclaimed = store.claimExpiredWatchdog().single()
                 assertEquals(racingAgent, reclaimed.agentId)
+                assertFalse(store.discardWatchdogWorkIfClaimed(staleClaim))
                 assertFalse(store.wakeWatchdogWorkIfClaimed(staleClaim))
                 assertTrue(store.wakeWatchdogWorkIfClaimed(reclaimed))
+                assertEquals(listOf(faultSteer("old-work"), freshCmd), store.listControlsWithVersion(racingAgent).commands)
             }
         } finally {
             cleanupAgentKeys(client, keys, listOf(deletedAgent, racingAgent))
@@ -449,11 +477,21 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     val replacement = store.startTurn(agent, TurnLeaseId("cleanup-owner")).leaseId
                     val cleanup = assertNotNull(store.claimHead(agent, replacement))
                     assertEquals(clear, cleanup.control)
+                    // Non-destructive verification: dequeueFailTurn preserves the head element and keeps phase Running.
                     assertTrue(store.dequeueFailTurn(agent, replacement, cleanup))
-                    assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
-                    assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, replacement, cleanup) }
+                    assertEquals(TurnPhase.Running, (store.getTurnState(agent) as TurnState.Active).phase)
+                    assertEquals(listOf(clear), store.listControlsWithVersion(agent).commands)
                     assertFalse(store.wakeWatchdogWorkIfClaimed(current, clear))
-                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, replacement))
+                    // After durable PG error commit, caller removes the exact head via ackControl.
+                    assertTrue(store.ackControl(agent, replacement, cleanup.rawToken))
+                    assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+                    // An independent Stop on replacement must not be disarmed when stopSettled=false.
+                    assertEquals(StopResult.Requested, store.signalCancel(agent, replacement))
+                    assertFailsWith<TurnCancellingException> {
+                        store.releaseAndWake(agent, replacement, stopSettled = false)
+                    }
+                    assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, replacement, stopSettled = true))
                     assertEquals(TurnState.NotActive, store.getTurnState(agent))
                     assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
                 }
@@ -463,7 +501,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("Redis dequeueFailTurn, Cancelling claim preservation, leading FailTurn cleanup, and scope isolation") {
+    test("Redis non-destructive dequeueFailTurn, stopSettled fence, no implicit FailTurn popping, and scope isolation") {
         val client = sharedClient()
         val keys = faultKeys()
         val now = AtomicLong(7_000_000L)
@@ -497,38 +535,89 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(1L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     assertEquals(listOf(failCmd, clientCmd), store.listControlsWithVersion(agent).commands)
 
-                    // Settled Stop release pops consecutive leading FailTurns and wakes remaining clientCmd.
+                    // dequeueFailTurn does not pop extraFail or flip lease2 to Cancelling; releaseAndWake never pops FailTurns.
                     val lease2 = store.startTurn(agent, TurnLeaseId("stopping-2")).leaseId
                     val extraFail = TurnControl.FailTurn("extra-fail", epoch, "Turn cancelled.")
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, extraFail, ControlDeduplicationScope.System))
                     val headClaim = assertNotNull(store.claimHead(agent, lease2))
                     assertEquals(extraFail, headClaim.control)
                     assertTrue(store.dequeueFailTurn(agent, lease2, headClaim))
-                    assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
-                    // Still has failCmd at head, followed by clientCmd; releaseAndWake pops failCmd and wakes clientCmd.
-                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease2))
+                    assertEquals(TurnPhase.Running, (store.getTurnState(agent) as TurnState.Active).phase)
+                    assertEquals(listOf(extraFail, failCmd, clientCmd), store.listControlsWithVersion(agent).commands)
+                    // Explicitly ACK both FailTurns after PG settlement, leaving clientCmd intact.
+                    assertTrue(store.ackControl(agent, lease2, headClaim.rawToken))
+                    val nextPeek = assertNotNull(store.peekHeadEntry(agent, lease2))
+                    val nextValid = assertIs<QueuedControlEntry.Valid>(nextPeek.entry)
+                    assertEquals(failCmd, nextValid.control)
+                    assertTrue(store.ackControl(agent, lease2, nextValid.rawToken))
+                    assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, lease2))
                     assertEquals(listOf(clientCmd), store.listControlsWithVersion(agent).commands)
                     assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
 
-                    // Settled Stop via Watchdog wake(stopped, null) also pops leading FailTurns without waking empty queue.
+                    // Watchdog wake(stopped, null) does not pop queued FailTurns; non-empty queue hands off & wakes.
                     val lease3 = store.startTurn(agent, TurnLeaseId("stopping-3")).leaseId
                     val c = assertNotNull(store.claimHead(agent, lease3))
                     assertTrue(store.dequeueHead(agent, lease3, c))
                     assertEquals(StopResult.Requested, store.signalCancel(agent, lease3))
+                    val staleF1 = TurnControl.FailTurn("stale-f1", epoch, "old")
+                    val staleF2 = TurnControl.FailTurn("stale-f2", epoch, "old")
                     assertEquals(
                         ControlAdmission.Accepted,
-                        store.enqueueControl(agent, TurnControl.FailTurn("stale-f1", epoch, "old"), ControlDeduplicationScope.System),
+                        store.enqueueControl(agent, staleF1, ControlDeduplicationScope.System),
                     )
                     assertEquals(
                         ControlAdmission.Accepted,
-                        store.enqueueControl(agent, TurnControl.FailTurn("stale-f2", epoch, "old"), ControlDeduplicationScope.System),
+                        store.enqueueControl(agent, staleF2, ControlDeduplicationScope.System),
                     )
                     now.addAndGet(leaseTtlMs)
                     val settledClaim = store.claimExpiredWatchdog().single()
-                    assertFalse(store.wakeWatchdogWorkIfClaimed(settledClaim, recovery = null))
-                    assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
-                    assertTrue(store.removeWatchdogIfClaimed(settledClaim))
-                    assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertFalse(store.removeWatchdogIfClaimed(settledClaim))
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(settledClaim, recovery = null))
+                    assertEquals(listOf(staleF2, staleF1), store.listControlsWithVersion(agent).commands)
+                    assertEquals(3L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                }
+            }
+        } finally {
+            cleanupAgentKeys(client, keys, listOf(agent))
+        }
+    }
+
+    test("corrupted queue head is isolated by peekHeadEntry and evicted via ackControl without losing valid tail") {
+        val client = sharedClient()
+        val keys = faultKeys()
+        val agent = AgentId(313)
+        val validTail = faultSteer("after-corrupt", RevertClock(1))
+        val badJson = """{"type":"builtin_await_event","commandId":"wait:9007199254740999","await_id":"9007199254740999","corrupt":1}"""
+
+        try {
+            client.connectStrings().use { conn ->
+                val raw = conn.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    raw.rpush(keys.controlsKey(agent), badJson).awaitRedisCancellable()
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, validTail))
+
+                    val rawSnapshot = store.listRawControlsWithVersion(agent)
+                    assertEquals(2, rawSnapshot.entries.size)
+                    val badEntry = assertIs<QueuedControlEntry.Corrupted>(rawSnapshot.entries[0])
+                    assertEquals(badJson, badEntry.rawToken)
+                    assertEquals("wait:9007199254740999", badEntry.commandId)
+                    assertEquals(AwaitId(9_007_199_254_740_999L), badEntry.awaitId)
+                    assertEquals(validTail, assertIs<QueuedControlEntry.Valid>(rawSnapshot.entries[1]).control)
+
+                    val lease = store.startTurn(agent, TurnLeaseId("corrupt-cleaner")).leaseId
+                    // ResumeBehindSteers returns null cleanly instead of throwing when hitting corrupted head.
+                    assertNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers))
+                    val peeked = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.Head))
+                    val peekedBad = assertIs<QueuedControlEntry.Corrupted>(peeked.entry)
+                    assertEquals(badJson, peekedBad.rawToken)
+                    assertTrue(store.ackControl(agent, lease, peekedBad.rawToken, expectedVersion = peeked.version))
+
+                    // Subsequent valid control is preserved and dequeues cleanly.
+                    val nextPeek = assertNotNull(store.peekHeadEntry(agent, lease))
+                    val nextValid = assertIs<QueuedControlEntry.Valid>(nextPeek.entry)
+                    assertEquals(validTail, nextValid.control)
+                    assertTrue(store.ackControl(agent, lease, nextValid.rawToken))
+                    assertTrue(store.finishTurnIfIdle(agent, lease))
                 }
             }
         } finally {

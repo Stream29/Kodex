@@ -86,6 +86,13 @@ internal data class CliAgentSnapshot(
     val completionStatus: AgentCompletionOutcome? = null,
     val lifecycle: SessionLifecycle? = null,
     val hasError: Boolean = false,
+    val revertClock: RevertClock = RevertClock(1L),
+    val active: Boolean = running,
+    val turnClock: Long = 0L,
+    val currentStopEventId: String? = null,
+    val lastStopEventId: String? = null,
+    val nextStopEventId: String? = null,
+    val completionEventId: String? = null,
 )
 
 /**
@@ -147,12 +154,14 @@ internal interface CliCoreBackend {
         expectedRevertClock: RevertClock,
     ): AskUserEntry?
     suspend fun listAskUsers(agentId: AgentId): List<AskUserEntry>
+    suspend fun listAskUsersWithEpoch(agentId: AgentId): Pair<List<AskUserEntry>, RevertClock> =
+        listAskUsers(agentId) to readAgentSnapshot(agentId).revertClock
     suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        commandId: String,
+        expectedEpoch: RevertClock,
         response: RequestUserInputResponse,
-    ): TurnControlAccepted
+    ): AskUserEntry
 
     // --- Schedules ---
     suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
@@ -358,6 +367,12 @@ internal data class CliAgentStatusOutput(
     @SerialName("service_tier") val serviceTier: ServiceTier? = null,
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
     val running: Boolean,
+    val active: Boolean = running,
+    @SerialName("turn_clock") val turnClock: Long = 0L,
+    @SerialName("current_stop_event_id") val currentStopEventId: String? = null,
+    @SerialName("last_stop_event_id") val lastStopEventId: String? = null,
+    @SerialName("next_stop_event_id") val nextStopEventId: String? = null,
+    @SerialName("completion_event_id") val completionEventId: String? = null,
     @SerialName("latest_index") val latestIndex: Int,
     val lifecycle: SessionLifecycle? = null,
     @SerialName("completion_status") val completionStatus: AgentCompletionOutcome? = null,

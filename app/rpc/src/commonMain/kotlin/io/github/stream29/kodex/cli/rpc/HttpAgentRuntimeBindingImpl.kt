@@ -3,12 +3,14 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -109,8 +111,10 @@ internal class HttpBoundAgent(
         runtime.stop(agentId, AgentControlStopRequest((subscriptions.turnState.value as? TurnState.Active)?.leaseId))
     }
 
-    suspend fun admitAskUserAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted =
-        core.admit { runtime.submitAskUserAnswer(agentId, askId, request) }
+    suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry {
+        core.commandEpoch()
+        return runtime.submitAskUserAnswer(agentId, askId, request)
+    }
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
         runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))

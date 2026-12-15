@@ -559,25 +559,38 @@ val turnToolDispatchTest by testSuite {
                     commits: List<AgentCommit>,
                     timestamp: Instant,
                     replayThrough: Int?,
+                    expectedLeaseId: String?,
+                    pendingDrafts: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft>?,
+                    sourceEventIds: Map<Int, String>,
                 ): Int {
                     if (commits.any { it is StableError }) {
                         cleanupEntered.complete(Unit)
                         retryQueued.await()
                         throw PendingSettlementFailure("terminal")
                     }
-                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough)
+                    return backing.commitIfAt(
+                        revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough, expectedLeaseId, pendingDrafts, sourceEventIds,
+                    )
                 }
 
                 override suspend fun settlePendingIfAt(
-                    revertClock: RevertClock, turnClock: TurnClock, pending: PendingRecord,
-                    completed: AgentCommit.CompletedTool?, timestamp: Instant, trailingCommits: List<AgentCommit>,
+                    revertClock: RevertClock,
+                    turnClock: TurnClock,
+                    pending: PendingRecord,
+                    completed: AgentCommit.CompletedTool?,
+                    timestamp: Instant,
+                    trailingCommits: List<AgentCommit>,
+                    expectedLeaseId: String?,
+                    sourceEventIds: Map<Int, String>,
                     patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
                 ): Int {
                     if (pending == second) when (++secondAttempts) {
                         1 -> error("explicit clear failed")
                         2 -> throw PendingSettlementFailure("worker")
                     }
-                    return backing.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
+                    return backing.settlePendingIfAt(
+                        revertClock, turnClock, pending, completed, timestamp, trailingCommits, expectedLeaseId, sourceEventIds, patchSettings,
+                    )
                 }
             }
             mockOpenAiClient {}.use { client ->

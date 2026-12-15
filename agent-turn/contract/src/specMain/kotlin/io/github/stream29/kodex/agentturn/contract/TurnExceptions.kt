@@ -14,6 +14,15 @@ public class TurnAlreadyActiveException(
     cause: Throwable? = null,
 ) : TurnStoreException(message, cause)
 
+/**
+ * Thrown by [TurnStore.startTurn] when no live lease owns the Agent slot, but an expired
+ * lease or active Watchdog recovery claim has not yet handed off recovery.
+ */
+public class TurnRecoveryPendingException(
+    message: String = "Expired turn recovery is still pending Watchdog handoff",
+    cause: Throwable? = null,
+) : TurnStoreException(message, cause)
+
 /** Thrown when the caller's lease no longer owns the active Turn (missing or evicted). */
 public class TurnInvalidException(
     message: String = "Turn is invalid or evicted",

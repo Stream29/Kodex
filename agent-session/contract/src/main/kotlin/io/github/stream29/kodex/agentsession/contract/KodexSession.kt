@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -74,17 +76,28 @@ public data class StoredAgent(
     public val rootAgentId: AgentId,
     public val parentAgentId: AgentId?,
     public val completionStatus: AgentCompletionOutcome?,
+    public val completionEpoch: Long = 0L,
 ) {
     init {
         require(parentAgentId != null || completionStatus == null) {
             "Root Agent $agentId cannot carry completionStatus."
         }
+        require(completionEpoch >= 0L) {
+            "Agent $agentId completionEpoch must be non-negative: $completionEpoch"
+        }
     }
 
     public val completed: Boolean get() = completionStatus != null
 
+    /**
+     * Current generation's completion event ID (`agent:<id>:completed:<epoch>`) for subagents;
+     * always `null` for root Sessions (roots never emit `Completed`).
+     */
+    public val completionEventId: String?
+        get() = if (parentAgentId != null) DynamicEventId.Completed(agentId, completionEpoch).encode() else null
+
     public constructor(agentId: AgentId, rootAgentId: AgentId, parentAgentId: AgentId?, completed: Boolean) :
-        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed })
+        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed }, 0L)
 }
 
 /** An unopened, independent Session and its source settings at the captured fork boundary. */

@@ -64,8 +64,12 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 )
                 sessions.renameSession(agentId, "ACP workspace")
                 val schedules = backend.scheduleRepository
-                val original = schedules.create(agentId, Clock.System.now() + 60.seconds, null, "before", Clock.System.now())
-                val updated = schedules.update(original.scheduleId) { it.copy(description = "after") }
+                val original = schedules.create(
+                    agentId,
+                    ScheduleTriggerSpec.At(Clock.System.now() + 60.seconds),
+                    "before",
+                )
+                val updated = schedules.update(original.scheduleId, description = "after")
                 assertEquals(original.copy(description = "after"), updated)
                 val actual = backend.listManagedSchedules().single()
                 assertNotNull(actual.createdAt)
@@ -84,7 +88,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 )
                 assertTrue(schedules.delete(original.scheduleId))
                 assertTrue(backend.listManagedSchedules().isEmpty())
-                schedules.create(agentId, original.triggerAt, null, "delete with session", Clock.System.now())
+                schedules.create(agentId, ScheduleTriggerSpec.At(original.triggerAt), "delete with session")
                 val beforeCascade = schedules.changesNonce.value
                 sessions.delete(agentId)
                 assertTrue(schedules.changesNonce.value > beforeCascade)
@@ -158,6 +162,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                                 if (brokenRow.value) error("malformed fixture timestamp")
                             },
                             isChildAgent = isChild,
+                            clock = dependencies.clock,
                         )
                     },
                 )
@@ -166,7 +171,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                     val schedules = backend.scheduleRepository
                     val agentId = sessions.create(FixtureCwd, FixtureProvider)
                     checkNotNull(sessions.getAgentStorage(agentId)).initialize(FixtureAgentSettings)
-                    schedules.create(agentId, due, null, "retry fixture", due)
+                    schedules.create(agentId, ScheduleTriggerSpec.At(due), "retry fixture")
                     observeAttempts.value = true
                     backend.startScheduleRunner(
                         AgentEventBus(

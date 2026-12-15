@@ -24,6 +24,7 @@ import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -102,6 +103,7 @@ internal data class TestCloudCliReply(val status: HttpStatusCode, val exitCode: 
             rootAgentId = AgentId(result.getValue("root_agent_id").jsonPrimitive.int),
             parentAgentId = AgentId(result.getValue("parent_agent_id").jsonPrimitive.int),
             agentId = AgentId(result.getValue("agent_id").jsonPrimitive.int),
+            completionEventId = result["completion_event_id"]?.jsonPrimitive?.contentOrNull,
         )
     }
 

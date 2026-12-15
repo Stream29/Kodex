@@ -48,8 +48,8 @@ val requestUserInputOptionsTest by testSuite {
     }
 
     for ((submission, label) in listOf(
-        RequestUserInputSubmissionState.Submitting("answer") to "Submitting…",
-        RequestUserInputSubmissionState.Accepted("answer") to "Submitted",
+        RequestUserInputSubmissionState.Submitting to "Submitting…",
+        RequestUserInputSubmissionState.Accepted to "Submitted",
     )) {
         test("$label renders frozen answers and disables Submit") {
             val state = pendingState(listOf(requestQuestion("scope", "Scope", "Alpha"))).copy(

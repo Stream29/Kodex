@@ -17,6 +17,8 @@ import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -24,6 +26,7 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -68,6 +71,20 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 
+/** Point-in-time durable status snapshot for one Agent, including discoverable dynamic event IDs. */
+public data class AgentStatusSnapshot(
+    public val agentId: AgentId,
+    public val rootAgentId: AgentId,
+    public val parentAgentId: AgentId?,
+    public val active: Boolean,
+    public val turnClock: TurnClock,
+    public val currentStopEventId: String?,
+    public val lastStopEventId: String?,
+    public val nextStopEventId: String?,
+    public val completionEpoch: Long,
+    public val completionEventId: String?,
+)
+
 /** The v0.15 facade. The narrower services own writes; reads never acquire an execution owner. */
 public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
@@ -91,6 +108,32 @@ public class BackendAgentService internal constructor(
     internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
     override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
+
+    public suspend fun getAgentStatusSnapshot(agentId: AgentId): AgentStatusSnapshot {
+        val record = access.record(agentId)
+        val storage = access.storage(agentId)
+        val barrier = storage.currentTurnBarrier()
+        val active = barrier.activeLeaseId != null
+        val turnClock = barrier.turnClock
+        return AgentStatusSnapshot(
+            agentId = record.agentId,
+            rootAgentId = record.rootAgentId,
+            parentAgentId = record.parentAgentId,
+            active = active,
+            turnClock = turnClock,
+            currentStopEventId = if (active) DynamicEventId.Stopped(agentId, turnClock).encode() else null,
+            lastStopEventId = barrier.stoppedThrough
+                .takeIf { it.value > 0L }
+                ?.let { DynamicEventId.Stopped(agentId, it).encode() },
+            nextStopEventId = if (turnClock.value < Long.MAX_VALUE) {
+                DynamicEventId.Stopped(agentId, TurnClock(turnClock.value + 1L)).encode()
+            } else {
+                null
+            },
+            completionEpoch = record.completionEpoch,
+            completionEventId = record.completionEventId,
+        )
+    }
 
     public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
         access.record(agentId)
@@ -239,7 +282,7 @@ public class BackendAgentService internal constructor(
         }
         return withContext(NonCancellable) {
             val completion = sessions.completeAgent(agentId, request.outcome, reason)
-            AgentCompletionReceipt(agentId, completion.outcome)
+            AgentCompletionReceipt(agentId, completion.outcome, completion.completionEventId)
         }
     }
 
@@ -251,7 +294,8 @@ public class BackendAgentService internal constructor(
                 "Root Sessions cannot be reopened; use session unarchive instead.",
             )
         }
-        return AgentReopenReceipt(agentId, sessions.reopenAgent(agentId))
+        val result = sessions.reopenAgentWithResult(agentId)
+        return AgentReopenReceipt(agentId, result.transitioned, result.completionEventId)
     }
 
     override suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
@@ -272,8 +316,8 @@ public class BackendAgentService internal constructor(
     ): AskUserEntry? = asks.readEntryAtEpoch(agentId, askId, expectedRevertClock)
 
     override suspend fun submitAskUserAnswer(
-        agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer,
-    ): TurnControlAccepted = asks.submitAnswer(agentId, askId, request)
+        agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
+    ): AskUserEntry = asks.submitAnswer(agentId, askId, request)
 
     public suspend fun awaitAskUserAnswer(
         agentId: AgentId,

@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -29,6 +31,10 @@ public data class StableSubagentCompletedEvent(
     @SerialName("child_agent_id") public val childAgentId: AgentId,
     public val outcome: AgentCompletionOutcome = AgentCompletionOutcome.Success,
     @SerialName("error_message") public val errorMessage: String? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("completion_event_id")
+    public val completionEventId: String? = null,
 ) : IndexCommit, AgentCommit.Steerable {
     public val notice: String get() = when (outcome) {
         AgentCompletionOutcome.Success -> "Subagent #$childAgentId completed (success)"

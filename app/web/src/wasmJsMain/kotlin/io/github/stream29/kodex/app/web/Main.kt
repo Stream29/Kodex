@@ -28,6 +28,7 @@ import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.FrontendToast
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -99,9 +100,10 @@ public actual fun main(args: Array<String>) {
                     val app = document.getElementById("kodex-app") as HTMLElement
                     ensureBrowserRendererFailureListener()
                     markBootAppMounted()
+                    val protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion)
                     ComposeViewport(app) {
-                        val host = remember { BrowserCloudHost(GeneratedKodexApplicationVersion) }
-                        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, GeneratedKodexApplicationVersion) } }
+                        val host = remember { BrowserCloudHost(protocolVersion) }
+                        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, protocolVersion) } }
                     }
                 }
             }

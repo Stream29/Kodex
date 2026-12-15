@@ -158,7 +158,11 @@ val sessionAwaitEventTest by testSuite {
                 elapse(4_999)
                 assertTrue(controls().isEmpty())
                 elapse(1)
-                assertEquals(TurnControl.AwaitTimeout("await-timeout:${epoch().value}:spawn", epoch(), "spawn"), controls().single())
+                val delivered = assertIs<TurnControl.BuiltinAwaitEvent>(controls().single())
+                assertEquals(epoch(), delivered.targetEpoch)
+                assertEquals("spawn", delivered.callId)
+                assertEquals("wait:${delivered.awaitId.value}", delivered.commandId)
+                assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.TimedOut>(delivered.outcome)
                 drain()
                 val output = commandOutput()
                 assertEquals(terminal.id, output.terminalId)
@@ -217,7 +221,9 @@ val sessionAwaitEventTest by testSuite {
                 elapse(1_999)
                 assertTrue(controls().isEmpty())
                 elapse(1)
-                assertEquals("await", assertIs<TurnControl.AwaitTimeout>(controls().single()).callId)
+                val delivered = assertIs<TurnControl.BuiltinAwaitEvent>(controls().single())
+                assertEquals("await", delivered.callId)
+                assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.TimedOut>(delivered.outcome)
                 drain()
                 assertTrue(awaitOutput().timedOut)
                 assertEquals(clock.now(), awaitOutput().timestamp)
@@ -552,7 +558,7 @@ private class SessionFixture(
 }
 
 private class FixtureTerminal : SpawnTerminalClient {
-    val id = EnvironmentTerminalRef.random()
+    var id = EnvironmentTerminalRef.random()
     val starts = mutableListOf<SpawnTerminalArguments>()
     val snapshots = mutableListOf<Boolean>()
     var status = TerminalExecutionStatus.Running
@@ -560,9 +566,14 @@ private class FixtureTerminal : SpawnTerminalClient {
     override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
     override fun close() = Unit
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart {
         starts += arguments
         check(starts.size == 1) { "The terminal must not respawn during settlement" }
+        id = terminalId
         return start(arguments)
     }
 

@@ -19,7 +19,11 @@ import kotlin.time.Instant
 public expect class SpawnTerminalToolClient : SpawnTerminalClient {
     public override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>
     public override val hasActiveResidencyClaim: Boolean
-    public override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart
+    public override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart
     public override suspend fun snapshotTerminal(
         terminalId: EnvironmentTerminalRef,
         maxOutputTokens: Long,

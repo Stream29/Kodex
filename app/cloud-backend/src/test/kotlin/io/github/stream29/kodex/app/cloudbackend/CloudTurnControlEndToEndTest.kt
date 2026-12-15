@@ -17,6 +17,9 @@ import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -34,6 +37,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -45,7 +50,9 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxEntry
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCommandId
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import org.jetbrains.exposed.v1.core.eq
@@ -114,6 +121,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
@@ -489,8 +497,16 @@ internal suspend fun HttpClient.submitToA15(ctx: DualCloudContext, id: AgentId, 
 private suspend fun CloudNodeContext.submit(agentId: AgentId, text: String) =
     services.agent.submit(agentId, TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text))))
 
-private suspend fun CloudNodeContext.answer(id: AgentId, askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId, response: RequestUserInputResponse) =
-    services.agent.submitAskUserAnswer(id, askId, TurnControlRequests.SubmitAskUserAnswer(UUID.randomUUID().toString(), response))
+private suspend fun CloudNodeContext.answer(
+    id: AgentId,
+    askId: io.github.stream29.kodex.agentstorage.cleanmodels.AskId,
+    response: RequestUserInputResponse,
+    expectedEpoch: RevertClock? = null,
+) = services.agent.submitAskUserAnswer(
+    id,
+    askId,
+    BusinessRequests.SubmitAnswer(expectedEpoch ?: services.agent.getHead(id).revertClock, response),
+)
 
 private suspend fun TurnStore.awaitIdle(id: AgentId) = subscribeTurnState(id).first { it == TurnState.NotActive }
 
@@ -727,7 +743,10 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     }
                     val commits = storage.acpHistory().map { it.commit }
                     assertEquals(listOf(StableScheduleEvent(7, "Scheduled work")), commits.filterIsInstance<StableScheduleEvent>())
-                    assertEquals(listOf(StableSubagentCompletedEvent(child)), commits.filterIsInstance<StableSubagentCompletedEvent>())
+                    assertEquals(
+                        listOf(StableSubagentCompletedEvent(child, completionEventId = DynamicEventId.Completed(child, 0L).encode())),
+                        commits.filterIsInstance<StableSubagentCompletedEvent>(),
+                    )
                     assertEquals(listOf(exit), commits.filterIsInstance<StableTerminalExitedEvent>())
                     assertEquals(ask.askId, commits.filterIsInstance<StableAskUserEvent>().single().askId)
                     assertTrue(commits.none { it is StableTurnAborted })
@@ -920,11 +939,18 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             grandchildStorage.initialize(settings)
             val awaitArguments = AwaitEventArguments(message = "Await before completion", timeoutSeconds = 120)
             val now = Clock.System.now()
-            val pending = PendingAwait(
-                "completed-await", arguments = awaitArguments, timeoutAt = awaitArguments.timeoutAt(now), armedForAgentId = grandchild,
-            )
             grandchildStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("wait for background work"))))
-            grandchildStorage.seedCommits(UnstableSnapshot(listOf(pending)))
+            val grandchildFrontier = grandchildStorage.currentMainTrackFrontier()
+            val parkedIdx = grandchildStorage.commitIfAt(
+                grandchildFrontier.revertClock,
+                grandchildFrontier.turnClock,
+                grandchildFrontier.mainTrackIndex,
+                emptyList(),
+                now,
+                pendingDrafts = listOf(PendingToolDraft.Await(PendingAwaitIntent("completed-await", arguments = awaitArguments))),
+            )
+            val pending = assertIs<PendingAwait>(grandchildStorage.getUnstableAtOrNull(parkedIdx).orEmpty().single())
+            val pendingAwaitId = assertNotNull(pending.awaitId)
             assertTrue(repo.markChildCompleted(grandchild).transitioned)
             assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
 
@@ -933,22 +959,45 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 TurnControl.Steer("late-completion", null, listOf(StableSubagentCompletedEvent(grandchild))),
                 TurnControl.Steer("late-terminal", null, listOf(StableTerminalExitedEvent(17, "worker", "exit 7", 7))),
             )
-            val timeout = TurnControl.AwaitTimeout("late-timeout", grandchildStorage.currentHead().revertClock, pending.callId)
-            ctx.database.jdbcDataSource.connection.use { connection ->
+            val timeout = TurnControl.BuiltinAwaitEvent(
+                commandId = waitDeliveryCommandId(pendingAwaitId),
+                targetEpoch = grandchildStorage.currentHead().revertClock,
+                awaitId = pendingAwaitId,
+                callId = pending.callId,
+                outcome = EventOutcome.TimedOut(
+                    eventId = "await:${pendingAwaitId.value}:timeout",
+                    occurredAt = kotlin.time.Clock.System.now(),
+                ),
+            )
+            ctx.database.suspendTransaction {
                 for (control in lateControls) {
-                    deliverCloudEventWakeup(
-                        connection,
-                        WakeupOutboxEntry(parent, control.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control)),
-                        turns,
-                    )
-                    assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
+                    insertWakeupOutboxInTx(ctx.database.config.schema, parent, control)
                 }
-                deliverCloudEventWakeup(
-                    connection,
-                    WakeupOutboxEntry(grandchild, timeout.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), timeout)),
-                    turns,
-                )
+                insertWakeupOutboxInTx(ctx.database.config.schema, grandchild, timeout)
             }
+            val outboxWorkerScope = kotlinx.coroutines.CoroutineScope(
+                kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default,
+            )
+            val outboxWorker = WakeupOutboxWorker(database = ctx.database, scope = outboxWorkerScope, turnStore = turns)
+            try {
+                withTimeout(10.seconds) {
+                    while (
+                        ctx.database.transaction {
+                            exec("SELECT COUNT(*) FROM pg_wakeup_outbox WHERE agent_id IN (${parent.value}, ${grandchild.value})") { rs ->
+                                rs.next()
+                                rs.getLong(1)
+                            } ?: 0L
+                        } > 0L
+                    ) {
+                        outboxWorker.triggerWake()
+                        delay(20)
+                    }
+                }
+            } finally {
+                outboxWorker.closeAndJoin()
+                outboxWorkerScope.cancel()
+            }
+            assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
             val parentCommandIds = turns.listControlsWithVersion(parent).commands.map(TurnControl::commandId)
             assertTrue("late-completion" in parentCommandIds, parentCommandIds.toString())
             assertTrue("late-terminal" in parentCommandIds, parentCommandIds.toString())

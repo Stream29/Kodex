@@ -1,11 +1,14 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Local command waiting to spawn a terminal. */
+/** Local command waiting to spawn a terminal, optionally pre-bound to a durable `(terminalId, dispatchTicket)` pair. */
 @Serializable
 @SerialName("spawn_terminal")
 public data class PendingSpawnTerminal(
@@ -14,7 +17,24 @@ public data class PendingSpawnTerminal(
     @SerialName("item_id")
     override val itemId: ResponseItemId? = null,
     public val arguments: SpawnTerminalArguments,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("terminal_id")
+    public val terminalId: EnvironmentTerminalRef? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("dispatch_ticket")
+    public val dispatchTicket: String? = null,
 ) : PendingToolCall {
+    init {
+        require((terminalId == null) == (dispatchTicket == null)) {
+            "PendingSpawnTerminal terminalId and dispatchTicket must be either both null or both present."
+        }
+        require(dispatchTicket == null || dispatchTicket.isNotBlank()) {
+            "PendingSpawnTerminal dispatchTicket must not be blank."
+        }
+    }
+
     override val toolName: String get() = "spawn_terminal"
     override val toolNamespace: String? get() = null
 }

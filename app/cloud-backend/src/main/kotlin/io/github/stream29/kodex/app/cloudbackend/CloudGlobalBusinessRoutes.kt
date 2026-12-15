@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
@@ -10,6 +16,7 @@ import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
@@ -157,6 +164,26 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND, cause = failure)
 } catch (failure: CacheNonceMismatch) {
     rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH, cause = failure)
+} catch (failure: RevertClockMismatchException) {
+    rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = failure)
+} catch (failure: AskAnswerRejected) {
+    val code = when {
+        failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
+        failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
+        else -> BusinessErrorCode.ASK_NOT_FOUND
+    }
+    rejectBusiness(code, cause = failure)
+} catch (failure: AskUserEntryNotFound) {
+    rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND, cause = failure)
+} catch (failure: AskUserAlreadyAnswered) {
+    rejectBusiness(BusinessErrorCode.ASK_ALREADY_ANSWERED, cause = failure)
+} catch (failure: AskUserAlreadyCancelled) {
+    rejectBusiness(BusinessErrorCode.ASK_ALREADY_CANCELLED, cause = failure)
+} catch (failure: DynamicEventException) {
+    if (failure.code == DynamicEventErrorCode.GenerationExhausted) {
+        rejectBusiness(BusinessErrorCode.GENERATION_EXHAUSTED, cause = failure)
+    }
+    throw failure
 } catch (failure: SessionHasRunningSubagents) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS, cause = failure)
 } catch (failure: SessionHasSchedules) {

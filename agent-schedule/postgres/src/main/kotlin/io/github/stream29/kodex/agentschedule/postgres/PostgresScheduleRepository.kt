@@ -2,94 +2,280 @@
 
 package io.github.stream29.kodex.agentschedule.postgres
 
-import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerStore
-import io.github.stream29.kodex.scheduler.contract.CronExpression
-import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
-import kotlinx.datetime.TimeZone
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
+import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRecord
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.emitDynamicEventInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensurePendingDynamicEventInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.pgNotifyChannel
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.schedulesChangedChannel
+import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
-import kotlinx.coroutines.CancellationException
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.Guard
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.FireScheduleJob
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scheduleFireJobRef
+import io.github.stream29.kodex.scheduler.contract.JobRef
+import io.github.stream29.kodex.scheduler.contract.JobStatus
+import io.github.stream29.kodex.scheduler.contract.Mutation
+import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
+import io.github.stream29.kodex.scheduler.postgres.PgEffect
+import io.github.stream29.kodex.scheduler.postgres.PgHandlers
+import io.github.stream29.kodex.scheduler.postgres.withJobAdministration
+import io.github.stream29.kodex.scheduler.postgres.withJobs
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.TextColumnType
-import org.jetbrains.exposed.v1.core.and
+import kotlinx.datetime.TimeZone
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption.PostgreSQL
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
-import org.postgresql.PGConnection
 import java.sql.Connection
-import java.sql.SQLException
+import java.sql.ResultSet
 import java.time.OffsetDateTime
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-
-private val scheduleRepoLogger = KotlinLogging.logger {}
-private const val ScheduleChangesChannel = "kodex_schedule_changes"
-private const val NotificationWaitMillis = 1_000
+import kotlin.time.toKotlinInstant
 
 /** A child agent cannot be the target of a schedule; map this to INVALID_SCHEDULE at ingress. */
 public typealias NonRootScheduleTargetException = io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 
-internal data class ScheduleProjectionSnapshot(
-    val earliestTriggerAt: Instant?,
-    val rowCount: Long,
-    val contentHash: Long,
-)
+public fun fireScheduleJobRef(scheduleId: Long): JobRef<Long> = scheduleFireJobRef(scheduleId)
+
+/** Binds the `schedule.fire` L0 handler onto a PostgreSQL scheduler engine. */
+public fun PgHandlers.bindScheduleJob(schema: String) {
+    bind(FireScheduleJob) { firing ->
+        val scheduleId = firing.payload
+        val fireSeq = firing.id.version.fireSeq
+        val scheduledAt = firing.due
+        PgEffect { now ->
+            fireScheduleInTx(
+                schema = schema,
+                scheduleId = scheduleId,
+                fireSeq = fireSeq,
+                scheduledAt = scheduledAt,
+                now = now,
+            )
+        }
+    }
+}
 
 /**
- * PostgreSQL schedule management and atomic firing shared by all backend replicas.
+ * Transactional effect for `FireScheduleJob` (§三):
+ * - Pre-locks current `Fired(scheduleId, n)` and (for recurring cron) next `Fired(scheduleId, n + 1)`
+ *   in strictly ascending `COLLATE "C"` order after locking the root tree (Level 1), root agent
+ *   (Level 2), and `schedules(scheduleId)` (Level 4).
+ * - Emits `Fired(scheduleId, n)` to the unified ledger (creating root's Owner outbox without
+ *   unarchiving or reopening).
+ * - Registers root Owner interest for `n + 1` in the same transaction for recurring schedules;
+ *   deletes ONLY the `schedules` row for one-shot schedules (NEVER mutates `scheduled_jobs`!).
+ * - If L0's post-effect lease re-verification fails, the entire transaction rolls back cleanly.
+ */
+public fun JdbcTransaction.fireScheduleInTx(
+    schema: String,
+    scheduleId: Long,
+    fireSeq: Long,
+    scheduledAt: Instant,
+    now: Instant,
+) {
+    val jdbc = connection.connection as Connection
+    val preRoot = jdbc.prepareStatement("SELECT root_agent_id FROM schedules WHERE schedule_id = ?").use { stmt ->
+        stmt.setLong(1, scheduleId)
+        stmt.executeQuery().use { rs -> if (rs.next()) AgentId(rs.getInt(1)) else null }
+    } ?: return
+
+    val specType = jdbc.prepareStatement(
+        "SELECT spec_type FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = ?",
+    ).use { stmt ->
+        stmt.setString(1, scheduleId.toString())
+        stmt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+    } ?: return
+    val isRecurring = specType != "one_shot"
+
+    // Level 1: Root tree Shared lock.
+    acquireSessionTreeSharedLock(preRoot)
+    // Level 2: Root agent KEY SHARE (for Owner outbox FK & cache_nonce).
+    val lockedRoot = lockAgentsAscending(mapOf(preRoot to RowLockMode.KeyShare))[preRoot] ?: return
+    if (lockedRoot.rootAgentId != preRoot) {
+        throw LockOrderDriftException("Schedule $scheduleId root $preRoot drifted.")
+    }
+
+    // Level 4: schedules(schedule_id) FOR UPDATE.
+    val row = jdbc.prepareStatement(
+        "SELECT root_agent_id, description FROM schedules WHERE schedule_id = ? FOR UPDATE",
+    ).use { stmt ->
+        stmt.setLong(1, scheduleId)
+        stmt.executeQuery().use { rs ->
+            if (!rs.next()) null else AgentId(rs.getInt(1)) to rs.getString(2)
+        }
+    } ?: return
+    val (rootAgentId, description) = row
+    if (rootAgentId != preRoot) {
+        throw LockOrderDriftException("Schedule $scheduleId root changed from $preRoot to $rootAgentId.")
+    }
+
+    val currentEventId = DynamicEventId.Fired(scheduleId, fireSeq).encode()
+    val nextEventId = if (isRecurring) {
+        if (fireSeq == Long.MAX_VALUE) {
+            throw DynamicEventException(
+                DynamicEventErrorCode.GenerationExhausted,
+                "Schedule $scheduleId fire_seq is exhausted.",
+            )
+        }
+        DynamicEventId.Fired(scheduleId, fireSeq + 1L).encode()
+    } else {
+        null
+    }
+
+    // Level 6: Pre-ensure & pre-lock current and next events strictly in COLLATE "C" ascending order.
+    val eventsToLock = listOfNotNull(currentEventId, nextEventId).sorted()
+    for (eventId in eventsToLock) ensurePendingDynamicEventInTx(eventId)
+    lockDynamicEventsAscending(eventsToLock)
+
+    // Ensure current Owner interest is present and emit Fired(scheduleId, fireSeq).
+    registerOwnerInterestInTx(currentEventId, ownerAgentId = rootAgentId, ownerEpoch = null)
+    emitDynamicEventInTx(
+        schema = schema,
+        eventId = currentEventId,
+        payload = DynamicEventRecordPayload(
+            ownerAgentId = rootAgentId,
+            authScope = DynamicEventAuthScope(rootAgentId = rootAgentId, agentId = rootAgentId),
+            body = DynamicEventBody.ScheduleFired(
+                scheduleId = scheduleId,
+                rootAgentId = rootAgentId,
+                fireSeq = fireSeq,
+                description = description,
+                scheduledAt = scheduledAt,
+            ),
+        ),
+        now = now,
+        allowInsertOnEmit = true,
+        ownerTargetEpochOverride = lockedRoot.revertClock,
+    )
+
+    if (isRecurring && nextEventId != null) {
+        registerOwnerInterestInTx(nextEventId, ownerAgentId = rootAgentId, ownerEpoch = null)
+    } else {
+        // OneShot: delete ONLY the business schedules row; L0 JobStore.succeed deletes scheduled_jobs.
+        SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
+    }
+
+    pgNotifyChannel(schedulesChangedChannel(schema))
+}
+
+/**
+ * Collects all active schedule IDs and their current unfulfilled `Fired(scheduleId, n)` event IDs
+ * for [rootAgentId] (used by `delete(root)` to retire schedules and cancel L0 jobs in total order).
+ */
+public fun JdbcTransaction.listRootScheduleIdsAndCurrentEvents(rootAgentId: AgentId): List<Pair<Long, String>> {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
+        """
+        SELECT s.schedule_id, j.fire_seq
+        FROM schedules s
+        LEFT JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+        WHERE s.root_agent_id = ?
+        ORDER BY s.schedule_id ASC
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, rootAgentId.value)
+        stmt.executeQuery().use { rs ->
+            buildList {
+                while (rs.next()) {
+                    val scheduleId = rs.getLong(1)
+                    val fireSeq = rs.getLong(2).let { if (rs.wasNull() || it <= 0L) 1L else it }
+                    add(scheduleId to DynamicEventId.Fired(scheduleId, fireSeq).encode())
+                }
+            }
+        }
+    }
+}
+
+/** Cancels all L0 `FireScheduleJob` entries for [scheduleIds] in strictly ascending `(kind C, job_key C)` order (Level 9). */
+public fun JdbcTransaction.cancelScheduleJobsInOrder(scheduleIds: Collection<Long>) {
+    if (scheduleIds.isEmpty()) return
+    val refs = scheduleIds.toSet().map(::fireScheduleJobRef).sortedBy { it.key.value }
+    withJobs {
+        for (ref in refs) {
+            cancelIfPresent(ref)
+        }
+    }
+}
+
+/**
+ * PostgreSQL schedule repository backed by `schedules` + L0 `scheduled_jobs` + `dynamic_events`.
+ *
+ * Uses the shared [PostgresListenHub.scheduleWakeups] flow (zero dedicated LISTEN connection) to
+ * advance [changesNonce] on remote mutations and reconnects.
  */
 public class PostgresScheduleRepository internal constructor(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
-    initialSnapshot: ScheduleProjectionSnapshot,
-) : ScheduleRepository, ScheduleTriggerStore {
-    private val wakeupChannel = outboxReadyChannel(database.config.schema)
-
-    /** Serializes canonical reads with their local publication; never held across a mutation. */
-    private val projectionMutex = Mutex()
-    private var lastProjectionSnapshot: ScheduleProjectionSnapshot = initialSnapshot
-    private val mutableNextTriggerAt: MutableStateFlow<Instant?> = MutableStateFlow(initialSnapshot.earliestTriggerAt)
+    scope: CoroutineScope,
+    scheduleWakeups: Flow<Unit>?,
+    private val acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)?,
+) : ScheduleRepository, AutoCloseable {
+    private val schema = database.config.schema
     private val mutableChangesNonce = MutableStateFlow(0L)
-
-    public override val nextTriggerAt: StateFlow<Instant?> =
-        mutableNextTriggerAt.asStateFlow()
     public override val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
 
-    /** Broadcasts a schedule-change notification on the caller's open transaction (for example on root deletion). */
+    private val wakeCollectorJob: Job? = scheduleWakeups?.let { flow ->
+        scope.launch {
+            flow.collect {
+                mutableChangesNonce.update { it + 1L }
+            }
+        }
+    }
+
+    /** Broadcasts a schedule-change notification on the caller's open transaction. */
     public fun notifyChangesInTransaction(tx: JdbcTransaction) {
-        tx.notify(ScheduleChangesChannel, database.config.schema)
+        tx.pgNotifyChannel(schedulesChangedChannel(schema))
+    }
+
+    /** Advances local [changesNonce] after an external transaction (such as root deletion) committed. */
+    public fun bumpChangesNonce() {
+        mutableChangesNonce.update { it + 1L }
     }
 
     private suspend fun <T> read(block: JdbcTransaction.() -> T): T =
@@ -98,310 +284,307 @@ public class PostgresScheduleRepository internal constructor(
             block()
         }
 
-    private suspend fun <T : Any> write(
-        refreshOnNoChange: Boolean = false,
-        block: JdbcTransaction.() -> T?,
-    ): T? {
-        currentCoroutineContext().ensureActive()
-        return withContext(NonCancellable) {
-            val result = read {
-                block()?.also { notify(ScheduleChangesChannel, database.config.schema) }
-            }
-            if (result != null) {
-                refreshProjectionWithRetry(invalidate = true)
-            } else if (refreshOnNoChange) {
-                // A caller interpreting false needs the current minimum, not the old wake target.
-                refreshProjection(invalidate = false)
-            }
-            result
-        }
-    }
-
     public override suspend fun create(
         agentId: AgentId,
-        triggerAt: Instant,
-        cron: String?,
+        trigger: ScheduleTriggerSpec,
         description: String,
-        createdAt: Instant,
+        zone: TimeZone,
     ): ScheduleRecord {
-        val normalizedCron = cron?.trim()?.also { expr ->
-            nextCronTriggerAt(CronExpression(expr), createdAt, TimeZone.currentSystemDefault())
-        }
-        return checkNotNull(
-            write {
+        currentCoroutineContext().ensureActive()
+        validateTriggerSpec(trigger, zone)
+        return withContext(NonCancellable) {
+            val created = database.suspendTransactionRetryingDrift {
+                requireAccess()
+                // Level 1 -> Level 2 -> Level 3: lock root tree, root agent, and session (unarchiving if needed).
+                acquireSessionTreeSharedLock(agentId)
                 lockAndUnarchiveRootSession(agentId)
-                val nextId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
+
+                val pgNow = pgClockTimestamp()
+                val scheduleId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
                     it[rootAgentId] = agentId.value
-                    it[SchedulesTable.triggerAt] = triggerAt
-                    it[SchedulesTable.cron] = normalizedCron
                     it[SchedulesTable.description] = description
-                    it[SchedulesTable.createdAt] = createdAt
+                    it[createdAt] = pgNow
                 }.single()[SchedulesTable.scheduleId]
-                ScheduleRecord(
-                    scheduleId = nextId,
-                    agentId = agentId,
-                    triggerAt = triggerAt,
-                    cron = normalizedCron,
-                    description = description,
-                    createdAt = createdAt,
-                )
-            },
-        )
+
+                // Level 6 & 7: register Fired(scheduleId, 1) Pending + root Owner interest in the same tx.
+                val firstEventId = DynamicEventId.Fired(scheduleId, 1L).encode()
+                ensurePendingDynamicEventInTx(firstEventId)
+                registerOwnerInterestInTx(firstEventId, ownerAgentId = agentId, ownerEpoch = null)
+
+                // Level 9: register L0 scheduled_jobs row.
+                val l0Spec = resolveL0ScheduleSpec(trigger, pgNow, zone)
+                val mutation = withJobs {
+                    upsert(FireScheduleJob, scheduleId, l0Spec, Guard.Missing)
+                }
+                check(mutation is Mutation.Written) { "Failed to register L0 job for new schedule $scheduleId: $mutation" }
+
+                pgNotifyChannel(schedulesChangedChannel(schema))
+                checkNotNull(queryScheduleJoined(scheduleId)) { "Newly inserted schedule $scheduleId missing." }
+            }
+            mutableChangesNonce.update { it + 1L }
+            created
+        }
     }
 
     public override suspend fun list(agentId: AgentId): List<ScheduleRecord> = read {
-        SchedulesTable
-            .selectAll()
-            .where { SchedulesTable.rootAgentId eq agentId.value }
-            .orderBy(
-                SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST,
-                SchedulesTable.scheduleId to SortOrder.ASC,
-            )
-            .map(::decodeScheduleRow)
+        querySchedulesJoined(rootAgentId = agentId)
     }
 
     public override suspend fun listAll(): List<ScheduleRecord> = read {
-        SchedulesTable.selectAll()
-            .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
-            .map(::decodeScheduleRow)
+        querySchedulesJoined(rootAgentId = null)
     }
 
-    public override suspend fun get(scheduleId: Long): ScheduleRecord? = read { findSchedule(scheduleId) }
+    public override suspend fun get(scheduleId: Long): ScheduleRecord? = read {
+        queryScheduleJoined(scheduleId)
+    }
 
-    public override suspend fun update(scheduleId: Long, edit: (ScheduleRecord) -> ScheduleRecord): ScheduleRecord? =
-        write {
-            val current = SchedulesTable.selectAll()
-                .where { SchedulesTable.scheduleId eq scheduleId }
-                .forUpdate(PostgreSQL.ForUpdate())
-                .singleOrNull()
-                ?.let(::decodeScheduleRow)
-                ?: return@write null
-            val updated = edit(current)
-            val normalizedCron = updated.cron?.trim()?.also {
-                nextCronTriggerAt(CronExpression(it), current.createdAt, TimeZone.currentSystemDefault())
-            }
-            val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
-                it[triggerAt] = updated.triggerAt
-                it[cron] = normalizedCron
-                it[description] = updated.description
-            }
-            check(count == 1) { "Locked schedule $scheduleId could not be updated." }
-            checkNotNull(findSchedule(scheduleId))
-        }
-
-    public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read { dueSchedules(now).map(::decodeScheduleRow) }
-
-    public override suspend fun claimAndFireDue(now: Instant): Boolean = write(refreshOnNoChange = true) {
-        val claimed = dueSchedules(now)
-            .limit(1)
-            .forUpdate(PostgreSQL.ForUpdate(mode = PostgreSQL.MODE.SKIP_LOCKED))
-            .singleOrNull()
-            ?.let(::decodeScheduleRow)
-            // PostgreSQL rounds bound timestamps to microseconds, so verify the stored Instant.
-            ?.takeIf { it.triggerAt <= now }
-            ?: return@write null
-
-        // Skip locked root rows so firing never blocks on a concurrent root deletion cascading onto schedules.
-        AgentsTable.select(AgentsTable.agentId)
-            .where { AgentsTable.agentId eq claimed.agentId.value }
-            .forUpdate(PostgreSQL.ForNoKeyUpdate(mode = PostgreSQL.MODE.SKIP_LOCKED))
-            .singleOrNull()
-            ?: return@write null
-
-        val currentTrigger = (SchedulesTable.scheduleId eq claimed.scheduleId) and
-            (SchedulesTable.triggerAt eq claimed.triggerAt) and (SchedulesTable.cron eq claimed.cron)
-        val nextAt = claimed.cron?.let { nextCronTriggerAt(CronExpression(it), now, TimeZone.currentSystemDefault()) }
-        val settled = if (nextAt == null) {
-            SchedulesTable.deleteWhere { currentTrigger }
-        } else {
-            SchedulesTable.update({ currentTrigger }) { it[triggerAt] = nextAt }
-        }
-        check(settled == 1) { "Locked schedule ${claimed.scheduleId} no longer matches its claimed trigger." }
-
-        val commandId = "schedule:${claimed.scheduleId}:${claimed.triggerAt}"
-        enqueueScheduleWakeup(claimed, commandId)
-        notify(wakeupChannel, "")
-        Unit
-    } != null
-
-    public override suspend fun advance(
+    public override suspend fun update(
         scheduleId: Long,
-        nextTriggerAt: Instant,
-    ): Boolean = write {
-        val updated = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
-            it[triggerAt] = nextTriggerAt
-        }
-        Unit.takeIf { updated != 0 }
-    } != null
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        zone: TimeZone,
+    ): ScheduleRecord? {
+        currentCoroutineContext().ensureActive()
+        if (trigger != null) validateTriggerSpec(trigger, zone)
+        return withContext(NonCancellable) {
+            val updated = database.suspendTransactionRetryingDrift {
+                requireAccess()
+                val jdbc = connection.connection as Connection
+                val preRoot = jdbc.prepareStatement("SELECT root_agent_id FROM schedules WHERE schedule_id = ?").use { stmt ->
+                    stmt.setLong(1, scheduleId)
+                    stmt.executeQuery().use { rs -> if (rs.next()) AgentId(rs.getInt(1)) else null }
+                } ?: return@suspendTransactionRetryingDrift null
 
-    public override suspend fun delete(scheduleId: Long): Boolean = write {
-        val deleted = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
-        Unit.takeIf { deleted != 0 }
-    } != null
-
-    /** Rereads the canonical minimum, including changes made outside this repository. */
-    public suspend fun refreshNextTriggerAt(): Unit = refreshProjectionWithRetry(invalidate = true)
-
-    private suspend fun refreshProjection(invalidate: Boolean) {
-        projectionMutex.withLock {
-            val snapshot = read { queryProjectionSnapshot() }
-            val changed = snapshot != lastProjectionSnapshot
-            lastProjectionSnapshot = snapshot
-            mutableNextTriggerAt.value = snapshot.earliestTriggerAt
-            if (invalidate || changed) mutableChangesNonce.value += 1L
-        }
-    }
-
-    private suspend fun refreshProjectionWithRetry(invalidate: Boolean) {
-        for (attempt in 1..3) {
-            try {
-                refreshProjection(invalidate)
-                return
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (failure: Exception) {
-                if (attempt == 3) {
-                    scheduleRepoLogger.error(failure) { "Failed to refresh schedule nextTriggerAt after $attempt attempts." }
-                    return
+                // Level 1: Shared lock on root tree.
+                acquireSessionTreeSharedLock(preRoot)
+                // Level 4: schedules(schedule_id) FOR UPDATE.
+                val lockedRoot = jdbc.prepareStatement(
+                    "SELECT root_agent_id FROM schedules WHERE schedule_id = ? FOR UPDATE",
+                ).use { stmt ->
+                    stmt.setLong(1, scheduleId)
+                    stmt.executeQuery().use { rs -> if (rs.next()) AgentId(rs.getInt(1)) else null }
+                } ?: return@suspendTransactionRetryingDrift null
+                if (lockedRoot != preRoot) {
+                    throw LockOrderDriftException("Schedule $scheduleId root drifted during update.")
                 }
-                delay((50L * attempt).milliseconds)
-            }
-        }
-    }
 
-    /**
-     * Keeps [nextTriggerAt] current until cancelled. Listen before refreshing to cover commits
-     * during startup and reconnect. Small pools use short reads rather than reserving a lease.
-     */
-    public suspend fun listenForChanges() {
-        if (database.config.appPool.maximumPoolSize <= 2) {
-            // Leave one connection available for transactions even with a browser revocation listener.
-            while (true) {
-                refreshProjectionWithRetry(invalidate = false)
-                delay(1.seconds)
-            }
-        }
-
-        withContext(database.ioDispatcher) {
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                try {
-                    listenForChangesOnConnection()
-                } catch (_: SQLException) {
-                    scheduleRepoLogger.warn { "Schedule change listener disconnected; reconnecting." }
-                } catch (_: PostgresFailure) {
-                    scheduleRepoLogger.warn { "Could not refresh the schedule projection; reconnecting." }
+                if (description != null) {
+                    val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
+                        it[SchedulesTable.description] = description
+                    }
+                    check(count == 1) { "Locked schedule $scheduleId could not be updated." }
                 }
-                delay(1.seconds)
-            }
-        }
-    }
 
-    private suspend fun listenForChangesOnConnection() {
-        database.jdbcDataSource.connection.use { connection ->
-            val pg = connection.unwrap(PGConnection::class.java)
-            connection.createStatement().use { it.execute("LISTEN $ScheduleChangesChannel") }
-            try {
-                refreshProjection(invalidate = true)
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val notifications = pg.getNotifications(NotificationWaitMillis)
-                    currentCoroutineContext().ensureActive()
-                    if (notifications.orEmpty().any { it.parameter == database.config.schema }) {
-                        refreshProjection(invalidate = true)
+                if (trigger != null) {
+                    val pgNow = pgClockTimestamp()
+                    val l0Spec = resolveL0ScheduleSpec(trigger, pgNow, zone)
+                    val ref = fireScheduleJobRef(scheduleId)
+                    // Level 9: replace revision while preserving current fire_seq and Fired(scheduleId, n) interest!
+                    val existingJob = withJobs { inspect(ref) }
+                        ?: return@suspendTransactionRetryingDrift null
+                    val mutation = if (existingJob.status == JobStatus.DeadLetter) {
+                        withJobAdministration {
+                            replaceDeadLetter(ref, existingJob.version, scheduleId, l0Spec)
+                        }
+                    } else {
+                        withJobs {
+                            upsert(FireScheduleJob, scheduleId, l0Spec, Guard.At(existingJob.version))
+                        }
+                    }
+                    if (mutation !is Mutation.Written) {
+                        throw LockOrderDriftException("Concurrent L0 job mutation on schedule $scheduleId: $mutation")
                     }
                 }
-            } finally {
-                connection.createStatement().use { it.execute("UNLISTEN $ScheduleChangesChannel") }
+
+                pgNotifyChannel(schedulesChangedChannel(schema))
+                queryScheduleJoined(scheduleId)
             }
+            if (updated != null) mutableChangesNonce.update { it + 1L }
+            updated
         }
+    }
+
+    public override suspend fun delete(scheduleId: Long): Boolean {
+        currentCoroutineContext().ensureActive()
+        return withContext(NonCancellable) {
+            val deleted = database.suspendTransactionRetryingDrift {
+                requireAccess()
+                val jdbc = connection.connection as Connection
+                val pre = jdbc.prepareStatement(
+                    """
+                    SELECT s.root_agent_id, j.fire_seq
+                    FROM schedules s
+                    LEFT JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+                    WHERE s.schedule_id = ?
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setLong(1, scheduleId)
+                    stmt.executeQuery().use { rs ->
+                        if (!rs.next()) null else AgentId(rs.getInt(1)) to rs.getLong(2).let { if (rs.wasNull() || it <= 0L) 1L else it }
+                    }
+                } ?: return@suspendTransactionRetryingDrift false
+                val (preRoot, preFireSeq) = pre
+                val currentEventId = DynamicEventId.Fired(scheduleId, preFireSeq).encode()
+
+                // Level 1 -> Level 2 -> Level 4 -> Level 5 -> Level 6 -> Level 7/8 -> Level 9 strictly ascending!
+                val now = pgClockTimestamp()
+                val proceeded = retireEventsInStrictOrder(
+                    schema = schema,
+                    retiringEventIds = setOf(currentEventId),
+                    reason = "SCHEDULE_DELETED",
+                    now = now,
+                    extraTreeLocks = mapOf(preRoot to TreeLockMode.Shared),
+                    lockScheduleIds = setOf(scheduleId),
+                    extraLevel9JobCancels = listOf(fireScheduleJobRef(scheduleId)),
+                    verifyAfterLevel4 = { _, lockedScheduleRoots ->
+                        val lockedRoot = lockedScheduleRoots[scheduleId] ?: return@retireEventsInStrictOrder false
+                        if (lockedRoot != preRoot) {
+                            throw LockOrderDriftException("Schedule $scheduleId root drifted during delete.")
+                        }
+                        val currentSeq = jdbc.prepareStatement(
+                            "SELECT fire_seq FROM scheduled_jobs WHERE kind = 'schedule.fire' AND job_key = ?",
+                        ).use { stmt ->
+                            stmt.setString(1, scheduleId.toString())
+                            stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+                        }
+                        if (currentSeq != null && currentSeq != preFireSeq) {
+                            throw LockOrderDriftException("Schedule $scheduleId fire_seq advanced from $preFireSeq to $currentSeq.")
+                        }
+                        true
+                    },
+                    acpControlEncoder = acpControlEncoder,
+                )
+                if (!proceeded) return@suspendTransactionRetryingDrift false
+
+                val removed = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
+                if (removed == 0) return@suspendTransactionRetryingDrift false
+                pgNotifyChannel(schedulesChangedChannel(schema))
+                true
+            }
+            if (deleted) mutableChangesNonce.update { it + 1L }
+            deleted
+        }
+    }
+
+    public suspend fun closeAndJoin() {
+        withContext(NonCancellable) {
+            wakeCollectorJob?.cancelAndJoin()
+        }
+    }
+
+    override fun close() {
+        wakeCollectorJob?.cancel()
     }
 }
 
-/**
- * Opens a [PostgresScheduleRepository] borrowing caller-owned [database], reading the
- * already-installed `schedules` schema to initialize [ScheduleRepository.nextTriggerAt].
- */
-public suspend fun CoroutineScope.PostgresScheduleRepository(
+/** Opens a [PostgresScheduleRepository] backed by L0 `scheduled_jobs` and the shared [scheduleWakeups] flow. */
+public fun CoroutineScope.PostgresScheduleRepository(
     database: PostgresDatabase,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     requireAccess: () -> Unit = {},
-): PostgresScheduleRepository {
-    val initial = database.suspendTransaction(dispatcher) {
-        requireAccess()
-        queryProjectionSnapshot()
-    }
-    return PostgresScheduleRepository(
-        database = database,
-        dispatcher = dispatcher,
-        requireAccess = requireAccess,
-        initialSnapshot = initial,
-    )
-}
+    scheduleWakeups: Flow<Unit>? = null,
+    acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+): PostgresScheduleRepository = PostgresScheduleRepository(
+    database = database,
+    dispatcher = dispatcher,
+    requireAccess = requireAccess,
+    scope = this,
+    scheduleWakeups = scheduleWakeups,
+    acpControlEncoder = acpControlEncoder,
+)
 
-private fun JdbcTransaction.queryProjectionSnapshot(): ScheduleProjectionSnapshot {
-    val jdbc = connection.connection as Connection
-    return jdbc.prepareStatement(
-        """
-        SELECT min(trigger_at),
-               count(*),
-               coalesce(bit_xor(hashtextextended(
-                   ROW(schedule_id, root_agent_id, trigger_at, cron, description, created_at)::text, 0
-               )), 0)
-        FROM schedules
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.executeQuery().use { rs ->
-            check(rs.next())
-            val earliest = rs.getObject(1, OffsetDateTime::class.java)?.toInstant()?.let {
-                Instant.fromEpochSeconds(it.epochSecond, it.nano)
-            }
-            ScheduleProjectionSnapshot(
-                earliestTriggerAt = earliest,
-                rowCount = rs.getLong(2),
-                contentHash = rs.getLong(3),
-            )
+private fun validateTriggerSpec(trigger: ScheduleTriggerSpec, zone: TimeZone) {
+    when (trigger) {
+        is ScheduleTriggerSpec.At -> Unit
+        is ScheduleTriggerSpec.DelaySeconds -> require(trigger.seconds > 0L) {
+            "Schedule delay must be positive: ${trigger.seconds}"
+        }
+        is ScheduleTriggerSpec.Cron -> {
+            val expr = CronExpression(trigger.expression.trim())
+            // Eagerly verify zone + cron syntax.
+            require(zone.id.isNotBlank()) { "TimeZone must not be blank." }
+            expr.value
         }
     }
 }
 
-private fun dueSchedules(now: Instant) = SchedulesTable.selectAll()
-    .where { SchedulesTable.triggerAt lessEq now }
-    .orderBy(SchedulesTable.triggerAt to SortOrder.ASC, SchedulesTable.scheduleId to SortOrder.ASC)
+private fun resolveL0ScheduleSpec(
+    trigger: ScheduleTriggerSpec,
+    now: Instant,
+    zone: TimeZone,
+): ScheduleSpec = when (trigger) {
+    is ScheduleTriggerSpec.At -> ScheduleSpec.OneShot(normalizeJobInstant(trigger.triggerAt))
+    is ScheduleTriggerSpec.DelaySeconds -> ScheduleSpec.OneShot(normalizeJobInstant(now + trigger.seconds.seconds))
+    is ScheduleTriggerSpec.Cron -> {
+        val expr = CronExpression(trigger.expression.trim())
+        val first = nextCronTriggerAt(expr, now, zone)
+        ScheduleSpec.Cron(expr, zone, first)
+    }
+}
 
-private fun JdbcTransaction.enqueueScheduleWakeup(claimed: ScheduleRecord, commandId: String) {
-    val control = TurnControl.Steer(
-        commandId = commandId,
-        events = listOf(StableScheduleEvent(claimed.scheduleId, claimed.description)),
-    )
-    exec(
+private fun JdbcTransaction.queryScheduleJoined(scheduleId: Long): ScheduleRecord? {
+    val jdbc = connection.connection as Connection
+    return jdbc.prepareStatement(
         """
-        INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at)
-        VALUES (?, ?, ?, statement_timestamp())
-        ON CONFLICT (agent_id, command_id) DO NOTHING
+        SELECT s.schedule_id, s.root_agent_id, s.description, s.created_at,
+               j.scheduled_at, j.cron, j.zone_id, j.fire_seq, j.status, j.last_error
+        FROM schedules s
+        JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+        WHERE s.schedule_id = ?
         """.trimIndent(),
-        args = listOf(
-            AgentsTable.agentId.columnType to claimed.agentId.value,
-            TextColumnType() to commandId,
-            TextColumnType() to TurnControlJson.encodeToString(TurnControl.serializer(), control),
-        ),
+    ).use { stmt ->
+        stmt.setLong(1, scheduleId)
+        stmt.executeQuery().use { rs -> if (rs.next()) decodeScheduleTriggerAndRecord(rs) else null }
+    }
+}
+
+private fun JdbcTransaction.querySchedulesJoined(rootAgentId: AgentId?): List<ScheduleRecord> {
+    val jdbc = connection.connection as Connection
+    val where = if (rootAgentId != null) "WHERE s.root_agent_id = ?" else ""
+    return jdbc.prepareStatement(
+        """
+        SELECT s.schedule_id, s.root_agent_id, s.description, s.created_at,
+               j.scheduled_at, j.cron, j.zone_id, j.fire_seq, j.status, j.last_error
+        FROM schedules s
+        JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+        $where
+        ORDER BY j.scheduled_at ASC, s.schedule_id ASC
+        """.trimIndent(),
+    ).use { stmt ->
+        if (rootAgentId != null) stmt.setInt(1, rootAgentId.value)
+        stmt.executeQuery().use { rs ->
+            buildList { while (rs.next()) add(decodeScheduleTriggerAndRecord(rs)) }
+        }
+    }
+}
+
+public fun decodeScheduleTriggerAndRecord(row: ResultSet): ScheduleRecord {
+    val scheduleId = row.getLong("schedule_id")
+    val agentId = AgentId(row.getInt("root_agent_id"))
+    val description = row.getString("description")
+    val createdAt = row.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant()
+    val triggerAt = row.getObject("scheduled_at", OffsetDateTime::class.java).toInstant().toKotlinInstant()
+    val cron = row.getString("cron")
+    val zoneId = row.getString("zone_id")
+    val fireSeq = row.getLong("fire_seq")
+    val status = row.getString("status")
+    val lastError = row.getString("last_error")
+    return ScheduleRecord(
+        scheduleId = scheduleId,
+        agentId = agentId,
+        triggerAt = triggerAt,
+        cron = cron,
+        description = description,
+        createdAt = createdAt,
+        zoneId = zoneId,
+        nextFireEventId = DynamicEventId.Fired(scheduleId, fireSeq).encode(),
+        deadLetterError = if (status == "dead_letter") lastError else null,
     )
 }
-
-private fun JdbcTransaction.notify(channel: String, payload: String) {
-    exec("SELECT pg_notify(?, ?)", args = listOf(TextColumnType() to channel, TextColumnType() to payload))
-}
-
-private fun findSchedule(scheduleId: Long): ScheduleRecord? =
-    SchedulesTable.selectAll()
-        .where { SchedulesTable.scheduleId eq scheduleId }
-        .singleOrNull()
-        ?.let(::decodeScheduleRow)
 
 /**
- * Acquires locks in global DAG order (`agents -> sessions`) before inserting a schedule,
- * validating root membership and clearing `sessions.archived_at` if archived so the invariant
- * `Archived => schedules = empty` holds atomically.
+ * Acquires locks in global DAG order (`agents -> sessions`, after caller holds Level 1 shared tree lock)
+ * before inserting a schedule, validating root membership and clearing `sessions.archived_at` if archived.
  */
 private fun JdbcTransaction.lockAndUnarchiveRootSession(agentId: AgentId) {
     val agentRow = AgentsTable.select(AgentsTable.parentAgentId)
@@ -422,13 +605,3 @@ private fun JdbcTransaction.lockAndUnarchiveRootSession(agentId: AgentId) {
         }
     }
 }
-
-/** Decodes a row from `schedules`. */
-public fun decodeScheduleRow(row: ResultRow): ScheduleRecord = ScheduleRecord(
-    scheduleId = row[SchedulesTable.scheduleId],
-    agentId = AgentId(row[SchedulesTable.rootAgentId]),
-    triggerAt = checkNotNull(row[SchedulesTable.triggerAt]) { "Schedule ${row[SchedulesTable.scheduleId]} has no trigger time." },
-    cron = row[SchedulesTable.cron],
-    description = row[SchedulesTable.description],
-    createdAt = row[SchedulesTable.createdAt],
-)

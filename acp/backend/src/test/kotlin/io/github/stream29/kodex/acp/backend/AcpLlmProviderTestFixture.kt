@@ -29,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -302,15 +303,30 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     override suspend fun append(
         commits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        pendingDrafts: List<PendingToolDraft>?,
     ): Int {
         val expected = ownedFrontier()
-        val index = if (patchSettings == null) {
-            storage.commitIfAt(expected.revertClock, expected.turnClock, null, commits)
-        } else {
-            beforeSettingsPatch()
-            storage.patchSettingsIfAt(expected.revertClock, expected.turnClock, commits, Clock.System.now(), patchSettings)
-                ?: expected.mainTrackIndex
-        }
+        val index = when {
+            patchSettings != null -> {
+                require(pendingDrafts == null) { "pendingDrafts cannot be combined with patchSettings." }
+                beforeSettingsPatch()
+                storage.patchSettingsIfAt(
+                    expectedRevertClock = expected.revertClock,
+                    expectedTurnClock = expected.turnClock,
+                    trailingCommits = commits,
+                    timestamp = Clock.System.now(),
+                    transform = patchSettings,
+                )
+            }
+            commits.isEmpty() && pendingDrafts == null -> null
+            else -> storage.commitIfAt(
+                revertClock = expected.revertClock,
+                turnClock = expected.turnClock,
+                mainTrackIndex = null,
+                commits = commits,
+                pendingDrafts = pendingDrafts,
+            )
+        } ?: return expected.mainTrackIndex
         afterAppend(commits, index)
         return index
     }

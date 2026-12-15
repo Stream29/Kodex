@@ -60,6 +60,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -136,8 +137,11 @@ val turnRunnerTest by testSuite {
                 withTimeout(5_000) { entered.await() }
                 assertFailsWith<TurnAlreadyActiveException> { f.runtime.drainControls() }
                 now.set(10_000)
-                f.store.claimExpiredWatchdog()
+                val claimed = f.store.claimExpiredWatchdog().single()
                 val replacement = TurnLeaseId("replacement")
+                // L1 guard: startTurn rejects while expired state is pending Watchdog handoff.
+                assertFailsWith<TurnRecoveryPendingException> { f.store.startTurn(testAgent, replacement) }
+                assertTrue(f.store.removeWatchdogIfClaimed(claimed))
                 f.store.startTurn(testAgent, replacement)
                 withTimeout(5_000) { cancelled.await() }
                 assertFailsWith<CancellationException> { work.await() }
@@ -294,7 +298,16 @@ val turnRunnerTest by testSuite {
                 assertEquals(1, requests)
                 f.store.enqueueControl(testAgent, TurnControl.Revert("revert", old, 1))
                 f.runtime.drainControls()
-                f.storage.append(UnstableSnapshot(listOf(wait)))
+                val injectLease = "test-post-revert-await"
+                val (_, injectFrontier) = f.storage.beginTurn(injectLease)
+                f.storage.commitIfAt(
+                    injectFrontier.revertClock,
+                    injectFrontier.turnClock,
+                    injectFrontier.mainTrackIndex,
+                    listOf(UnstableSnapshot(listOf(wait))),
+                    expectedLeaseId = injectLease,
+                )
+                f.storage.stopTurn(injectFrontier.turnClock, injectLease)
                 val before = f.storage.currentHead()
                 f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("late", old, wait.callId))
                 f.runtime.drainControls()
@@ -515,11 +528,20 @@ val turnRunnerTest by testSuite {
             )
             val storage = object : MutableKodexAgentStorage by backing {
                 override suspend fun commitIfAt(
-                    revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
+                    revertClock: RevertClock,
+                    turnClock: TurnClock,
+                    mainTrackIndex: MainTrackCommitIndex?,
+                    commits: List<AgentCommit>,
+                    timestamp: Instant,
+                    replayThrough: Int?,
+                    expectedLeaseId: String?,
+                    pendingDrafts: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft>?,
+                    sourceEventIds: Map<Int, String>,
                 ): Int {
                     assertEquals(listOf("validate"), calls)
-                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also { calls += "commit" }
+                    return backing.commitIfAt(
+                        revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough, expectedLeaseId, pendingDrafts, sourceEventIds,
+                    ).also { calls += "commit" }
                 }
             }
             val hooks = object : ExecutionReconfigureHooks by testHooks({ previous, cwd, _, continuation ->
@@ -1007,8 +1029,15 @@ val turnRunnerTest by testSuite {
                 val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
                 val failingStorage = object : MutableKodexAgentStorage by backing {
                     override suspend fun commitIfAt(
-                        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                        commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
+                        revertClock: RevertClock,
+                        turnClock: TurnClock,
+                        mainTrackIndex: MainTrackCommitIndex?,
+                        commits: List<AgentCommit>,
+                        timestamp: Instant,
+                        replayThrough: Int?,
+                        expectedLeaseId: String?,
+                        pendingDrafts: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft>?,
+                        sourceEventIds: Map<Int, String>,
                     ): Int {
                         calls += "commit-fail"
                         throw io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException(

@@ -7,7 +7,23 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val generateBusinessWireRevision = tasks.register("generateBusinessWireRevision") {
+    val revision = providers.gradleProperty("kodex.businessWireRevision").get().toInt()
+    val output = layout.buildDirectory.dir("generated/businessWire/specMain")
+    inputs.property("revision", revision)
+    outputs.dir(output)
+    doLast {
+        val file = output.get().file("io/github/stream29/kodex/backend/http/BusinessWireRevision.kt").asFile
+        file.parentFile.mkdirs()
+        file.writeText(
+            "package io.github.stream29.kodex.backend.http\n\n" +
+                "public const val BusinessWireRevision: Int = $revision\n",
+        )
+    }
+}
+
 kotlin {
+    sourceSets.named("specMain") { kotlin.srcDir(generateBusinessWireRevision) }
     sourceSets.named("specMain").dependencies {
         api(libs.kotlinx.serialization.json)
         api(project(":agent-schedule-contract"))

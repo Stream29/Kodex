@@ -59,6 +59,7 @@ kotlin {
         commonMain.dependencies {
             implementation(project(":app-component-application-viewmodel"))
             implementation(project(":app-rpc"))
+            implementation(project(":app-rpc-protocol"))
             implementation(project(":rpc-browser-client"))
             implementation(project(":app-web-renderer"))
             implementation(project(":app-component-widgets"))
@@ -812,6 +813,9 @@ abstract class AssembleWebShellTask : DefaultTask() {
     abstract val workerSource: RegularFileProperty
 
     @get:Input
+    abstract val applicationVersion: Property<String>
+
+    @get:Input
     abstract val protocolVersion: Property<String>
 
     @get:Input
@@ -830,6 +834,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val wasmRoles = WebShellBuildSupport.parseWasmRoles(wasmRolesFile.get().asFile)
         val themeFonts = WebShellBuildSupport.parseFontFingerprints(themeFontFingerprints.get().asFile)
         val katexFonts = WebShellBuildSupport.parseFontFingerprints(katexFontFingerprints.get().asFile)
+        val application = applicationVersion.get()
         val protocol = protocolVersion.get()
 
         val templateBytes = indexTemplate.get().asFile.readBytes()
@@ -931,8 +936,8 @@ abstract class AssembleWebShellTask : DefaultTask() {
                     )
                 }
                 relPath == "version.txt" -> {
-                    check(bytes.toString(Charsets.UTF_8) == "$protocol\n") {
-                        "version.txt content does not match protocol version '$protocol'"
+                    check(bytes.toString(Charsets.UTF_8) == "$application\n") {
+                        "version.txt content does not match application version '$application'"
                     }
                     assets += WebShellBuildSupport.WebAssetRecord(
                         role = "version-text",
@@ -1377,6 +1382,9 @@ val productionWebpackTask = tasks.named("wasmJsBrowserProductionWebpack") {
 }
 val rawBrowserDistributionTask = tasks.named<Sync>("wasmJsBrowserDistribution")
 
+val webProtocolVersion = releaseVersion.zip(
+    providers.gradleProperty("kodex.businessWireRevision").map { it.trim().toInt() },
+) { release, rev -> "$release-bw$rev" }
 val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") {
     dependsOn(rawBrowserDistributionTask, productionWebpackTask)
     rawDistribution.set(rawWebDistributionDir)
@@ -1385,7 +1393,8 @@ val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") 
     katexFontFingerprints.set(fingerprintKatexFonts.flatMap { it.outputFile })
     indexTemplate.set(layout.projectDirectory.file("src/wasmJsMain/resources/index.html"))
     workerSource.set(layout.projectDirectory.file("src/wasmJsMain/resources/sw.js"))
-    protocolVersion.set(releaseVersion)
+    applicationVersion.set(releaseVersion)
+    protocolVersion.set(webProtocolVersion)
     rendererVersion.set(WebShellBuildSupport.RendererVersion)
     outputDirectory.set(layout.buildDirectory.dir("dist/wasmJs/productionExecutable"))
 }
@@ -1396,7 +1405,7 @@ val verifyWebMathAssets = tasks.register<VerifyWebMathAssetsTask>("verifyWebMath
     composeNoticesDirectory.set(webCompatibilityNotices.flatMap { it.destination })
     themeFontFingerprints.set(fingerprintThemeFonts.flatMap { it.outputFile })
     katexFontFingerprints.set(fingerprintKatexFonts.flatMap { it.outputFile })
-    expectedProtocolVersion.set(releaseVersion)
+    expectedProtocolVersion.set(webProtocolVersion)
     verificationReport.set(layout.buildDirectory.file("reports/web/web-assets-verified.txt"))
 }
 

@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentturn.test
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -9,6 +11,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -17,11 +20,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.ContentItem
+import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -188,7 +193,8 @@ public object TurnStoreContractTests {
             assertFailsWith<TurnCancellingException> { store.claimHead(agent, lease) }
             assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, lease, preStopClaim) }
             assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease) }
-            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease))
+            assertFailsWith<TurnCancellingException> { store.releaseAndWake(agent, lease, stopSettled = false) }
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease, stopSettled = true))
             assertEquals(TurnState.NotActive, updates.receive())
         }
         assertEquals(queued, store.listControlsWithVersion(agent))
@@ -272,7 +278,8 @@ public object TurnStoreContractTests {
             assertEquals(cancelling, updates.receive())
             assertFalse(store.transitionTurnState(agent, tool, streaming))
             assertFalse(store.transitionTurnState(agent, cancelling, streaming))
-            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease))
+            assertFailsWith<TurnCancellingException> { store.releaseAndWake(agent, lease, stopSettled = false) }
+            assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease, stopSettled = true))
             assertEquals(TurnState.NotActive, updates.receive())
             assertFalse(store.transitionTurnState(agent, streaming, tool))
         }
@@ -356,18 +363,22 @@ public object TurnStoreContractTests {
             entry
         }
         assertFalse(store.removeWatchdogIfClaimed(claimed), "a normal claim cannot park queued work")
+        assertFailsWith<TurnRecoveryPendingException> {
+            store.startTurn(agent, TurnLeaseId("blocked-during-claim"))
+        }
         val recovery = TurnControl.Resume("recovery", RevertClock(1), interruptedAtIndex = 8)
         assertTrue(store.wakeWatchdogWorkIfClaimed(claimed, recovery))
         val after = ControlsSnapshot(before.version + 1, listOf(first, recovery))
         assertEquals(after, store.listControlsWithVersion(agent))
-        assertTrue(store.wakeWatchdogWorkIfClaimed(claimed, recovery.copy(commandId = "covered")))
-        assertEquals(after, store.listControlsWithVersion(agent), "matching Resume already covers recovery")
+        // Atomic handoff cleared states and claims so stale claim cannot re-fire and a new worker can start immediately.
+        assertFalse(store.wakeWatchdogWorkIfClaimed(claimed, recovery.copy(commandId = "covered")))
+        assertEquals(after, store.listControlsWithVersion(agent))
 
         advanceMs(10_000L)
-        assertFalse(store.discardWatchdogWorkIfClaimed(claimed), "claim expires even without another sweep")
+        assertFalse(store.discardWatchdogWorkIfClaimed(claimed), "handed-off claim is no longer active")
         val reclaimed = store.claimExpiredWatchdog().single()
         assertTrue(claimed.claimId != reclaimed.claimId)
-        assertEquals(changed, reclaimed.expiredTurn)
+        assertEquals(null, reclaimed.expiredTurn, "after handoff, queued-only watchdog reclaim has no expiredTurn")
         assertFalse(store.discardWatchdogWorkIfClaimed(claimed))
         assertTrue(store.discardWatchdogWorkIfClaimed(reclaimed))
         assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, first))
@@ -387,7 +398,8 @@ public object TurnStoreContractTests {
         val recovery = TurnControl.Resume("recover", RevertClock(1), interruptedAtIndex = 3)
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, recovery))
         assertFalse(store.removeWatchdogIfClaimed(stopped), "non-empty controls cannot disarm a stopped claim")
-        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped), "settled stop (recovery=null) wakes queued work")
+        assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("blocked-stop")) }
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped), "settled stop (recovery=null) wakes queued work and hands off")
         assertEquals(before, store.listControlsWithVersion(agent))
 
         val emptyAgent = AgentId(1150)
@@ -398,13 +410,18 @@ public object TurnStoreContractTests {
         assertFalse(store.wakeWatchdogWorkIfClaimed(emptyStopped))
         assertTrue(store.removeWatchdogIfClaimed(emptyStopped))
         advanceMs(10_000L)
-        assertTrue(store.claimExpiredWatchdog().none { it.agentId == emptyAgent })
+        val remainingClaims = store.claimExpiredWatchdog()
+        assertTrue(remainingClaims.none { it.agentId == emptyAgent })
+        remainingClaims.filter { it.agentId == agent }.forEach {
+            assertTrue(store.wakeWatchdogWorkIfClaimed(it), "queued-only claim must hand off before starting a new turn")
+        }
 
         val second = store.startTurn(agent, TurnLeaseId("stopped-again")).leaseId
         store.signalCancel(agent, second)
         advanceMs(5_000L)
         val stale = store.claimExpiredWatchdog().single { it.agentId == agent }
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("explicit")))
+        assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("blocked-again")) }
         assertFalse(store.removeWatchdogIfClaimed(stale), "queued work prevents disarming stopped claim")
         assertTrue(store.discardWatchdogWorkIfClaimed(stale), "enqueue during cancelled claim preserves claim for watchdog resolution")
         assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
@@ -447,13 +464,63 @@ public object TurnStoreContractTests {
         assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, failTurn))
         val after = ControlsSnapshot(beforeWithSys.version + 1, listOf(failTurn) + beforeWithSys.commands)
         assertEquals(after, store.listControlsWithVersion(agent), "FailTurn must prepend ahead of previously queued controls")
-        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, failTurn.copy(commandId = "repeated-fail")))
-        assertEquals(after, store.listControlsWithVersion(agent))
-        assertEquals(wakeupsAfterSys + 1, wakeupCount(), "FailTurn wakes exactly once while the marker is live")
-
-        // Settled stop (recovery = null) pops all leading FailTurn commands and wakes remaining queued controls.
-        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped))
+        assertEquals(wakeupsAfterSys + 1, wakeupCount(), "FailTurn wakes exactly once on handoff")
+        // Stale claim is cleared atomically by handoff; replacement worker can immediately acquire and consume FailTurn.
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, failTurn.copy(commandId = "repeated-fail")))
+        val recoveryLease = store.startTurn(agent, TurnLeaseId("recovery-worker")).leaseId
+        val peeked = assertNotNull(store.peekHeadEntry(agent, recoveryLease, allowCancellingForFailTurn = true))
+        val valid = assertNotNull(peeked.entry as? QueuedControlEntry.Valid)
+        assertEquals(failTurn, valid.control)
+        assertTrue(store.ackControl(agent, recoveryLease, valid.rawToken))
         assertEquals(beforeWithSys.commands, store.listControlsWithVersion(agent).commands)
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, recoveryLease))
+    }
+
+    public suspend fun testBuiltinAwaitNonDestructiveAndRelayWindow(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+    ) {
+        val agent = AgentId(121)
+        val epoch = RevertClock(9_007_199_254_740_993L)
+        val awaitId = AwaitId(9_007_199_254_740_995L)
+        val awaitCmd = TurnControl.BuiltinAwaitEvent(
+            commandId = "wait:${awaitId.value}",
+            targetEpoch = epoch,
+            awaitId = awaitId,
+            callId = "call-1",
+            outcome = EventOutcome.TimedOut("await:${awaitId.value}:timeout", Instant.fromEpochSeconds(1_700_000_000L)),
+        )
+        val now = store.currentTimeMs()
+        assertEquals(
+            ControlAdmission.WindowExpired,
+            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now - 1L),
+        )
+        assertFalse(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, awaitCmd.commandId))
+        assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+
+        assertEquals(
+            ControlAdmission.Accepted,
+            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now + 100L),
+        )
+        assertTrue(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, awaitCmd.commandId))
+        advanceMs(200L)
+        // Already admitted within window: retry after notAfterMs still returns AlreadyAccepted.
+        assertEquals(
+            ControlAdmission.AlreadyAccepted,
+            store.enqueueControl(agent, awaitCmd, ControlDeduplicationScope.System, notAfterMs = now + 100L),
+        )
+
+        val lease = store.startTurn(agent, TurnLeaseId("await-worker")).leaseId
+        val peeked = assertNotNull(store.peekHeadEntry(agent, lease))
+        val valid = assertNotNull(peeked.entry as? QueuedControlEntry.Valid)
+        assertEquals(awaitCmd, valid.control)
+        // Tail append while PG settles does not prevent conditional ACK of exact rawToken.
+        val tailSteer = steer("tail-after-peek", epoch)
+        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, tailSteer))
+        assertTrue(store.ackControl(agent, lease, valid.rawToken))
+        assertFalse(store.ackControl(agent, lease, valid.rawToken), "double ACK is a no-op")
+        assertEquals(listOf(tailSteer), store.listControlsWithVersion(agent).commands)
+        assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, lease))
     }
 
     public suspend fun testLegacyUnscopedAdmissionFallback(

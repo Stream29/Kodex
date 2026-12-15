@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
@@ -79,6 +80,24 @@ public interface KodexAgentStorage {
      * forked, or re-exposed by orphan pending cleanup.
      */
     public suspend fun lastErrorTurnClock(): TurnClock? = null
+
+    /** Reads the durable turn barrier (`turn_clock`, `stopped_through`, `active_lease_id`). */
+    public suspend fun currentTurnBarrier(): TurnBarrierSnapshot {
+        val turn = currentMainTrackFrontier().turnClock
+        return TurnBarrierSnapshot(turnClock = turn, stoppedThrough = turn, activeLeaseId = null)
+    }
+
+    /** Returns the subset of [sourceEventIds] already persisted on the current retained timeline. */
+    public suspend fun findCommittedSourceEventIds(
+        sourceEventIds: Set<String>,
+        expectedRevertClock: RevertClock? = null,
+    ): Set<String> = emptySet()
+
+    /** Whether the current retained timeline already records a [StableError] with [stopCommandId]. */
+    public suspend fun hasStopErrorCommand(
+        stopCommandId: String,
+        expectedRevertClock: RevertClock? = null,
+    ): Boolean = false
 
     /** Returns the greatest commit index, or `-1` when empty. */
     public suspend fun latestIndex(): Int = currentHead().headIndex
@@ -148,8 +167,39 @@ public interface KodexAgentStorage {
 
 /** Mutable form of [KodexAgentStorage]. */
 public interface MutableKodexAgentStorage : KodexAgentStorage {
-    /** Advances the durable turn clock and returns the head and new frontier in the same operation. */
-    public suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier>
+    /**
+     * Activates or idempotently re-reads the durable turn barrier and advances `turn_clock` when starting
+     * a new turn.
+     *
+     * When [leaseId] is supplied:
+     * - If the barrier is already active for [leaseId], idempotently returns the current head and frontier.
+     * - Otherwise [expectedTurnClock] (when supplied) must equal the current `turn_clock`. If the
+     *   previous turn is still unclosed, it may be sealed in-transaction only when [confirmedClosedLeaseId]
+     *   matches the current `active_lease_id` (proving the prior lease already released cleanly).
+     * - Any mismatch throws [TurnBarrierMismatchException].
+     *
+     * Only the initial state or an open standalone turn accepts a null lease for starting or writing.
+     * Managed lease IDs must be nonblank and cannot use the reserved `unmanaged:` prefix.
+     */
+    public suspend fun beginTurn(
+        leaseId: String? = null,
+        expectedTurnClock: TurnClock? = null,
+        confirmedClosedLeaseId: String? = null,
+    ): Pair<TimelineHead, MainTrackFrontier>
+
+    /**
+     * Closes the durable turn barrier iff `turn_clock == turnClock && active_lease_id == leaseId && stopped_through < turn_clock`,
+     * publishing `DynamicEventId.Stopped(agentId, turnClock)` in the same durable transaction where supported.
+     */
+    public suspend fun stopTurn(
+        turnClock: TurnClock,
+        leaseId: String,
+    ): TurnStopResult = TurnStopResult(
+        turnClock = turnClock,
+        stoppedThrough = turnClock,
+        transitioned = false,
+        matchedLease = false,
+    )
 
     /**
      * Persists [commits] at index `0` iff the timeline is empty, without starting a turn.
@@ -165,6 +215,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     )
 
     /**
+     * Managed writes require the exact open [expectedLeaseId], including when [mainTrackIndex] is null.
      * Atomically checks the revert and turn clocks and, when supplied, [mainTrackIndex] and
      * [replayThrough], then appends [commits] at `actual.headIndex + 1`. Assign zero-based ordinals
      * in the supplied order. A batch containing a [AgentCommitType.MainTrackTypes] record advances
@@ -188,6 +239,9 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         commits: List<AgentCommit>,
         timestamp: Instant = Clock.System.now(),
         replayThrough: Int? = null,
+        expectedLeaseId: String? = null,
+        pendingDrafts: List<PendingToolDraft>? = null,
+        sourceEventIds: Map<Int, String> = emptyMap(),
     ): Int
 
     /**
@@ -202,6 +256,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         turnClock: TurnClock,
         pending: PendingRecord,
         timestamp: Instant,
+        expectedLeaseId: String? = null,
     ): Int
 
     /**
@@ -220,6 +275,8 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant = Clock.System.now(),
         trailingCommits: List<AgentCommit> = emptyList(),
+        expectedLeaseId: String? = null,
+        sourceEventIds: Map<Int, String> = emptyMap(),
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
     ): Int
 
@@ -238,6 +295,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         oldPending: PendingRecord,
         newPending: PendingRecord,
         timestamp: Instant,
+        expectedLeaseId: String? = null,
     ): Int
 
     /**
@@ -261,6 +319,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedTurnClock: TurnClock? = null,
         trailingCommits: List<AgentCommit> = emptyList(),
         timestamp: Instant,
+        expectedLeaseId: String? = null,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Int?
 
@@ -277,6 +336,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,
         commitIndex: Int,
+        expectedLeaseId: String? = null,
     ): TimelineHead
 
     /**

@@ -95,5 +95,9 @@ internal class BackendTurnService(
         ControlAdmission.PayloadConflict -> throw AgentOperationRejected(
             BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, "Command ID was already used with a different payload.",
         )
+
+        ControlAdmission.WindowExpired -> throw AgentOperationRejected(
+            BusinessErrorCode.UNAVAILABLE, "Control admission window expired.",
+        )
     }
 }

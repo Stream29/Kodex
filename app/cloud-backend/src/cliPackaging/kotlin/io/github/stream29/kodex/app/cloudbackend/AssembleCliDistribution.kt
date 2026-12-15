@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -39,7 +40,7 @@ internal fun main(args: Array<String>) {
         )
     }
     val manifest = EnvironmentCliManifest(
-        EnvironmentCliManifestSchemaVersion, version, version, targets,
+        EnvironmentCliManifestSchemaVersion, version, businessProtocolVersion(version), targets,
     )
     out.resolve("manifest.json").writeText(Json.encodeToString(manifest) + "\n")
     out.resolve("kodex-$version-SHA256SUMS.txt").writeText(

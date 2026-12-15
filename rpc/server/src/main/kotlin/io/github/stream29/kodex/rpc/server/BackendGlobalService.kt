@@ -13,8 +13,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.scheduler.contract.CronExpression
-import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
 import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -94,9 +92,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 /**
  * Stateless application service for global backend capabilities: settings, providers,
@@ -114,7 +110,6 @@ public class BackendGlobalService internal constructor(
     private val sessions: BackendSessionManagement,
     private val persistence: BackendPersistence,
     private val client: OpenAiClient,
-    private val clock: Clock = Clock.System,
 ) : GlobalProviderTools {
     private val operations: CoroutineScope = scope.supervisorChildScope()
     private val contextPaths by lazy {
@@ -620,13 +615,15 @@ public class BackendGlobalService internal constructor(
         agentId: AgentId,
         trigger: ScheduleTriggerSpec,
         description: String,
+        zone: TimeZone = TimeZone.currentSystemDefault(),
     ): ScheduleRecord = inBackend {
         sessions.withPersistedAgent(agentId) { agent ->
-            rejectNonRootSchedule {
-                if (agent.parentAgentId != null) throw NonRootScheduleTargetException(agentId)
-                val now = clock.now()
-                val (triggerAt, cron) = resolveScheduleTrigger(trigger, now)
-                persistence.scheduleRepository.create(agentId, triggerAt, cron, description, now)
+            if (agent.parentAgentId != null) {
+                val failure = NonRootScheduleTargetException(agentId)
+                throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message), cause = failure)
+            }
+            mapScheduleValidationFailure {
+                persistence.scheduleRepository.create(agentId, trigger, description, zone)
             }
         }
     }
@@ -646,6 +643,17 @@ public class BackendGlobalService internal constructor(
         throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message))
     }
 
+    private suspend inline fun <T> mapScheduleValidationFailure(call: () -> T): T = try {
+        call()
+    } catch (failure: IllegalArgumentException) {
+        if (failure.cause is GlobalOperationRejected) throw failure
+        throw globalRejection(
+            BusinessErrorCode.INVALID_SCHEDULE,
+            failure.message?.takeIf(String::isNotBlank) ?: "Invalid schedule.",
+            cause = failure,
+        )
+    }
+
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         return persistence.listManagedSchedules()
@@ -658,35 +666,20 @@ public class BackendGlobalService internal constructor(
         scheduleId: Long,
         trigger: ScheduleTriggerSpec? = null,
         description: String? = null,
+        zone: TimeZone? = null,
     ): ScheduleRecord = inBackend {
         if (trigger == null && description == null) {
             throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, "Specify a trigger or a description.")
         }
-        persistence.scheduleRepository.update(scheduleId) { existing ->
-            val resolved = trigger?.let { resolveScheduleTrigger(it, clock.now()) }
-            existing.copy(
-                triggerAt = resolved?.first ?: existing.triggerAt,
-                cron = if (resolved != null) resolved.second else existing.cron,
-                description = description ?: existing.description,
+        mapScheduleValidationFailure {
+            persistence.scheduleRepository.update(
+                scheduleId = scheduleId,
+                trigger = trigger,
+                description = description,
+                zone = zone ?: TimeZone.currentSystemDefault(),
             )
         } ?: throw globalRejection(BusinessErrorCode.SCHEDULE_NOT_FOUND, "Schedule $scheduleId not found.")
     }
-
-    private fun resolveScheduleTrigger(trigger: ScheduleTriggerSpec, now: Instant): Pair<Instant, String?> =
-        when (trigger) {
-            is ScheduleTriggerSpec.At -> trigger.triggerAt to null
-            is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
-            is ScheduleTriggerSpec.Cron -> {
-                val next = try {
-                    nextCronTriggerAt(CronExpression(trigger.expression), now, TimeZone.currentSystemDefault())
-                } catch (failure: IllegalArgumentException) {
-                    throw globalRejection(
-                        BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",
-                    ).also { it.addSuppressed(failure) }
-                }
-                next to trigger.expression
-            }
-        }
 
     public suspend fun deleteSchedule(scheduleId: Long): Boolean = inBackend {
         persistence.scheduleRepository.delete(scheduleId)

@@ -5,11 +5,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -37,10 +36,6 @@ private class StatelessAgentEventBus(
         if (content.isNotEmpty()) controlSubmission.submitSteer(agentId, StableUserMessage(content))
     }
 
-    override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
-        controlSubmission.submitSteer(parentAgentId, StableSubagentCompletedEvent(childAgentId))
-    }
-
     override suspend fun createAskUser(
         agentId: AgentId,
         questions: RequestUserInputArgs,
@@ -51,13 +46,12 @@ private class StatelessAgentEventBus(
         return storage.createAskUser(questions, deliveryMode = deliveryMode)
     }
 
-    override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse) {
-        answerTransaction.answer(requireStorage(agentId), askId, response)
-    }
-
-    override suspend fun submitScheduleTrigger(agentId: AgentId, scheduleId: Long, description: String) {
-        controlSubmission.submitSteer(agentId, StableScheduleEvent(scheduleId, description))
-    }
+    override suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry = answerTransaction.answer(requireStorage(agentId), askId, response, expectedRevertClock)
 
     private suspend fun requireStorage(agentId: AgentId): KodexAgentStorage {
         checkAdmission()

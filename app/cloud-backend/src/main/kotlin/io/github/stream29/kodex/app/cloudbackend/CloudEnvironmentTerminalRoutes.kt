@@ -1,10 +1,35 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.TerminalPreparingPayload
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ExpireAwaitJob
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WaitResolutionResult
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.allocateAwaitId
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensurePendingDynamicEventInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockEventAwaitsAscending
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.resolveWaitInTx
+import io.github.stream29.kodex.scheduler.contract.Guard
+import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
+import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
+import io.github.stream29.kodex.scheduler.postgres.withJobs
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.allocateTerminalRef
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertTerminalPreparingEventInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
+import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -38,10 +63,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Clock
+import kotlin.time.toJavaInstant
+import java.sql.Connection
+import java.time.ZoneOffset
 import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 private val terminalRoutesLogger = KotlinLogging.logger {}
 private val BestEffortKillTimeout = 3.seconds
+private val TerminalPrepareWindow = 60.seconds
+
+private data class PreparedTerminalSpawn(
+    val ref: EnvironmentTerminalRef,
+    val rootAgentId: AgentId?,
+    val prepareDeadlineEpochMs: Long,
+)
 
 internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     terminals: CloudTerminalOperations,
@@ -61,26 +97,121 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
 internal class CloudTerminalOperations(
     private val hub: EnvironmentConnectionHub,
     private val terminalStore: EnvironmentTerminalStore,
+    private val database: PostgresDatabase? = null,
+    private val dynamicEventWakeups: Flow<Unit>? = null,
 ) {
     suspend fun spawn(host: AgentCliHostKey?, body: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult {
         if (body.command.isBlank() || body.timeoutSeconds < 0L || (body.ttlSeconds != null && body.ttlSeconds!! <= 0L)) {
             rejectBusiness(INVALID_REQUEST)
         }
+        if (body.timeoutSeconds > 0L && database == null) rejectBusiness(UNAVAILABLE, "Terminal wait requires PostgreSQL.")
         val descriptor = resolveEnvironmentDescriptor(hub, body.environmentName, host, requireOnline = true)
         val resolvedShell = hub.resolveShell(descriptor.environmentId, body.shell)
-        val ref = EnvironmentTerminalRef.random()
-        val initialSummary = terminalStore.createPendingRunning(
-            ref = ref,
-            environmentId = descriptor.environmentId,
-            environmentName = hub.resolveEnvironmentName(descriptor.environmentId),
-            agentId = host?.agentId,
-            name = body.name?.takeIf { it.isNotBlank() } ?: body.command,
-            command = body.command,
-            cwd = body.cwd,
-            shell = resolvedShell.name,
-            ttlSeconds = body.ttlSeconds,
-            notifyOnExit = body.notifyOnExit,
-        )
+        val environmentName = hub.resolveEnvironmentName(descriptor.environmentId)
+        val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
+
+        val ref: EnvironmentTerminalRef
+        val initialSummary: EnvironmentTerminalSummary
+        val dispatchTicket: String?
+        if (database != null) {
+            val ticket = Uuid.generateV7().toString()
+            dispatchTicket = ticket
+            val prepared = try {
+                database.suspendTransactionRetryingDrift {
+                    val lockedOwner = host?.agentId?.let { lockSingleAgentInTree(it, RowLockMode.KeyShare) }
+                    val pgOwner = lockedOwner?.agentId?.takeIf { body.notifyOnExit }
+                    val pgRoot = lockedOwner?.rootAgentId
+                    val allocatedRef = allocateTerminalRef(database.config.schema)
+                    val prepareDeadline = pgClockTimestamp() + TerminalPrepareWindow
+                    insertTerminalPreparingEventInTx(
+                        ref = allocatedRef,
+                        payload = TerminalPreparingPayload(
+                            dispatchTicket = ticket,
+                            environmentId = descriptor.environmentId.value,
+                            ownerAgentId = pgOwner,
+                            rootAgentId = pgRoot,
+                            notifyOnExit = body.notifyOnExit,
+                        ),
+                        deadline = prepareDeadline,
+                    )
+                    if (pgOwner != null) {
+                        registerOwnerInterestInTx(DynamicEventId.Exited(allocatedRef).encode(), pgOwner, ownerEpoch = null)
+                    }
+                    PreparedTerminalSpawn(allocatedRef, pgRoot, prepareDeadline.toEpochMilliseconds())
+                }
+            } catch (exhausted: DynamicEventException) {
+                if (exhausted.code == DynamicEventErrorCode.GenerationExhausted) {
+                    rejectBusiness(GENERATION_EXHAUSTED, exhausted.message, exhausted)
+                }
+                throw exhausted
+            }
+            ref = prepared.ref
+            initialSummary = try {
+                terminalStore.reserveTerminalTicket(
+                    ref = ref,
+                    dispatchTicket = ticket,
+                    prepareDeadlineEpochMs = prepared.prepareDeadlineEpochMs,
+                    environmentId = descriptor.environmentId,
+                    environmentName = environmentName,
+                    agentId = host?.agentId,
+                    rootAgentId = prepared.rootAgentId,
+                    notifyOnExit = body.notifyOnExit,
+                    name = resolvedName,
+                    command = body.command,
+                    cwd = body.cwd,
+                    shell = resolvedShell.name,
+                    ttlSeconds = body.ttlSeconds,
+                )
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) {
+                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
+                        runCatching { retireTerminalPreparingInPg(database, ref, ticket, "TERMINAL_PREPARE_CANCELLED") }
+                    }
+                }
+                throw cancelled
+            } catch (failure: Exception) {
+                withContext(NonCancellable) {
+                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
+                        runCatching { retireTerminalPreparingInPg(database, ref, ticket, "TERMINAL_PREPARE_FAILED") }
+                    }
+                }
+                throw failure
+            }
+            val claimed = try {
+                terminalStore.claimDispatchTicket(ref, ticket, prepared.prepareDeadlineEpochMs)
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) {
+                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
+                        runCatching { retireTerminalPreparingInPg(database, ref, ticket, "TERMINAL_PREPARE_CANCELLED") }
+                    }
+                }
+                throw cancelled
+            }
+            if (!claimed) {
+                withContext(NonCancellable) {
+                    if (runCatching { terminalStore.freezePreparingTicket(ref, ticket) }.getOrDefault(false)) {
+                        runCatching { retireTerminalPreparingInPg(database, ref, ticket, "TERMINAL_TICKET_FROZEN") }
+                    }
+                }
+                rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
+            }
+        } else {
+            dispatchTicket = null
+            ref = EnvironmentTerminalRef.random()
+            initialSummary = terminalStore.createPendingRunning(
+                ref = ref,
+                environmentId = descriptor.environmentId,
+                environmentName = environmentName,
+                agentId = host?.agentId,
+                name = resolvedName,
+                command = body.command,
+                cwd = body.cwd,
+                shell = resolvedShell.name,
+                ttlSeconds = body.ttlSeconds,
+                notifyOnExit = body.notifyOnExit,
+            )
+        }
+
         val gateway = RemoteEnvironmentExecutionGateway(hub, descriptor.environmentId, host?.agentId, host?.invocationId)
         val result = gateway.spawnTerminal(
             EnvironmentOperation.SpawnTerminal(
@@ -95,17 +226,28 @@ internal class CloudTerminalOperations(
         if (result is RemoteExecutionResult.Failure) {
             if (result.state !is RemoteCallState.FailedDisconnectedUnknownOutcome) {
                 withContext(NonCancellable) {
-                    terminalStore.rollbackSpawn(ref, descriptor.environmentId, host?.agentId)
+                    terminalStore.rollbackSpawn(ref, descriptor.environmentId, host?.agentId, dispatchTicket)
+                    if (database != null && dispatchTicket != null) {
+                        runCatching { retireTerminalPreparingInPg(database, ref, dispatchTicket, "TERMINAL_SPAWN_FAILED") }
+                    }
                 }
             }
             throw mapShellFailure(result.state)
         }
-        if (body.timeoutSeconds > 0L) {
-            withTimeoutOrNull(body.timeoutSeconds.seconds) {
-                terminalStore.observe(ref).first { it == null || it.lifecycle != TerminalLifecycle.Running }
+        if (database != null && dispatchTicket != null) {
+            withContext(NonCancellable) {
+                runCatching { confirmTerminalStartedInPg(database, ref, dispatchTicket) }
+                    .onFailure { failure ->
+                        terminalRoutesLogger.warn(failure) {
+                            "Failed to confirm terminal ${ref.value} started in PostgreSQL; exit bridge remains authoritative."
+                        }
+                    }
             }
         }
-        return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens)
+        val decision = if (body.timeoutSeconds > 0L) {
+            checkNotNull(database).awaitTerminalExit(ref, body.timeoutSeconds, dynamicEventWakeups)
+        } else null
+        return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, decision)
     }
 
     suspend fun list(environmentName: String?, agentId: AgentId? = null) =
@@ -201,14 +343,118 @@ internal class CloudTerminalOperations(
     }
 }
 
+/** The request owns this external W. If it disconnects, await.expire still closes W and releases its interests. */
+internal suspend fun PostgresDatabase.awaitTerminalExit(
+    ref: EnvironmentTerminalRef,
+    timeoutSeconds: Long,
+    wakeups: Flow<Unit>? = null,
+): TerminalLifecycle {
+    require(timeoutSeconds > 0)
+    val schema = config.schema
+    val exitId = DynamicEventId.Exited(ref).encode()
+    val awaitId = suspendTransactionRetryingDrift {
+        val id = allocateAwaitId(schema)
+        val pgNow = pgClockTimestamp()
+        val deadline = normalizeJobInstant(pgNow + timeoutSeconds.seconds)
+        val attachedUntil = normalizeJobInstant(deadline + 300.seconds)
+        val timeoutId = DynamicEventId.Timeout(id).encode()
+        val jdbc = connection.connection as Connection
+        jdbc.prepareStatement(
+            """
+            INSERT INTO event_awaits (
+                await_id, mode, principal, expires_at,
+                attach_seq, attach_claimed, attach_handle, active_until, attached_until
+            ) VALUES (?, 'external', ?, ?, 1, TRUE, ?, ?, ?)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setLong(1, id.value)
+            stmt.setString(2, "terminal-spawn:${ref.value}")
+            stmt.setObject(3, deadline.toJavaInstant().atOffset(ZoneOffset.UTC))
+            stmt.setString(4, "terminal-spawn:${ref.value}:${id.value}")
+            stmt.setObject(5, deadline.toJavaInstant().atOffset(ZoneOffset.UTC))
+            stmt.setObject(6, attachedUntil.toJavaInstant().atOffset(ZoneOffset.UTC))
+            stmt.executeUpdate()
+        }
+        if (exitId !in lockDynamicEventsAscending(listOf(exitId))) {
+            rejectBusiness(UNAVAILABLE, "Terminal ${ref.value} has no exit ledger entry.")
+        }
+        ensurePendingDynamicEventInTx(timeoutId)
+        jdbc.prepareStatement(
+            "INSERT INTO event_interests (event_id, await_id, position) VALUES (?, ?, 0), (?, ?, 1)",
+        ).use { stmt ->
+            stmt.setString(1, timeoutId)
+            stmt.setLong(2, id.value)
+            stmt.setString(3, exitId)
+            stmt.setLong(4, id.value)
+            stmt.executeUpdate()
+        }
+        withJobs { upsert(ExpireAwaitJob, id.value, ScheduleSpec.OneShot(deadline), Guard.Missing) }
+        id
+    }
+    val targets = listOf(exitId, DynamicEventId.Timeout(awaitId).encode())
+    try {
+        while (true) {
+            val outcome = suspendTransactionRetryingDrift {
+                val wait = lockEventAwaitsAscending(listOf(awaitId))[awaitId]
+                    ?: rejectBusiness(UNAVAILABLE, "Terminal wait ${awaitId.value} expired.")
+                wait.decodedOutcomeOrNull() ?: when (
+                    val result = resolveWaitInTx(schema, wait, lockDynamicEventsAscending(targets), pgClockTimestamp())
+                ) {
+                    is WaitResolutionResult.Resolved -> result.outcome
+                    is WaitResolutionResult.AlreadyResolved -> result.outcome
+                    WaitResolutionResult.StillPending -> null
+                }
+            }
+            when (outcome) {
+                is EventOutcome.Occurred -> {
+                    check(outcome.eventId == exitId)
+                    val exit = terminalExitBody(ref, outcome.payloadJson)
+                    return when (exit.status) {
+                        StableTerminalExitedEvent.Status.Exited -> TerminalLifecycle.Exited(checkNotNull(exit.exitCode))
+                        StableTerminalExitedEvent.Status.Killed -> TerminalLifecycle.Killed
+                        StableTerminalExitedEvent.Status.Disconnected ->
+                            rejectBusiness(UNAVAILABLE, "Terminal ${ref.value} disconnected; exit status is unknown.")
+                    }
+                }
+                is EventOutcome.TimedOut -> return TerminalLifecycle.Running
+                is EventOutcome.Retired -> rejectBusiness(UNAVAILABLE, outcome.reason)
+                is EventOutcome.DeliveryFailed -> rejectBusiness(UNAVAILABLE, outcome.reason)
+                null -> {
+                    // This timer only repairs missed notifications. PostgreSQL alone decides timeout vs exit.
+                    if (wakeups == null) delay(1.seconds) else withTimeoutOrNull(1.seconds) { wakeups.first() }
+                }
+            }
+        }
+    } finally {
+        withContext(NonCancellable) {
+            runCatching {
+                suspendTransactionRetryingDrift {
+                    val jdbc = connection.connection as Connection
+                    jdbc.prepareStatement(
+                        """
+                        UPDATE event_awaits
+                        SET attach_claimed = FALSE, attach_handle = NULL, active_until = NULL
+                        WHERE await_id = ?
+                        """.trimIndent(),
+                    ).use { stmt ->
+                        stmt.setLong(1, awaitId.value)
+                        stmt.executeUpdate()
+                    }
+                }
+            }
+        }
+    }
+}
+
 private suspend fun buildTerminalOutputResult(
     store: EnvironmentTerminalStore,
     ref: EnvironmentTerminalRef,
     fallback: EnvironmentTerminalSummary,
     maxOutputTokens: UInt?,
+    decision: TerminalLifecycle?,
 ): EnvironmentTerminalOutputResult {
     val snapshot = store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk
-    val summary = snapshot?.record?.summary ?: fallback
+    val summary = if (decision == null) snapshot?.record?.summary ?: fallback else fallback.copy(lifecycle = decision)
     val slice = snapshot?.slice
     val rawText = slice?.renderedBytes()?.decodeToString().orEmpty()
     val tokenBudget = maxOutputTokens?.toLong() ?: SpawnTerminalDefaultMaxOutputTokens
@@ -286,17 +532,18 @@ internal fun startEnvironmentTerminalLeaseReaper(
     scope: CoroutineScope,
     hub: EnvironmentConnectionHub,
     terminalStore: EnvironmentTerminalStore,
+    database: PostgresDatabase? = null,
     clock: Clock = Clock.System,
-    submission: AgentControlSubmission? = null,
 ) = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
     val drainRequests = Channel<Unit>(Channel.CONFLATED)
-    if (submission != null) {
+    if (database != null) {
         terminalStore.triggerTerminalEventDrain = { drainRequests.trySend(Unit) }
+        drainRequests.trySend(Unit)
         launch(CoroutineName("cloud-env-terminal-outbox-fast-path")) {
             try {
                 for (ignored in drainRequests) {
                     try {
-                        terminalStore.deliverPendingTerminalEvents(submission)
+                        terminalStore.drainTerminalExitOutbox(database)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -311,7 +558,10 @@ internal fun startEnvironmentTerminalLeaseReaper(
     while (isActive) {
         delay(1.seconds)
         try {
-            if (submission != null) terminalStore.deliverPendingTerminalEvents(submission)
+            if (database != null) {
+                terminalStore.reapExpiredTerminals(database)
+                terminalStore.scanExpiredPreparingTickets(database)
+            }
             for (summary in terminalStore.dueHardDeadlines(clock.now())) {
                 // Transition to `killed` tombstone first; best-effort KillTerminal RPC follows.
                 terminalStore.markKilled(summary.ref)

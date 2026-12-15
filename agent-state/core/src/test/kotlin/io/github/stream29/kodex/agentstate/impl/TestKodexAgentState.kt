@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
@@ -164,11 +165,21 @@ internal class TestProviderHost(
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(), replayThrough)
     }
 
-    override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
+    override suspend fun append(
+        commits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        pendingDrafts: List<PendingToolDraft>?,
+    ): Int {
         requireActiveTurn()
         val bound = checkNotNull(owner)
-        return if (patchSettings == null) storage.commitIfAt(bound.revertClock, bound.turnClock, null, commits, clock.now())
-        else storage.patchSettingsIfAt(bound.revertClock, bound.turnClock, commits, clock.now(), patchSettings) ?: currentFrontier().mainTrackIndex
+        return if (patchSettings == null) storage.commitIfAt(
+            bound.revertClock, bound.turnClock, null, commits, clock.now(), pendingDrafts = pendingDrafts,
+        )
+        else {
+            require(pendingDrafts == null) { "pendingDrafts cannot be combined with patchSettings." }
+            storage.patchSettingsIfAt(bound.revertClock, bound.turnClock, commits, clock.now(), transform = patchSettings)
+                ?: currentFrontier().mainTrackIndex
+        }
     }
 
     override suspend fun addPending(pending: PendingRecord): Int {
@@ -182,7 +193,7 @@ internal class TestProviderHost(
     ): Int {
         requireActiveTurn()
         val bound = checkNotNull(owner)
-        return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, clock.now(), trailingCommits, patchSettings)
+        return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, clock.now(), trailingCommits, patchSettings = patchSettings)
     }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {

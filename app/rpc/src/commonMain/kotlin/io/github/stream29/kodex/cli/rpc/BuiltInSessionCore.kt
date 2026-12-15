@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -17,6 +18,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.app.agent.contract.AskUserTrackSnapshot
 import io.github.stream29.kodex.app.application.contract.TrailingRefreshScheduler
 import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
@@ -87,6 +89,7 @@ internal class BuiltInSessionCore(
     private val derivedRefreshWindow: Duration = DefaultDerivedRefreshWindow,
 ) {
     private data class Derived(
+        val revertClock: RevertClock,
         val state: AgentStateSnapshot,
         val settings: KodexAgentSettings,
         val ask: AskUserSnapshot?,
@@ -137,6 +140,10 @@ internal class BuiltInSessionCore(
     val state = derived.projectState { checkNotNull(it).state }
     val settings = derived.projectState { checkNotNull(it).settings }
     val askUserUpdates = derived.projectState { checkNotNull(it).ask }
+    val askUserTrackUpdates = derived.projectState {
+        val observed = checkNotNull(it)
+        AskUserTrackSnapshot(observed.revertClock, observed.ask)
+    }
     val pendingAskUser = askUserUpdates.projectState { snapshot ->
         snapshot?.entries?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
     }
@@ -395,7 +402,7 @@ internal class BuiltInSessionCore(
             storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.AskUserTypes, 1, head.revertClock)
                 .lastOrNull()?.commit as? AskUserSnapshot
         }
-        Derived(state.await(), checkNotNull(settings.await()) { "Agent timeline is missing settings." }, ask.await())
+        Derived(head.revertClock, state.await(), checkNotNull(settings.await()) { "Agent timeline is missing settings." }, ask.await())
     }
 
     private data class RoundFailure(val stream: String, val cause: Throwable)

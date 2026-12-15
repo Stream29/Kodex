@@ -13,8 +13,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -243,7 +245,12 @@ public interface AgentBusiness {
     public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
     /** Append-only text for this exact field from a UTF-8 byte offset; EOF is not business completion. */
     public fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String>
-    public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
+    public suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        expectedEpoch: RevertClock,
+        response: RequestUserInputResponse,
+    ): AskUserEntry
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */
     public suspend fun cancelRunningTurn(agentId: AgentId)
     public fun observeControls(agentId: AgentId): Flow<ControlsSnapshot>

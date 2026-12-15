@@ -169,7 +169,9 @@ val spawnTerminalContractTest by testSuite {
     }
 
     test("new result JSON round trips every status and only emits timed_out when true") {
-        val base = terminalOutput(EnvironmentTerminalRef(TerminalId))
+        val base = terminalOutput(EnvironmentTerminalRef(TerminalId)).copy(
+            exitedEventId = "terminal:$TerminalId:exited",
+        )
         val fixtures = listOf(
             base.copy(status = TerminalExecutionStatus.Running, timedOut = true) to
                 "\"status\":\"running\",\"timed_out\":true",
@@ -181,7 +183,7 @@ val spawnTerminalContractTest by testSuite {
         for ((result, statusFields) in fixtures) {
             val wire = Json.parseToJsonElement(
                 """{"chunk_id":"first","wall_time_seconds":0.25,"original_token_count":1,"output":"ok",
-                    "terminal_id":"$TerminalId",$statusFields}""",
+                    "terminal_id":"$TerminalId",$statusFields,"exited_event_id":"terminal:$TerminalId:exited"}""",
             ).jsonObject
             assertEquals(result, Json.decodeFromJsonElement(SpawnTerminalOutput.serializer(), wire))
             assertEquals(wire, Json.encodeToJsonElement(SpawnTerminalOutput.serializer(), result))

@@ -269,7 +269,7 @@ internal suspend fun HttpClient.workspacePeer(
 ) {
     webSocket(urlString = "ws://localhost/workspace-daemon/${id.value}") {
         sendControl(EnvironmentControlFrame.AgentHello(
-            CloudBackendBuildInfo.version, hub.backendInstanceId, id, id.value,
+            TestBusinessProtocolVersion, hub.backendInstanceId, id, id.value,
             OsPlatform.Linux, id.value, FixtureKodexHome,
         ))
         assertEquals(id, assertIs<EnvironmentControlFrame.BackendWelcome>(receiveControl()).environmentId)

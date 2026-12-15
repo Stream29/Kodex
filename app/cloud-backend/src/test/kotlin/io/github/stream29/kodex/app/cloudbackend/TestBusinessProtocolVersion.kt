@@ -1,3 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-internal const val TestBusinessProtocolVersion = "9.8.7"
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
+
+internal val TestApplicationVersion = CloudBackendBuildInfo.version
+internal val TestBusinessProtocolVersion = businessProtocolVersion(TestApplicationVersion)

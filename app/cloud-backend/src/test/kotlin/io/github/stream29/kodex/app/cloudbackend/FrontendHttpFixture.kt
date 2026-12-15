@@ -351,21 +351,12 @@ internal class FrontendHttpFixture(
         unary(GlobalBusinessRoutes.updateSchedule) { _, input ->
             val (id, trigger, description) = input
             if (trigger == null && description == null) throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
-            schedules.update(id) { record ->
-                val now = Clock.System.now()
-                val at = when (trigger) {
-                    null -> record.triggerAt
-                    is ScheduleTriggerSpec.At -> trigger.triggerAt
-                    is ScheduleTriggerSpec.DelaySeconds -> now + trigger.seconds.seconds
-                    is ScheduleTriggerSpec.Cron -> try {
-                        nextCronTriggerAt(CronExpression(trigger.expression), now, TimeZone.currentSystemDefault())
-                    } catch (_: IllegalArgumentException) {
-                        throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
-                    }
-                }
-                val cron = if (trigger == null) record.cron else (trigger as? ScheduleTriggerSpec.Cron)?.expression
-                record.copy(triggerAt = at, cron = cron, description = description ?: record.description)
-            } ?: throw BusinessRejected(BusinessErrorCode.SCHEDULE_NOT_FOUND)
+            try {
+                schedules.update(id, trigger, description)
+                    ?: throw BusinessRejected(BusinessErrorCode.SCHEDULE_NOT_FOUND)
+            } catch (_: IllegalArgumentException) {
+                throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
+            }
         }
         registerSubscriptionMultiplexer(subscriptionMultiplexer)
     }

@@ -154,7 +154,11 @@ private fun rejection(cause: Throwable, request: BusinessHttpRequest): BusinessE
         is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS
         is SessionHasSchedules -> BusinessErrorCode.SESSION_HAS_SCHEDULES
         is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH
-        is AskAnswerRejected -> if (cause.alreadyAnswered) BusinessErrorCode.ASK_ALREADY_ANSWERED else BusinessErrorCode.ASK_NOT_FOUND
+        is AskAnswerRejected -> when {
+            cause.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
+            cause.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
+            else -> BusinessErrorCode.ASK_NOT_FOUND
+        }
         else -> return null
     }
     return BusinessError(code, request.requestId, BusinessEffect.NotApplied)

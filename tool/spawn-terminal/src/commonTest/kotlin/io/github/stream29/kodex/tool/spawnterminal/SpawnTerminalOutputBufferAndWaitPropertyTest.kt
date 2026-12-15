@@ -1087,7 +1087,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
         runTest {
             withLocalSpawnClient(onStart = { appendStdout("ready".encodeToByteArray()) }) { client, shellClient ->
                 val spawn = async(start = CoroutineStart.UNDISPATCHED) {
-                    client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                    client.spawnTerminal(
+                        spawnTestArguments(timeout = 30L),
+                        EnvironmentTerminalRef.fromSequence(1L),
+                        "ticket-1",
+                    )
                 }
                 runCurrent()
                 assertTrue(spawn.isCompleted, "Local spawn must not wait for the caller's timeout.")
@@ -1113,7 +1117,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
                     },
                 ) { client, _ ->
                     val before = currentTime
-                    val started = client.spawnTerminal(spawnTestArguments(timeout, maxOutputTokens = 1L))
+                    val started = client.spawnTerminal(
+                        spawnTestArguments(timeout, maxOutputTokens = 1L),
+                        EnvironmentTerminalRef.fromSequence(2L),
+                        "ticket-2",
+                    )
                     val result = assertNotNull(started.immediateResult)
 
                     assertEquals(before, currentTime)
@@ -1134,7 +1142,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
         runTest {
             withLocalSpawnClient(onStart = { appendStdout("live".encodeToByteArray()) }) { client, shellClient ->
                 val before = currentTime
-                val started = client.spawnTerminal(spawnTestArguments(timeout = 0L))
+                val started = client.spawnTerminal(
+                    spawnTestArguments(timeout = 0L),
+                    EnvironmentTerminalRef.fromSequence(3L),
+                    "ticket-3",
+                )
                 val result = assertNotNull(started.immediateResult)
 
                 assertEquals(before, currentTime)
@@ -1151,7 +1163,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
     test("snapshots preserve running and exited output, report elapsed time, and never kill on timeout") {
         runTest {
             withLocalSpawnClient { client, shellClient ->
-                val started = client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                val started = client.spawnTerminal(
+                    spawnTestArguments(timeout = 30L),
+                    EnvironmentTerminalRef.fromSequence(4L),
+                    "ticket-4",
+                )
                 val process = shellClient.sessions.single()
                 process.appendStdout("abcdefghijkl".encodeToByteArray())
 
@@ -1199,7 +1215,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
     test("interactive session supports writeStdin, delta cursor reads, and retention eviction after exit") {
         runTest {
             withLocalSpawnClient(onStart = { appendStdout("boot\n".encodeToByteArray()) }) { client, shellClient ->
-                val started = client.spawnTerminal(spawnTestArguments(timeout = 0L))
+                val started = client.spawnTerminal(
+                    spawnTestArguments(timeout = 0L),
+                    EnvironmentTerminalRef.fromSequence(5L),
+                    "ticket-5",
+                )
                 val process = shellClient.sessions.single()
                 val managed = assertNotNull(client.activeSessions.value[started.terminalId])
                 val bootSlice = managed.readOutput(offset = 0uL)
@@ -1235,7 +1255,11 @@ val spawnTerminalLocalSpawnAndSnapshotTest by testSuite(
                 val unknown = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
                 assertNull(client.snapshotTerminal(unknown, 1L, startedAt, timedOut = false))
 
-                val started = client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                val started = client.spawnTerminal(
+                    spawnTestArguments(timeout = 30L),
+                    EnvironmentTerminalRef.fromSequence(6L),
+                    "ticket-6",
+                )
                 advanceTimeBy(SpawnTerminalCompletedSessionRetentionMillis - 1L)
                 runCurrent()
                 assertNotNull(client.snapshotTerminal(started.terminalId, 1L, startedAt, timedOut = false))

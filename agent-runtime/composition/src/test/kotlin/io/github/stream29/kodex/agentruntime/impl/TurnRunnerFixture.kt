@@ -212,6 +212,10 @@ internal open class ScriptedProvider(
 
 internal object NoopSpawnTerminalClient : SpawnTerminalClient {
     override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart = error("Unexpected terminal execution.")
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart = error("Unexpected terminal execution.")
     override fun close() = Unit
 }

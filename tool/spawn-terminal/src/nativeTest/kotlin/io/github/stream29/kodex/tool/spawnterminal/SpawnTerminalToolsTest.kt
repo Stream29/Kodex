@@ -73,7 +73,7 @@ private suspend fun SpawnTerminalToolClient.spawnAndAwaitSnapshot(
     arguments: SpawnTerminalArguments,
 ): SpawnTerminalOutput {
     val startedAt = Clock.System.now()
-    val started = spawnTerminal(arguments)
+    val started = spawnTerminal(arguments, EnvironmentTerminalRef.random(), "ticket-await")
     val session = assertNotNull(activeSessions.value[started.terminalId])
     withTimeout(10.seconds) {
         session.exitCode.first { it != null }
@@ -158,7 +158,9 @@ val spawnTerminalToolsTest by testSuite {
             )
 
             try {
-                val started = client.spawnTerminal(arguments)
+                val allocatedRef = EnvironmentTerminalRef.fromSequence(201L)
+                val started = client.spawnTerminal(arguments, allocatedRef, "ticket-201")
+                assertEquals(allocatedRef, started.terminalId)
                 assertNull(started.immediateResult)
                 val observed = assertNotNull(client.activeSessions.value[started.terminalId])
                 assertEquals(cwd, observed.cwd)
@@ -251,6 +253,8 @@ val spawnTerminalToolsTest by testSuite {
                     shell = spawnTerminalTestShell.path.toString(),
                     timeout = 0L,
                 ),
+                EnvironmentTerminalRef.fromSequence(202L),
+                "ticket-202",
             )
 
             val sessionId = started.terminalId
@@ -361,6 +365,8 @@ val spawnTerminalToolsTest by testSuite {
                     shell = spawnTerminalTestShell.path.toString(),
                     timeout = 0L,
                 ),
+                EnvironmentTerminalRef.fromSequence(203L),
+                "ticket-203",
             )
             val output = assertNotNull(started.immediateResult)
             assertNull(output.exitCode)
@@ -384,6 +390,8 @@ val spawnTerminalToolsTest by testSuite {
         try {
             client.spawnTerminal(
                 SpawnTerminalArguments(cmd = oneShotSpawnCommand, name = "Check the closed owner", timeout = 10L),
+                EnvironmentTerminalRef.fromSequence(204L),
+                "ticket-204",
             )
             fail("Cancelled owner left its spawn-terminal shell client usable.")
         } catch (failure: SpawnTerminalToolException) {
@@ -405,6 +413,8 @@ val spawnTerminalSessionControlIoTest by testSuite(
                     shell = spawnTerminalTestShell.path.toString(),
                     timeout = 0L,
                 ),
+                EnvironmentTerminalRef.fromSequence(205L),
+                "ticket-205",
             )
             val sessionId = started.terminalId
             val session = assertNotNull(client.activeSessions.value[sessionId])
@@ -433,6 +443,8 @@ val spawnTerminalSessionControlIoTest by testSuite(
                     shell = spawnTerminalTestShell.path.toString(),
                     timeout = 0L,
                 ),
+                EnvironmentTerminalRef.fromSequence(206L),
+                "ticket-206",
             )
             val sessionId = started.terminalId
             val session = assertNotNull(client.activeSessions.value[sessionId])

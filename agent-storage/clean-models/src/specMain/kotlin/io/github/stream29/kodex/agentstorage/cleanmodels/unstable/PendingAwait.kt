@@ -1,13 +1,16 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/** `await_event` call with execution-only deadline anchor. */
+/** `await_event` call with execution-only deadline anchor and durable wait identity. */
 @Serializable
 @SerialName("await_event")
 public data class PendingAwait(
@@ -18,8 +21,15 @@ public data class PendingAwait(
     public val arguments: AwaitEventArguments,
     @SerialName("timeout_at")
     override val timeoutAt: Instant? = null,
+    /** Retained only for read-only decoding of historical v9 snapshots; new v10 records always write `null`. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("armed_for_agent_id")
     public val armedForAgentId: AgentId? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("await_id")
+    public override val awaitId: AwaitId? = null,
 ) : PendingAwaitRecord {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {

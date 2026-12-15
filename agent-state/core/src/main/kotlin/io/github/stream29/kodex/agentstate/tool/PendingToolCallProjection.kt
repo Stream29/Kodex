@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstate.tool
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
@@ -23,49 +24,53 @@ import io.github.stream29.kodex.tool.spawnterminal.decodeSpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.JsonElement
-import kotlin.time.Instant
 
-/** Projects one Responses tool call into a pending record for the provider's P-track batch. */
-public fun ResponseItem.ToolCall.toPendingToolEvent(timestamp: Instant): PendingToolCall =
+/**
+ * Projects one Responses tool call into an ordered [PendingToolDraft] for the provider's P-track
+ * batch. `await_event` calls produce an unanchored [PendingAwaitIntent] so durable storage anchors
+ * deadlines against the authoritative database clock and allocates `await_id` under the write lock.
+ */
+public fun ResponseItem.ToolCall.toPendingToolDraft(): PendingToolDraft =
     when (this) {
-        is ResponseItem.FunctionCall -> toPendingToolEvent(timestamp)
-        is ResponseItem.CustomToolCall -> toPendingToolEvent()
-        is ResponseItem.ClientToolSearchCall -> toPendingToolEvent()
+        is ResponseItem.FunctionCall -> toPendingToolDraft()
+        is ResponseItem.CustomToolCall -> PendingToolDraft.Ready(toPendingToolEvent())
+        is ResponseItem.ClientToolSearchCall -> PendingToolDraft.Ready(toPendingToolEvent())
     }
 
-private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): PendingToolCall {
+private fun ResponseItem.FunctionCall.toPendingToolDraft(): PendingToolDraft {
     fun <Arguments> typed(
         deserializer: DeserializationStrategy<Arguments>,
         transform: (Arguments) -> PendingToolCall,
-    ): PendingToolCall {
+    ): PendingToolDraft {
         val decoded = try {
             OpenAiJsonCodec.decodeFromString(deserializer, arguments)
         } catch (failure: IllegalArgumentException) {
-            return invalidArguments(failure)
+            return PendingToolDraft.Ready(invalidArguments(failure))
         }
-        return transform(decoded)
+        return PendingToolDraft.Ready(transform(decoded))
     }
 
     return when {
         namespace == null && name == SpawnTerminalTools.Name ->
             try {
                 val decoded = decodeSpawnTerminalArguments(arguments)
-                PendingSpawnTerminal(callId, id, decoded)
+                PendingToolDraft.Ready(PendingSpawnTerminal(callId, id, decoded))
             } catch (failure: IllegalArgumentException) {
-                invalidArguments(failure)
+                PendingToolDraft.Ready(invalidArguments(failure))
             }
 
         namespace == null && name == AwaitEventTools.Name ->
             try {
                 val decoded = decodeAwaitEventArguments(arguments)
-                PendingAwait(
-                    callId = callId,
-                    itemId = id,
-                    arguments = decoded,
-                    timeoutAt = decoded.timeoutAt(timestamp)!!,
+                PendingToolDraft.Await(
+                    PendingAwaitIntent(
+                        callId = callId,
+                        itemId = id,
+                        arguments = decoded,
+                    ),
                 )
             } catch (failure: IllegalArgumentException) {
-                invalidArguments(failure)
+                PendingToolDraft.Ready(invalidArguments(failure))
             }
 
         namespace == null && name == ReadMediaTools.Name ->
@@ -86,7 +91,7 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
                 )
             }
 
-        else -> invalid("Unknown or unsupported tool call: ${qualifiedName()}.")
+        else -> PendingToolDraft.Ready(invalid("Unknown or unsupported tool call: ${qualifiedName()}."))
     }
 }
 

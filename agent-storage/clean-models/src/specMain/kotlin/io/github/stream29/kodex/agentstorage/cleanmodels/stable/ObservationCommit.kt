@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -16,6 +18,10 @@ public data class StableRetry(
 @SerialName("error")
 public data class StableError(
     public val message: String,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("stop_command_id")
+    public val stopCommandId: String? = null,
 ) : IndexCommit
 
 /** A progress note on the timeline, not replay input. */

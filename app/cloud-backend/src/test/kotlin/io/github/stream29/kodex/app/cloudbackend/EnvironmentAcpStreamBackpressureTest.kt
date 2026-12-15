@@ -449,7 +449,7 @@ private suspend fun withBridgePeer(
             withTimeout(30.seconds) {
                 send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
                     EnvironmentControlFrame.AgentHello(
-                        CloudBackendBuildInfo.version, hub.backendInstanceId, FixtureEnv,
+                        TestBusinessProtocolVersion, hub.backendInstanceId, FixtureEnv,
                         "ACP fixture", OsPlatform.Linux, "fixture-host", FixtureKodexHome,
                     ),
                 )))

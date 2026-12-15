@@ -235,7 +235,11 @@ val turnRunnerCompletionTest by testSuite {
                 RequestFinish.Finish
             }, isSubagent = true, readCompletionStatus = {
                 if (turns.size == 1) when (++readsAfterFinish) {
-                    1 -> if (input == "await") f.storage.append(UnstableSnapshot(listOf(await))) else Unit
+                    1 -> if (input == "await") {
+                        val activeLease = (f.store.getTurnState(testAgent) as TurnState.Active).leaseId.value
+                        val at = f.storage.currentMainTrackFrontier()
+                        f.storage.commitIfAt(at.revertClock, at.turnClock, at.mainTrackIndex, listOf(UnstableSnapshot(listOf(await))), expectedLeaseId = activeLease)
+                    } else Unit
                     2 -> when (input) {
                         "ask" -> f.storage.createAskUser(questions)
                         "steer" -> f.store.enqueueControl(testAgent, takeOver)
@@ -566,9 +570,18 @@ val turnRunnerCompletionTest by testSuite {
             var outcome: AgentCompletionOutcome? = if (mode == "idle_complete") AgentCompletionOutcome.Success else null
             val storage = object : MutableKodexAgentStorage by backing {
                 override suspend fun commitIfAt(
-                    revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
-                    commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
-                ): Int = backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough).also {
+                    revertClock: RevertClock,
+                    turnClock: TurnClock,
+                    mainTrackIndex: MainTrackCommitIndex?,
+                    commits: List<AgentCommit>,
+                    timestamp: Instant,
+                    replayThrough: Int?,
+                    expectedLeaseId: String?,
+                    pendingDrafts: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft>?,
+                    sourceEventIds: Map<Int, String>,
+                ): Int = backing.commitIfAt(
+                    revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough, expectedLeaseId, pendingDrafts, sourceEventIds,
+                ).also {
                     // Simulate a subagent concurrently marked completed when StableError lands.
                     if (commits.any { it is StableError }) outcome = AgentCompletionOutcome.Failure
                 }

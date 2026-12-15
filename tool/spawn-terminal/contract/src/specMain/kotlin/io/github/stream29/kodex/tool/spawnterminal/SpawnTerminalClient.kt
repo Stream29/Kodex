@@ -41,14 +41,43 @@ public interface SpawnTerminalClient : AutoCloseable {
         get() = activeSessions.value.values.any { it.isAlive }
 
     /**
-     * Starts and registers a terminal without waiting for the caller's timeout.
+     * Starts and registers a terminal with caller-allocated [terminalId] and [dispatchTicket]
+     * without waiting for the caller's timeout.
      * Returns an immediate result if already terminal or if [SpawnTerminalArguments.timeout] is zero;
      * otherwise the caller owns waiting and can use [snapshotTerminal] to settle the tool call.
      *
      * @throws SpawnTerminalToolException if arguments are invalid, the client
      * cannot register a session, or a local process operation fails.
      */
-    public suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart
+    public suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart
+
+    /**
+     * Starts and registers a terminal with caller-allocated [terminalId], [dispatchTicket], and
+     * PostgreSQL-durable [prepareDeadline]. Implementations backed by a distributed ticket store
+     * enforce [prepareDeadline] inside their reservation and dispatch CAS scripts.
+     */
+    public suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        prepareDeadline: Instant?,
+    ): SpawnTerminalStart = spawnTerminal(arguments, terminalId, dispatchTicket)
+
+    /**
+     * Recovers an already-bound `PendingSpawnTerminal` after crash/restart without ever
+     * re-dispatching the command to the remote environment (§四.4).
+     */
+    public suspend fun recoverBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): BoundTerminalRecoveryResult = BoundTerminalRecoveryResult.UnknownOutcome(
+        "Unknown outcome: terminal ${terminalId.value} dispatch status could not be confirmed after recovery.",
+    )
 
     /**
      * Reads retained output and state without waiting for exit, consuming output, or closing the terminal.
@@ -128,4 +157,19 @@ public interface SpawnTerminalProcessSession : AutoCloseable {
 
     /** Requests process-tree termination without immediately removing the session from the client. */
     override fun close()
+}
+
+/**
+ * Authoritative recovery classification for a `PendingSpawnTerminal` that already had
+ * `(terminalId, dispatchTicket)` durably bound before a crash or restart (§四.4).
+ */
+public sealed interface BoundTerminalRecoveryResult {
+    /** Authoritative terminal exit fact was observed; complete the tool call directly. */
+    public data class Exited(public val output: SpawnTerminalOutput) : BoundTerminalRecoveryResult
+
+    /** Authoritative non-preparing running state was confirmed; safe to transition to await/snapshot. */
+    public data object Running : BoundTerminalRecoveryResult
+
+    /** Dispatch outcome cannot be proven; fail closed without re-spawning. */
+    public data class UnknownOutcome(public val message: String) : BoundTerminalRecoveryResult
 }

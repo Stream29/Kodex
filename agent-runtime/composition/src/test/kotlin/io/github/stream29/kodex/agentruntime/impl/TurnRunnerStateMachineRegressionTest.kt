@@ -29,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -41,11 +42,13 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
@@ -153,7 +156,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(UnstableSnapshot(emptyList()), batch.first())
                 assertTrue(batch.any { it is StableAcpToolCall && it.toolCallId == "acp-tc-1" && it.status == "failed" })
                 assertTrue(batch.any { it is StableContinuation && it.cursor == cursor })
-                assertEquals(StableError("Turn cancelled."), batch.last())
+                assertEquals(StableError("Turn cancelled.", stopCommandId = "fail-acp"), batch.last())
 
                 val frontier = backing.currentMainTrackFrontier()
                 val preserved = backing.activeAcpContinuationWithIndex(backing.getSettingsAt(frontier.mainTrackIndex), frontier)
@@ -173,7 +176,11 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                         val beginEntered = CompletableDeferred<Unit>()
                         val finishBegin = CompletableDeferred<Unit>()
                         val storage = object : MutableKodexAgentStorage by backing {
-                            override suspend fun beginTurn() = backing.beginTurn().also {
+                            override suspend fun beginTurn(
+                                leaseId: String?,
+                                expectedTurnClock: TurnClock?,
+                                confirmedClosedLeaseId: String?,
+                            ) = backing.beginTurn(leaseId, expectedTurnClock, confirmedClosedLeaseId).also {
                                 beginEntered.complete(Unit)
                                 finishBegin.await()
                             }
@@ -221,6 +228,65 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                 assertEquals(listOf(steer("after-settled-stop")), f.store.listControlsWithVersion(testAgent).commands)
                 assertEquals(listOf(testAgent), wakeups)
+            }
+        }
+    }
+
+    test("corrupt head ACK retries from the new version after a concurrent enqueue") {
+        InMemoryTurnStore().use { raw ->
+            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
+                ownedOpenAiModelCatalog(client).use { catalog ->
+                    val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+                    val attempts = mutableListOf<Boolean>()
+                    val store = object : TurnStore by raw {
+                        override suspend fun ackControl(
+                            agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?,
+                        ): Boolean {
+                            if (rawToken != "{broken") return raw.ackControl(agentId, leaseId, rawToken, expectedVersion)
+                            if (attempts.isEmpty()) raw.enqueueControl(agentId, steer("concurrent"))
+                            return raw.ackControl(agentId, leaseId, rawToken, expectedVersion).also { attempts += it }
+                        }
+                    }
+                    raw.injectCorruptedControlForTest(testAgent, "{broken")
+                    var samples = 0
+                    val provider = ScriptedProvider { samples++; RequestFinish.Finish }
+                    runtimeForTest(storage, store, catalog, client, provider).drainControls()
+                    assertEquals(listOf(false, true), attempts)
+                    assertEquals(1, samples)
+                    assertTrue(raw.listControlsWithVersion(testAgent).commands.isEmpty())
+                }
+            }
+        }
+    }
+
+    test("late Stop keeps the cancelling lease for Watchdog when storage has advanced") {
+        InMemoryTurnStore().use { raw ->
+            mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
+                ownedOpenAiModelCatalog(client).use { catalog ->
+                    val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
+                    val proofs = mutableListOf<Boolean>()
+                    val store = object : TurnStore by raw {
+                        override suspend fun releaseAndWake(
+                            agentId: AgentId, leaseId: TurnLeaseId, stopSettled: Boolean,
+                        ): TurnReleasePhase {
+                            proofs += stopSettled
+                            if (proofs.size == 1) {
+                                assertEquals(StopResult.Requested, raw.signalCancel(agentId, leaseId))
+                                storage.beginTurn()
+                            }
+                            return raw.releaseAndWake(agentId, leaseId, stopSettled)
+                        }
+                    }
+                    val provider = ScriptedProvider { throw CancellationException("worker interrupted") }
+                    raw.enqueueControl(testAgent, steer("start"))
+                    val runtime = runtimeForTest(storage, store, catalog, client, provider)
+                    assertFailsWith<CancellationException> { runtime.drainControls() }
+                    assertEquals(listOf(false), proofs)
+                    val retained = assertIs<TurnState.Active>(raw.getTurnState(testAgent))
+                    assertEquals(TurnPhase.Cancelling, retained.phase)
+                    assertTrue(retained.turnClock != null)
+                    assertNull(storage.lastErrorTurnClock())
+                }
             }
         }
     }
@@ -280,7 +346,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
         }
     }
 
-    test("valid FailTurn uses dequeueFailTurn, commits StableError once, and pops duplicate leading FailTurns while waking follow-up") {
+    test("valid FailTurn verifies non-destructively, commits StableError once with stopCommandId, ACKs only itself, and is idempotent on replay") {
         coroutineScope {
             val wakeups = mutableListOf<AgentId>()
             fixture(ScriptedProvider { error("FailTurn must not sample") }, onWakeup = { wakeups += it }) { f ->
@@ -290,12 +356,26 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 f.store.enqueueControl(testAgent, TurnControl.FailTurn("fail-2", epoch, "Turn cancelled."), ControlDeduplicationScope.System)
                 wakeups.clear()
 
+                // First drain consumes ONLY head fail-2 (never pops distinct fail-1!) and wakes follow-up.
                 f.runtime.drainControls()
 
-                assertEquals(1, f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.Error)).size)
-                assertEquals(listOf(steer("follow-up")), f.store.listControlsWithVersion(testAgent).commands)
+                val errorsAfterFirst = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.Error)).map { it.commit }
+                assertEquals(listOf<AgentCommit>(StableError("Turn cancelled.", stopCommandId = "fail-2")), errorsAfterFirst)
+                assertEquals(
+                    listOf(
+                        TurnControl.FailTurn("fail-1", epoch, "Turn cancelled."),
+                        steer("follow-up"),
+                    ),
+                    f.store.listControlsWithVersion(testAgent).commands,
+                )
                 assertEquals(listOf(testAgent), wakeups)
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+
+                // Simulate crash after PG commit before ACK: re-enqueuing the same fail-2 commandId commits ZERO duplicate StableError.
+                f.store.enqueueControl(testAgent, TurnControl.FailTurn("fail-2", epoch, "Turn cancelled."), ControlDeduplicationScope.Client)
+                f.runtime.drainControls()
+                val errorsAfterReplay = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.Error)).map { it.commit }
+                assertEquals(errorsAfterFirst, errorsAfterReplay)
             }
         }
     }
@@ -456,7 +536,13 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(ControlAdmission.Accepted, store.enqueueControl(otherAgent, fail, ControlDeduplicationScope.System))
                 val snap2 = mirror2.refresh()
                 assertEquals(listOf(fail, steer2), snap2.commands)
+                val peeked2 = checkNotNull(mirror2.peekHead())
+                val valid2 = assertIs<QueuedControlEntry.Valid>(peeked2.entry)
+                assertEquals(fail, valid2.control)
+                // Non-destructive verification leaves fail at head until explicit ackControl.
                 assertTrue(mirror2.dequeueFailTurn(snap2, fail))
+                assertEquals(listOf(fail, steer2), store.listControlsWithVersion(otherAgent).commands)
+                assertTrue(mirror2.ackControl(valid2.rawToken))
                 assertEquals(listOf(steer2), mirror2.current().commands)
                 assertEquals(listOf(steer2), store.listControlsWithVersion(otherAgent).commands)
             }
@@ -468,7 +554,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
             InMemoryTurnStore().use { store ->
                 val storage = acpStorage()
                 val lease = store.startTurn(testAgent, TurnLeaseId("rollback-lease")).leaseId
-                val (_, frontier) = storage.beginTurn()
+                val (_, frontier) = storage.beginTurn(leaseId = lease.value)
                 assertTrue(
                     store.transitionTurnState(
                         testAgent,
@@ -500,9 +586,10 @@ val turnRunnerStateMachineRegressionTest by testSuite {
 
                 // Reused session watermark advanced 2 -> 5 -> rollback restores 2 (and mismatched watermark is no-op).
                 val lease2 = TurnLeaseId("rollback-lease-2")
-                store.releaseAndWake(testAgent, lease)
+                store.releaseAndWake(testAgent, lease, stopSettled = true)
+                storage.stopTurn(frontier.turnClock, lease.value)
                 store.startTurn(testAgent, lease2)
-                val (_, frontier2) = storage.beginTurn()
+                val (_, frontier2) = storage.beginTurn(leaseId = lease2.value)
                 assertTrue(
                     store.transitionTurnState(
                         testAgent,
@@ -529,7 +616,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
             InMemoryTurnStore().use { store ->
                 val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                 val lease = store.startTurn(testAgent, TurnLeaseId("cleanup-commit-lease")).leaseId
-                val (_, frontier) = storage.beginTurn()
+                val (_, frontier) = storage.beginTurn(leaseId = lease.value)
                 assertTrue(
                     store.transitionTurnState(
                         testAgent,
@@ -648,7 +735,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
             InMemoryTurnStore().use { store ->
                 val storage = acpStorage()
                 val lease = store.startTurn(testAgent, TurnLeaseId("invalidate-lease")).leaseId
-                val (_, frontier) = storage.beginTurn()
+                val (_, frontier) = storage.beginTurn(leaseId = lease.value)
                 assertTrue(
                     store.transitionTurnState(
                         testAgent,
@@ -694,7 +781,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(StableContinuationInvalid("cancel_unfenced"), storage.getCommitExact(afterInv.mainTrackIndex).single().commit)
 
                 // After lease release, stillOwnsLease is false and invalidation throws.
-                store.releaseAndWake(testAgent, lease)
+                store.releaseAndWake(testAgent, lease, stopSettled = true)
                 assertFalse(host.stillOwnsLease())
                 assertFailsWith<CancellationException> {
                     host.invalidateAcpContinuationIfCurrent("ext-live", "cancel_unfenced")

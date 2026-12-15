@@ -584,8 +584,11 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("root_agent_id", "INTEGER"),
                 pgColumn("parent_agent_id", "INTEGER", nullable = true),
                 pgColumn("completion_status", "TEXT", nullable = true),
+                pgColumn("completion_epoch", "BIGINT"),
                 pgColumn("cache_nonce", "BIGINT"),
                 pgColumn("turn_clock", "BIGINT"),
+                pgColumn("stopped_through", "BIGINT"),
+                pgColumn("active_lease_id", "TEXT", nullable = true),
                 pgColumn("frontier_kind", "TEXT"),
                 pgColumn("last_error_turn_clock", "BIGINT", nullable = true),
                 pgColumn("has_pending_ask", "BOOLEAN"),
@@ -600,6 +603,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 "idx_agents_roots_active_frontier(frontier_kind, has_pending_ask, agent_id) WHERE parent_agent_id IS NULL AND (has_pending_ask OR frontier_kind IN ('await_pending', 'error'))",
                 "idx_agents_acp_client_config((provider_config->>'clientConfigId')) WHERE provider_config->>'type' = 'acp'",
                 "idx_agents_responses_provider((provider_config->>'providerId')) WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL",
+                "idx_agents_unclosed_turn(agent_id) WHERE stopped_through < turn_clock",
             ),
         ),
         PostgresAgentSqlRelation(
@@ -611,6 +615,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("type", "TEXT"),
                 pgColumn("created_at", "TIMESTAMPTZ"),
                 pgColumn("payload_json", "TEXT"),
+                pgColumn("source_event_id", "TEXT", nullable = true),
                 pgColumn("id", "BIGINT"),
                 pgColumn("ordinal", "INTEGER"),
             ),
@@ -618,6 +623,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             indices = listOf(
                 "idx_agent_commits_agent_index_ordinal(agent_id, commit_index, ordinal) UNIQUE",
                 "idx_agent_commits_agent_type_index(agent_id, type, commit_index, ordinal)",
+                "idx_agent_commits_source_event(agent_id, source_event_id) UNIQUE WHERE source_event_id IS NOT NULL",
             ),
         ),
         PostgresAgentSqlRelation(

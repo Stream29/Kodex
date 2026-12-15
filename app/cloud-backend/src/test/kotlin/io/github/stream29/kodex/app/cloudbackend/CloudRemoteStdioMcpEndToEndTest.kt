@@ -166,6 +166,7 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                 val terminalOps = CloudTerminalOperations(
                     fixture.handle.environmentHub,
                     checkNotNull(fixture.handle.environmentHub.terminalStore),
+                    fixture.database,
                 )
                 val callerHost = AgentCliHostKey(
                     agentId = checkNotNull(fixture.gateway.agentId),
@@ -242,6 +243,7 @@ private suspend fun <T : Any> awaitMarker(read: () -> T?): T = withTimeout(10.se
 }
 
 private class McpFixture(
+    val database: io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase,
     val handle: CloudBackendHandle,
     val gateway: RemoteEnvironmentExecutionGateway,
     val mcpState: GlobalBusiness,
@@ -272,7 +274,7 @@ private class McpFixture(
                     allowInsecureLoopback = true,
                 ),
                 httpClient = httpClient,
-                protocolVersion = CloudBackendBuildInfo.version,
+                protocolVersion = TestBusinessProtocolVersion,
             )
             try {
                 daemon.start()
@@ -321,11 +323,11 @@ private suspend fun withMcpFixture(
         }
         withStage404LiveServer(
             env = adminPool.postgres,
-            protocolVersion = CloudBackendBuildInfo.version,
+            protocolVersion = TestBusinessProtocolVersion,
             adminPool = adminPool,
             sharedRedis = sharedRedis,
             enableReadOnlyPool = false,
-        ) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
+        ) { database, tokens, services, handle, httpClient, baseHttp, baseWs ->
             val aToken = tokens.createToken("MCP caller node", TokenRole.EnvironmentAgent, EnvironmentA)
             val bToken = tokens.createToken("MCP stdio node", TokenRole.EnvironmentAgent, EnvironmentB)
             tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b")
@@ -347,7 +349,7 @@ private suspend fun withMcpFixture(
             val daemon = ClientAgentDaemon(
                 ClientAgentConfig(baseHttp, aToken.plaintextToken, EnvironmentA, "Environment A", allowInsecureLoopback = true),
                 httpClient = httpClient,
-                protocolVersion = CloudBackendBuildInfo.version,
+                protocolVersion = TestBusinessProtocolVersion,
             )
             try {
                 daemon.start()
@@ -370,15 +372,15 @@ private suspend fun withMcpFixture(
                     }
                 }
                 try {
-                    withTestBearerBusiness(baseHttp, bearer.plaintextToken, protocolVersion = CloudBackendBuildInfo.version) { ports ->
+                    withTestBearerBusiness(baseHttp, bearer.plaintextToken, protocolVersion = TestBusinessProtocolVersion) { ports ->
                         val gateway = RemoteEnvironmentExecutionGateway(
                             hub = handle.environmentHub,
                             environmentId = EnvironmentA,
                             agentId = callerAgentId,
                             invocationId = callerOwner.runtime.invocationId,
                         )
-                        val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken, CloudBackendBuildInfo.version)
-                        block(McpFixture(handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                        val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken, TestBusinessProtocolVersion)
+                        block(McpFixture(database, handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
                     }
                 } finally {
                     withContext(NonCancellable) {

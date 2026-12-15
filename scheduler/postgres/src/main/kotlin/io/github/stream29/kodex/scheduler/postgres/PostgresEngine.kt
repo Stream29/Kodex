@@ -11,13 +11,17 @@ import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -37,13 +41,20 @@ internal class PostgresEngine(
     schema: String,
     private val options: EngineOptions,
     private val diagnostics: (SchedulerDiagnostic) -> Unit,
+    private val externalWakeups: Flow<Unit>?,
     private val handlers: HandlerRegistry,
 ) : SchedulerEngine {
     private val running = AtomicBoolean()
-    private val listener = SchedulerListener(connections, schema, options.rescan) {
-        report(SchedulerDiagnostic.ListenerStatusChanged(it))
+    private val listener = if (externalWakeups == null) {
+        SchedulerListener(connections, schema, options.rescan) {
+            report(SchedulerDiagnostic.ListenerStatusChanged(it))
+        }
+    } else {
+        null
     }
-    val listenerStatus: StateFlow<SchedulerListenerStatus> get() = listener.status
+    private val externalStatus = MutableStateFlow(SchedulerListenerStatus.Stopped)
+    val listenerStatus: StateFlow<SchedulerListenerStatus>
+        get() = listener?.status ?: externalStatus.asStateFlow()
 
     override suspend fun run() {
         check(running.compareAndSet(false, true)) { "This scheduler is already running" }
@@ -51,7 +62,13 @@ internal class PostgresEngine(
             coroutineScope {
                 Channel<Unit>(Channel.CONFLATED).useWakeups { wakeups ->
                     val inFlight = AtomicInteger()
-                    val listening = launch { listener.run { wakeups.trySend(Unit) } }
+                    val listening = launch {
+                        if (listener != null) {
+                            listener.run { wakeups.trySend(Unit) }
+                        } else {
+                            runExternalWakeups(requireNotNull(externalWakeups)) { wakeups.trySend(Unit) }
+                        }
+                    }
                     try {
                         var expiredFirst = true
                         while (isActive) {
@@ -158,6 +175,25 @@ internal class PostgresEngine(
         prepared.getOrElse { failure ->
             if (failure is CancellationException) throw failure.asJobFailure("PREPARE_FAILED")
             throw failure
+        }
+    }
+
+    private suspend fun runExternalWakeups(source: Flow<Unit>, wake: () -> Unit) {
+        try {
+            updateExternalStatus(SchedulerListenerStatus.External)
+            wake()
+            source.collect { wake() }
+            updateExternalStatus(SchedulerListenerStatus.Polling)
+            awaitCancellation()
+        } finally {
+            updateExternalStatus(SchedulerListenerStatus.Stopped)
+        }
+    }
+
+    private fun updateExternalStatus(value: SchedulerListenerStatus) {
+        if (externalStatus.value != value) {
+            externalStatus.value = value
+            report(SchedulerDiagnostic.ListenerStatusChanged(value))
         }
     }
 

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -17,7 +18,6 @@ import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.acquireSessionTreeExclusiveLock
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
@@ -25,16 +25,27 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.insertChildWithRevertClock
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentForChildInsert
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockSessionTreeBottomUp
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.scheduleFireJobRef
+import io.github.stream29.kodex.agentstorage.postgres.latestAskUserEntries
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
-import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.reopenAgentWithEpochInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -86,6 +97,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
+import java.sql.Connection
 import java.sql.SQLException
 import kotlin.time.Duration
 import kotlin.time.TimeMark
@@ -174,7 +186,7 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     private suspend fun <T> dbTransaction(block: JdbcTransaction.() -> T): T =
-        database.suspendTransaction(dispatcher) {
+        database.suspendTransactionRetryingDrift(dispatcher) {
             requireOpen()
             block()
         }
@@ -241,7 +253,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
     public suspend fun discardUninitializedChild(agentId: AgentId): Boolean = lifecycleMutex.withLock {
-        val removed = dbTransaction { discardUninitializedChild(agentId) != null }
+        val removed = dbTransaction { discardUninitializedChild(agentId, schema = database.config.schema) != null }
         if (removed) {
             publishCatalogChange()
             residency.closeLocked(agentId)
@@ -266,109 +278,165 @@ public class PostgresKodexSessionRepository internal constructor(
         currentCoroutineContext().ensureActive()
         val result = withContext(dispatcher) {
             requireOpen()
-            val conn = try {
-                database.jdbcDataSource.connection
-            } catch (error: SQLException) {
-                throw database.mapJdbcFailure(error)
-            }
-            conn.use { jdbc ->
-                val previousAutoCommit = try {
-                    jdbc.autoCommit.also { jdbc.autoCommit = false }
-                } catch (error: SQLException) {
-                    throw database.mapJdbcFailure(error)
-                }
-                var committed = false
+            var lastDrift: LockOrderDriftException? = null
+            var outcome: InteractiveControlAdmissionResult? = null
+            var completed = false
+            for (attempt in 0 until 16) {
                 try {
-                    // parent_agent_id is immutable for the lifetime of an agent row. Reading it
-                    // first lets roots take FOR KEY SHARE on agents (blocking deleteSession's
-                    // FOR UPDATE without contending with beginTurn/commitIfAt's FOR NO KEY UPDATE
-                    // across the Redis admission call) while subagents take FOR NO KEY UPDATE to
-                    // serialize completion_status updates.
-                    val observedRoot = try {
-                        jdbc.prepareStatement(
-                            "SELECT parent_agent_id FROM agents WHERE agent_id = ?",
-                        ).use { stmt ->
-                            stmt.setInt(1, agentId.value)
-                            stmt.executeQuery().use { rs ->
-                                if (!rs.next()) null else rs.getObject(1) == null
-                            }
-                        }
+                    val conn = try {
+                        database.jdbcDataSource.connection
                     } catch (error: SQLException) {
                         throw database.mapJdbcFailure(error)
-                    } ?: return@withContext null
-
-                    val lockSql = if (observedRoot) {
-                        "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR KEY SHARE"
-                    } else {
-                        "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR NO KEY UPDATE"
                     }
-                    val isRoot = try {
-                        jdbc.prepareStatement(lockSql).use { stmt ->
-                            stmt.setInt(1, agentId.value)
-                            stmt.executeQuery().use { rs ->
-                                if (!rs.next()) null else rs.getObject(1) == null
-                            }
-                        }
-                    } catch (error: SQLException) {
-                        throw database.mapJdbcFailure(error)
-                    } ?: return@withContext null
-                    check(isRoot == observedRoot) {
-                        "Agent $agentId root status changed unexpectedly during interactive control admission."
-                    }
-
-                    if (isRoot) {
-                        try {
-                            jdbc.prepareStatement(
-                                "SELECT 1 FROM sessions WHERE root_agent_id = ? FOR UPDATE",
-                            ).use { stmt ->
-                                stmt.setInt(1, agentId.value)
-                                stmt.executeQuery().use { rs ->
-                                    check(rs.next()) { "Missing session catalog row for root agent $agentId." }
-                                }
-                            }
+                    outcome = conn.use { jdbc ->
+                        val previousAutoCommit = try {
+                            jdbc.autoCommit.also { jdbc.autoCommit = false }
                         } catch (error: SQLException) {
                             throw database.mapJdbcFailure(error)
                         }
-                    }
-
-                    // Bounded TurnStore admission under the durable lock; never borrows a second PG connection.
-                    val admission = withTimeout(admitTimeout) {
-                        admit()
-                    }
-
-                    var reopened = false
-                    var unarchived = false
-                    try {
-                        if (admission == ControlAdmission.Accepted) {
-                            if (isRoot) {
-                                unarchived = jdbc.prepareStatement(
-                                    "UPDATE sessions SET archived_at = NULL WHERE root_agent_id = ? AND archived_at IS NOT NULL",
+                        var committed = false
+                        try {
+                            // Unlocked pre-read of (root_agent_id, parent_agent_id) to plan Level 1 & Level 2 locks.
+                            val pre = try {
+                                jdbc.prepareStatement(
+                                    "SELECT root_agent_id, parent_agent_id FROM agents WHERE agent_id = ?",
                                 ).use { stmt ->
                                     stmt.setInt(1, agentId.value)
-                                    stmt.executeUpdate() != 0
+                                    stmt.executeQuery().use { rs ->
+                                        if (!rs.next()) null else {
+                                            val r = AgentId(rs.getInt(1))
+                                            val p = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
+                                            r to p
+                                        }
+                                    }
                                 }
-                            } else {
-                                reopened = jdbc.reopenAgentInTransaction(agentId)
-                            }
-                        }
-                        jdbc.commit()
-                        committed = true
-                    } catch (error: SQLException) {
-                        throw database.mapJdbcFailure(error)
-                    }
+                            } catch (error: SQLException) {
+                                throw database.mapJdbcFailure(error)
+                            } ?: return@use null
+                            val (preRoot, preParent) = pre
+                            val observedRoot = preParent == null
 
-                    InteractiveControlAdmissionResult(
-                        admission = admission,
-                        reopenedAgent = reopened,
-                        unarchivedSession = unarchived,
-                    )
-                } finally {
-                    if (!committed) {
-                        runCatching { jdbc.rollback() }
+                            // Level 1: Shared tree lock.
+                            try {
+                                jdbc.acquireSessionTreeSharedLock(preRoot)
+                            } catch (error: SQLException) {
+                                throw database.mapJdbcFailure(error)
+                            }
+
+                            // Level 2: Ascending agent locks:
+                            // - Root: agentId FOR KEY SHARE.
+                            // - Subagent: (parent FOR KEY SHARE, agentId FOR NO KEY UPDATE) in ascending agent_id order
+                            //   so reopen inserting event_interests(owner_agent_id = parent) never takes a late lock!
+                            var lockedRootId: AgentId? = null
+                            var lockedParentId: AgentId? = null
+                            var lockedCompletionStatus: String? = null
+                            var lockedCompletionEpoch = 0L
+                            var foundTarget = false
+                            val toLock = if (observedRoot) {
+                                listOf(agentId to "FOR KEY SHARE")
+                            } else {
+                                listOf(preParent to "FOR KEY SHARE", agentId to "FOR NO KEY UPDATE")
+                                    .sortedBy { it.first.value }
+                            }
+                            try {
+                                for ((lockId, clause) in toLock) {
+                                    jdbc.prepareStatement(
+                                        "SELECT root_agent_id, parent_agent_id, completion_status, completion_epoch FROM agents WHERE agent_id = ? $clause",
+                                    ).use { stmt ->
+                                        stmt.setInt(1, lockId.value)
+                                        stmt.executeQuery().use { rs ->
+                                            if (rs.next() && lockId == agentId) {
+                                                foundTarget = true
+                                                lockedRootId = AgentId(rs.getInt(1))
+                                                lockedParentId = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
+                                                lockedCompletionStatus = rs.getString(3)
+                                                lockedCompletionEpoch = rs.getLong(4)
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch (error: SQLException) {
+                                throw database.mapJdbcFailure(error)
+                            }
+                            if (!foundTarget) return@use null
+                            if (lockedRootId != preRoot || lockedParentId != preParent) {
+                                throw LockOrderDriftException("Agent $agentId hierarchy drifted during interactive control admission.")
+                            }
+
+                            // Reject exhausted subagent completion_epoch BEFORE touching Redis TurnStore!
+                            if (!observedRoot && lockedCompletionStatus != null && lockedCompletionEpoch == Long.MAX_VALUE) {
+                                throw DynamicEventException(
+                                    DynamicEventErrorCode.GenerationExhausted,
+                                    "Subagent $agentId completion_epoch is exhausted.",
+                                )
+                            }
+
+                            // Level 3: Root sessions row FOR UPDATE.
+                            if (observedRoot) {
+                                try {
+                                    jdbc.prepareStatement(
+                                        "SELECT 1 FROM sessions WHERE root_agent_id = ? FOR UPDATE",
+                                    ).use { stmt ->
+                                        stmt.setInt(1, agentId.value)
+                                        stmt.executeQuery().use { rs ->
+                                            check(rs.next()) { "Missing session catalog row for root agent $agentId." }
+                                        }
+                                    }
+                                } catch (error: SQLException) {
+                                    throw database.mapJdbcFailure(error)
+                                }
+                            }
+
+                            // Bounded TurnStore admission under durable locks; never borrows a second PG connection.
+                            val admission = withTimeout(admitTimeout) {
+                                admit()
+                            }
+
+                            var reopened = false
+                            var reopenedCompletionEventId: String? = null
+                            var unarchived = false
+                            try {
+                                if (admission == ControlAdmission.Accepted) {
+                                    if (observedRoot) {
+                                        unarchived = jdbc.prepareStatement(
+                                            "UPDATE sessions SET archived_at = NULL WHERE root_agent_id = ? AND archived_at IS NOT NULL",
+                                        ).use { stmt ->
+                                            stmt.setInt(1, agentId.value)
+                                            stmt.executeUpdate() != 0
+                                        }
+                                    } else {
+                                        val reopen = jdbc.reopenAgentWithEpochInTransaction(agentId)
+                                        reopened = reopen.transitioned
+                                        reopenedCompletionEventId = reopen.completionEventId
+                                    }
+                                }
+                                jdbc.commit()
+                                committed = true
+                            } catch (error: SQLException) {
+                                throw database.mapJdbcFailure(error)
+                            }
+
+                            InteractiveControlAdmissionResult(
+                                admission = admission,
+                                reopenedAgent = reopened,
+                                unarchivedSession = unarchived,
+                                reopenedCompletionEventId = reopenedCompletionEventId,
+                            )
+                        } finally {
+                            if (!committed) {
+                                runCatching { jdbc.rollback() }
+                            }
+                            runCatching { jdbc.autoCommit = previousAutoCommit }
+                        }
                     }
-                    runCatching { jdbc.autoCommit = previousAutoCommit }
+                    completed = true
+                    break
+                } catch (drift: LockOrderDriftException) {
+                    lastDrift = drift
                 }
             }
+            if (!completed) throw checkNotNull(lastDrift)
+            outcome
         }
         if (result != null && (result.reopenedAgent || result.unarchivedSession)) {
             publishCatalogChange()
@@ -377,23 +445,38 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     public override suspend fun reopenAgent(agentId: AgentId): Boolean =
+        reopenAgentWithResult(agentId).transitioned
+
+    public override suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult =
         dbTransaction {
-            val record = get(agentId) ?: return@dbTransaction false
+            val record = get(agentId) ?: return@dbTransaction AgentReopenResult(transitioned = false)
             require(record.parentAgentId != null) {
                 "Root Session $agentId cannot be reopened; use session unarchive instead."
             }
-            reopenAgentInTransaction(agentId)
-        }.also { if (it) publishCatalogChange() }
+            val result = reopenAgentWithEpochInTransaction(agentId)
+            AgentReopenResult(
+                transitioned = result.transitioned,
+                completionEpoch = result.completionEpoch,
+                completionEventId = result.completionEventId,
+            )
+        }.also { if (it.transitioned) publishCatalogChange() }
 
     public override suspend fun completeAgent(
         agentId: AgentId,
         outcome: AgentCompletionOutcome,
         reason: String?,
     ): AgentCompletionResult = dbTransaction {
-        val result = checkNotNull(markAgentCompletedInTransaction(agentId, outcome, reason)) {
+        val result = checkNotNull(
+            markAgentCompletedInTransaction(agentId, outcome, reason, schema = database.config.schema),
+        ) {
             "Agent $agentId does not exist."
         }
-        AgentCompletionResult(result.outcome, result.transitioned)
+        AgentCompletionResult(
+            outcome = result.outcome,
+            transitioned = result.transitioned,
+            completionEpoch = result.completionEpoch,
+            completionEventId = result.completionEventId,
+        )
     }.also { if (it.transitioned) publishCatalogChange() }
 
     public override suspend fun spawnSubagent(
@@ -643,10 +726,30 @@ public class PostgresKodexSessionRepository internal constructor(
                 lifecycleMutex.withLock {
                     projections.withLockOnDispatcher {
                         requireOpen()
-                        val onSchedulesDeleted = database.suspendTransaction(dispatcher) {
-                            acquireSessionTreeExclusiveLock(rootAgentId)
-                            lockSessionTreeBottomUp(rootAgentId)
-                            requireRoot(rootAgentId)
+                        val onSchedulesDeleted = database.suspendTransactionRetryingDrift(dispatcher) {
+                            requireOpen()
+                            val prePlan = collectTreeDeletionPlan(rootAgentId)
+                            val now = pgClockTimestamp()
+                            retireEventsInStrictOrder(
+                                schema = database.config.schema,
+                                retiringEventIds = prePlan.retiringEventIds,
+                                reason = "AGENT_DELETED",
+                                now = now,
+                                deletingRootAgentId = rootAgentId,
+                                deletingAgentIds = prePlan.agentIds,
+                                lockScheduleIds = prePlan.scheduleIds,
+                                extraLevel9JobCancels = prePlan.scheduleIds.map(::scheduleFireJobRef),
+                                verifyAfterLevel4 = { _, _ ->
+                                    val confirmedPlan = collectTreeDeletionPlan(rootAgentId)
+                                    if (confirmedPlan.agentIds != prePlan.agentIds ||
+                                        confirmedPlan.scheduleIds != prePlan.scheduleIds ||
+                                        confirmedPlan.retiringEventIds != prePlan.retiringEventIds
+                                    ) {
+                                        throw LockOrderDriftException("Session $rootAgentId tree state drifted before exclusive lock.")
+                                    }
+                                    true
+                                },
+                            )
                             val onSchedulesDeleted = onDeleteInTransaction(this, rootAgentId)
                             AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value }
                             onSchedulesDeleted
@@ -680,3 +783,99 @@ private class PostgresSession(
     override val storage: PostgresAgentStorage,
     override val runtime: AgentRuntime,
 ) : KodexAgentSession, CoroutineScope by scope
+
+internal data class TreeDeletionPlan(
+    val agentIds: Set<AgentId>,
+    val scheduleIds: Set<Long>,
+    val retiringEventIds: Set<String>,
+)
+
+internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtree: AgentId? = null): TreeDeletionPlan {
+    val jdbc = connection.connection as Connection
+    var foundRoot = false
+    val agentIds = LinkedHashSet<AgentId>()
+    val retiringEventIds = LinkedHashSet<String>()
+
+    val source = if (subtree == null) "agents" else """
+        (WITH RECURSIVE descendants AS (
+            SELECT * FROM agents WHERE agent_id = ?
+            UNION ALL
+            SELECT a.* FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
+        ) SELECT * FROM descendants) subtree
+    """.trimIndent()
+    jdbc.prepareStatement(
+        """
+        SELECT agent_id, parent_agent_id, completion_status, completion_epoch,
+               cache_nonce, turn_clock, stopped_through, has_pending_ask
+        FROM $source
+        WHERE root_agent_id = ?
+        ORDER BY agent_id ASC
+        """.trimIndent(),
+    ).use { stmt ->
+        if (subtree != null) stmt.setInt(1, subtree.value)
+        stmt.setInt(if (subtree == null) 1 else 2, rootAgentId.value)
+        stmt.executeQuery().use { rs ->
+            while (rs.next()) {
+                val id = AgentId(rs.getInt(1))
+                val parentId = rs.getInt(2).let { p -> if (rs.wasNull()) null else AgentId(p) }
+                val completionStatus = rs.getString(3)
+                val completionEpoch = rs.getLong(4)
+                val revertClock = RevertClock(rs.getLong(5))
+                val turnClock = TurnClock(rs.getLong(6))
+                val stoppedThrough = TurnClock(rs.getLong(7))
+                val hasPendingAsk = rs.getBoolean(8)
+
+                if (id == rootAgentId) {
+                    require(parentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
+                    foundRoot = true
+                }
+                agentIds += id
+
+                if (parentId != null && completionStatus == null) {
+                    retiringEventIds += DynamicEventId.Completed(id, completionEpoch).encode()
+                }
+                if (stoppedThrough.value < turnClock.value) {
+                    retiringEventIds += DynamicEventId.Stopped(id, turnClock).encode()
+                } else if (turnClock.value < Long.MAX_VALUE) {
+                    retiringEventIds += DynamicEventId.Stopped(id, TurnClock(turnClock.value + 1L)).encode()
+                }
+                if (hasPendingAsk) {
+                    for (entry in latestAskUserEntries(id.value)) {
+                        if (entry.isPending) {
+                            retiringEventIds += DynamicEventId.Resolved(id, revertClock, entry.askId).encode()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (subtree != null) return TreeDeletionPlan(agentIds, emptySet(), retiringEventIds)
+    require(foundRoot) { "Session $rootAgentId does not exist." }
+
+    val scheduleIds = LinkedHashSet<Long>()
+    jdbc.prepareStatement(
+        """
+        SELECT s.schedule_id, j.fire_seq
+        FROM schedules s
+        LEFT JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+        WHERE s.root_agent_id = ?
+        ORDER BY s.schedule_id ASC
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, rootAgentId.value)
+        stmt.executeQuery().use { rs ->
+            while (rs.next()) {
+                val sid = rs.getLong(1)
+                val fireSeq = rs.getLong(2).let { if (rs.wasNull() || it <= 0L) 1L else it }
+                scheduleIds += sid
+                retiringEventIds += DynamicEventId.Fired(sid, fireSeq).encode()
+            }
+        }
+    }
+
+    return TreeDeletionPlan(
+        agentIds = agentIds,
+        scheduleIds = scheduleIds,
+        retiringEventIds = retiringEventIds,
+    )
+}

@@ -12,10 +12,13 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.CorePrivateSequences
+import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
+import io.github.stream29.kodex.app.cloudbackend.CloudAuthTables
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
@@ -508,10 +511,14 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("kodex agent sql blocks write statements, multi-statements, and internal event/outbox tables while allowing safe read queries") {
+        assertEquals(
+            (CorePrivateTables + CorePrivateSequences + CloudAuthTables.map { it.tableName }).mapTo(LinkedHashSet()) { it.lowercase() },
+            AgentSqlPrivateRelations,
+        )
         val sqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true)
         val engine = buildStreamingEngine(sql = sqlBackend)
 
-        // --schema excludes internal event/outbox tables
+        // --schema excludes internal event/outbox/scheduler/auth tables
         val schemaResp = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--schema"))))
         assertEquals(0, schemaResp.exitCode)
         val schema = AgentSqlResultJson.decodeFromString(AgentSqlSchemaResult.serializer(), schemaResp.body)
@@ -535,15 +542,22 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(AgentSqlError.DENIED, parsed.error?.code, "Expected DENIED for: $q")
         }
 
-        // Internal event/outbox tables -> DENIED (both bare and schema/double-quoted)
+        // Internal event/scheduler/outbox/auth tables -> DENIED (both bare and schema/double-quoted)
         val privateTableQueries = listOf(
-            "SELECT * FROM event_promises",
-            "SELECT * FROM await_select_groups",
-            "SELECT * FROM pending_event_waiters",
+            "SELECT * FROM scheduled_jobs",
+            "SELECT * FROM dynamic_events",
+            "SELECT * FROM event_awaits",
+            "SELECT * FROM event_interests",
+            "SELECT * FROM scheduler_ticket_seq",
+            "SELECT * FROM terminal_ref_seq",
+            "SELECT * FROM event_await_id_seq",
+            "SELECT * FROM sessions",
+            "SELECT * FROM schedules",
             "SELECT * FROM pg_wakeup_outbox",
             """SELECT * FROM "public"."pg_wakeup_outbox"""",
-            "SELECT count(*) FROM public.event_promises",
-        )
+            "SELECT count(*) FROM public.dynamic_events",
+            """SELECT * FROM "public"."scheduled_jobs"""",
+        ) + CloudAuthTables.map { "SELECT * FROM ${it.tableName}" }
         for (q in privateTableQueries) {
             val res = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = q)))
             assertEquals(1, res.exitCode, "Expected failure for: $q")
@@ -570,7 +584,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         // Legitimate read-only queries with trailing semicolon, comments, and keywords inside string literals succeed
         val validQuery = """
             -- read-only query with string literals mentioning blocked words
-            SELECT agent_id FROM agents WHERE cwd_path <> 'delete; event_promises' /* ok */ ;
+            SELECT agent_id FROM agents WHERE cwd_path <> 'delete; dynamic_events' /* ok */ ;
         """.trimIndent()
         val okOp = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = validQuery)))
         assertEquals(0, okOp.exitCode)
@@ -868,12 +882,40 @@ private class FakeCliAgentSqlBackend(
                 primaryKey = listOf("agent_id"),
                 indices = emptyList(),
             ),
-            // Deliberately include an internal table to verify CLI schema sanitization strips it
+            // Deliberately include internal tables to verify CLI schema sanitization strips all of them
             AgentSqlRelation(
                 name = "pg_wakeup_outbox",
                 derived = false,
                 columns = listOf(AgentSqlColumn("id", "BIGINT", false)),
                 primaryKey = listOf("id"),
+                indices = emptyList(),
+            ),
+            AgentSqlRelation(
+                name = "scheduled_jobs",
+                derived = false,
+                columns = listOf(AgentSqlColumn("kind", "TEXT", false)),
+                primaryKey = listOf("kind"),
+                indices = emptyList(),
+            ),
+            AgentSqlRelation(
+                name = "dynamic_events",
+                derived = false,
+                columns = listOf(AgentSqlColumn("event_id", "TEXT", false)),
+                primaryKey = listOf("event_id"),
+                indices = emptyList(),
+            ),
+            AgentSqlRelation(
+                name = "event_awaits",
+                derived = false,
+                columns = listOf(AgentSqlColumn("await_id", "BIGINT", false)),
+                primaryKey = listOf("await_id"),
+                indices = emptyList(),
+            ),
+            AgentSqlRelation(
+                name = "event_interests",
+                derived = false,
+                columns = listOf(AgentSqlColumn("event_id", "TEXT", false)),
+                primaryKey = listOf("event_id"),
                 indices = emptyList(),
             ),
         ),

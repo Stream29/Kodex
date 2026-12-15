@@ -25,6 +25,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIntent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -462,20 +464,19 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val now = Clock.System.now()
                 val arguments = AwaitEventArguments(message = "Park before switching", timeoutSeconds = 120)
-                val pending = PendingAwait(
-                    "parked-switch", arguments = arguments, timeoutAt = arguments.timeoutAt(now), armedForAgentId = id,
-                )
                 storage.seedCommits(initialInput)
                 val frontier = storage.currentMainTrackFrontier()
                 val parked = storage.commitIfAt(
                     frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
-                    listOf(UnstableSnapshot(listOf(pending))), now,
+                    emptyList(), now,
+                    pendingDrafts = listOf(PendingToolDraft.Await(PendingAwaitIntent("parked-switch", arguments = arguments))),
                 )
+                val pending = assertIs<PendingAwait>(storage.getUnstableAtOrNull(parked).orEmpty().single())
+                val awaitId = assertNotNull(pending.awaitId)
                 val head = storage.currentHead()
                 fun hasTimeout() = ctx.database.jdbcDataSource.connection.use { c ->
-                    c.prepareStatement("select 1 from pg_wakeup_outbox where agent_id = ? and command_id = ?").use { statement ->
-                        statement.setInt(1, id.value)
-                        statement.setString(2, "await-timeout:${head.revertClock.value}:${pending.callId}")
+                    c.prepareStatement("select 1 from scheduled_jobs where kind = 'await.expire' and job_key = ?").use { statement ->
+                        statement.setString(1, awaitId.value.toString())
                         statement.executeQuery().use { it.next() }
                     }
                 }
@@ -651,7 +652,12 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     }
 
                     val syncAnswer = RequestUserInputResponse(mapOf("sync" to RequestUserInputAnswer(listOf("green"))))
-                    api.turns.submitAskUserAnswer(id, sync.askId, TurnControlRequests.SubmitAskUserAnswer(UUID.randomUUID().toString(), syncAnswer))
+                    val syncEpoch = storage.currentHead().revertClock
+                    val answeredSyncReply = api.turns.submitAskUserAnswer(
+                        id, sync.askId, BusinessRequests.SubmitAnswer(syncEpoch, syncAnswer),
+                    )
+                    assertEquals(sync.askId, answeredSyncReply.askId)
+                    assertEquals(syncEpoch, answeredSyncReply.answer?.resolvedEpoch)
                     assertEquals(syncAnswer, syncWait.await())
                     peer.expectNoRequest()
                     assertTrue(storage.acpHistory().none { it.commit is StableAskUserEvent })
@@ -662,7 +668,12 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     assertEquals(syncAnswer, answeredSync.answer?.response)
 
                     val steerAnswer = RequestUserInputResponse(mapOf("steer" to RequestUserInputAnswer(listOf("blue"))))
-                    api.turns.submitAskUserAnswer(id, steer.askId, TurnControlRequests.SubmitAskUserAnswer(UUID.randomUUID().toString(), steerAnswer))
+                    val steerEpoch = storage.currentHead().revertClock
+                    val answeredSteerReply = api.turns.submitAskUserAnswer(
+                        id, steer.askId, BusinessRequests.SubmitAnswer(steerEpoch, steerAnswer),
+                    )
+                    assertEquals(steer.askId, answeredSteerReply.askId)
+                    assertEquals(steerEpoch, answeredSteerReply.answer?.resolvedEpoch)
                     val prompt = peer.nextPrompt("[User answered ask #${steer.askId.value}]\n- steer: blue")
                     peer.message(prompt, "received blue")
                     peer.finish(prompt)

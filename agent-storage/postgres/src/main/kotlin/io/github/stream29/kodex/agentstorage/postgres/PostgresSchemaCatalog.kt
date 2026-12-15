@@ -3,56 +3,94 @@ package io.github.stream29.kodex.agentstorage.postgres
 import java.sql.Connection
 import java.sql.ResultSet
 
-/** Catalog snapshot used by the core and ACP startup gates. Reads only the current schema. */
-public class PostgresSchemaCatalog(connection: Connection) {
-    public val schema: String = connection.readCatalog("SELECT current_schema()") { it.getString(1) }.single()
+/**
+ * Catalog snapshot used by the core and ACP startup gates.
+ *
+ * Queries `pg_catalog` strictly by the target namespace OID (`targetSchema`, or `connection.schema` /
+ * `current_schema()` when omitted) so schema validation never depends on `search_path`.
+ */
+public class PostgresSchemaCatalog(
+    connection: Connection,
+    targetSchema: String? = null,
+) {
+    private val resolvedNamespace: Pair<Long, String> = resolveNamespace(connection, targetSchema)
+    public val namespaceOid: Long = resolvedNamespace.first
+    public val schema: String = resolvedNamespace.second
 
-    private data class Relation(val name: String, val kind: String, val updatable: Boolean)
+    private data class Relation(val oid: Long, val name: String, val kind: String, val updatable: Boolean)
     private data class Column(
-        val table: String, val name: String, val type: String, val notNull: Boolean, val compression: String, val identity: String,
+        val table: String,
+        val name: String,
+        val type: String,
+        val notNull: Boolean,
+        val compression: String,
+        val identity: String,
     )
     private data class Constraint(val table: String, val name: String, val definition: String, val type: String)
+    private data class IndexInfo(val table: String, val name: String, val unique: Boolean, val definition: String)
+    private data class SequenceInfo(val name: String, val typeName: String, val cycle: Boolean)
 
-    private val relations = connection.readCatalog(
+    private val relations = connection.readCatalogWithOid(
         """
-        SELECT c.relname, c.relkind, pg_relation_is_updatable(c.oid, true) <> 0
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+        SELECT c.oid, c.relname, c.relkind, pg_catalog.pg_relation_is_updatable(c.oid, true) <> 0
+        FROM pg_catalog.pg_class c
+        WHERE c.relnamespace = ? AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
         """.trimIndent(),
-    ) { Relation(it.getString(1), it.getString(2), it.getBoolean(3)) }.associateBy { it.name }
+        namespaceOid,
+    ) { Relation(it.getLong(1), it.getString(2), it.getString(3), it.getBoolean(4)) }.associateBy { it.name }
 
-    private val columns = connection.readCatalog(
+    private val columns = connection.readCatalogWithOid(
         """
         SELECT c.relname, a.attname, t.typname, a.attnotnull, a.attcompression, a.attidentity
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN pg_attribute a ON a.attrelid = c.oid
-        JOIN pg_type t ON t.oid = a.atttypid
-        WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'v')
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+        JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        WHERE c.relnamespace = ? AND c.relkind IN ('r', 'v')
             AND a.attnum > 0 AND NOT a.attisdropped
         ORDER BY a.attnum
         """.trimIndent(),
-    ) { Column(it.getString(1), it.getString(2), it.getString(3), it.getBoolean(4), it.getString(5), it.getString(6)) }.groupBy { it.table }
+        namespaceOid,
+    ) { Column(it.getString(1), it.getString(2), it.getString(3), it.getBoolean(4), it.getString(5), it.getString(6)) }
+        .groupBy { it.table }
 
-    private val constraints = connection.readCatalog(
+    private val constraints = connection.readCatalogWithOid(
         """
-        SELECT c.relname, k.conname, pg_get_constraintdef(k.oid), k.contype
-        FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = current_schema() AND k.convalidated
+        SELECT c.relname, k.conname, pg_catalog.pg_get_constraintdef(k.oid), k.contype
+        FROM pg_catalog.pg_constraint k
+        JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+        WHERE c.relnamespace = ? AND k.convalidated
         """.trimIndent(),
+        namespaceOid,
     ) { Constraint(it.getString(1), it.getString(2), it.getString(3), it.getString(4)) }.groupBy { it.table }
 
-    private val indexes = connection.readCatalog(
+    private val indexInfos = connection.readCatalogWithOid(
         """
-        SELECT t.relname, i.relname
-        FROM pg_index x JOIN pg_class t ON t.oid = x.indrelid
-        JOIN pg_class i ON i.oid = x.indexrelid
-        JOIN pg_namespace n ON n.oid = t.relnamespace
-        WHERE n.nspname = current_schema() AND x.indisvalid AND x.indisready
+        SELECT t.relname, i.relname, x.indisunique, pg_catalog.pg_get_indexdef(x.indexrelid)
+        FROM pg_catalog.pg_index x
+        JOIN pg_catalog.pg_class t ON t.oid = x.indrelid
+        JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid
+        WHERE t.relnamespace = ? AND x.indisvalid AND x.indisready
         """.trimIndent(),
-    ) { it.getString(1) to it.getString(2) }.groupBy({ it.first }, { it.second })
+        namespaceOid,
+    ) { IndexInfo(it.getString(1), it.getString(2), it.getBoolean(3), it.getString(4)) }.groupBy { it.table }
+
+    private val sequences = connection.readCatalogWithOid(
+        """
+        SELECT c.relname, t.typname, s.seqcycle
+        FROM pg_catalog.pg_sequence s
+        JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
+        JOIN pg_catalog.pg_type t ON t.oid = s.seqtypid
+        WHERE c.relnamespace = ?
+        """.trimIndent(),
+        namespaceOid,
+    ) { SequenceInfo(it.getString(1), it.getString(2), it.getBoolean(3)) }.associateBy { it.name }
 
     public fun hasRelation(name: String): Boolean = name in relations
+
+    internal fun relationOid(name: String): Long? = relations[name]?.oid
+
+    internal fun sequenceOids(): List<Pair<String, Long>> =
+        relations.values.filter { it.kind == "S" }.map { it.name to it.oid }
 
     internal fun rejectRelation(name: String) {
         requireLayout(!hasRelation(name)) { "Retired relation '$name' still exists." }
@@ -79,6 +117,14 @@ public class PostgresSchemaCatalog(connection: Connection) {
         requireLayout(relations[name]?.kind == "S") { "Missing sequence '$name'." }
     }
 
+    internal fun requireNoCycleBigIntSequence(name: String) {
+        requireSequence(name)
+        val seq = sequences[name]
+        requireLayout(seq != null && seq.typeName == "int8" && !seq.cycle) {
+            "Sequence '$name' must be BIGINT NO CYCLE (actual=$seq)."
+        }
+    }
+
     public fun requireReadOnlyView(name: String, vararg expectedColumns: String) {
         val relation = relations[name]
         requireLayout(relation?.kind == "v" && !relation.updatable) { "Missing read-only view '$name'." }
@@ -103,8 +149,12 @@ public class PostgresSchemaCatalog(connection: Connection) {
     }
 
     public fun requireConstraint(table: String, definition: String, name: String? = null) {
+        val schemaPrefix = "${quotePostgresIdentifier(schema)}."
+        val unquotedPrefix = "$schema."
         requireLayout(constraints[table].orEmpty().any {
-            (name == null || name == it.name) && it.definition == definition
+            (name == null || name == it.name) &&
+                (it.definition == definition ||
+                    it.definition.replace(schemaPrefix, "").replace(unquotedPrefix, "") == definition)
         }) { "Missing or invalid constraint on '$table': ${name ?: definition}." }
     }
 
@@ -115,12 +165,20 @@ public class PostgresSchemaCatalog(connection: Connection) {
     }
 
     public fun requireIndexes(table: String, vararg names: String) {
-        val missing = names.toSet() - indexes[table].orEmpty().toSet()
+        val actualNames = indexInfos[table].orEmpty().mapTo(HashSet()) { it.name }
+        val missing = names.toSet() - actualNames
         requireLayout(missing.isEmpty()) { "Missing indexes on '$table': $missing." }
     }
 
+    internal fun requireUniqueIndex(table: String, name: String, requiredDefFragments: List<String> = emptyList()) {
+        val info = indexInfos[table].orEmpty().singleOrNull { it.name == name }
+        requireLayout(info != null && info.unique && requiredDefFragments.all(info.definition::contains)) {
+            "Missing or invalid unique index '$table.$name' (actual=${info?.definition})."
+        }
+    }
+
     internal fun rejectIndex(table: String, name: String) {
-        requireLayout(name !in indexes[table].orEmpty()) { "Retired index '$table.$name' still exists." }
+        requireLayout(indexInfos[table].orEmpty().none { it.name == name }) { "Retired index '$table.$name' still exists." }
     }
 
     private inline fun requireLayout(ok: Boolean, detail: () -> String) {
@@ -130,9 +188,33 @@ public class PostgresSchemaCatalog(connection: Connection) {
     }
 }
 
-private fun <T> Connection.readCatalog(sql: String, decode: (ResultSet) -> T): List<T> =
-    createStatement().use { statement ->
-        statement.executeQuery(sql).use { rows ->
+private fun resolveNamespace(connection: Connection, targetSchema: String?): Pair<Long, String> {
+    val requested = targetSchema?.takeIf(String::isNotBlank)
+        ?: connection.schema?.takeIf(String::isNotBlank)
+    return if (requested != null) {
+        connection.prepareStatement("SELECT oid, nspname FROM pg_catalog.pg_namespace WHERE nspname = ?").use { stmt ->
+            stmt.setString(1, requested)
+            stmt.executeQuery().use { rs ->
+                check(rs.next()) { "PostgreSQL schema '$requested' does not exist." }
+                rs.getLong(1) to rs.getString(2)
+            }
+        }
+    } else {
+        connection.createStatement().use { stmt ->
+            stmt.executeQuery(
+                "SELECT oid, nspname FROM pg_catalog.pg_namespace WHERE nspname = pg_catalog.current_schema()",
+            ).use { rs ->
+                check(rs.next()) { "No current PostgreSQL schema is active." }
+                rs.getLong(1) to rs.getString(2)
+            }
+        }
+    }
+}
+
+private fun <T> Connection.readCatalogWithOid(sql: String, namespaceOid: Long, decode: (ResultSet) -> T): List<T> =
+    prepareStatement(sql).use { statement ->
+        statement.setLong(1, namespaceOid)
+        statement.executeQuery().use { rows ->
             buildList { while (rows.next()) add(decode(rows)) }
         }
     }

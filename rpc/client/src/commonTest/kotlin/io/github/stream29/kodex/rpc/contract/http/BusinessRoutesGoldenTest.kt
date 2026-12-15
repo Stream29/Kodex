@@ -329,7 +329,11 @@ class BusinessRoutesGoldenTest {
     fun agentAskAnswerWorkspaceAndRenameRoutesHaveStableShapes() = with(AgentBusinessRoutes) {
         assertEquals("A16", submitAskUserAnswer.id)
         assertEquals(submitAskUserAnswer.pathTemplate, StatelessAgentRoutes.submitAskUserAnswer.pathTemplate)
-        assertEquals(202, StatelessAgentRoutes.submitAskUserAnswer.status)
+        assertEquals(200, StatelessAgentRoutes.submitAskUserAnswer.successStatus)
+        assertTrue(StatelessAgentRoutes.controls.none { it.id == StatelessAgentRoutes.submitAskUserAnswer.id })
+        assertTrue(BusinessErrorCode.ASK_ALREADY_CANCELLED in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
+        assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
+        assertTrue(BusinessErrorCode.GENERATION_EXHAUSTED in StatelessAgentRoutes.submitAskUserAnswer.domainErrors)
         assertEquals(
             BusinessParameters.Ask(AgentId(4), AskId(0)),
             submitAskUserAnswer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),

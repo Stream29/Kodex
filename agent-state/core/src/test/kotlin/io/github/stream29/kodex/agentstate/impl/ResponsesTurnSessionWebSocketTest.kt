@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -732,11 +733,12 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                             override suspend fun append(
                                 commits: List<AgentCommit>,
                                 patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+                                pendingDrafts: List<PendingToolDraft>?,
                             ): Int {
                                 if (failAppend.compareAndSet(true, false)) {
                                     throw IllegalStateException("simulated PG commit failure")
                                 }
-                                return turnHost.append(commits, patchSettings)
+                                return turnHost.append(commits, patchSettings, pendingDrafts)
                             }
                         }
                         val provider = testResponsesProvider(client, providerResolver = resolver)

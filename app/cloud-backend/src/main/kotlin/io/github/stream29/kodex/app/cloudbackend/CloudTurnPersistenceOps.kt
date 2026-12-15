@@ -7,9 +7,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionReposi
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -17,13 +14,12 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxEntry
-import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
+import io.github.stream29.kodex.agentstorage.postgres.stopAgentTurnIfLeaseMatches
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import kotlinx.coroutines.CancellationException
@@ -34,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
@@ -41,65 +38,20 @@ import java.sql.Connection
 private val turnPersistenceLogger = KotlinLogging.logger {}
 private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackTypes.map { it.wireName }.toTypedArray()
 
-private data class AgentOutboxPrecheckRow(
-    val cacheNonce: Long,
-    val frontierKind: ExecutionFrontierKind,
-)
+private fun ExecutionFrontierKind.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
+    ExecutionFrontierKind.Empty,
+    ExecutionFrontierKind.AssistantFinal,
+    ExecutionFrontierKind.AwaitPending,
+    ExecutionFrontierKind.Compacted,
+    ExecutionFrontierKind.Error,
+    -> WatchdogAgentPhase.Parked
 
-/**
- * Relay transactional outbox payloads into the idempotent Turn queue using the caller's already-held
- * JDBC [connection] for pre-checks so single-connection pools can never deadlock on nested borrows.
- */
-internal suspend fun deliverCloudEventWakeup(
-    connection: Connection,
-    entry: WakeupOutboxEntry,
-    turnStore: TurnStore,
-) {
-    val control = TurnControlJson.decodeFromJsonElement(TurnControl.serializer(), entry.payload)
-    check(control.commandId == entry.commandId) { "Outbox control identity does not match its row." }
-    val row = connection.prepareStatement(
-        """
-        SELECT cache_nonce, frontier_kind
-        FROM agents
-        WHERE agent_id = ?
-        """.trimIndent(),
-    ).use { statement ->
-        statement.setInt(1, entry.agentId.value)
-        statement.executeQuery().use { rs ->
-            if (!rs.next()) return
-            AgentOutboxPrecheckRow(
-                cacheNonce = rs.getLong(1),
-                frontierKind = ExecutionFrontierKind.fromWireName(rs.getString(2)),
-            )
-        }
-    }
-    if (control is TurnControl.AwaitTimeout) {
-        val epoch = control.targetEpoch
-        if (row.cacheNonce != epoch.value) return
-        if (row.frontierKind != ExecutionFrontierKind.AwaitPending &&
-            row.frontierKind != ExecutionFrontierKind.ToolPending
-        ) return
-        val latestUnstableJson = connection.prepareStatement(
-            """
-            SELECT payload_json
-            FROM agent_commits
-            WHERE agent_id = ? AND type = ?
-            ORDER BY commit_index DESC, ordinal DESC
-            LIMIT 1
-            """.trimIndent(),
-        ).use { statement ->
-            statement.setInt(1, entry.agentId.value)
-            statement.setString(2, AgentCommitType.UnstableSnapshot.wireName)
-            statement.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-        } ?: return
-        val snapshot = AgentCommitType.UnstableSnapshot.decodePayloadJson(latestUnstableJson) as UnstableSnapshot
-        val hasTargetAwait = snapshot.events.any { it is PendingAwaitRecord && it.callId == control.callId }
-        if (!hasTargetAwait) return
-    }
-    val admission = turnStore.enqueueControl(entry.agentId, control, ControlDeduplicationScope.System)
-    check(admission.isAccepted) {
-        "Conflicting wakeup outbox command ${entry.commandId}."
-    }
+    ExecutionFrontierKind.ToolPending -> WatchdogAgentPhase.ToolPending
+
+    ExecutionFrontierKind.UserMessage,
+    ExecutionFrontierKind.AssistantCommentary,
+    ExecutionFrontierKind.ToolCompleted,
+    -> WatchdogAgentPhase.NeedsResume
 }
 
 internal suspend fun readCloudAgentFrontier(
@@ -161,24 +113,9 @@ public suspend fun inspectPostgresAgentSnapshot(
                 val rawMainIndex = rows.getInt(5)
                 val mainTrackIndex = if (rows.wasNull()) -1 else rawMainIndex
                 val frontier = MainTrackFrontier(cacheNonce, turnClock, mainTrackIndex)
-                val phase = when (frontierKind) {
-                    ExecutionFrontierKind.Empty,
-                    ExecutionFrontierKind.AssistantFinal,
-                    ExecutionFrontierKind.AwaitPending,
-                    ExecutionFrontierKind.Compacted,
-                    ExecutionFrontierKind.Error,
-                    -> WatchdogAgentPhase.Parked
-
-                    ExecutionFrontierKind.ToolPending -> WatchdogAgentPhase.ToolPending
-
-                    ExecutionFrontierKind.UserMessage,
-                    ExecutionFrontierKind.AssistantCommentary,
-                    ExecutionFrontierKind.ToolCompleted,
-                    -> WatchdogAgentPhase.NeedsResume
-                }
                 TurnAgentSnapshot(
                     frontier = frontier,
-                    phase = phase,
+                    phase = frontierKind.toWatchdogAgentPhase(),
                     isError = frontierKind.isError,
                     lastErrorTurnClock = lastErrorTurnClock,
                 )
@@ -187,6 +124,36 @@ public suspend fun inspectPostgresAgentSnapshot(
     } finally {
         nonMainTrack.free()
     }
+}
+
+/**
+ * Watchdog pre-step (§四.2): atomically seals `stopped_through = turn_clock, active_lease_id = NULL`
+ * and emits `Stopped(agent, turn_clock)` in PostgreSQL iff `active_lease_id` matches [entry]'s
+ * expired lease, returning the consistent durable [TurnAgentSnapshot] (with [TurnAgentSnapshot.sealedTurnClock]
+ * when PG sealed a turn whose clock was not yet bound in Redis). Returns `null` if the agent does not exist.
+ */
+public suspend fun sealAndInspectPostgresAgentSnapshot(
+    database: PostgresDatabase,
+    entry: WatchdogEntry,
+    dispatcher: CoroutineDispatcher = database.ioDispatcher,
+): TurnAgentSnapshot? {
+    val barrier = withContext(dispatcher) {
+        database.stopAgentTurnIfLeaseMatches(
+            agentId = entry.agentId,
+            expectedLeaseId = entry.expiredTurn?.leaseId?.value,
+        )
+    } ?: return null
+    return TurnAgentSnapshot(
+        frontier = MainTrackFrontier(
+            revertClock = barrier.revertClock,
+            turnClock = barrier.turnClock,
+            mainTrackIndex = barrier.mainTrackIndex,
+        ),
+        phase = barrier.frontierKind.toWatchdogAgentPhase(),
+        isError = barrier.frontierKind.isError,
+        lastErrorTurnClock = barrier.lastErrorTurnClock,
+        sealedTurnClock = barrier.sealedTurnClock,
+    )
 }
 
 internal suspend fun handleCloudTurnWakeup(
@@ -199,8 +166,8 @@ internal suspend fun handleCloudTurnWakeup(
     try {
         turnStore.clearPendingWakeup(agentId)
         if (turnStore.getTurnState(agentId) != TurnState.NotActive) return
-        // A wakeup is a notification, not an implicit Resume.
-        if (turnStore.listControlsWithVersion(agentId).commands.isEmpty()) return
+        // A wakeup is a notification, not an implicit Resume; inspect raw entries so corrupted heads still get isolated.
+        if (turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()) return
         val runtime = if (sessionRepository is PostgresKodexSessionRepository) {
             sessionRepository.newRuntime(agentId)
         } else {
@@ -211,11 +178,17 @@ internal suspend fun handleCloudTurnWakeup(
             runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
         }
         turn.invokeOnCompletion { failure ->
-            if (failure == null || failure is TurnAlreadyActiveException) {
-                handoff.complete(Unit)
-            } else if (!handoff.completeExceptionally(failure) && failure !is CancellationException) {
-                // The lease now owns recovery; a turn failure cannot change the wakeup disposition.
-                turnPersistenceLogger.warn(failure) { "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value}." }
+            when {
+                failure == null || failure is TurnAlreadyActiveException -> handoff.complete(Unit)
+                failure is TurnRecoveryPendingException -> {
+                    // Never treat pending Watchdog recovery as TurnAlreadyActiveException: fail handoff so the
+                    // wakeup stays pending until Watchdog / unclosed-turn recovery completes.
+                    handoff.completeExceptionally(failure)
+                }
+                !handoff.completeExceptionally(failure) && failure !is CancellationException -> {
+                    // The lease now owns recovery; a turn failure cannot change the wakeup disposition.
+                    turnPersistenceLogger.warn(failure) { "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value}." }
+                }
             }
         }
         handoff.await()

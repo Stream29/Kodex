@@ -171,7 +171,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                             logBusinessObservation(event)
                         }) {
                             registerGlobalDomains(services)
-                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore))
+                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore, database))
                             registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }
@@ -389,7 +389,7 @@ internal class GlobalLiveFixture(
                 ),
                 wrapping,
                 http,
-                protocolVersion = CloudBackendBuildInfo.version,
+                protocolVersion = protocolVersion,
             )
             try {
                 daemon.start()

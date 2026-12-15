@@ -320,7 +320,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     db.transaction {
                         SchedulesTable.insert {
                             it[rootAgentId] = root.value
-                            it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
                             it[description] = "scheduled neighborhood check"
                             it[createdAt] = Instant.parse("2026-12-13T00:00:00Z")
                         }
@@ -391,7 +390,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             ))
                             assertEquals(childNext, repo.getAgentCwd(child.agentId))
                             assertEquals(target, repo.getEntry(id).cwd)
-                            childStorage.revertThrough(0)
+                            val revertLease = "test-revert-child-workspace"
+                            val (_, revertFrontier) = childStorage.beginTurn(revertLease)
+                            childStorage.revertTo(revertFrontier.revertClock, revertFrontier.turnClock, 0, expectedLeaseId = revertLease)
+                            childStorage.stopTurn(revertFrontier.turnClock, revertLease)
                             assertEquals(childCwd, repo.getAgentCwd(child.agentId))
                         } finally {
                             oldChanges.cancel()
@@ -845,7 +847,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
 
                     val fork = repo.fixtureStorage(agentForkId)
                     assertNull(fork.armedAwait())
-                    assertEquals(listOf(answered), fork.getAskUsersAt(fork.latestIndex()))
+                    val answer = assertNotNull(answered.answer)
+                    assertEquals(storage.cacheNonce.value, answer.resolvedEpoch?.value)
+                    assertEquals(listOf(answered.copy(answer = answer.copy(resolvedEpoch = null))), fork.getAskUsersAt(fork.latestIndex()))
                     sourceId
                 }
 
@@ -916,7 +920,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         db.transaction {
                             SchedulesTable.insert {
                                 it[rootAgentId] = root.value
-                                it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
                                 it[description] = "scheduled"
                                 it[createdAt] = Instant.parse("2026-12-13T00:00:00Z")
                             }
@@ -992,7 +995,12 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             },
                         )
                         assertEquals(
-                            InteractiveControlAdmissionResult(ControlAdmission.Accepted, reopenedAgent = true, unarchivedSession = false),
+                            InteractiveControlAdmissionResult(
+                                ControlAdmission.Accepted,
+                                reopenedAgent = true,
+                                unarchivedSession = false,
+                                reopenedCompletionEventId = "agent:${child.agentId.value}:completed:1",
+                            ),
                             childAccepted,
                         )
                         assertTrue(repo.getEntry(root).lifecycle.isArchived)
@@ -1086,7 +1094,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                                     }
                                     SchedulesTable.insert {
                                         it[rootAgentId] = root.value
-                                        it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
                                         it[description] = "race-$round"
                                         it[createdAt] = Instant.parse("2026-12-13T00:00:00Z")
                                     }

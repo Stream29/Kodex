@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentturn.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -13,11 +14,14 @@ public enum class ControlAdmission {
     AlreadyAccepted,
 
     /** Same command ID was already admitted with a different canonical payload within the window. */
-    PayloadConflict;
+    PayloadConflict,
+
+    /** Not yet admitted and arrived after its Relay admission fence (`notAfterMs`) on Redis TIME. */
+    WindowExpired;
 
     /** True for both initial admission ([Accepted]) and idempotent replay ([AlreadyAccepted]). */
     public val isAccepted: Boolean
-        get() = this != PayloadConflict
+        get() = this == Accepted || this == AlreadyAccepted
 }
 
 /**
@@ -46,18 +50,62 @@ public data class ControlsSnapshot(
     public val commands: List<TurnControl>,
 )
 
+/**
+ * Exact raw-preserving view of one element in the FIFO, allowing non-destructive peek,
+ * conditional ACK by exact raw bytes, and isolation of permanently corrupted elements.
+ */
+public sealed interface QueuedControlEntry {
+    public val rawToken: String
+    public val index: Int
+
+    public data class Valid(
+        override val rawToken: String,
+        override val index: Int,
+        public val control: TurnControl,
+    ) : QueuedControlEntry
+
+    public data class Corrupted(
+        override val rawToken: String,
+        override val index: Int,
+        public val errorMessage: String,
+        public val commandId: String? = null,
+        public val awaitId: AwaitId? = null,
+    ) : QueuedControlEntry
+}
+
+/** Versioned FIFO snapshot preserving raw element bytes and isolating corrupted entries. */
+public data class RawControlsSnapshot(
+    public val version: Long,
+    public val entries: List<QueuedControlEntry>,
+)
+
+/** Result of non-destructively peeking an eligible FIFO entry under lease ownership. */
+public data class PeekedControlEntry(
+    public val entry: QueuedControlEntry,
+    public val version: Long,
+    public val selection: ControlSelection,
+)
+
+/** Atomic Redis snapshot of live turn, retained expired state, and active Watchdog claim. */
+public data class TurnRecoveryStatus(
+    public val liveTurn: TurnState.Active?,
+    public val retainedState: TurnState.Active?,
+    public val hasActiveClaim: Boolean,
+)
+
 public enum class ControlSelection {
     Head,
 
-    /** Select Resume or ClearPending immediately after a nonempty Steer/AwaitTimeout prefix when tools are pending. */
+    /** Select Resume or ClearPending immediately after a nonempty Steer/AwaitTimeout/BuiltinAwaitEvent prefix when tools are pending. */
     ResumeBehindSteers,
 }
 
 /** Selects the candidate for a versioned claim; this does not consume or reorder any control. */
 public fun List<TurnControl>.candidateIndex(selection: ControlSelection): Int = when (selection) {
     ControlSelection.Head -> if (isEmpty()) -1 else 0
-    ControlSelection.ResumeBehindSteers -> indexOfFirst { it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout }
-        .takeIf { it > 0 && (this[it] is TurnControl.Resume || this[it] is TurnControl.ClearPending) } ?: -1
+    ControlSelection.ResumeBehindSteers -> indexOfFirst {
+        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout && it !is TurnControl.BuiltinAwaitEvent
+    }.takeIf { it > 0 && (this[it] is TurnControl.Resume || this[it] is TurnControl.ClearPending) } ?: -1
 }
 
 /** A candidate, not permission to execute. [TurnStore.dequeueHead] must still win its atomic CAS. */
@@ -65,6 +113,7 @@ public data class ControlClaim(
     public val control: TurnControl,
     public val version: Long,
     public val selection: ControlSelection,
+    public val rawToken: String = "",
 )
 
 @Serializable

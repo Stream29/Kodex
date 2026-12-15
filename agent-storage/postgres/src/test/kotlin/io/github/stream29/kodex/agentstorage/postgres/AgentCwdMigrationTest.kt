@@ -156,7 +156,8 @@ val agentCwdMigrationTest by testSuite {
             assertEquals(8, version())
             db.migrate(v8ToV9Migration)
             assertEquals(9, version())
-            requireKodexPostgresSchema(db)
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
             val sql = PostgresAgentSql(db)
@@ -274,7 +275,8 @@ val agentCwdMigrationTest by testSuite {
             db.migrate(v6ToV7Migration)
             db.migrate(v7ToV8Migration)
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
         }
     }
 }

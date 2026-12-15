@@ -5,12 +5,22 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
 
+import kotlin.time.Clock
+
 /** Atomic runtime lease, single FIFO, and notifications. Durable business effects live in storage. */
 public interface TurnStore : AutoCloseable {
+    /** Authoritative deduplication window TTL (ms) configured on this store for Relay fence validation. */
+    public val deduplicationTtlMs: Long
+        get() = 86_400_000L
+
+    /** Samples authoritative store clock in epoch milliseconds (Redis `TIME` in Redis backend). */
+    public suspend fun currentTimeMs(): Long = Clock.System.now().toEpochMilliseconds()
+
     /**
      * Atomically acquires the unique Agent slot in the running phase, with no durable turn clock
      * bound yet, registers the Watchdog deadline, and clears the pending wakeup marker.
      * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
+     * @throws TurnRecoveryPendingException if an unprocessed expired turn or active Watchdog claim holds recovery.
      */
     public suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
 
@@ -30,13 +40,19 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Releases the exact lease and returns the phase observed atomically before release.
-     * When cancelling, atomically pops any consecutive leading [TurnControl.FailTurn] commands
-     * before checking remaining work. If work remains queued, re-arms Watchdog and requests a
-     * coalesced wakeup; otherwise disarms Watchdog. An unexpected worker loss instead lets the
-     * lease expire.
+     * When cancelling, [stopSettled] must be `true` (proving the same lease's durable Stop error
+     * has already been committed); otherwise throws [TurnCancellingException] without releasing or
+     * disarming so Watchdog preserves Stop recovery. Never pops leading `FailTurn` commands.
+     * If work remains queued, re-arms Watchdog and requests a coalesced wakeup; otherwise disarms
+     * Watchdog. An unexpected worker loss instead lets the lease expire.
      * @throws TurnInvalidException if the lease no longer owns the slot.
+     * @throws TurnCancellingException if the lease is cancelling and [stopSettled] is `false`.
      */
-    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleasePhase
+    public suspend fun releaseAndWake(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stopSettled: Boolean = false,
+    ): TurnReleasePhase
 
     /**
      * Compare-and-set of the complete live state, including lease identity, without extending the
@@ -70,20 +86,28 @@ public interface TurnStore : AutoCloseable {
     /**
      * In one atomic operation, check/record the fingerprint ([canonicalIdentity]) in a bounded TTL
      * deduplication window scoped by [deduplicationScope], append new work, increment the FIFO
-     * version, publish the mutation, and request an Agent-coalesced wakeup/arm Watchdog if idle.
-     * On first admission, returns [ControlAdmission.Accepted]. Within the window, the same command
-     * ID and fingerprint in the same [deduplicationScope] return [ControlAdmission.AlreadyAccepted]
-     * without appending or requesting another wakeup; if a prior wakeup for queued work was lost,
-     * Watchdog `claimTtl` recovery drives resumption. A different fingerprint for that ID in the
-     * same [deduplicationScope] returns [ControlAdmission.PayloadConflict] without changing state.
-     * During cross-version cutover, implementations may read-only fall back to a legacy unscoped
-     * deduplication key on scoped miss without extending its TTL.
+     * version, publish the mutation, and request an Agent-coalesced wakeup/arm Watchdog if idle
+     * and no expired turn recovery is pending.
+     * When [notAfterMs] is supplied and the command was not already admitted, rejects packets whose
+     * store clock exceeds [notAfterMs] with [ControlAdmission.WindowExpired] without mutating state.
      */
     public suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
         deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+        notAfterMs: Long? = null,
     ): ControlAdmission
+
+    /**
+     * Read-only probe checking whether [commandId] currently has an active admission deduplication
+     * marker under [deduplicationScope] (or legacy unscoped fallback). Used after [notAfterMs]
+     * expires to establish positive proof of non-admission.
+     */
+    public suspend fun hasAdmissionRecord(
+        agentId: AgentId,
+        deduplicationScope: ControlDeduplicationScope,
+        commandId: String,
+    ): Boolean = false
 
     /**
      * Takes a candidate observation under the exact active lease. This does not reserve or remove
@@ -109,19 +133,69 @@ public interface TurnStore : AutoCloseable {
     public suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
 
     /**
-     * Dedicated atomic dequeue for a validated head [TurnControl.FailTurn].
+     * Non-destructively peeks the eligible FIFO entry under [leaseId], preserving its exact raw
+     * wire representation for conditional ACK via [ackControl] and isolating permanently corrupted
+     * entries as [QueuedControlEntry.Corrupted].
      *
-     * Unlike [dequeueHead] (which strictly rejects a cancelling lease), this operation accepts an
-     * active or already cancelling lease owned by [leaseId] (coalescing concurrent Stop), verifies
-     * that [claim] names a head [TurnControl.FailTurn] at the current FIFO version, atomically pops
-     * that command, transitions the lease to [TurnPhase.Cancelling] (publishing the state change),
-     * increments the FIFO version, and notifies controls observers.
+     * When [allowCancellingForFailTurn] is `true`, a cancelling lease may still inspect the head
+     * entry to consume or ACK an existing [TurnControl.FailTurn].
+     */
+    public suspend fun peekHeadEntry(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        selection: ControlSelection = ControlSelection.Head,
+        allowCancellingForFailTurn: Boolean = false,
+    ): PeekedControlEntry? = claimHead(agentId, leaseId, selection)?.let { claim ->
+        PeekedControlEntry(
+            entry = QueuedControlEntry.Valid(claim.rawToken, 0, claim.control),
+            version = claim.version,
+            selection = claim.selection,
+        )
+    }
+
+    /**
+     * Atomically removes one exact queued element identified by [rawToken] while [leaseId] still
+     * owns the active slot (including if `signalCancel` transitioned the lease to cancelling after
+     * durable PG settlement already committed under [leaseId]). Never deletes any other element.
+     * When [expectedVersion] is non-null, requires the FIFO version to still equal [expectedVersion].
+     * @throws TurnInvalidException if [leaseId] no longer owns the live slot.
+     */
+    public suspend fun ackControl(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        rawToken: String,
+        expectedVersion: Long? = null,
+    ): Boolean = false
+
+    /**
+     * Non-destructive verification of a validated head [TurnControl.FailTurn] under [leaseId]
+     * (active or cancelling). Does not pop the element and does not mutate the lease phase;
+     * callers commit durable error storage first and then remove the exact head via [ackControl].
      *
      * @throws TurnInvalidException if the lease no longer owns the slot.
      */
     public suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
 
     public suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot
+
+    /** Versioned raw FIFO view isolating malformed entries instead of failing the entire read. */
+    public suspend fun listRawControlsWithVersion(agentId: AgentId): RawControlsSnapshot =
+        listControlsWithVersion(agentId).let { snap ->
+            RawControlsSnapshot(
+                version = snap.version,
+                entries = snap.commands.mapIndexed { idx, cmd ->
+                    QueuedControlEntry.Valid(rawToken = "", index = idx, control = cmd)
+                },
+            )
+        }
+
+    /** Atomically reads live lease, retained expired state, and active Watchdog claim presence. */
+    public suspend fun inspectTurnRecoveryState(agentId: AgentId): TurnRecoveryStatus =
+        TurnRecoveryStatus(
+            liveTurn = getTurnState(agentId) as? TurnState.Active,
+            retainedState = null,
+            hasActiveClaim = false,
+        )
 
     /**
      * Subscribe before reading the initial FIFO and version in one snapshot. Emit full snapshots;

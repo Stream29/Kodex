@@ -37,6 +37,15 @@ public data class ChildCompletionResult(
 public data class AgentCompletionResult(
     public val outcome: AgentCompletionOutcome,
     public val transitioned: Boolean,
+    public val completionEpoch: Long = 0L,
+    public val completionEventId: String? = null,
+)
+
+/** Result of a subagent reopen transaction, projecting the exact transaction's completion event ID. */
+public data class AgentReopenResult(
+    public val transitioned: Boolean,
+    public val completionEpoch: Long = 0L,
+    public val completionEventId: String? = null,
 )
 
 /** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
@@ -56,6 +65,7 @@ public data class InteractiveControlAdmissionResult(
     public val admission: ControlAdmission,
     public val reopenedAgent: Boolean = false,
     public val unarchivedSession: Boolean = false,
+    public val reopenedCompletionEventId: String? = null,
 ) {
     init {
         require(!(reopenedAgent && unarchivedSession)) {
@@ -142,6 +152,20 @@ public interface SessionApplicationService : AgentReadService {
      */
     public suspend fun reopenAgent(agentId: AgentId): Boolean
 
+    /**
+     * Same as [reopenAgent], returning the exact transaction's post-reopen `completionEpoch` and
+     * `completionEventId` without a racy follow-up read.
+     */
+    public suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult {
+        val transitioned = reopenAgent(agentId)
+        val record = getAgentRecord(agentId)
+        return AgentReopenResult(
+            transitioned = transitioned,
+            completionEpoch = record?.completionEpoch ?: 0L,
+            completionEventId = record?.completionEventId,
+        )
+    }
+
     public suspend fun completeAgent(agentId: AgentId): StoredAgent {
         completeAgent(agentId, AgentCompletionOutcome.Success, null)
         return checkNotNull(getAgentRecord(agentId))
@@ -194,5 +218,10 @@ public interface AskUserApplicationService {
     ): AskUserEntry
 
     /** Atomically writes the answer, event and (only for SteerTurn) the wakeup obligation. */
-    public suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry
+    public suspend fun answer(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+        expectedRevertClock: RevertClock? = null,
+    ): AskUserEntry
 }

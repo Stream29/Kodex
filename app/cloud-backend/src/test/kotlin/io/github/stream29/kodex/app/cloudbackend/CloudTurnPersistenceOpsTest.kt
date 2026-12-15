@@ -2,6 +2,10 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -22,7 +26,9 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxEntry
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCommandId
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -42,15 +48,23 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.jdbc.insert
+import java.sql.Connection
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 // The existing Gradle storage slice selects all cloudTurnControlEndToEndTest* suites.
 val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
@@ -59,7 +73,7 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Clou
     test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates(adminPool()) }
     test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns(adminPool()) }
 
-    test("outbox wakeups deliver background, schedule, and matching await timeouts to completed subagents without completion gating") {
+    test("outbox wakeups deliver background, schedule, and builtin await events to completed subagents without completion gating") {
         withIsolatedTurnPostgres(adminPool()) { database ->
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 0L }, onWakeup = { wakeups += it }).use { turns ->
@@ -71,33 +85,62 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Clou
                 activeStorage.appendWatchdogHistory(UnstableSnapshot(listOf(awaitRecord)))
                 turns.startTurn(activeStorage.agentId, TurnLeaseId("active-completion"))
 
-                database.jdbcDataSource.connection.use { connection ->
-                    suspend fun deliver(id: AgentId, control: TurnControl) {
-                        val entry = WakeupOutboxEntry(id, control.commandId, TurnControlJson.encodeToJsonElement(
-                            TurnControl.serializer(), control,
-                        ))
-                        deliverCloudEventWakeup(connection, entry, turns)
+                val expectedByAgent = linkedMapOf<AgentId, List<TurnControl>>()
+                val initialStateByAgent = linkedMapOf<AgentId, TurnState>()
+                for ((idx, storage) in listOf(idleStorage, activeStorage).withIndex()) {
+                    val id = storage.agentId
+                    initialStateByAgent[id] = turns.getTurnState(id)
+                    val head = storage.currentHead()
+                    val background = TurnControl.Steer(
+                        "background-${id.value}", head.revertClock, listOf(StableTerminalExitedEvent(17, "worker", "exit 0", 0)),
+                    )
+                    val awaitId = AwaitId(900L + idx)
+                    val builtinAwait = TurnControl.BuiltinAwaitEvent(
+                        commandId = waitDeliveryCommandId(awaitId),
+                        targetEpoch = head.revertClock,
+                        awaitId = awaitId,
+                        callId = awaitRecord.callId,
+                        outcome = EventOutcome.TimedOut(
+                            eventId = "await:${awaitId.value}:timeout",
+                            occurredAt = kotlin.time.Clock.System.now(),
+                        ),
+                    )
+                    val scheduled = TurnControl.Steer(
+                        "schedule-${id.value}", head.revertClock, listOf(StableScheduleEvent(1L, "nightly")),
+                    )
+                    expectedByAgent[id] = listOf(background, builtinAwait, scheduled)
+                    database.suspendTransaction {
+                        // Duplicate inserts for the same (agent_id, command_id) collapse cleanly via ON CONFLICT DO NOTHING.
+                        repeat(2) { insertWakeupOutboxInTx(database.config.schema, id, background) }
+                        repeat(2) { insertWakeupOutboxInTx(database.config.schema, id, builtinAwait) }
+                        repeat(2) { insertWakeupOutboxInTx(database.config.schema, id, scheduled) }
                     }
+                }
 
-                    for (storage in listOf(idleStorage, activeStorage)) {
-                        val id = storage.agentId
-                        val state = turns.getTurnState(id)
-                        val head = storage.currentHead()
-                        val background = TurnControl.Steer(
-                            "background-${id.value}", head.revertClock, listOf(StableTerminalExitedEvent(17, "worker", "exit 0", 0)),
-                        )
-                        repeat(2) { deliver(id, background) }
-                        val staleTimeout = TurnControl.AwaitTimeout("await-stale-${id.value}", head.revertClock, "missing-call")
-                        deliver(id, staleTimeout)
-                        val matchingTimeout = TurnControl.AwaitTimeout("await-match-${id.value}", head.revertClock, awaitRecord.callId)
-                        repeat(2) { deliver(id, matchingTimeout) }
-                        val scheduled = TurnControl.Steer(
-                            "schedule-${id.value}", head.revertClock, listOf(StableScheduleEvent(1L, "nightly")),
-                        )
-                        repeat(2) { deliver(id, scheduled) }
-                        assertEquals(listOf(background, matchingTimeout, scheduled), turns.listControlsWithVersion(id).commands)
-                        assertEquals(state, turns.getTurnState(id))
+                val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val worker = WakeupOutboxWorker(database = database, scope = workerScope, turnStore = turns)
+                try {
+                    withTimeout(5.seconds) {
+                        while (
+                            database.suspendTransaction {
+                                val jdbc = connection.connection as Connection
+                                jdbc.prepareStatement("SELECT COUNT(*) FROM pg_wakeup_outbox").use { stmt ->
+                                    stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0L }
+                                }
+                            } > 0L
+                        ) {
+                            worker.triggerWake()
+                            delay(20.milliseconds)
+                        }
                     }
+                } finally {
+                    worker.closeAndJoin()
+                    workerScope.cancel()
+                }
+
+                for ((id, expected) in expectedByAgent) {
+                    assertEquals(expected, turns.listControlsWithVersion(id).commands)
+                    assertEquals(initialStateByAgent.getValue(id), turns.getTurnState(id))
                 }
                 assertEquals(listOf(idleStorage.agentId), wakeups)
             }
@@ -184,7 +227,9 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns(
     var now = 0L
     val wakeups = mutableListOf<AgentId>()
     InMemoryTurnStore(leaseTtlMs = 10L, nowMs = { now }, onWakeup = { wakeups += it }).use { turns ->
-        val frontiers = listOf(parked, cancelling, interrupted).associate { it.agentId to it.beginTurn().second }
+        val frontiers = listOf(parked, cancelling, interrupted).associate {
+            it.agentId to it.beginTurn(leaseId = "expired-${it.agentId.value}").second
+        }
         val ids = listOf(parked.agentId, cancelling.agentId, interrupted.agentId, missing)
         val expiredClock = frontiers.getValue(parked.agentId).turnClock
         for (id in ids) {
@@ -206,10 +251,33 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns(
                 assertEquals(frontiers[id]?.turnClock ?: expiredClock, clock)
                 evictions += id
             },
-            inspectAgent = { inspectPostgresAgentSnapshot(database, it) },
+            inspectEntry = { entry -> sealAndInspectPostgresAgentSnapshot(database, entry) },
         )
         now = 11L
         assertEquals(4, watchdog.reconcileExpired())
+        // Watchdog pre-seals PG write barrier (stopped_through == turn_clock, active_lease_id == NULL) and emits Stopped(agent, turnClock).
+        for (storage in listOf(parked, cancelling, interrupted)) {
+            val expectedTurnClock = frontiers.getValue(storage.agentId).turnClock
+            val stoppedEventId = DynamicEventId.Stopped(storage.agentId, expectedTurnClock).encode()
+            database.suspendTransaction {
+                val jdbc = connection.connection as Connection
+                jdbc.prepareStatement("SELECT stopped_through, active_lease_id FROM agents WHERE agent_id = ?").use { stmt ->
+                    stmt.setInt(1, storage.agentId.value)
+                    stmt.executeQuery().use { rs ->
+                        assertTrue(rs.next())
+                        assertEquals(expectedTurnClock.value, rs.getLong(1))
+                        assertNull(rs.getString(2))
+                    }
+                }
+                jdbc.prepareStatement("SELECT occurred_at IS NOT NULL FROM dynamic_events WHERE event_id = ?").use { stmt ->
+                    stmt.setString(1, stoppedEventId)
+                    stmt.executeQuery().use { rs ->
+                        assertTrue(rs.next(), "Expected DynamicEventId.Stopped row for ${storage.agentId}")
+                        assertTrue(rs.getBoolean(1))
+                    }
+                }
+            }
+        }
         assertEquals(setOf(parked.agentId, missing), evictions)
         assertEquals(setOf(cancelling.agentId, interrupted.agentId), wakeups.toSet())
         for (id in ids) assertEquals(TurnState.NotActive, turns.getTurnState(id))

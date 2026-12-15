@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agenteventbus
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -47,25 +46,6 @@ public class AgentControlSubmission(
             ControlDeduplicationScope.System
         }
         check(admitControl(agentId, command, scope).isAccepted) { "Control command ID collision." }
-    }
-
-    /**
-     * Delivers a terminal outbox event. Returns `null` when the owner does not exist.
-     * Retry with the same [commandId] and [event]; the mailbox deduplicates within its admission window.
-     * Terminal notices are not epoch-fenced, so a revert cannot change the retry's payload.
-     */
-    public suspend fun submitTerminalExited(
-        agentId: AgentId,
-        commandId: String,
-        event: StableTerminalExitedEvent,
-    ): ControlAdmission? {
-        checkAdmission()
-        if (agents.getAgentRecord(agentId) == null) return null
-        return admitControl(
-            agentId,
-            TurnControl.Steer(commandId, targetEpoch = null, events = listOf(event)),
-            ControlDeduplicationScope.System,
-        )
     }
 
     /** Returns admission for [command]'s ID, not a settlement or proof of execution. */

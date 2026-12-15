@@ -2,17 +2,6 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import kotlinx.serialization.Serializable
-import kotlin.jvm.JvmInline
-
-/** Durable timeline generation, stored in `agents.cache_nonce`. Advances only on revert. */
-@Serializable
-@JvmInline
-public value class RevertClock(public val value: Long)
-
-/** Durable fencing token advanced atomically by each [MutableKodexAgentStorage.beginTurn]. */
-@Serializable
-@JvmInline
-public value class TurnClock(public val value: Long)
 
 /** Logical index of the latest group containing a [AgentCommitType.MainTrackTypes] record, or `-1` if none. */
 public typealias MainTrackCommitIndex = Int
@@ -31,11 +20,68 @@ public data class MainTrackFrontier(
     public val mainTrackIndex: MainTrackCommitIndex,
 )
 
+/**
+ * Authoritative durable turn barrier snapshot (`agents.turn_clock`, `agents.stopped_through`,
+ * `agents.active_lease_id`). Satisfies `0 <= stoppedThrough <= turnClock`,
+ * `turnClock - stoppedThrough <= 1`, and `(activeLeaseId == null) == (stoppedThrough == turnClock)`.
+ */
+@Serializable
+public data class TurnBarrierSnapshot(
+    public val turnClock: TurnClock,
+    public val stoppedThrough: TurnClock,
+    public val activeLeaseId: String?,
+) {
+    init {
+        require(stoppedThrough.value >= 0L && stoppedThrough.value <= turnClock.value) {
+            "Invalid turn barrier: stoppedThrough=${stoppedThrough.value}, turnClock=${turnClock.value}."
+        }
+        require(turnClock.value - stoppedThrough.value <= 1L) {
+            "Invalid turn barrier gap: stoppedThrough=${stoppedThrough.value}, turnClock=${turnClock.value}."
+        }
+        require((activeLeaseId == null) == (stoppedThrough.value == turnClock.value)) {
+            "Invalid turn barrier lease state: activeLeaseId=$activeLeaseId, stoppedThrough=${stoppedThrough.value}, turnClock=${turnClock.value}."
+        }
+    }
+
+    public val isActive: Boolean get() = stoppedThrough.value < turnClock.value
+
+    private val acceptsStandalone: Boolean
+        get() = turnClock.value == 0L || activeLeaseId == "unmanaged:${turnClock.value}"
+
+    public fun checkStartLease(leaseId: String?, expectedTurnClock: TurnClock?) {
+        if (leaseId == null && !acceptsStandalone ||
+            leaseId != null && (leaseId.isBlank() || leaseId.startsWith("unmanaged:"))
+        ) throw TurnBarrierMismatchException(expectedTurnClock, leaseId, this)
+    }
+
+    public fun checkWriteLease(leaseId: String?, expectedTurnClock: TurnClock) {
+        val allowed = if (leaseId == null) acceptsStandalone
+        else leaseId.isNotBlank() && isActive && activeLeaseId == leaseId
+        if (!allowed) throw TurnBarrierMismatchException(expectedTurnClock, leaseId, this)
+    }
+}
+
+/** Result of attempting to close a turn barrier (`stopThrough` / `stopIfLeaseMatches`). */
+public data class TurnStopResult(
+    public val turnClock: TurnClock,
+    public val stoppedThrough: TurnClock,
+    public val transitioned: Boolean,
+    public val matchedLease: Boolean,
+)
+
 /** The requested timeline generation is no longer current. */
 public class RevertClockMismatchException(
     public val expected: RevertClock,
     public val actual: RevertClock,
 ) : IllegalStateException("Revert clock mismatch: expected ${expected.value}, actual ${actual.value}.")
+
+/** The durable turn barrier rejected a turn start or fenced write due to a stale turn clock, closed barrier, or foreign lease. */
+public class TurnBarrierMismatchException(
+    public val expectedTurnClock: TurnClock?,
+    public val expectedLeaseId: String?,
+    public val actual: TurnBarrierSnapshot,
+    message: String = "Turn barrier mismatch: expected turn=${expectedTurnClock?.value}, lease=$expectedLeaseId; actual=$actual.",
+) : IllegalStateException(message)
 
 /** A turn's fenced write no longer matches the requested turn, main-track position, or replay window. */
 public class MainTrackFrontierMismatchException(

@@ -119,7 +119,6 @@ val postgresSessionGroupReadsTest by testSuite {
                 val fpBase = readSessionGroupFingerprint(cwdA, emptySet())
                 SchedulesTable.insert {
                     it[rootAgentId] = 10
-                    it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
                     it[description] = "scheduled root"
                     it[createdAt] = archivedStamp
                 }

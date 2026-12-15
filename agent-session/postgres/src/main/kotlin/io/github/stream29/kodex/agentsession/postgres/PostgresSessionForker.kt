@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentsession.postgres
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentCacheNonce
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -15,6 +14,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJso
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
+import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
+import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
+import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
+import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
+import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonArray
@@ -65,7 +69,14 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     untilExclusive: Int?,
     expectedRevertClock: RevertClock?,
 ): AgentForkTxOutcome? {
-    val sourceRevertClock = RevertClock(lockAgentCacheNonce(sourceAgentId) ?: return null)
+    // Level 1 -> Level 2: shared session-tree lock before locking source agent row.
+    val preRoot = lookupRootAgentId(sourceAgentId) ?: return null
+    acquireSessionTreeSharedLock(preRoot)
+    val lockedSource = lockAgentsAscending(mapOf(sourceAgentId to RowLockMode.Update))[sourceAgentId] ?: return null
+    if (lockedSource.rootAgentId != preRoot) {
+        throw LockOrderDriftException("Fork source $sourceAgentId root drifted from $preRoot to ${lockedSource.rootAgentId}.")
+    }
+    val sourceRevertClock = lockedSource.revertClock
     if (expectedRevertClock != null && sourceRevertClock != expectedRevertClock) {
         throw RevertClockMismatchException(expectedRevertClock, sourceRevertClock)
     }
@@ -152,8 +163,15 @@ private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<
         AgentCommitsTable.payloadJson,
         stringLiteral("\"spawn_terminal_await\""),
     )
+    val spawnTerminalPos = CustomFunction(
+        "strpos",
+        IntegerColumnType(),
+        AgentCommitsTable.payloadJson,
+        stringLiteral("\"spawn_terminal\""),
+    )
     val rewriteSnapshot = (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName) or
-        ((AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName) and ((awaitPos greater 0) or (terminalAwaitPos greater 0)))
+        ((AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName) and
+            ((awaitPos greater 0) or (terminalAwaitPos greater 0) or (spawnTerminalPos greater 0)))
 
     // PostgreSQL allocates a new surrogate id; the logical position and payload stay intact.
     AgentCommitsTable.insert(
@@ -287,17 +305,38 @@ private fun isolateForkSnapshot(wireType: String, payloadJson: String): String {
     val snapshotType = AgentCommitType.fromWireName(wireType)
     if (snapshotType != AgentCommitType.AskUserSnapshot && snapshotType != AgentCommitType.UnstableSnapshot) return payloadJson
     val items = OpenAiJsonCodec.parseToJsonElement(payloadJson) as JsonArray
-    val retained = items.filter { element ->
-        val item = element as JsonObject
-        when (snapshotType) {
-            // Completed forms remain readable, but an unanswered form cannot be answered on this fork.
-            AgentCommitType.AskUserSnapshot -> item["answer"]?.let { it != JsonNull } == true
-            // Keep the snapshot itself, including when emptied, so no previous wait can resurface.
-            else -> when ((item["type"] as? JsonPrimitive)?.contentOrNull) {
-                "await_event", "spawn_terminal_await" -> false
-                else -> true
+    var modified = false
+    val retained = buildList {
+        for (element in items) {
+            val item = element as JsonObject
+            when (snapshotType) {
+                AgentCommitType.AskUserSnapshot -> {
+                    // Completed forms remain readable, but unanswered/cancelled forms are dropped and
+                    // `resolved_epoch` MUST be stripped from every retained answer (even when size is unchanged!).
+                    val answerObj = item["answer"] as? JsonObject
+                    if (answerObj == null) {
+                        modified = true
+                        continue
+                    }
+                    if ("resolved_epoch" in answerObj) {
+                        modified = true
+                        val strippedAnswer = JsonObject(answerObj.filterKeys { it != "resolved_epoch" })
+                        add(JsonObject(item.toMutableMap().apply { put("answer", strippedAnswer) }))
+                    } else {
+                        add(item)
+                    }
+                }
+                else -> {
+                    // Keep the UnstableSnapshot row itself (including when emptied) so no earlier wait/spawn
+                    // can resurface. Strip await_event, spawn_terminal_await, and spawn_terminal (never strip
+                    // terminal_id to convert a bound/potentially-dispatched spawn back into an executable task).
+                    when ((item["type"] as? JsonPrimitive)?.contentOrNull) {
+                        "await_event", "spawn_terminal_await", "spawn_terminal" -> modified = true
+                        else -> add(item)
+                    }
+                }
             }
         }
     }
-    return if (retained.size == items.size) payloadJson else OpenAiJsonCodec.encodeToString(JsonArray.serializer(), JsonArray(retained))
+    return if (!modified) payloadJson else OpenAiJsonCodec.encodeToString(JsonArray.serializer(), JsonArray(retained))
 }

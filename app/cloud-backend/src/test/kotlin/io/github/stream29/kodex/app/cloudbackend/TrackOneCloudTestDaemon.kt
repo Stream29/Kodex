@@ -64,7 +64,7 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
         ),
         executor = executor,
         httpClient = httpClient,
-        protocolVersion = CloudBackendBuildInfo.version,
+        protocolVersion = TestBusinessProtocolVersion,
     )
     try {
         daemon.start()

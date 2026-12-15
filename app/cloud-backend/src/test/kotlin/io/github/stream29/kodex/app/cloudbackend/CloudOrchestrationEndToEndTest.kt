@@ -16,6 +16,8 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -512,7 +514,10 @@ val cloudAcpNewSessionTest by testSuite(
                             assertEquals(AgentCwd(childEnvironment.value, "/fixture"), it.agent.getWorkspace(child))
                             it.turns.completeAgent(source.agentId, BusinessRequests.CompleteAgent(source.invocationId))
                         }
-                        val completed = StableSubagentCompletedEvent(child)
+                        val completed = StableSubagentCompletedEvent(
+                            child,
+                            completionEventId = DynamicEventId.Completed(child, 0L).encode(),
+                        )
                         assertTrue(assertNotNull(repository.getAgentRecord(child)).completed)
                         val completionPrompt = peer.requests.receive()
                         assertEquals(parentOpen.bridgeId, completionPrompt.bridgeId)
@@ -1170,7 +1175,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                 )
 
                 val daemonAlpha = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = alphaToken.plaintextToken,
@@ -1186,7 +1191,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1601,7 +1606,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                 val alphaExec = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(alphaWork.absolutePath))
                 val betaExec = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(betaWork.absolutePath))
                 val daemonAlpha = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = alphaToken.plaintextToken,
@@ -1615,7 +1620,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1787,13 +1792,13 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     reconnectDelayMillis = 120L,
                 )
                 val daemonAlpha1 = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = alphaConfig,
                     executor = alphaExec1,
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1927,7 +1932,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
 
                     alphaExec2 = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(alphaWork.absolutePath))
                     daemonAlpha2 = ClientAgentDaemon(
-                        protocolVersion = CloudBackendBuildInfo.version,
+                        protocolVersion = TestBusinessProtocolVersion,
                         config = alphaConfig,
                         executor = alphaExec2,
                         httpClient = ctx.httpClient,

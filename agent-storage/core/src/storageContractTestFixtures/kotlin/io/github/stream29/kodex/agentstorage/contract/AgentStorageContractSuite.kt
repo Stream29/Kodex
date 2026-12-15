@@ -682,7 +682,9 @@ private class StorageReferenceOracle {
                     entries[pos].cancelled != null -> ActionOutcome.Failure(FailureKind.AskUserAlreadyCancelled)
                     else -> {
                         val ts = contractTs(action.stepTs)
-                        val answered = entries[pos].copy(answer = AskUserAnswer(contractAnswer(action.answerText), ts))
+                        val answered = entries[pos].copy(
+                            answer = AskUserAnswer(contractAnswer(action.answerText), ts, resolvedEpoch = RevertClock(revertClock)),
+                        )
                         val updated = entries.toMutableList().apply { set(pos, answered) }
                         appendGroup(listOf(AskUserSnapshot(updated)), ts)
                         ActionOutcome.AskResult(answered)
@@ -700,7 +702,9 @@ private class StorageReferenceOracle {
                     target == null || !target.isPending -> ActionOutcome.AskResult(null)
                     else -> {
                         val ts = contractTs(action.stepTs)
-                        val cancelled = target.copy(cancelled = AskUserCancellation(action.reason, ts))
+                        val cancelled = target.copy(
+                            cancelled = AskUserCancellation(action.reason, ts, resolvedEpoch = RevertClock(revertClock)),
+                        )
                         appendGroup(listOf(AskUserSnapshot(entries.map { if (it.askId == askId) cancelled else it })), ts)
                         ActionOutcome.AskResult(cancelled)
                     }
@@ -711,7 +715,9 @@ private class StorageReferenceOracle {
                 val ts = contractTs(action.stepTs)
                 val entries = latestAskUsers()
                 val cancelledById = entries.filter { it.isPending }.associate { entry ->
-                    entry.askId to entry.copy(cancelled = AskUserCancellation(action.reason, ts))
+                    entry.askId to entry.copy(
+                        cancelled = AskUserCancellation(action.reason, ts, resolvedEpoch = RevertClock(revertClock)),
+                    )
                 }
                 if (cancelledById.isNotEmpty()) {
                     appendGroup(listOf(AskUserSnapshot(entries.map { cancelledById[it.askId] ?: it })), ts)
@@ -788,6 +794,7 @@ private class StorageReferenceOracle {
                             val cancellation = AskUserCancellation(
                                 AskUserCancellationReason.WaiterDisconnected,
                                 RevertCancelledPlaceholderInstant,
+                                resolvedEpoch = RevertClock(revertClock),
                             )
                             val updated = retained.map { entry ->
                                 if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
@@ -1585,7 +1592,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val trailing = listOf(continuation, StableMessageCommit("Tool finished"))
             val timestamp = contractTs(4)
             val index = storage.settlePendingIfAt(
-                turn.revertClock, turn.turnClock, target, completed, timestamp, trailing, { it.copy(plan = plan) },
+                turn.revertClock, turn.turnClock, target, completed, timestamp, trailing, patchSettings = { it.copy(plan = plan) },
             )
             val expected = listOf(UnstableSnapshot(listOf(remaining)), completed, renamed.copy(plan = plan)) + trailing
 
@@ -1821,6 +1828,29 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         }
     }
 
+    test("managed turns reject missing or blank leases before and after sealing") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (_, frontier) = storage.beginTurn(leaseId = "managed")
+            for (sealed in listOf(false, true)) {
+                if (sealed) assertTrue(storage.stopTurn(frontier.turnClock, "managed").transitioned)
+                for (lease in listOf(null, "", " ")) {
+                    assertFailsWith<TurnBarrierMismatchException> { storage.beginTurn(lease) }
+                    assertFailsWith<TurnBarrierMismatchException> {
+                        storage.commitIfAt(
+                            frontier.revertClock, frontier.turnClock, null, listOf(contractUser("fenced")),
+                            expectedLeaseId = lease,
+                        )
+                    }
+                }
+                assertEquals(frontier.turnClock, storage.currentTurnBarrier().turnClock)
+            }
+        } finally {
+            fixture.close()
+        }
+    }
+
     test("concurrent beginTurn allocates distinct monotonic turnClocks and fences all earlier turns") {
         val fixture = fixtureFactory().invoke()
         try {
@@ -2019,7 +2049,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(listOf(pending, answered), storage.getAskUsersAt(before.headIndex))
 
             val cancelled = assertNotNull(storage.cancelAskUser(pending.askId, reason, contractTs(5L), before.revertClock))
-            assertEquals(pending.copy(cancelled = AskUserCancellation(reason, contractTs(5L))), cancelled)
+            assertEquals(pending.copy(cancelled = AskUserCancellation(reason, contractTs(5L), resolvedEpoch = before.revertClock)), cancelled)
             assertFalse(cancelled.isPending)
             val after = storage.currentHead()
             assertEquals(before.copy(headIndex = before.headIndex + 1), after)
@@ -2061,7 +2091,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
 
             val frontier = storage.currentMainTrackFrontier()
             val before = storage.currentHead()
-            val cancellation = AskUserCancellation(reason, contractTs(8L))
+            val cancellation = AskUserCancellation(reason, contractTs(8L), resolvedEpoch = before.revertClock)
             val expected = listOf(first.copy(cancelled = cancellation), last.copy(cancelled = cancellation))
             assertEquals(expected, storage.cancelPendingAskUsers(reason, cancellation.cancelledAt))
             val after = storage.currentHead()

@@ -15,6 +15,16 @@ import kotlin.time.Duration.Companion.seconds
 public const val BusinessHttpPrefix: String = "/api"
 /** Request header carrying the client's Kodex release version for business compatibility. */
 public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
+
+/**
+ * Formats the full `X-Kodex-Protocol` wire version enforced by the backend's HTTP 426 gate.
+ * [BusinessWireRevision] is generated from `kodex.businessWireRevision` in gradle.properties.
+ *
+ * Uses `-bw<rev>` (strictly within `[0-9A-Za-z._-]`) so already-deployed thin `kodex` launchers
+ * accept `manifest.business_protocol` during auto-update and query parameters stay URL-safe.
+ */
+public fun businessProtocolVersion(applicationVersion: String): String =
+    "$applicationVersion-bw$BusinessWireRevision"
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"
 public const val BusinessCacheControl: String = "no-store"
@@ -96,8 +106,8 @@ public enum class BusinessErrorCode(public val status: Int) {
     SESSION_HAS_RUNNING_SUBAGENTS(409), SESSION_HAS_SCHEDULES(409),
     CACHE_NONCE_MISMATCH(409), TURN_BUSY(409), OAUTH_BUSY(409), MCP_SERVER_DISABLED(409), CREDENTIAL_LABEL_CONFLICT(409),
     PROVIDER_GENERATION_CONFLICT(409),
-    ASK_ALREADY_ANSWERED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
-    COMMAND_ATTEMPT_UNCONFIRMED(409),
+    ASK_ALREADY_ANSWERED(409), ASK_ALREADY_CANCELLED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
+    COMMAND_ATTEMPT_UNCONFIRMED(409), GENERATION_EXHAUSTED(409),
     ACP_CLIENT_CONFIG_CONFLICT(409),
     ACP_CLIENT_NOT_FOUND(404),
     CONTROL_PAYLOAD_CONFLICT(409), REVERT_CLOCK_MISMATCH(409), STREAM_NOT_CURRENT(409),

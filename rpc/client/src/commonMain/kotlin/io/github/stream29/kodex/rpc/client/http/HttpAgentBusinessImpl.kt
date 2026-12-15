@@ -6,7 +6,9 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -17,12 +19,10 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.TextKey
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlin.uuid.Uuid
 
 public actual fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness =
     HttpAgentBusinessAdapter(client, preview)
@@ -108,9 +108,12 @@ private class HttpAgentBusinessAdapter(
     override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt) =
         preview.followText(agentId, nonce, textKey, offset)
 
-    override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse) {
-        kernel.submitAskUserAnswer(agentId, askId, TurnControlRequests.SubmitAskUserAnswer(Uuid.random().toString(), response))
-    }
+    override suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        expectedEpoch: RevertClock,
+        response: RequestUserInputResponse,
+    ): AskUserEntry = kernel.submitAskUserAnswer(agentId, askId, B.SubmitAnswer(expectedEpoch, response))
 }
 
 internal fun retiredAgentHttpMethod(replacement: String): Nothing =

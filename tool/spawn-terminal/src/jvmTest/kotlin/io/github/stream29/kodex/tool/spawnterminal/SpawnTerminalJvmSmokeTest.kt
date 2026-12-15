@@ -49,6 +49,8 @@ val spawnTerminalJvmSmokeTest by testSuite(
                         name = "Check native-only PTY boundary",
                         timeout = 5L,
                     ),
+                    EnvironmentTerminalRef.fromSequence(1L),
+                    "ticket-jvm-smoke",
                 )
             }
             assertTrue("native daemon" in failure.message.orEmpty())

@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -21,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -31,6 +34,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -129,6 +133,7 @@ internal class FakeAgent(
 ) {
     val turnMutex = Mutex()
     var completionStatus: AgentCompletionOutcome? = null
+    var completionEpoch: Long = 0L
     val completed get() = completionStatus != null
     var archivedAt: Instant? = null
     var updatedAt: Instant = createdAt
@@ -300,9 +305,17 @@ internal class FakeAgentBackend(
             if (agent.parentAgentId == null) rejectFakeRoute(INVALID_REQUEST)
             agent.turnMutex.withLock {
                 val reopened = agent.completed
-                agent.completionStatus = null
+                if (reopened) {
+                    if (agent.completionEpoch == Long.MAX_VALUE) rejectFakeRoute(GENERATION_EXHAUSTED)
+                    agent.completionEpoch += 1L
+                    agent.completionStatus = null
+                }
                 invalidateGroup(agent, agent.storage.getWorkspace())
-                AgentReopenReceipt(p.agentId, reopened)
+                AgentReopenReceipt(
+                    p.agentId,
+                    reopened,
+                    DynamicEventId.Completed(p.agentId, agent.completionEpoch).encode(),
+                )
             }
         }
         unary(A.countCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
@@ -393,7 +406,7 @@ internal class FakeAgentBackend(
             val actual = agent.completionStatus ?: outcome
             agent.completionStatus = actual
             invalidateGroup(agent, agent.storage.getWorkspace())
-            AgentCompletionReceipt(agentId, actual)
+            AgentCompletionReceipt(agentId, actual, DynamicEventId.Completed(agentId, agent.completionEpoch).encode())
         }
     }
 
@@ -417,7 +430,12 @@ internal class FakeAgentBackend(
                 .also { agents[id] = it; groupsNonce.update { nonce -> nonce + 1 } }
         }
         startTurnIfIdle(child)
-        return SubagentSpawnResult.Created(child.rootAgentId, checkNotNull(child.parentAgentId), child.agentId)
+        return SubagentSpawnResult.Created(
+            child.rootAgentId,
+            checkNotNull(child.parentAgentId),
+            child.agentId,
+            completionEventId = DynamicEventId.Completed(child.agentId, 0L).encode(),
+        )
     }
 
     private suspend fun requireSettings(agent: FakeAgent): KodexAgentSettings =
@@ -434,33 +452,41 @@ internal class FakeAgentBackend(
             }
         }
 
-    private data class AnswerPayload(val askId: AskId, val response: RequestUserInputResponse)
-
-    private suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
+    private suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry {
         val agent = requireAgent(agentId)
-        val payload = AnswerPayload(askId, request.response)
         return agent.turnMutex.withLock {
-            if (agent.alreadyAdmitted(request.commandId, payload)) return@withLock TurnControlAccepted(request.commandId)
             val answer = try {
-                agent.storage.answerAskUser(askId, request.response)
+                agent.storage.answerAskUser(askId, request.response, expectedRevertClock = request.expectedEpoch)
             } catch (_: AskUserEntryNotFound) {
                 rejectFakeRoute(ASK_NOT_FOUND)
             } catch (_: AskUserAlreadyAnswered) {
                 rejectFakeRoute(ASK_ALREADY_ANSWERED)
+            } catch (_: AskUserAlreadyCancelled) {
+                rejectFakeRoute(ASK_ALREADY_CANCELLED)
+            } catch (_: RevertClockMismatchException) {
+                rejectFakeRoute(REVERT_CLOCK_MISMATCH)
             }
-            agent.admissions[request.commandId] = payload
-            if (agent.parentAgentId != null && agent.completed) agent.completionStatus = null
+            if (agent.parentAgentId != null && agent.completed) {
+                if (agent.completionEpoch == Long.MAX_VALUE) rejectFakeRoute(GENERATION_EXHAUSTED)
+                agent.completionEpoch += 1L
+                agent.completionStatus = null
+            }
             if (agent.parentAgentId == null && agent.archivedAt != null) agent.archivedAt = null
+            val resolvedEpoch = answer.answer?.resolvedEpoch ?: request.expectedEpoch
             if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn) {
-                val epoch = agent.storage.currentHead().revertClock
+                val sourceEventId = DynamicEventId.Resolved(agentId, resolvedEpoch, askId).encode()
                 val steer = TurnControl.Steer(
-                    request.commandId, epoch, listOf(StableAskUserEvent(askId, answer.questions, request.response)),
+                    commandId = "ask:${agentId.value}:${resolvedEpoch.value}:${askId.value}",
+                    targetEpoch = resolvedEpoch,
+                    events = listOf(StableAskUserEvent(askId, answer.questions, request.response)),
+                    sourceEventId = sourceEventId,
+                    ownerAgentId = agentId,
                 )
                 queueLocked(agent, steer, interrupt = false)
             }
             agent.updatedAt = checkNotNull(answer.answer).answeredAt
             invalidateGroup(agent, agent.storage.getWorkspace())
-            TurnControlAccepted(request.commandId)
+            answer
         }
     }
 
@@ -543,7 +569,11 @@ internal class FakeAgentBackend(
             val interactive = command is TurnControl.Steer || command is TurnControl.Resume
             if (interactive) {
                 val reopened = agent.parentAgentId != null && agent.completed
-                if (reopened) agent.completionStatus = null
+                if (reopened) {
+                    if (agent.completionEpoch == Long.MAX_VALUE) rejectFakeRoute(GENERATION_EXHAUSTED)
+                    agent.completionEpoch += 1L
+                    agent.completionStatus = null
+                }
                 val unarchived = agent.parentAgentId == null && agent.archivedAt != null
                 if (unarchived) agent.archivedAt = null
                 if (reopened || unarchived) invalidateGroup(agent, agent.storage.getWorkspace())
@@ -669,6 +699,7 @@ internal class FakeAgentBackend(
                 }
             }
             is TurnControl.AwaitTimeout -> controlFailure("Unsupported", "The fixture does not schedule await timeouts.")
+            is TurnControl.BuiltinAwaitEvent -> controlFailure("Unsupported", "The fixture does not schedule builtin await events.")
             is TurnControl.FailTurn -> controlFailure("Unsupported", "Stop recovery is server-internal.")
             is TurnControl.Revert -> {
                 if (command.untilExclusive < 0 || command.untilExclusive.toLong() > index.toLong() + 1) {
@@ -891,6 +922,7 @@ private fun TurnControl.kind(): String = when (this) {
     is TurnControl.Compact -> "compact"
     is TurnControl.ClearPending -> "clear_pending"
     is TurnControl.AwaitTimeout -> "await_timeout"
+    is TurnControl.BuiltinAwaitEvent -> "builtin_await_event"
     is TurnControl.FailTurn -> "fail_turn"
     is TurnControl.ReconfigureExecution -> "reconfigure_execution"
     is TurnControl.Revert -> "revert"

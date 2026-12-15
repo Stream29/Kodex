@@ -101,8 +101,10 @@ val cloudSessionTitleEndToEndTest by testSuite(compartment = { TestCompartment.R
                         releaseResponses.complete(Unit)
                         turns.subscribeTurnState(responses).first { it == TurnState.NotActive }
                         val storage = repo.getAgentStorage(responses) as MutableKodexAgentStorage
-                        val frontier = storage.currentMainTrackFrontier()
-                        storage.revertTo(frontier.revertClock, frontier.turnClock, 0)
+                        val revertLease = "test-title-revert"
+                        val (_, frontier) = storage.beginTurn(revertLease)
+                        storage.revertTo(frontier.revertClock, frontier.turnClock, 0, expectedLeaseId = revertLease)
+                        storage.stopTurn(frontier.turnClock, revertLease)
                         assertEquals("Session 42", read.getSessionName(responses))
 
                         http.submitToA15(ctx, acp, "Name the ACP session")

@@ -143,8 +143,9 @@ val v8ToV9MigrationTest by testSuite {
             }
 
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
             assertEquals(9L, db.scalarLongV9("SELECT version FROM schema_version"))
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
 
             // Re-running v8-to-v9 must fail closed.
             val (retryCode, retryOutput) = db.psqlMigration(v8ToV9Migration)
@@ -282,6 +283,7 @@ val v8ToV9MigrationTest by testSuite {
 
             val schema = sql.schema()
             val declaredAgentsCols = schema.relations.single { it.name == "agents" }.columns.map { it.name }
+            val v10AddedAgentCols = setOf("completion_epoch", "stopped_through", "active_lease_id")
             val actualAgentsCols = db.transaction {
                 exec(
                     """
@@ -292,8 +294,7 @@ val v8ToV9MigrationTest by testSuite {
                     """.trimIndent(),
                 ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
             }.orEmpty()
-            assertEquals(actualAgentsCols.size, declaredAgentsCols.size)
-            assertEquals(actualAgentsCols.toSet(), declaredAgentsCols.toSet())
+            assertEquals(declaredAgentsCols.toSet() - v10AddedAgentCols, actualAgentsCols.toSet())
 
             val declaredViewCols = schema.relations.single { it.name == "session_catalog_view" }.columns.map { it.name }
             val actualViewCols = db.transaction {

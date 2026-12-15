@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -172,10 +173,15 @@ public interface ProviderHost {
         replayThrough: Int? = null,
     ): Int
 
-    /** Appends under both durable clocks, merging any settings patch with the current settings. */
+    /**
+     * Appends under both durable clocks, merging any settings patch with the current settings.
+     * When [pendingDrafts] is non-null, durable storage materializes unanchored await intents
+     * against the authoritative storage clock inside the write transaction.
+     */
     public suspend fun append(
         commits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
+        pendingDrafts: List<PendingToolDraft>? = null,
     ): Int
 
     /** Adds to the latest pending snapshot under both durable clocks. */

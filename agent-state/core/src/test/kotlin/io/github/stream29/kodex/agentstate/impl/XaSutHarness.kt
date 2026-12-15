@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
@@ -98,7 +99,7 @@ internal class XaSut(
         cancelledByAction = emptyList()
         when (action) {
             XaAction.BeginTurn -> {
-                currentLeaseId?.let { turnStore.releaseAndWake(OracleAgentId, it) }
+                currentLeaseId?.let { turnStore.releaseAndWake(OracleAgentId, it, stopSettled = true) }
                 val leaseId = TurnLeaseId("lease-${++leaseSeq}")
                 turnStore.startTurn(OracleAgentId, leaseId)
                 val (_, frontier) = storage.beginTurn()
@@ -294,11 +295,21 @@ internal class XaSut(
             val storage: MutableKodexAgentStorage = when (mutant) {
                 MutantKind.BrokenTurnClockFence -> object : MutableKodexAgentStorage by baseStorage {
                     override suspend fun commitIfAt(
-                        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?, commits: List<AgentCommit>, timestamp: Instant, replayThrough: Int?,
+                        revertClock: RevertClock,
+                        turnClock: TurnClock,
+                        mainTrackIndex: MainTrackCommitIndex?,
+                        commits: List<AgentCommit>,
+                        timestamp: Instant,
+                        replayThrough: Int?,
+                        expectedLeaseId: String?,
+                        pendingDrafts: List<PendingToolDraft>?,
+                        sourceEventIds: Map<Int, String>,
                     ): Int {
                         val actual = baseStorage.currentMainTrackFrontier()
                         val effective = if (revertClock == actual.revertClock && mainTrackIndex == actual.mainTrackIndex) actual.turnClock else turnClock
-                        return baseStorage.commitIfAt(revertClock, effective, mainTrackIndex, commits, timestamp, replayThrough)
+                        return baseStorage.commitIfAt(
+                            revertClock, effective, mainTrackIndex, commits, timestamp, replayThrough, expectedLeaseId, pendingDrafts, sourceEventIds,
+                        )
                     }
                 }
                 MutantKind.ATrackAdvancesMainTrack -> object : MutableKodexAgentStorage by baseStorage {

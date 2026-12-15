@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
@@ -267,7 +268,12 @@ internal suspend fun executeCliDaemonCommand(
             }
             executeClientAgentRegister(registration, output = output, env = env)
         }
-        CliCommandId.DaemonRun -> executeClientAgentRun(options, GeneratedKodexApplicationVersion, output = output, env = env)
+        CliCommandId.DaemonRun -> executeClientAgentRun(
+            options,
+            businessProtocolVersion(GeneratedKodexApplicationVersion),
+            output = output,
+            env = env,
+        )
         else -> error("Not a daemon command: ${command.staticId}")
     }
 }
@@ -287,7 +293,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
         foreground = command.arguments.flag("--foreground"),
         allowInsecureLocal = command.arguments.flag("--allow-insecure-local"),
     ),
-    protocolVersion = GeneratedKodexApplicationVersion,
+    protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
     output = output,
     env = env,
 )

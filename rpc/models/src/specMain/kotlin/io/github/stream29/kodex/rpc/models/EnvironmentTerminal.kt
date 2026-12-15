@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -37,6 +39,7 @@ public sealed interface TerminalLifecycle {
 
 /** Directory entry. Output and lease updates do not change this projection. */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 public data class EnvironmentTerminalSummary(
     public val ref: EnvironmentTerminalRef,
     public val environmentId: String,
@@ -50,10 +53,14 @@ public data class EnvironmentTerminalSummary(
     public val createdAt: Instant,
     /** Explicit `--ttl` deadline, independent of the active lease and retained output lifetime. */
     public val hardDeadlineAt: Instant? = null,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("exited_event_id")
+    public val exitedEventId: String = DynamicEventId.Exited(ref).encode(),
 )
 
 /** Point-in-time metadata and output accounting for a single terminal. */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 public data class EnvironmentTerminalDetails(
     public val ref: EnvironmentTerminalRef,
     public val environmentId: String,
@@ -70,6 +77,9 @@ public data class EnvironmentTerminalDetails(
     public val retainedStartOffset: ULong,
     /** Explicit `--ttl` deadline, independent of the active lease and retained output lifetime. */
     public val hardDeadlineAt: Instant? = null,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("exited_event_id")
+    public val exitedEventId: String = DynamicEventId.Exited(ref).encode(),
 )
 
 @Serializable
@@ -107,6 +117,9 @@ public data class EnvironmentTerminalOutputResult(
     public val truncated: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val shell: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    @SerialName("exited_event_id")
+    public val exitedEventId: String = DynamicEventId.Exited(ref).encode(),
 )
 
 @Serializable

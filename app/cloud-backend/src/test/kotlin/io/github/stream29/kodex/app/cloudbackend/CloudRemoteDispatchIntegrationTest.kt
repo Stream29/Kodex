@@ -834,9 +834,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     } }
                     assertRejected("$envBName:/new", "TargetUnavailable")
                     val exec = assertNotNull(owner.runtime.spawnTerminalClient)
-                    val started = exec.spawnTerminal(SpawnTerminalArguments(
-                        "printf ok", "Check daemon", timeout = 0, notifyOnExit = false,
-                    ))
+                    val started = exec.spawnTerminal(
+                        SpawnTerminalArguments(
+                            "printf ok", "Check daemon", timeout = 0, notifyOnExit = false,
+                        ),
+                        EnvironmentTerminalRef.random(),
+                        UUID.randomUUID().toString(),
+                    )
                     withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
                         handleOperation = { op ->
                             if (op is EnvironmentOperation.StatFile)
@@ -903,7 +907,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             // Start a live terminal on environment A; cross-env switch must retire it.
                             val owner = services.sessionRepository.open(created)
                             val execClient = assertIs<RemoteSpawnTerminalClient>(owner.runtime.spawnTerminalClient)
-                            val termA = execClient.spawnTerminal(SpawnTerminalArguments("cat", "ws-term-a", timeout = 0, notifyOnExit = false))
+                            val termA = execClient.spawnTerminal(
+                                SpawnTerminalArguments("cat", "ws-term-a", timeout = 0, notifyOnExit = false),
+                                EnvironmentTerminalRef.random(),
+                                UUID.randomUUID().toString(),
+                            )
                             val termAId = termA.terminalId
 
                             // Same logical path across environment A -> B succeeds atomically and moves group.
@@ -988,7 +996,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             setCwd(childId, b, childDir)
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
-                            val childTerm = childExec.spawnTerminal(SpawnTerminalArguments("cat", "child-terminal", timeout = 0, notifyOnExit = false))
+                            val childTerm = childExec.spawnTerminal(
+                                SpawnTerminalArguments("cat", "child-terminal", timeout = 0, notifyOnExit = false),
+                                EnvironmentTerminalRef.random(),
+                                UUID.randomUUID().toString(),
+                            )
                             assertEquals("B", spawnedOn.last())
                             assertEquals(b.value, store.get(childTerm.terminalId)?.environmentId)
                             assertEquals(listOf(b.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
@@ -1278,7 +1290,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                 // 5. Handshake rejections on /agent/v1/connect -> HandshakeRejected + zero registration
                 val baseHello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -1356,7 +1368,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     baseWs,
                     agent.plaintextToken,
                     EnvironmentControlFrame.AgentHello(
-                        CloudBackendBuildInfo.version, handle.backendInstanceId, id,
+                        TestBusinessProtocolVersion, handle.backendInstanceId, id,
                         "MCP Workstation", OsPlatform.Linux, "mcp-host", FixtureKodexHome,
                     ),
                     consumeInitialEmptyStdioSync = false,
@@ -1472,7 +1484,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                 // 2. Connect Agent without capability negotiation
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -1728,7 +1740,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val envId = EnvironmentId("env-disconnect")
                 val agentTok = tokenStore.createToken("disc-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -1826,7 +1838,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val envId = EnvironmentId("env-preempt")
                 val agentTok = tokenStore.createToken("preempt-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -1926,7 +1938,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val envId = EnvironmentId("env-cancel")
                 val agentTok = tokenStore.createToken("cancel-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -1992,7 +2004,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val frontendTok = tokenStore.createToken("rev-fe", TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken("rev-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
@@ -2075,7 +2087,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val tokB = tokenStore.createToken("agent-b", TokenRole.EnvironmentAgent, envB)
 
                 val helloA = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = CloudBackendBuildInfo.version,
+                    protocolVersion = TestBusinessProtocolVersion,
                     kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envA,
@@ -2242,7 +2254,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         baseWs,
                         tokMac.plaintextToken,
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = CloudBackendBuildInfo.version,
+                            protocolVersion = TestBusinessProtocolVersion,
                             kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envMac,
@@ -2257,7 +2269,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         baseWs,
                         tokLinux.plaintextToken,
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = CloudBackendBuildInfo.version,
+                            protocolVersion = TestBusinessProtocolVersion,
                             kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envLinux,
@@ -2371,7 +2383,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     }
                     daemonWs.sendControlFrame(
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = CloudBackendBuildInfo.version,
+                            protocolVersion = TestBusinessProtocolVersion,
                             kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envId,
@@ -2664,15 +2676,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                                         "BEFORE_SWITCH" in it.slice.renderedBytes().decodeToString()
                                     }
 
+                                    val parkedAwaitId = assertNotNull(parkedPending.awaitId)
                                     fun hasTimeout(): Boolean = database.jdbcDataSource.connection.use { c ->
                                         c.prepareStatement(
-                                            "select 1 from pg_wakeup_outbox where agent_id = ? and command_id = ?",
+                                            "select 1 from scheduled_jobs where kind = 'await.expire' and job_key = ?",
                                         ).use { statement ->
-                                            statement.setInt(1, agentId.value)
-                                            statement.setString(
-                                                2,
-                                                "await-timeout:${parkedHead.revertClock.value}:${parkedPending.callId}",
-                                            )
+                                            statement.setString(1, parkedAwaitId.value.toString())
                                             statement.executeQuery().use { it.next() }
                                         }
                                     }

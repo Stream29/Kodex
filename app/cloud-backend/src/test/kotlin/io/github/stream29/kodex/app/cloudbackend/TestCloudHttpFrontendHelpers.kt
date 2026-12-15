@@ -81,7 +81,16 @@ internal class TestBusinessPorts(val http: BusinessHttpClient) {
 
 internal suspend fun MutableKodexAgentStorage.seedCommits(vararg commits: AgentCommit): Int {
     val frontier = currentMainTrackFrontier()
-    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+    if (frontier.turnClock.value == 0L) {
+        return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+    }
+    val lease = "seed-commits-${UUID.randomUUID()}"
+    val (_, next) = beginTurn(lease)
+    return try {
+        commitIfAt(next.revertClock, next.turnClock, next.mainTrackIndex, commits.toList(), expectedLeaseId = lease)
+    } finally {
+        stopTurn(next.turnClock, lease)
+    }
 }
 
 internal suspend fun StatelessAgentBusiness.submitTestInput(agentId: AgentId, text: String) =

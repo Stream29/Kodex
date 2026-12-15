@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ContentItem
@@ -102,7 +103,10 @@ public object BusinessRequests {
     @Serializable public data class Submit(
         public val content: List<ContentItem>, public val expectedInvocationId: String? = null,
     )
-    @Serializable public data class SubmitAnswer(public val response: RequestUserInputResponse)
+    @Serializable public data class SubmitAnswer(
+        public val expectedEpoch: RevertClock,
+        public val response: RequestUserInputResponse,
+    )
     @Serializable public data class CreateAsk(
         public val arguments: RequestUserInputArgs,
         public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,

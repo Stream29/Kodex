@@ -3,18 +3,22 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import kotlin.uuid.Uuid
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
@@ -23,6 +27,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
 import kotlinx.datetime.TimeZone
@@ -127,6 +132,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 internal const val FixtureDaemonId: String = "fixture-daemon"
@@ -161,14 +167,16 @@ internal suspend fun BackendGlobalService.spawnTestSession(
 internal class TestScheduleRepository(
     private val beforeListDue: suspend () -> Unit = {},
     private val isChildAgent: suspend (AgentId) -> Boolean = { false },
+    private val clock: Clock = Clock.System,
 ) : ScheduleRepository {
     private val mutex = Mutex()
     private val rows = LinkedHashMap<Long, ScheduleRecord>()
+    private val fireSeqs = LinkedHashMap<Long, Long>()
     private var nextId = 1L
     internal var onScheduleCreated: (suspend (AgentId) -> Unit)? = null
 
     private val _nextTriggerAt = MutableStateFlow<Instant?>(null)
-    override val nextTriggerAt: StateFlow<Instant?> = _nextTriggerAt.asStateFlow()
+    val nextTriggerAt: StateFlow<Instant?> = _nextTriggerAt.asStateFlow()
 
     private val _changesNonce = MutableStateFlow(0L)
     override val changesNonce: StateFlow<Long> = _changesNonce.asStateFlow()
@@ -179,17 +187,28 @@ internal class TestScheduleRepository(
 
     override suspend fun create(
         agentId: AgentId,
-        triggerAt: Instant,
-        cron: String?,
+        trigger: ScheduleTriggerSpec,
         description: String,
-        createdAt: Instant,
+        zone: TimeZone,
     ): ScheduleRecord {
         if (isChildAgent(agentId)) throw NonRootScheduleTargetException(agentId)
-        if (cron != null) nextCronTriggerAt(CronExpression(cron), createdAt, TimeZone.currentSystemDefault())
+        val now = clock.now()
+        val (triggerAt, cron, zoneId) = resolveTrigger(trigger, now, zone)
         onScheduleCreated?.invoke(agentId)
         return mutex.withLock {
-            val record = ScheduleRecord(nextId++, agentId, triggerAt, cron, description, createdAt)
-            rows[record.scheduleId] = record
+            val id = nextId++
+            val record = ScheduleRecord(
+                scheduleId = id,
+                agentId = agentId,
+                triggerAt = triggerAt,
+                cron = cron,
+                description = description,
+                createdAt = now,
+                zoneId = zoneId,
+                nextFireEventId = DynamicEventId.Fired(id, 1L).encode(),
+            )
+            rows[id] = record
+            fireSeqs[id] = 1L
             publishLocked()
             record
         }
@@ -209,22 +228,31 @@ internal class TestScheduleRepository(
         rows.values.sortedWith(compareBy<ScheduleRecord> { it.triggerAt }.thenBy { it.scheduleId })
     }
 
-    override suspend fun update(scheduleId: Long, edit: (ScheduleRecord) -> ScheduleRecord): ScheduleRecord? =
-        mutex.withLock {
-            val existing = rows[scheduleId] ?: return@withLock null
-            val edited = edit(existing)
-            edited.cron?.let { nextCronTriggerAt(CronExpression(it), existing.createdAt, TimeZone.currentSystemDefault()) }
-            val updated = existing.copy(
-                triggerAt = edited.triggerAt,
-                cron = edited.cron,
-                description = edited.description,
+    override suspend fun update(
+        scheduleId: Long,
+        trigger: ScheduleTriggerSpec?,
+        description: String?,
+        zone: TimeZone,
+    ): ScheduleRecord? = mutex.withLock {
+        val existing = rows[scheduleId] ?: return@withLock null
+        val updated = if (trigger != null) {
+            val (triggerAt, cron, zoneId) = resolveTrigger(trigger, clock.now(), zone)
+            existing.copy(
+                triggerAt = triggerAt,
+                cron = cron,
+                zoneId = zoneId,
+                description = description ?: existing.description,
+                deadLetterError = null,
             )
-            rows[scheduleId] = updated
-            publishLocked()
-            updated
+        } else {
+            existing.copy(description = description ?: existing.description)
         }
+        rows[scheduleId] = updated
+        publishLocked()
+        updated
+    }
 
-    override suspend fun listDue(now: Instant): List<ScheduleRecord> {
+    suspend fun listDue(now: Instant): List<ScheduleRecord> {
         beforeListDue()
         return mutex.withLock {
             rows.values.filter { it.triggerAt <= now }
@@ -232,22 +260,47 @@ internal class TestScheduleRepository(
         }
     }
 
-    override suspend fun advance(scheduleId: Long, nextTriggerAt: Instant): Boolean = mutex.withLock {
+    suspend fun advance(scheduleId: Long, nextTriggerAt: Instant): Boolean = mutex.withLock {
         val existing = rows[scheduleId] ?: return@withLock false
-        rows[scheduleId] = existing.copy(triggerAt = nextTriggerAt)
+        val nextSeq = (fireSeqs[scheduleId] ?: 1L) + 1L
+        fireSeqs[scheduleId] = nextSeq
+        rows[scheduleId] = existing.copy(
+            triggerAt = nextTriggerAt,
+            nextFireEventId = DynamicEventId.Fired(scheduleId, nextSeq).encode(),
+        )
         publishLocked()
         true
     }
 
     override suspend fun delete(scheduleId: Long): Boolean = mutex.withLock {
         val removed = rows.remove(scheduleId) != null
+        fireSeqs.remove(scheduleId)
         if (removed) publishLocked()
         removed
     }
 
     suspend fun deleteForAgents(agentIds: Set<AgentId>) = mutex.withLock {
+        val removedIds = rows.values.filter { it.agentId in agentIds }.map { it.scheduleId }
         val removed = rows.values.removeAll { it.agentId in agentIds }
+        removedIds.forEach(fireSeqs::remove)
         if (removed) publishLocked()
+    }
+
+    private fun resolveTrigger(
+        trigger: ScheduleTriggerSpec,
+        now: Instant,
+        zone: TimeZone,
+    ): Triple<Instant, String?, String?> = when (trigger) {
+        is ScheduleTriggerSpec.At -> Triple(trigger.triggerAt, null, null)
+        is ScheduleTriggerSpec.DelaySeconds -> {
+            require(trigger.seconds > 0L) { "Schedule delay must be a positive number of seconds: ${trigger.seconds}" }
+            Triple(now + trigger.seconds.seconds, null, null)
+        }
+        is ScheduleTriggerSpec.Cron -> {
+            val trimmed = trigger.expression.trim()
+            val next = nextCronTriggerAt(CronExpression(trimmed), now, zone)
+            Triple(next, trimmed, zone.id)
+        }
     }
 
     private fun publishLocked() {
@@ -316,9 +369,15 @@ internal class StatelessTestSessionRepository(
             commits: List<AgentCommit>,
             timestamp: Instant,
             replayThrough: Int?,
+            expectedLeaseId: String?,
+            pendingDrafts: List<PendingToolDraft>?,
+            sourceEventIds: Map<Int, String>,
         ): Int {
             val prev = mutex.withLock { cwds[agentIdValue] }
-            val index = raw.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough)
+            val index = raw.commitIfAt(
+                revertClock, turnClock, mainTrackIndex, commits, timestamp, replayThrough,
+                expectedLeaseId, pendingDrafts, sourceEventIds,
+            )
             val next = raw.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev
             afterWrite(prev, next)
             return index
@@ -328,21 +387,27 @@ internal class StatelessTestSessionRepository(
             expectedRevertClock: RevertClock,
             expectedTurnClock: TurnClock,
             commitIndex: Int,
+            expectedLeaseId: String?,
         ): TimelineHead {
             val prev = mutex.withLock { cwds[agentIdValue] }
-            val head = raw.revertTo(expectedRevertClock, expectedTurnClock, commitIndex)
+            val head = raw.revertTo(expectedRevertClock, expectedTurnClock, commitIndex, expectedLeaseId)
             val next = raw.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev
             afterWrite(prev, next)
             return head
         }
 
         override suspend fun patchSettingsIfAt(
-            expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,
-            timestamp: Instant, transform: (KodexAgentSettings) -> KodexAgentSettings?,
+            expectedRevertClock: RevertClock,
+            expectedTurnClock: TurnClock?,
+            trailingCommits: List<AgentCommit>,
+            timestamp: Instant,
+            expectedLeaseId: String?,
+            transform: (KodexAgentSettings) -> KodexAgentSettings?,
         ): Int? {
             val prev = mutex.withLock { cwds[agentIdValue] }
-            return raw.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
-                ?.also { afterWrite(prev, raw.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev) }
+            return raw.patchSettingsIfAt(
+                expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, expectedLeaseId, transform,
+            )?.also { afterWrite(prev, raw.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev) }
         }
 
         override suspend fun createAskUser(
@@ -365,7 +430,12 @@ internal class StatelessTestSessionRepository(
                 val record = records[agentIdValue]
                 if (record != null) {
                     val reopened = record.parentAgentId != null && record.completed
-                    if (reopened) records[agentIdValue] = record.copy(completionStatus = null)
+                    if (reopened) {
+                        records[agentIdValue] = record.copy(
+                            completionStatus = null,
+                            completionEpoch = record.completionEpoch + 1L,
+                        )
+                    }
                     val unarchived = record.parentAgentId == null && archivedAt.remove(agentIdValue) != null
                     cwds[record.rootAgentId].takeIf { reopened || unarchived }
                 } else {
@@ -536,11 +606,12 @@ internal class StatelessTestSessionRepository(
             if (admission != ControlAdmission.Accepted) {
                 return@withLock InteractiveControlAdmissionResult(admission) to null
             }
-            val reopened = if (record.parentAgentId != null && record.completed) {
-                records[agentId] = record.copy(completionStatus = null)
-                true
+            val (reopened, reopenedEventId) = if (record.parentAgentId != null && record.completed) {
+                val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
+                records[agentId] = updated
+                true to updated.completionEventId
             } else {
-                false
+                false to null
             }
             val unarchived = record.parentAgentId == null && archivedAt.remove(agentId) != null
             val affected = cwds[record.rootAgentId].takeIf { reopened || unarchived }
@@ -548,6 +619,7 @@ internal class StatelessTestSessionRepository(
                 admission = admission,
                 reopenedAgent = reopened,
                 unarchivedSession = unarchived,
+                reopenedCompletionEventId = reopenedEventId,
             ) to affected
         }
         changedCwd?.let { onGroupsChanged(setOf(it)) }
@@ -589,36 +661,46 @@ internal class StatelessTestSessionRepository(
             }
             val transitioned = !child.completed
             val actual = child.completionStatus ?: outcome
+            val completionEpoch = child.completionEpoch
+            val completionEventId = DynamicEventId.Completed(agentId, completionEpoch).encode()
             records[agentId] = child.copy(completionStatus = actual)
             if (transitioned) {
                 val epoch = storages.getValue(parentId).currentHead().revertClock
                 turnStore.enqueueControl(
                     parentId,
                     TurnControl.Steer(
-                        "agent:${agentId.value}:completed:${Uuid.random()}", epoch,
-                        listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
+                        commandId = "event:$completionEventId",
+                        targetEpoch = epoch,
+                        events = listOf(StableSubagentCompletedEvent(agentId, outcome, reason, completionEventId)),
+                        sourceEventId = completionEventId,
+                        ownerAgentId = parentId,
                     ),
                     ControlDeduplicationScope.System,
                 )
             }
-            AgentCompletionResult(actual, transitioned) to
+            AgentCompletionResult(actual, transitioned, completionEpoch, completionEventId) to
                 cwds[child.rootAgentId].takeIf { transitioned }
         }
         cwd?.let { onGroupsChanged(setOf(it)) }
         return result
     }
 
-    override suspend fun reopenAgent(agentId: AgentId): Boolean {
+    override suspend fun reopenAgent(agentId: AgentId): Boolean = reopenAgentWithResult(agentId).transitioned
+
+    override suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult {
         checkAdmission()
-        val cwd = mutex.withLock {
-            val record = records[agentId] ?: return false
+        val (result, cwd) = mutex.withLock {
+            val record = records[agentId] ?: return AgentReopenResult(false)
             require(record.parentAgentId != null) { "Root Session $agentId cannot be reopened." }
-            if (!record.completed) return false
-            records[agentId] = record.copy(completionStatus = null)
-            cwds.getValue(record.rootAgentId)
+            if (!record.completed) {
+                return AgentReopenResult(false, record.completionEpoch, record.completionEventId)
+            }
+            val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
+            records[agentId] = updated
+            AgentReopenResult(true, updated.completionEpoch, updated.completionEventId) to cwds.getValue(record.rootAgentId)
         }
         onGroupsChanged(setOf(cwd))
-        return true
+        return result
     }
 
     override suspend fun createAgentFork(
@@ -802,7 +884,7 @@ internal class InMemoryBackendPersistence(
     private val checkAdmission: () -> Unit = {},
     turnStore: TurnStore = dependencies.turnStore ?: InMemoryTurnStore(),
     scheduleRepositoryFactory: (isChildAgent: suspend (AgentId) -> Boolean) -> TestScheduleRepository = { isChild ->
-        TestScheduleRepository(isChildAgent = isChild)
+        TestScheduleRepository(isChildAgent = isChild, clock = dependencies.clock)
     },
     override val agentSql: BackendAgentSqlService? = null,
     override val acpClientConfigService: AcpClientConfigService? = null,
@@ -1143,11 +1225,21 @@ internal class InMemoryBackendPersistence(
                                 scheduleRepository.delete(record.scheduleId)
                                 false
                             } else {
-                                eventBus.submitScheduleTrigger(
+                                val eventId = record.nextFireEventId
+                                    ?: DynamicEventId.Fired(record.scheduleId, 1L).encode()
+                                val targetEpoch = eventBus.controlSubmission.targetEpoch(agentId)
+                                val admission = eventBus.controlSubmission.submitControl(
                                     agentId = agentId,
-                                    scheduleId = record.scheduleId,
-                                    description = record.description,
+                                    command = TurnControl.Steer(
+                                        commandId = "event:$eventId:${agentId.value}",
+                                        targetEpoch = targetEpoch,
+                                        events = listOf(StableScheduleEvent(record.scheduleId, record.description)),
+                                        sourceEventId = eventId,
+                                        ownerAgentId = agentId,
+                                    ),
+                                    deduplicationScope = ControlDeduplicationScope.System,
                                 )
+                                check(admission.isAccepted) { "Schedule trigger control admission rejected: $admission" }
                                 true
                             }
                         } catch (cancellation: CancellationException) {
@@ -1176,7 +1268,7 @@ internal class InMemoryBackendPersistence(
                                     nextCronTriggerAt(
                                         CronExpression(cronExpr),
                                         maxOf(fireTime, record.triggerAt),
-                                        TimeZone.currentSystemDefault(),
+                                        record.zoneId?.let(TimeZone::of) ?: TimeZone.currentSystemDefault(),
                                     )
                                 } catch (cancellation: CancellationException) {
                                     throw cancellation

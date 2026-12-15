@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
@@ -13,7 +14,9 @@ import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.postgresAskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.FireScheduleJob
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
+import io.github.stream29.kodex.agentschedule.postgres.bindScheduleJob
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
@@ -22,6 +25,10 @@ import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.bindDynamicEventJobs
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensureCollectEventsJobScheduled
+import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -36,25 +43,54 @@ import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
+import io.github.stream29.kodex.scheduler.contract.EngineOptions
+import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
+import io.github.stream29.kodex.scheduler.postgres.PgTransactionRunner
+import io.github.stream29.kodex.scheduler.postgres.SchedulerDiagnostic
+import io.github.stream29.kodex.scheduler.postgres.postgresScheduler
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.time.Duration.Companion.seconds
+
+private val persistenceLogger = KotlinLogging.logger {}
+
+private val DefaultSchedulerEngineOptions: EngineOptions = EngineOptions(
+    capacity = 16,
+    lease = 30.seconds,
+    heartbeat = 10.seconds,
+    rescan = 2.seconds,
+)
+
+private val persistenceBySessionRepo: ConcurrentHashMap<KodexSessionRepository, PostgresBackendPersistence> =
+    ConcurrentHashMap()
+
+internal fun lookupPostgresPersistence(sessionRepository: KodexSessionRepository): PostgresBackendPersistence? =
+    persistenceBySessionRepo[sessionRepository]
 
 /** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database]. */
 public suspend fun createPostgresBackendPersistence(
@@ -102,6 +138,7 @@ public suspend fun createPostgresBackendPersistence(
         readCompletionStatus = { sessions.getAgentRecord(it)?.completionStatus },
         shellRepository = shellRepository,
     )
+    val listenHub = PostgresListenHub(database = database, scope = persistenceScope)
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
@@ -121,11 +158,14 @@ public suspend fun createPostgresBackendPersistence(
             ),
             onDeleteInTransaction = { tx, _ ->
                 schedules.notifyChangesInTransaction(tx)
-                suspend { schedules.refreshNextTriggerAt() }
+                suspend { schedules.bumpChangesNonce() }
             },
         )
     } catch (failure: Throwable) {
-        withContext(NonCancellable) { persistenceScope.cancelAndJoin() }
+        withContext(NonCancellable) {
+            runCatching { listenHub.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
+            runCatching { persistenceScope.cancelAndJoin() }.onFailure { failure.addSuppressed(it) }
+        }
         throw failure
     }
     try {
@@ -136,13 +176,49 @@ public suspend fun createPostgresBackendPersistence(
                 persistenceScope.ensureActive()
                 checkAdmission()
             },
+            scheduleWakeups = listenHub.scheduleWakeups,
         )
     } catch (failure: Throwable) {
         withContext(NonCancellable) {
             runCatching { sessions.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
+            runCatching { listenHub.closeAndJoin() }.onFailure { failure.addSuppressed(it) }
             runCatching { persistenceScope.cancelAndJoin() }.onFailure { failure.addSuppressed(it) }
         }
         throw failure
+    }
+    val deadLetters = MutableSharedFlow<SchedulerDiagnostic.DeadLettered>(extraBufferCapacity = 64)
+    val schedulerEngine = postgresScheduler(
+        transactions = object : PgTransactionRunner {
+            override suspend fun <R> write(block: JdbcTransaction.() -> R): R =
+                database.suspendTransactionRetryingDrift(dispatcher, block = block)
+        },
+        connections = database.jdbcDataSource,
+        schema = database.config.schema,
+        options = DefaultSchedulerEngineOptions,
+        diagnostics = { diagnostic ->
+            when (diagnostic) {
+                is SchedulerDiagnostic.DeadLettered -> {
+                    if (!deadLetters.tryEmit(diagnostic)) {
+                        persistenceScope.launch { deadLetters.emit(diagnostic) }
+                    }
+                    persistenceLogger.error {
+                        "L0 scheduler job dead-lettered: kind=${diagnostic.record.id.kind.value}, " +
+                            "key=${diagnostic.record.id.key.value}, fireSeq=${diagnostic.record.id.version.fireSeq}, " +
+                            "attempt=${diagnostic.record.attempt}, error=${diagnostic.record.lastError}"
+                    }
+                    if (diagnostic.record.id.kind == FireScheduleJob.kind) {
+                        schedules.bumpChangesNonce()
+                    }
+                }
+                is SchedulerDiagnostic.ListenerStatusChanged -> {
+                    persistenceLogger.debug { "L0 scheduler listener status changed: ${diagnostic.status}" }
+                }
+            }
+        },
+        externalWakeups = listenHub.schedulerWakeups,
+    ) {
+        bindDynamicEventJobs(schema = database.config.schema)
+        bindScheduleJob(schema = database.config.schema)
     }
     return PostgresBackendPersistence(
         persistenceScope = persistenceScope,
@@ -150,6 +226,9 @@ public suspend fun createPostgresBackendPersistence(
         dependencies = effectiveDependencies,
         sessions = sessions,
         schedules = schedules,
+        listenHub = listenHub,
+        schedulerDeadLetters = deadLetters.asSharedFlow(),
+        schedulerEngine = schedulerEngine,
         checkAdmission = checkAdmission,
         dispatcher = dispatcher,
         environmentBridge = activeBridge,
@@ -166,6 +245,9 @@ internal class PostgresBackendPersistence(
     private val dependencies: KodexAgentDependencies,
     private val sessions: PostgresKodexSessionRepository,
     private val schedules: PostgresScheduleRepository,
+    internal val listenHub: PostgresListenHub,
+    internal val schedulerDeadLetters: SharedFlow<SchedulerDiagnostic.DeadLettered>,
+    private val schedulerEngine: SchedulerEngine,
     private val checkAdmission: () -> Unit,
     private val dispatcher: CoroutineDispatcher,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
@@ -174,13 +256,17 @@ internal class PostgresBackendPersistence(
     override val acpBridgeRegistry: DefaultAcpBridgeRegistry,
     private val shellRepository: EnvironmentShellRepository,
 ) : BackendPersistence {
-    private val runnerMutex = Mutex()
+    private val schedulerStartLock = Any()
     private val drainMutex = Mutex()
     private var drainResult: Result<Unit>? = null
 
     @Volatile
     private var stopping: Boolean = false
     private var scheduleRunnerJob: Job? = null
+
+    init {
+        persistenceBySessionRepo[sessions] = this
+    }
 
     override val sessionRepository: KodexSessionRepository = sessions
     override val scheduleRepository: ScheduleRepository = schedules
@@ -197,7 +283,14 @@ internal class PostgresBackendPersistence(
         database = database,
         dispatcher = dispatcher,
     )
-    private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
+    private val catalog = PostgresUnifiedSessionCatalog(
+        database = database,
+        dispatcher = dispatcher,
+        sessions = sessions,
+        bridge = environmentBridge,
+        scope = persistenceScope,
+        catalogWakeups = listenHub.catalogWakeups,
+    )
 
     override val unifiedSessionCatalogNonce: Flow<Long> = flow {
         var nonce = 0L
@@ -205,10 +298,11 @@ internal class PostgresBackendPersistence(
             sessions.sessionCatalogNonce,
             acpClientConfigService.streamCatalogNonce(),
             schedules.changesNonce,
+            catalog.changesNonce,
             environmentBridge.getEnvironmentsFlow().map { environments ->
                 environments.filter { it.status == EnvironmentStatus.Online }.map { it.environmentId }.toSet()
             }.distinctUntilChanged(),
-        ) { _, _, _, _ -> }
+        ) { _, _, _, _, _ -> }
             .conflate()
             .collect {
                 emit(++nonce)
@@ -310,39 +404,39 @@ internal class PostgresBackendPersistence(
     )
 
     override fun startScheduleRunner(eventBus: AgentEventBus) {
-        scheduleRunnerJob = launchCloudScheduleRunner(
-            scope = persistenceScope,
-            schedules = schedules,
-            clock = dependencies.clock,
-            isStopping = { stopping },
-            ensureOpen = ::ensureOpen,
-            admissionOpen = ::admissionOpen,
-            fatal = runnerFailure,
-        )
-    }
-
-    private fun admissionOpen(): Boolean = try {
-        checkAdmission()
-        true
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (_: IllegalStateException) {
-        false
+        synchronized(schedulerStartLock) {
+            if (stopping || scheduleRunnerJob != null) return
+            scheduleRunnerJob = persistenceScope.launch(CoroutineName("cloud-l0-scheduler")) {
+                try {
+                    database.suspendTransaction(dispatcher) {
+                        ensureCollectEventsJobScheduled()
+                    }
+                    schedulerEngine.run()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    if (!stopping) {
+                        runnerFailure.complete(failure)
+                    }
+                    throw failure
+                }
+            }
+        }
     }
 
     override suspend fun shutdownSessions(): Unit = withContext(NonCancellable) {
-        val schedJob = runnerMutex.withLock {
+        val schedJob = synchronized(schedulerStartLock) {
             stopping = true
             scheduleRunnerJob?.also { it.cancel() }
         }
-        schedJob?.join()
+        schedJob?.cancelJobAndJoin()
         sessions.closeAllSessions()
     }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {
         drainMutex.withLock {
             val result = drainResult ?: runCatching {
-                val schedJob = runnerMutex.withLock {
+                val schedJob = synchronized(schedulerStartLock) {
                     stopping = true
                     scheduleRunnerJob?.also { it.cancel() }
                 }
@@ -354,10 +448,14 @@ internal class PostgresBackendPersistence(
                         if (firstError == null) firstError = error else firstError.addSuppressed(error)
                     }
                 }
-                runStep { schedJob?.join() }
+                runStep { schedJob?.cancelJobAndJoin() }
+                runStep { listenHub.closeAndJoin() }
+                runStep { schedules.closeAndJoin() }
+                runStep { catalog.closeAndJoin() }
                 runStep { sessions.closeAndJoin() }
                 runStep { acpAccountUsageStore.close() }
                 runStep { persistenceScope.cancelAndJoin() }
+                persistenceBySessionRepo.remove(sessions, this@PostgresBackendPersistence)
                 firstError?.let { throw it }
                 Unit
             }.also { drainResult = it }

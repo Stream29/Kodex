@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
@@ -40,6 +42,8 @@ import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -310,19 +314,25 @@ class BusinessHttpClientTest {
         assertTrue(script.replies.all { it.closed })
     }
 
-    @Test fun agentAskAnswerUsesTyped202Control() = runTest {
+    @Test fun agentAskAnswerUsesTyped200BusinessRoute() = runTest {
         val answer = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("Yes"))))
-        val body = TurnControlRequests.SubmitAskUserAnswer("answer-1", answer)
+        val epoch = RevertClock(3)
+        val body = BusinessRequests.SubmitAnswer(epoch, answer)
         val route = StatelessAgentRoutes.submitAskUserAnswer
-        val accepted = TurnControlAccepted(body.commandId)
+        val persisted = AskUserEntry(
+            askId = AskId(1),
+            questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Choice", "Proceed?"))),
+            createdAt = Instant.fromEpochMilliseconds(1_000),
+            answer = AskUserAnswer(answer, Instant.fromEpochMilliseconds(2_000), resolvedEpoch = epoch),
+        )
         val script = Script { _, request ->
             assertEquals("/api/agents/7/asks/1/answer", request.target)
             assertTrue(request.nonReplayable)
-            assertEquals(body, BusinessJson.decode(route.requestSerializer, checkNotNull(request.body)))
-            reply(request, BusinessJson.encode(route.responseSerializer, accepted), status = 202)
+            assertEquals(body, BusinessJson.decode(checkNotNull(route.requestSerializer), checkNotNull(request.body)))
+            reply(request, BusinessJson.encode(route.responseSerializer, persisted), status = 200)
         }
         assertEquals(
-            accepted,
+            persisted,
             httpStatelessAgentBusiness(script.http).submitAskUserAnswer(AgentId(7), AskId(1), body),
         )
         assertTrue(script.replies.all { it.closed })

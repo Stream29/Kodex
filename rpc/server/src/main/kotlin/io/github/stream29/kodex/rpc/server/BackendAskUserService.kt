@@ -16,9 +16,8 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.Notification
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
@@ -93,19 +92,24 @@ internal class BackendAskUserService(
         snapshot?.entries?.firstOrNull { it.askId == askId }
     }
 
-    override suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry {
+    override suspend fun answer(
+        agentId: AgentId,
+        askId: AskId,
+        response: RequestUserInputResponse,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry = mapRevertMismatch {
         val storage = access.storage(agentId)
         val answered = try {
-            transaction.answer(storage, askId, response)
+            transaction.answer(storage, askId, response, expectedRevertClock)
         } catch (_: AskUserEntryNotFound) {
             throw AskAnswerRejected(alreadyAnswered = false)
         } catch (_: AskUserAlreadyAnswered) {
             throw AskAnswerRejected(alreadyAnswered = true)
         } catch (cancelled: AskUserAlreadyCancelled) {
-            throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(cancelled) }
+            throw AskAnswerRejected(alreadyAnswered = false, alreadyCancelled = true).apply { initCause(cancelled) }
         }
         turnStore.publishDurableHead(agentId, storage)
-        return answered
+        answered
     }
 
     suspend fun cancel(
@@ -123,11 +127,11 @@ internal class BackendAskUserService(
         }
     }
 
-    suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
-        require(request.commandId.isNotBlank()) { "Command ID must not be blank." }
-        answer(agentId, askId, request.response)
-        return TurnControlAccepted(request.commandId)
-    }
+    suspend fun submitAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        request: BusinessRequests.SubmitAnswer,
+    ): AskUserEntry = answer(agentId, askId, request.response, request.expectedEpoch)
 
     suspend fun awaitAnswer(
         agentId: AgentId,
@@ -154,7 +158,8 @@ internal class BackendAskUserService(
                 val entry = snapshot?.entries?.firstOrNull { it.askId == askId }
                     ?: throw AskAnswerRejected(alreadyAnswered = false)
                 if (entry.cancelled != null) {
-                    throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(AskUserAlreadyCancelled(askId)) }
+                    throw AskAnswerRejected(alreadyAnswered = false, alreadyCancelled = true)
+                        .apply { initCause(AskUserAlreadyCancelled(askId)) }
                 }
                 entry.answer?.response
             }

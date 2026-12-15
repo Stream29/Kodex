@@ -4,6 +4,9 @@ import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -11,9 +14,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
+import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRecord
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsInStrictOrder
+import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
+import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
+import io.github.stream29.kodex.agentstorage.postgres.registerSubagentCompletionInterestInTx
 import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.LongColumnType
@@ -25,6 +38,7 @@ import org.jetbrains.exposed.v1.core.alias
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.intLiteral
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.notExists
@@ -53,56 +67,7 @@ private val NextAgentIdExpr = CustomFunction(
     ),
 )
 
-internal const val SESSION_TREE_LOCK_TAG: Int = 0x4B445853 // 'KDXS'
-
 internal object PostgresAgentRecords {
-    fun JdbcTransaction.acquireSessionTreeSharedLock(rootAgentId: AgentId) {
-        val jdbc = connection.connection as Connection
-        jdbc.prepareStatement("SELECT pg_advisory_xact_lock_shared(?, ?)").use { stmt ->
-            stmt.setInt(1, SESSION_TREE_LOCK_TAG)
-            stmt.setInt(2, rootAgentId.value)
-            stmt.executeQuery().close()
-        }
-    }
-
-    fun JdbcTransaction.acquireSessionTreeExclusiveLock(rootAgentId: AgentId) {
-        val jdbc = connection.connection as Connection
-        jdbc.prepareStatement("SELECT pg_advisory_xact_lock(?, ?)").use { stmt ->
-            stmt.setInt(1, SESSION_TREE_LOCK_TAG)
-            stmt.setInt(2, rootAgentId.value)
-            stmt.executeQuery().close()
-        }
-    }
-
-    /**
-     * Locks the entire session tree rooted at [rootAgentId] strictly from deepest descendants up to
-     * the root (`ORDER BY depth DESC, agent_id ASC FOR UPDATE OF a`) after membership has been
-     * frozen with [acquireSessionTreeExclusiveLock].
-     */
-    fun JdbcTransaction.lockSessionTreeBottomUp(rootAgentId: AgentId): List<AgentId> {
-        val jdbc = connection.connection as Connection
-        return jdbc.prepareStatement(
-            """
-            WITH RECURSIVE tree(agent_id, depth) AS (
-                SELECT agent_id, 0 FROM agents WHERE agent_id = ?
-                UNION ALL
-                SELECT a.agent_id, t.depth + 1 FROM agents a JOIN tree t ON a.parent_agent_id = t.agent_id
-            )
-            SELECT a.agent_id
-            FROM tree t JOIN agents a ON a.agent_id = t.agent_id
-            ORDER BY t.depth DESC, a.agent_id ASC
-            FOR UPDATE OF a
-            """.trimIndent(),
-        ).use { stmt ->
-            stmt.setInt(1, rootAgentId.value)
-            stmt.executeQuery().use { rs ->
-                buildList {
-                    while (rs.next()) add(AgentId(rs.getInt(1)))
-                }
-            }
-        }
-    }
-
     fun JdbcTransaction.requireRoot(rootAgentId: AgentId): StoredAgent {
         val record = get(rootAgentId)
         require(record != null && record.parentAgentId == null) {
@@ -136,6 +101,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
                 AgentsTable.completionStatus,
+                AgentsTable.completionEpoch,
             )
             .where { AgentsTable.agentId eq agentId.value }
             .singleOrNull()
@@ -173,6 +139,7 @@ internal object PostgresAgentRecords {
             ?.takeIf(String::isNotBlank)
 
     fun JdbcTransaction.renameRoot(rootAgentId: AgentId, name: String) {
+        acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) {
             throw SessionNotFound()
         }
@@ -183,6 +150,7 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.setDefaultRootName(rootAgentId: AgentId, name: String): Boolean {
+        acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
         val trimmedName = CustomFunction("btrim", TextColumnType(), SessionsTable.name)
         return SessionsTable.update({
@@ -207,14 +175,15 @@ internal object PostgresAgentRecords {
                 AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
                 AgentsTable.completionStatus,
+                AgentsTable.completionEpoch,
             )
             .where { AgentsTable.agentId eq parentAgentId.value }
             .forUpdate()
             .singleOrNull()
             ?.toStoredAgent()
             ?: return null
-        check(locked.rootAgentId.value == initialRootId) {
-            "Parent Agent $parentAgentId root changed from $initialRootId to ${locked.rootAgentId.value}."
+        if (locked.rootAgentId.value != initialRootId) {
+            throw LockOrderDriftException("Parent Agent $parentAgentId root changed from $initialRootId to ${locked.rootAgentId.value}.")
         }
         return locked
     }
@@ -231,6 +200,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
                 AgentsTable.completionStatus,
+                AgentsTable.completionEpoch,
                 AgentsTable.cacheNonce,
             ),
         ) {
@@ -240,7 +210,9 @@ internal object PostgresAgentRecords {
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
         }.single()
-        return row.toStoredAgent() to RevertClock(row[AgentsTable.cacheNonce])
+        val child = row.toStoredAgent()
+        registerSubagentCompletionInterestInTx(child.agentId, parentAgentId, completionEpoch = child.completionEpoch)
+        return child to RevertClock(row[AgentsTable.cacheNonce])
     }
 
     fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
@@ -250,6 +222,8 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.archiveRootSession(rootAgentId: AgentId, now: Instant): SessionArchiveResult? {
+        // Level 1 -> Level 2 -> Level 3.
+        acquireSessionTreeSharedLock(rootAgentId)
         val agentRow = AgentsTable
             .select(AgentsTable.parentAgentId)
             .where { AgentsTable.agentId eq rootAgentId.value }
@@ -277,6 +251,7 @@ internal object PostgresAgentRecords {
             return SessionArchiveResult(SessionLifecycle.Archived(existingArchivedAt), changed = false)
         }
 
+        val normalizedNow = now.normalizeToPostgresMicros()
         val jdbc = connection.connection as Connection
         val storedArchivedAt = jdbc.prepareStatement(
             "UPDATE sessions SET archived_at = COALESCE(archived_at, ?) WHERE root_agent_id = ? RETURNING archived_at",
@@ -284,7 +259,7 @@ internal object PostgresAgentRecords {
             stmt.setObject(
                 1,
                 OffsetDateTime.ofInstant(
-                    java.time.Instant.ofEpochSecond(now.epochSeconds, now.nanosecondsOfSecond.toLong()),
+                    java.time.Instant.ofEpochSecond(normalizedNow.epochSeconds, normalizedNow.nanosecondsOfSecond.toLong()),
                     ZoneOffset.UTC,
                 ),
             )
@@ -299,6 +274,8 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.unarchiveRootSession(rootAgentId: AgentId): SessionArchiveResult? {
+        // Level 1 -> Level 2 -> Level 3.
+        acquireSessionTreeSharedLock(rootAgentId)
         val agentRow = AgentsTable
             .select(AgentsTable.parentAgentId)
             .where { AgentsTable.agentId eq rootAgentId.value }
@@ -332,32 +309,53 @@ internal object PostgresAgentRecords {
         return SessionArchiveResult(SessionLifecycle.fromFacts(null, hasSchedule), changed = true)
     }
 
-    fun JdbcTransaction.discardUninitializedChild(agentId: AgentId): AgentId? {
-        val locked = AgentsTable
-            .select(AgentsTable.rootAgentId, AgentsTable.parentAgentId, AgentsTable.completionStatus)
-            .where { AgentsTable.agentId eq agentId.value }
-            .forUpdate()
-            .singleOrNull() ?: return null
-        if (locked[AgentsTable.parentAgentId] == null || locked[AgentsTable.completionStatus] != null) return null
-        val childAlias = AgentsTable.alias("child")
-        val noCommits = notExists(
-            AgentCommitsTable.select(intLiteral(1)).where {
-                AgentCommitsTable.agentId eq AgentsTable.agentId
-            },
-        )
-        val noChildren = notExists(
-            childAlias.select(intLiteral(1)).where {
-                childAlias[AgentsTable.parentAgentId] eq AgentsTable.agentId
-            },
-        )
-        val deleted = AgentsTable.deleteWhere {
-            (AgentsTable.agentId eq agentId.value) and
-                AgentsTable.parentAgentId.isNotNull() and
-                AgentsTable.completionStatus.isNull() and
-                noCommits and
-                noChildren
+    fun JdbcTransaction.discardUninitializedChild(
+        agentId: AgentId,
+        schema: String? = null,
+        acpControlEncoder: ((EventAwaitRecord, EventOutcome) -> TurnControl)? = null,
+    ): AgentId? {
+        val jdbc = connection.connection as Connection
+        val effectiveSchema = schema ?: checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {
+            "Active JDBC schema is required for discardUninitializedChild."
         }
-        return if (deleted != 0) AgentId(locked[AgentsTable.rootAgentId]) else null
+        val preRoot = lookupRootAgentId(agentId) ?: return null
+        val plan = collectTreeDeletionPlan(preRoot, subtree = agentId)
+        if (agentId !in plan.agentIds || agentId == preRoot) return null
+        val now = pgClockTimestamp()
+        val proceeded = retireEventsInStrictOrder(
+            schema = effectiveSchema,
+            retiringEventIds = plan.retiringEventIds,
+            reason = "AGENT_DELETED",
+            now = now,
+            deletingAgentIds = plan.agentIds,
+            extraTreeLocks = mapOf(preRoot to TreeLockMode.Exclusive),
+            verifyAfterLevel4 = { lockedAgents, _ ->
+                val locked = lockedAgents[agentId] ?: return@retireEventsInStrictOrder false
+                if (locked.rootAgentId != preRoot) {
+                    throw LockOrderDriftException("Uninitialized child $agentId root drifted during discard.")
+                }
+                if (collectTreeDeletionPlan(preRoot, subtree = agentId) != plan) {
+                    throw LockOrderDriftException("Discard subtree changed for $agentId.")
+                }
+                if (plan.agentIds.any { id ->
+                        val child = lockedAgents[id]
+                        child == null || child.parentAgentId == null || child.completionStatus != null ||
+                            child.completionEpoch != 0L || child.turnClock.value != 0L
+                    }
+                ) {
+                    return@retireEventsInStrictOrder false
+                }
+                val hasCommits = AgentCommitsTable.select(intLiteral(1))
+                    .where { AgentCommitsTable.agentId inList plan.agentIds.map { it.value } }
+                    .limit(1)
+                    .firstOrNull() != null
+                !hasCommits
+            },
+            acpControlEncoder = acpControlEncoder,
+        )
+        if (!proceeded) return null
+        val deleted = AgentsTable.deleteWhere { AgentsTable.agentId eq agentId.value }
+        return if (deleted != 0) preRoot else null
     }
 
     fun JdbcTransaction.reopenAgent(agentId: AgentId): Boolean =
@@ -369,4 +367,5 @@ private fun ResultRow.toStoredAgent(): StoredAgent = StoredAgent(
     rootAgentId = AgentId(this[AgentsTable.rootAgentId]),
     parentAgentId = this[AgentsTable.parentAgentId]?.let(::AgentId),
     completionStatus = this[AgentsTable.completionStatus]?.let(AgentCompletionOutcome::fromWireName),
+    completionEpoch = this[AgentsTable.completionEpoch],
 )

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -132,10 +133,17 @@ internal class CloudCliBackend(
         askOutcome { agent.readAskUserAtCurrentEpoch(agentId, askId) }
     override suspend fun readAskUserAtEpoch(agentId: AgentId, askId: AskId, expectedRevertClock: RevertClock) =
         askOutcome { agent.readAskUserAtEpoch(agentId, askId, expectedRevertClock) }
-    override suspend fun listAskUsers(agentId: AgentId) = storage(agentId).let { it.getAskUsersAt(it.latestIndex()) }
+    override suspend fun listAskUsers(agentId: AgentId) = listAskUsersWithEpoch(agentId).first
+    override suspend fun listAskUsersWithEpoch(agentId: AgentId): Pair<List<AskUserEntry>, RevertClock> {
+        val head = agent.getHead(agentId)
+        val storage = storage(agentId)
+        val entries = storage.getAskUsersAt(head.headIndex)
+        if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+        return entries to head.revertClock
+    }
     override suspend fun submitAskUserAnswer(
-        agentId: AgentId, askId: AskId, commandId: String, response: RequestUserInputResponse,
-    ) = agent.submitAskUserAnswer(agentId, askId, TurnControlRequests.SubmitAskUserAnswer(commandId, response))
+        agentId: AgentId, askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse,
+    ): AskUserEntry = agent.submitAskUserAnswer(agentId, askId, BusinessRequests.SubmitAnswer(expectedEpoch, response))
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String) =
         globalOutcome { global.createSchedule(agentId, trigger, description) }
@@ -163,22 +171,30 @@ internal class CloudCliBackend(
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
         val storage = storage(agentId)
-        val head = storage.currentHead()
+        val head = agent.getHead(agentId)
         val settings = storage.getSettingsAt(head.headIndex)
         val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
         val state = storage.getStateAt(head.revertClock, head.headIndex)
-        if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
-        val record = services.sessionRepository.getAgentRecord(agentId)
-        val isRoot = record != null && record.parentAgentId == null
+        val status = agent.getAgentStatusSnapshot(agentId)
+        val isRoot = status.parentAgentId == null
+        val completion = if (isRoot) null else services.sessionRepository.getAgentRecord(agentId)?.completionStatus
         val lifecycle = if (isRoot) services.sessionRepository.getEntry(agentId).lifecycle else null
+        if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
             settings = settings,
-            running = turnStore.getTurnState(agentId) is TurnState.Active,
+            running = status.active,
             tokenMeta = meta,
-            completionStatus = if (isRoot) null else record?.completionStatus,
+            completionStatus = completion,
             lifecycle = lifecycle,
             hasError = state == AgentState.Error,
+            revertClock = head.revertClock,
+            active = status.active,
+            turnClock = status.turnClock.value,
+            currentStopEventId = status.currentStopEventId,
+            lastStopEventId = status.lastStopEventId,
+            nextStopEventId = status.nextStopEventId,
+            completionEventId = if (isRoot) null else status.completionEventId,
         )
     }
 

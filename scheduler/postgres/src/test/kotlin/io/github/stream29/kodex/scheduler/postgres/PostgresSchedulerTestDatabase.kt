@@ -23,6 +23,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -166,10 +167,19 @@ internal class PostgresSchedulerTestDatabase(
         options: EngineOptions = schedulerTestOptions,
         connections: DataSource = pool,
         diagnostics: (SchedulerDiagnostic) -> Unit = {},
+        externalWakeups: Flow<Unit>? = null,
         configure: PgHandlers.() -> Unit,
         block: suspend (SchedulerEngine) -> T,
     ): T = coroutineScope {
-        val engine = postgresScheduler(this@PostgresSchedulerTestDatabase, connections, schema, options, diagnostics, configure)
+        val engine = postgresScheduler(
+            transactions = this@PostgresSchedulerTestDatabase,
+            connections = connections,
+            schema = schema,
+            options = options,
+            diagnostics = diagnostics,
+            externalWakeups = externalWakeups,
+            configure = configure,
+        )
         val running = launch { engine.run() }
         try {
             block(engine)

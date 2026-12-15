@@ -32,6 +32,7 @@ import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -100,10 +101,11 @@ public actual class RpcSessionBinding private constructor(
     public actual val state: StateFlow<AgentStateSnapshot> = agent.state
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserUpdates = core.askUserUpdates
+    internal val askUserTrackUpdates = core.askUserTrackUpdates
     internal val turnErrors = agent.subscriptions.turnErrors
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)
-    internal suspend fun admitAskUserAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer) =
-        command { agent.admitAskUserAnswer(askId, request) }
+    internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
+        command { agent.submitAskUserAnswer(askId, request) }
     internal suspend fun admitSubmit(request: TurnControlRequests.Submit) = command { agent.admitSubmit(request) }
     public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = tokenCount
     public actual val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions

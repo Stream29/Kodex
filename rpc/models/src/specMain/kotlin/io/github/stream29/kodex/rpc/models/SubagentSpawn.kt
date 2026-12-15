@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.openai.RequestUserInputMode
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -21,10 +23,14 @@ public data class SubagentSpawnRequest(
 public sealed interface SubagentSpawnResult {
     /** The child was initialized, recorded on the parent, and its first input was accepted. */
     @Serializable
+    @OptIn(ExperimentalSerializationApi::class)
     public data class Created(
         public val rootAgentId: AgentId,
         public val parentAgentId: AgentId,
         public val agentId: AgentId,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("completion_event_id")
+        public val completionEventId: String? = null,
     ) : SubagentSpawnResult
 
     @Serializable
@@ -32,11 +38,15 @@ public sealed interface SubagentSpawnResult {
 
     /** The child exists; retrying spawn could create another child. */
     @Serializable
+    @OptIn(ExperimentalSerializationApi::class)
     public data class Partial(
         public val rootAgentId: AgentId,
         public val parentAgentId: AgentId,
         public val agentId: AgentId,
         public val stage: SubagentSpawnStage,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("completion_event_id")
+        public val completionEventId: String? = null,
     ) : SubagentSpawnResult
 }
 

@@ -306,7 +306,7 @@ private suspend fun HttpClient.connectPatchPeer(
     webSocket(urlString = "ws://localhost/patch-daemon/${id.value}") {
         sendPatchControl(
             EnvironmentControlFrame.AgentHello(
-                CloudBackendBuildInfo.version,
+                TestBusinessProtocolVersion,
                 hub.backendInstanceId,
                 id,
                 displayName,

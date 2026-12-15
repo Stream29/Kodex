@@ -37,6 +37,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.plan.updatePlanTool
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
@@ -49,6 +50,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -66,10 +68,11 @@ val turnMailboxTerminalTest by testSuite {
                 SpawnTerminalStart(terminal.id, terminal.output(status))
             }
             scriptedBatch(listOf(call)) { provider, samples ->
-                fixture(provider, execClient = terminal) { f ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
                     f.startBatch()
                     assertEquals(2, samples.size)
                     assertEquals(1, terminal.starts)
+                    assertEquals(testNow + 60.seconds, terminal.deadline)
                     assertTrue(terminal.snapshots.isEmpty())
                     val result = f.commandResult()
                     if (status == null) {
@@ -81,6 +84,48 @@ val turnMailboxTerminalTest by testSuite {
                     }
                     assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
                     assertTrue(f.errors.isEmpty())
+                }
+            }
+        }
+    }
+
+    test("bound terminals recover without dispatch, including missing zero-timeout snapshots") {
+        val running = BoundTerminalRecoveryResult.Running
+        for ((recovery, timeout, snapshot) in listOf(
+            Triple(BoundTerminalRecoveryResult.Exited(TerminalFixture().output(TerminalExecutionStatus.Exited)), 5L, null),
+            Triple(BoundTerminalRecoveryResult.UnknownOutcome("Unknown outcome: lost"), 5L, null),
+            Triple(running, 5L, null),
+            Triple(running, 0L, TerminalExecutionStatus.Running),
+            Triple(running, 0L, null),
+        )) {
+            val terminal = TerminalFixture()
+            terminal.recovery = recovery
+            terminal.snapshotStatus = snapshot
+            if (recovery is BoundTerminalRecoveryResult.Exited) terminal.id = checkNotNull(recovery.output.terminalId)
+            val call = spawnCall(timeout).copy(terminalId = terminal.id, dispatchTicket = "bound-ticket")
+            scriptedBatch(listOf(call)) { provider, _ ->
+                fixture(provider, execClient = terminal, clock = testClock()) { f ->
+                    f.startBatch()
+                    assertEquals(0, terminal.starts)
+                    assertEquals(listOf("bound-ticket"), terminal.recoveredTickets)
+                    assertEquals(if (timeout == 0L) listOf(false) else emptyList(), terminal.snapshots)
+                    when (recovery) {
+                        is BoundTerminalRecoveryResult.Exited ->
+                            assertEquals(recovery.output, assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value)
+                        is BoundTerminalRecoveryResult.UnknownOutcome ->
+                            assertEquals(recovery.message, assertIs<StableSpawnTerminalResult.Failure>(f.commandResult()).message)
+                        BoundTerminalRecoveryResult.Running -> if (timeout > 0) {
+                            val head = f.storage.currentHead()
+                            val waiting = assertIs<AgentState.AwaitPending>(f.storage.getStateAt(head.revertClock, head.headIndex))
+                            val await = assertIs<PendingSpawnTerminalAwait>(waiting.events.single())
+                            assertEquals(terminal.id, await.terminalId)
+                            assertEquals(testNow + timeout.seconds, await.timeoutAt)
+                        } else if (snapshot != null) {
+                            assertEquals(snapshot, assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value.status)
+                        } else {
+                            assertContains(assertIs<StableSpawnTerminalResult.Failure>(f.commandResult()).message, "Unknown outcome")
+                        }
+                    }
                 }
             }
         }
@@ -98,9 +143,11 @@ val turnMailboxTerminalTest by testSuite {
                         f.startBatch()
                         val head = f.storage.currentHead()
                         val waiting = assertIs<AgentState.AwaitPending>(f.storage.getStateAt(head.revertClock, head.headIndex))
+                        val actualAwait = assertIs<PendingSpawnTerminalAwait>(waiting.events.single())
+                        assertNotNull(actualAwait.awaitId)
                         assertEquals(
                             PendingSpawnTerminalAwait(spawn.callId, spawn.itemId, terminal.args, terminal.id, testNow, testNow + 5.seconds),
-                            waiting.events.single(),
+                            actualAwait.copy(awaitId = null),
                         )
                         assertEquals(1, f.commits(AgentCommitType.PlanUpdate).size)
                         assertTrue(f.commits(AgentCommitType.ToolSpawnTerminal).isEmpty())
@@ -360,7 +407,16 @@ val turnMailboxTerminalTest by testSuite {
 
                     // Must NOT break another unrelated parked AwaitPending either.
                     val siblingAwait = pendingAwait("sibling-wait")
-                    val siblingIdx = f.storage.append(UnstableSnapshot(listOf(siblingAwait)))
+                    val siblingLease = "test-sibling-await"
+                    val (_, siblingFrontier) = f.storage.beginTurn(siblingLease)
+                    val siblingIdx = f.storage.commitIfAt(
+                        siblingFrontier.revertClock,
+                        siblingFrontier.turnClock,
+                        siblingFrontier.mainTrackIndex,
+                        listOf(UnstableSnapshot(listOf(siblingAwait))),
+                        expectedLeaseId = siblingLease,
+                    )
+                    f.storage.stopTurn(siblingFrontier.turnClock, siblingLease)
                     f.store.enqueueControl(testAgent, TurnControl.Steer("late-silent-exit-2", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
                     f.runtime.drainControls()
                     assertEquals(siblingIdx, f.storage.latestIndex())
@@ -368,7 +424,16 @@ val turnMailboxTerminalTest by testSuite {
                     assertEquals(2, samples.size)
 
                     // Mixed Steer([duplicate exit, real user]) absorbs only the duplicate exit and commits real user.
-                    f.storage.append(UnstableSnapshot(emptyList()), StableAssistantMessage(listOf(ContentItem.OutputText("idle")), phase = MessagePhase.FinalAnswer))
+                    val idleLease = "test-mixed-idle"
+                    val (_, idleFrontier) = f.storage.beginTurn(idleLease)
+                    f.storage.commitIfAt(
+                        idleFrontier.revertClock,
+                        idleFrontier.turnClock,
+                        idleFrontier.mainTrackIndex,
+                        listOf(UnstableSnapshot(emptyList()), StableAssistantMessage(listOf(ContentItem.OutputText("idle")), phase = MessagePhase.FinalAnswer)),
+                        expectedLeaseId = idleLease,
+                    )
+                    f.storage.stopTurn(idleFrontier.turnClock, idleLease)
                     val realUser = steer("mixed-real").events.single()
                     f.store.enqueueControl(testAgent, TurnControl.Steer("mixed-steer", targetEpoch = null, events = listOf(terminalExit(terminal.id), realUser)))
                     f.runtime.drainControls()
@@ -484,9 +549,12 @@ private fun terminalExit(id: EnvironmentTerminalRef) =
     StableTerminalExitedEvent(terminalId = id, name = "Run test command", command = "printf test", exitCode = 0)
 
 private class TerminalFixture : SpawnTerminalClient by NoopSpawnTerminalClient {
-    val id = EnvironmentTerminalRef.random()
+    var id = EnvironmentTerminalRef.random()
     lateinit var args: SpawnTerminalArguments
     var starts = 0
+    var deadline: Instant? = null
+    lateinit var recovery: BoundTerminalRecoveryResult
+    val recoveredTickets = mutableListOf<String>()
     val snapshots = mutableListOf<Boolean>()
     val disabledNotifications = mutableListOf<EnvironmentTerminalRef>()
     var snapshotStatus: TerminalExecutionStatus? = TerminalExecutionStatus.Running
@@ -497,10 +565,28 @@ private class TerminalFixture : SpawnTerminalClient by NoopSpawnTerminalClient {
         disabledNotifications += terminalId
     }
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        prepareDeadline: Instant?,
+    ): SpawnTerminalStart {
+        deadline = prepareDeadline
         starts++
         args = arguments
+        id = terminalId
         return start()
+    }
+
+    override suspend fun recoverBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): BoundTerminalRecoveryResult {
+        assertEquals(id, terminalId)
+        args = arguments
+        recoveredTickets += dispatchTicket
+        return recovery
     }
 
     override suspend fun snapshotTerminal(

@@ -15,12 +15,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontie
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnBarrierSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.TurnStopResult
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -40,9 +43,26 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun currentHead(): TimelineHead
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier
     override suspend fun lastErrorTurnClock(): TurnClock?
+    override suspend fun currentTurnBarrier(): TurnBarrierSnapshot
+    override suspend fun findCommittedSourceEventIds(
+        sourceEventIds: Set<String>,
+        expectedRevertClock: RevertClock?,
+    ): Set<String>
+    override suspend fun hasStopErrorCommand(
+        stopCommandId: String,
+        expectedRevertClock: RevertClock?,
+    ): Boolean
     public suspend fun currentFrontierKind(): ExecutionFrontierKind
     public suspend fun hasPendingAsk(): Boolean
-    override suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier>
+    override suspend fun beginTurn(
+        leaseId: String?,
+        expectedTurnClock: TurnClock?,
+        confirmedClosedLeaseId: String?,
+    ): Pair<TimelineHead, MainTrackFrontier>
+    override suspend fun stopTurn(
+        turnClock: TurnClock,
+        leaseId: String,
+    ): TurnStopResult
     override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int
     override suspend fun getFirstCommitsIn(
         range: IntRange,
@@ -65,12 +85,16 @@ public expect class InMemoryKodexAgentStorage(
         commits: List<AgentCommit>,
         timestamp: Instant,
         replayThrough: Int?,
+        expectedLeaseId: String?,
+        pendingDrafts: List<PendingToolDraft>?,
+        sourceEventIds: Map<Int, String>,
     ): Int
     override suspend fun addPendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
         pending: PendingRecord,
         timestamp: Instant,
+        expectedLeaseId: String?,
     ): Int
     override suspend fun settlePendingIfAt(
         revertClock: RevertClock,
@@ -79,6 +103,8 @@ public expect class InMemoryKodexAgentStorage(
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
         trailingCommits: List<AgentCommit>,
+        expectedLeaseId: String?,
+        sourceEventIds: Map<Int, String>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int
     override suspend fun replacePendingIfAt(
@@ -87,18 +113,21 @@ public expect class InMemoryKodexAgentStorage(
         oldPending: PendingRecord,
         newPending: PendingRecord,
         timestamp: Instant,
+        expectedLeaseId: String?,
     ): Int
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock?,
         trailingCommits: List<AgentCommit>,
         timestamp: Instant,
+        expectedLeaseId: String?,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Int?
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,
         commitIndex: Int,
+        expectedLeaseId: String?,
     ): TimelineHead
     override suspend fun appendMessageCommit(
         message: String,

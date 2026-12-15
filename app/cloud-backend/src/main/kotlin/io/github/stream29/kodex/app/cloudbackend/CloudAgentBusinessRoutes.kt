@@ -1,6 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -49,7 +55,7 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     registerStatelessAgentSubscriptions(agent)
 
     agentControl(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
-    agentControl(S.submitAskUserAnswer) { p, b -> agent.submitAskUserAnswer(p.agentId, p.askId, b) }
+    agentUnary(S.submitAskUserAnswer) { p, b -> agent.submitAskUserAnswer(p.agentId, p.askId, b) }
     agentControl(S.resume) { p, b -> agent.resume(p.agentId, b) }
     agentControl(S.compact) { p, b -> agent.compact(p.agentId, b) }
     agentControl(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
@@ -135,7 +141,22 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
         is AgentAskDisabled -> ASK_DISABLED to BusinessEffect.NotApplied
-        is AskAnswerRejected -> (if (alreadyAnswered) ASK_ALREADY_ANSWERED else ASK_NOT_FOUND) to BusinessEffect.NotApplied
+        is AskAnswerRejected -> when {
+            alreadyAnswered -> ASK_ALREADY_ANSWERED
+            alreadyCancelled -> ASK_ALREADY_CANCELLED
+            else -> ASK_NOT_FOUND
+        } to BusinessEffect.NotApplied
+        is AskUserEntryNotFound -> ASK_NOT_FOUND to BusinessEffect.NotApplied
+        is AskUserAlreadyAnswered -> ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
+        is AskUserAlreadyCancelled -> ASK_ALREADY_CANCELLED to BusinessEffect.NotApplied
+        is DynamicEventException -> if (this.code == DynamicEventErrorCode.GenerationExhausted) {
+            GENERATION_EXHAUSTED to BusinessEffect.NotApplied
+        } else {
+            return this
+        }
+        is RevertClockMismatchException -> (
+            if (CACHE_NONCE_MISMATCH in allowed) CACHE_NONCE_MISMATCH else REVERT_CLOCK_MISMATCH
+        ) to BusinessEffect.NotApplied
         is CacheNonceMismatch -> CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
         is AgentWorkingDirectoryInvalid -> INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
         is AgentHistoryBoundaryInvalid -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
@@ -149,5 +170,9 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial, cause = this)
         else -> return this
     }
-    return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE) BusinessRejected(code, effect, cause = this) else this
+    return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE || code == GENERATION_EXHAUSTED) {
+        BusinessRejected(code, effect, cause = this)
+    } else {
+        this
+    }
 }

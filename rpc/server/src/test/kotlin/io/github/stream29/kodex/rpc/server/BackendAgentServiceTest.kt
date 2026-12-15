@@ -3,10 +3,14 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 
@@ -73,6 +77,7 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
@@ -114,7 +119,6 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Instant
-import kotlin.uuid.Uuid
 
 val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     test("all six Turn mutations preserve caller identity, deduplicate, and detect payload conflicts") { runTest {
@@ -310,25 +314,47 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val receipt = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(request))
             assertEquals(f.root, receipt.parentAgentId)
             assertEquals(f.root, receipt.rootAgentId)
-            assertEquals("worker", f.repository.storage(receipt.agentId).getSettingsAt(0).name)
-            assertEquals(listOf(ContentItem.InputText("do work")), f.repository.childInputs.getValue(receipt.agentId).content)
-            assertEquals(AgentCompletionReceipt(receipt.agentId), f.agent.completeAgent(receipt.agentId, BusinessRequests.CompleteAgent()))
-            assertEquals(AgentCompletionReceipt(receipt.agentId), f.agent.completeAgent(receipt.agentId, BusinessRequests.CompleteAgent()))
-            assertTrue(f.repository.records.getValue(receipt.agentId).completed)
-            assertEquals(listOf(receipt.agentId), f.repository.completedChildren)
             val child = receipt.agentId
+            val e0 = DynamicEventId.Completed(child, 0L).encode()
+            val e1 = DynamicEventId.Completed(child, 1L).encode()
+            val e2 = DynamicEventId.Completed(child, 2L).encode()
+            val e3 = DynamicEventId.Completed(child, 3L).encode()
+            assertEquals(e0, receipt.completionEventId)
+            assertEquals("worker", f.repository.storage(child).getSettingsAt(0).name)
+            assertEquals(listOf(ContentItem.InputText("do work")), f.repository.childInputs.getValue(child).content)
+            assertEquals(
+                AgentCompletionReceipt(child, AgentCompletionOutcome.Success, e0),
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent()),
+            )
+            assertEquals(
+                AgentCompletionReceipt(child, AgentCompletionOutcome.Success, e0),
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent()),
+            )
+            assertTrue(f.repository.records.getValue(child).completed)
+            assertEquals(listOf(child), f.repository.completedChildren)
             val epoch = f.agent.getHead(child).revertClock
             assertEquals(TurnControlAccepted("submit-finished"),
                 f.agent.submit(child, TurnControlRequests.Submit("submit-finished", listOf(ContentItem.InputText("continue")), epoch)))
             assertFalse(f.repository.records.getValue(child).completed)
-            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            assertEquals(
+                AgentCompletionReceipt(child, AgentCompletionOutcome.Success, e1),
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent()),
+            )
             assertEquals(TurnControlAccepted("resume-finished"),
                 f.agent.resume(child, TurnControlRequests.AtEpoch("resume-finished", epoch)))
             assertFalse(f.repository.records.getValue(child).completed)
-            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            assertEquals(
+                AgentCompletionReceipt(child, AgentCompletionOutcome.Success, e2),
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent()),
+            )
+            assertEquals(AgentReopenReceipt(child, true, e3), f.agent.reopenAgent(child))
+            assertEquals(AgentReopenReceipt(child, false, e3), f.agent.reopenAgent(child))
             val notices = f.store.listControlsWithVersion(f.root).commands.map { assertIs<TurnControl.Steer>(it) }
-            assertEquals(3, notices.map { it.commandId }.distinct().size)
-            assertTrue(notices.all { it.events == listOf(StableSubagentCompletedEvent(child)) })
+            assertEquals(listOf("event:$e0", "event:$e1", "event:$e2"), notices.map { it.commandId })
+            assertEquals(
+                listOf(e0, e1, e2).map { listOf(StableSubagentCompletedEvent(child, completionEventId = it)) },
+                notices.map { it.events },
+            )
         }
     } }
 
@@ -383,8 +409,10 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertTrue(storage.getAskUsersAt(storage.currentHead().headIndex).single().isPending)
             assertTrue(f.publishedHeads.isEmpty())
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
-            assertEquals(listOf(StableSubagentCompletedEvent(child)),
-                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
+            assertEquals(
+                listOf(StableSubagentCompletedEvent(child, completionEventId = DynamicEventId.Completed(child, 0L).encode())),
+                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events,
+            )
             assertTrue(f.acp.retired.isEmpty())
             val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
             f.agent.asks.answer(child, ask.askId, response)
@@ -420,7 +448,12 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             // Completing the grandchild still notifies its already-completed direct parent.
             f.agent.completeAgent(grandchild.agentId, BusinessRequests.CompleteAgent())
             assertEquals(
-                listOf(StableSubagentCompletedEvent(grandchild.agentId)),
+                listOf(
+                    StableSubagentCompletedEvent(
+                        grandchild.agentId,
+                        completionEventId = DynamicEventId.Completed(grandchild.agentId, 0L).encode(),
+                    ),
+                ),
                 assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(child).commands.single()).events,
             )
         }
@@ -449,8 +482,10 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(active, f.store.getTurnState(child))
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertTrue(f.acp.retired.isEmpty())
-            assertEquals(listOf(StableSubagentCompletedEvent(child)),
-                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
+            assertEquals(
+                listOf(StableSubagentCompletedEvent(child, completionEventId = DynamicEventId.Completed(child, 0L).encode())),
+                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events,
+            )
             assertEquals("old", f.agent.getAcpConfigOptions(child).single().currentValue)
             assertTrue(f.repository.records.getValue(child).completed)
             assertTrue(f.store.finishTurnIfIdle(child, lease))
@@ -471,14 +506,21 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(reason, cancelled?.cancelled?.reason)
             runCurrent()
             assertTrue(waiter.isCompleted)
-            assertFalse(waiter.await().alreadyAnswered)
-            assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId, askEpoch) }
+            val waiterFailure = waiter.await()
+            assertFalse(waiterFailure.alreadyAnswered)
+            assertTrue(waiterFailure.alreadyCancelled)
+            val secondWaitFailure = assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId, askEpoch) }
+            assertFalse(secondWaitFailure.alreadyAnswered)
+            assertTrue(secondWaitFailure.alreadyCancelled)
             val head = f.agent.getHead(child)
             assertNull(f.agent.cancelAskUser(child, ask.askId, reason, askEpoch))
             val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
-            assertFalse(assertFailsWith<AskAnswerRejected> {
-                f.agent.submitAskUserAnswer(child, ask.askId, TurnControlRequests.SubmitAskUserAnswer("late", response))
-            }.alreadyAnswered)
+            val lateFailure = assertFailsWith<AskAnswerRejected> {
+                f.agent.submitAskUserAnswer(child, ask.askId, BusinessRequests.SubmitAnswer(askEpoch, response))
+            }
+            assertFalse(lateFailure.alreadyAnswered)
+            assertTrue(lateFailure.alreadyCancelled)
+            assertIs<AskUserAlreadyCancelled>(lateFailure.cause)
             assertEquals(head, f.agent.getHead(child))
             assertEquals(listOf(cancelled), f.repository.storage(child).getAskUsersAt(head.headIndex))
             assertEquals(listOf(child to head), f.publishedHeads)
@@ -584,15 +626,20 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                     assertEquals(storage.currentHead(), head)
                     assertEquals(response, storage.getAskUsersAt(head.headIndex).single { it.askId == entry.askId }.answer?.response)
                 }
-                val answer = TurnControlRequests.SubmitAskUserAnswer("answer-${mode.name}", response)
-                assertEquals(TurnControlAccepted(answer.commandId), f.agent.submitAskUserAnswer(f.root, entry.askId, answer))
+                val answer = BusinessRequests.SubmitAnswer(askEpoch, response)
+                val answered = f.agent.submitAskUserAnswer(f.root, entry.askId, answer)
+                assertEquals(entry.askId, answered.askId)
+                assertEquals(response, answered.answer?.response)
+                assertEquals(askEpoch, answered.answer?.resolvedEpoch)
                 assertEquals(f.root to f.agent.getHead(f.root), f.publishedHeads.last())
                 runCurrent()
                 assertTrue(waiter.isCompleted)
                 assertEquals(response, waiter.await())
-                assertTrue(assertFailsWith<AskAnswerRejected> {
+                val duplicate = assertFailsWith<AskAnswerRejected> {
                     f.agent.submitAskUserAnswer(f.root, entry.askId, answer)
-                }.alreadyAnswered)
+                }
+                assertTrue(duplicate.alreadyAnswered)
+                assertFalse(duplicate.alreadyCancelled)
                 assertEquals(before, f.repository.storage(f.root).currentMainTrackFrontier())
             }
             assertEquals(listOf(AskUserDeliveryMode.SynchronousCli, AskUserDeliveryMode.SteerTurn).toSet(), f.answers.toSet())
@@ -818,7 +865,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertNotEquals(oldEpoch, newEpoch)
             assertEquals(newAsk to newEpoch, f.agent.readAskUserAtCurrentEpoch(f.root, newAsk.askId))
 
-            // Stale read and stale cancel at oldEpoch must fail with REVERT_CLOCK_MISMATCH and leave newAsk pending.
+            // Stale read, cancel, and answer at oldEpoch must fail with REVERT_CLOCK_MISMATCH and leave newAsk pending.
             assertEquals(
                 BusinessErrorCode.REVERT_CLOCK_MISMATCH,
                 assertFailsWith<AgentOperationRejected> {
@@ -831,15 +878,107 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                     f.agent.cancelAskUser(f.root, oldAsk.askId, AskUserCancellationReason.WaiterDisconnected, oldEpoch)
                 }.code,
             )
+            val newResponse = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("new-gen-answer"))))
+            assertEquals(
+                BusinessErrorCode.REVERT_CLOCK_MISMATCH,
+                assertFailsWith<AgentOperationRejected> {
+                    f.agent.submitAskUserAnswer(f.root, oldAsk.askId, BusinessRequests.SubmitAnswer(oldEpoch, newResponse))
+                }.code,
+            )
             assertTrue(f.agent.readAskUserAtEpoch(f.root, newAsk.askId, newEpoch)?.isPending == true)
 
             // Answering the new-generation reused AskId still rejects any late await bound to oldEpoch.
-            val newResponse = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("new-gen-answer"))))
-            f.agent.asks.answer(f.root, newAsk.askId, newResponse)
+            val answeredNew = f.agent.submitAskUserAnswer(f.root, newAsk.askId, BusinessRequests.SubmitAnswer(newEpoch, newResponse))
+            assertEquals(newEpoch, answeredNew.answer?.resolvedEpoch)
             assertFailsWith<AskAnswerRejected> {
                 f.agent.awaitAskUserAnswer(f.root, oldAsk.askId, oldEpoch)
             }
             assertEquals(newResponse, f.agent.awaitAskUserAnswer(f.root, newAsk.askId, newEpoch))
+        }
+    } }
+
+    test("getAgentStatusSnapshot projects exact durable turn barrier and completion event IDs for root and subagent") { runTest {
+        withAgentServices { f ->
+            assertFailsWith<AgentNotFound> { f.agent.getAgentStatusSnapshot(AgentId(9999)) }
+            val initialRoot = f.agent.getAgentStatusSnapshot(f.root)
+            assertEquals(
+                AgentStatusSnapshot(
+                    agentId = f.root,
+                    rootAgentId = f.root,
+                    parentAgentId = null,
+                    active = false,
+                    turnClock = TurnClock(0L),
+                    currentStopEventId = null,
+                    lastStopEventId = null,
+                    nextStopEventId = DynamicEventId.Stopped(f.root, TurnClock(1L)).encode(),
+                    completionEpoch = 0L,
+                    completionEventId = null,
+                ),
+                initialRoot,
+            )
+
+            val rootStorage = f.repository.storage(f.root)
+            rootStorage.beginTurn(leaseId = "lease-1", expectedTurnClock = TurnClock(0L))
+            val activeRoot = f.agent.getAgentStatusSnapshot(f.root)
+            assertEquals(
+                AgentStatusSnapshot(
+                    agentId = f.root,
+                    rootAgentId = f.root,
+                    parentAgentId = null,
+                    active = true,
+                    turnClock = TurnClock(1L),
+                    currentStopEventId = DynamicEventId.Stopped(f.root, TurnClock(1L)).encode(),
+                    lastStopEventId = null,
+                    nextStopEventId = DynamicEventId.Stopped(f.root, TurnClock(2L)).encode(),
+                    completionEpoch = 0L,
+                    completionEventId = null,
+                ),
+                activeRoot,
+            )
+
+            assertTrue(rootStorage.stopTurn(TurnClock(1L), "lease-1").transitioned)
+            val stoppedRoot = f.agent.getAgentStatusSnapshot(f.root)
+            assertEquals(
+                AgentStatusSnapshot(
+                    agentId = f.root,
+                    rootAgentId = f.root,
+                    parentAgentId = null,
+                    active = false,
+                    turnClock = TurnClock(1L),
+                    currentStopEventId = null,
+                    lastStopEventId = DynamicEventId.Stopped(f.root, TurnClock(1L)).encode(),
+                    nextStopEventId = DynamicEventId.Stopped(f.root, TurnClock(2L)).encode(),
+                    completionEpoch = 0L,
+                    completionEventId = null,
+                ),
+                stoppedRoot,
+            )
+
+            val child = assertIs<SubagentSpawnResult.Created>(
+                f.agent.spawnSubagent(SubagentSpawnRequest(SessionSpawnSource(f.root, "live"), "worker", "go")),
+            ).agentId
+            val childBefore = f.agent.getAgentStatusSnapshot(child)
+            assertEquals(
+                AgentStatusSnapshot(
+                    agentId = child,
+                    rootAgentId = f.root,
+                    parentAgentId = f.root,
+                    active = false,
+                    turnClock = TurnClock(0L),
+                    currentStopEventId = null,
+                    lastStopEventId = null,
+                    nextStopEventId = DynamicEventId.Stopped(child, TurnClock(1L)).encode(),
+                    completionEpoch = 0L,
+                    completionEventId = DynamicEventId.Completed(child, 0L).encode(),
+                ),
+                childBefore,
+            )
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val reopen = f.agent.reopenAgent(child)
+            assertEquals(DynamicEventId.Completed(child, 1L).encode(), reopen.completionEventId)
+            val childAfter = f.agent.getAgentStatusSnapshot(child)
+            assertEquals(1L, childAfter.completionEpoch)
+            assertEquals(DynamicEventId.Completed(child, 1L).encode(), childAfter.completionEventId)
         }
     } }
 }
@@ -889,8 +1028,12 @@ private class AgentServicesFixture(
     val notifications = mutableListOf<Notification>()
     val answers = mutableListOf<AskUserDeliveryMode>()
     var continuations = 0
-    private val transaction = AskUserAnswerTransaction { storage, askId, response ->
-        (storage as MutableKodexAgentStorage).answerAskUser(askId, response).also {
+    private val transaction = AskUserAnswerTransaction { storage, askId, response, expectedRevertClock ->
+        (storage as MutableKodexAgentStorage).answerAskUser(
+            askId,
+            response,
+            expectedRevertClock = expectedRevertClock,
+        ).also {
             answers += it.deliveryMode
             if (it.deliveryMode == AskUserDeliveryMode.SteerTurn) continuations++
         }
@@ -969,14 +1112,20 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         if (admission != ControlAdmission.Accepted) {
             return InteractiveControlAdmissionResult(admission)
         }
-        val reopened = if (record.parentAgentId != null && record.completed) {
-            records[agentId] = record.copy(completionStatus = null)
-            true
+        val (reopened, reopenedEventId) = if (record.parentAgentId != null && record.completed) {
+            val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
+            records[agentId] = updated
+            true to updated.completionEventId
         } else {
-            false
+            false to null
         }
         val unarchived = record.parentAgentId == null && archivedAt.remove(agentId) != null
-        return InteractiveControlAdmissionResult(admission, reopenedAgent = reopened, unarchivedSession = unarchived)
+        return InteractiveControlAdmissionResult(
+            admission,
+            reopenedAgent = reopened,
+            unarchivedSession = unarchived,
+            reopenedCompletionEventId = reopenedEventId,
+        )
     }
     override suspend fun spawnSubagent(parentAgentId: AgentId, settings: KodexAgentSettings, initialMessage: StableUserMessage): StoredAgent {
         val id = AgentId(next++)
@@ -992,26 +1141,40 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         val record = records.getValue(agentId)
         val parentId = requireNotNull(record.parentAgentId) { "Root Session $agentId cannot be completed." }
         val transitioned = !record.completed
+        val completionEpoch = record.completionEpoch
+        val completionEventId = DynamicEventId.Completed(agentId, completionEpoch).encode()
         if (transitioned) {
             completedChildren += agentId
             records[agentId] = record.copy(completionStatus = outcome)
             store.enqueueControl(
                 parentId,
                 TurnControl.Steer(
-                    "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
-                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
+                    commandId = "event:$completionEventId",
+                    targetEpoch = storage(parentId).currentHead().revertClock,
+                    events = listOf(StableSubagentCompletedEvent(agentId, outcome, reason, completionEventId)),
+                    sourceEventId = completionEventId,
+                    ownerAgentId = parentId,
                 ),
                 ControlDeduplicationScope.System,
             )
         }
-        return AgentCompletionResult(record.completionStatus ?: outcome, transitioned)
+        return AgentCompletionResult(
+            outcome = record.completionStatus ?: outcome,
+            transitioned = transitioned,
+            completionEpoch = completionEpoch,
+            completionEventId = completionEventId,
+        )
     }
-    override suspend fun reopenAgent(agentId: AgentId): Boolean {
-        val record = records[agentId] ?: return false
+    override suspend fun reopenAgent(agentId: AgentId): Boolean = reopenAgentWithResult(agentId).transitioned
+    override suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult {
+        val record = records[agentId] ?: return AgentReopenResult(false)
         require(record.parentAgentId != null) { "Root Session $agentId cannot be reopened." }
-        if (!record.completed) return false
-        records[agentId] = record.copy(completionStatus = null)
-        return true
+        if (!record.completed) {
+            return AgentReopenResult(false, record.completionEpoch, record.completionEventId)
+        }
+        val updated = record.copy(completionStatus = null, completionEpoch = record.completionEpoch + 1L)
+        records[agentId] = updated
+        return AgentReopenResult(true, updated.completionEpoch, updated.completionEventId)
     }
     override suspend fun createAgentFork(sourceAgentId: AgentId, untilExclusive: Int?, expectedRevertClock: RevertClock?): AgentForkCopy? {
         val source = storages[sourceAgentId] ?: return null

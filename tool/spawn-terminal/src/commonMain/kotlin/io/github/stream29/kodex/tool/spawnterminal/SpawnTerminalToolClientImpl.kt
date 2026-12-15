@@ -59,9 +59,14 @@ public actual class SpawnTerminalToolClient internal constructor(
     public actual override val hasActiveResidencyClaim: Boolean
         get() = inFlightStarts.load() > 0 || mutableSessions.value.values.any { it.isAlive }
 
-    public actual override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+    public actual override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart {
+        require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
         val started = TimeSource.Monotonic.markNow()
-        val managed = startProcess(arguments)
+        val managed = startProcess(arguments, terminalId)
         return try {
             val exitCode = managed.completedExitCode()
             val immediateResult = if (exitCode != null || arguments.timeout == 0L) {
@@ -87,7 +92,10 @@ public actual class SpawnTerminalToolClient internal constructor(
         return managed.snapshotFor(managed.completedExitCode(), maxOutputTokens, timedOut) { Clock.System.now() - startedAt }
     }
 
-    private suspend fun startProcess(arguments: SpawnTerminalArguments): ManagedProcessSession {
+    private suspend fun startProcess(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+    ): ManagedProcessSession {
         inFlightStarts.incrementAndFetch()
         return try {
             val shellCommand = runSpawnTerminalProcessOperation {
@@ -106,9 +114,11 @@ public actual class SpawnTerminalToolClient internal constructor(
                     if (!session.scope.isActive && !session.exitCode.isCompleted) {
                         throw SpawnTerminalToolException("Spawn terminal tool client is closed.")
                     }
+                    if (terminalId in mutableSessions.value) {
+                        throw SpawnTerminalToolException("Duplicate terminal reference: ${terminalId.value}")
+                    }
                     ManagedProcessSession(
-                        terminalId = generateSequence(EnvironmentTerminalRef::random)
-                            .first { it !in mutableSessions.value },
+                        terminalId = terminalId,
                         cwd = shellCommand.workingDirectory,
                         arguments = arguments,
                         resolvedShell = shellCommand.shell.path.toString(),
@@ -272,6 +282,7 @@ private data class ProcessSessionOutput(
             status = status,
             timedOut = timedOut,
             shell = shell,
+            exitedEventId = terminalId?.let { "terminal:${it.value}:exited" },
         )
     }
 }

@@ -326,7 +326,9 @@ internal class XaOracleModel {
                     pos < 0 -> "ask_answer_not_found:${targetId.value}"
                     !existing[pos].isPending -> if (existing[pos].cancelled != null) "ask_answer_already_cancelled:${targetId.value}" else "ask_answer_already_answered:${targetId.value}"
                     else -> {
-                        val answered = existing[pos].copy(answer = AskUserAnswer(oracleAskResponse(targetId.value), OracleTimestamp))
+                        val answered = existing[pos].copy(
+                            answer = AskUserAnswer(oracleAskResponse(targetId.value), OracleTimestamp, resolvedEpoch = RevertClock(revertClock)),
+                        )
                         appendGroup(listOf(AskUserSnapshot(existing.toMutableList().apply { set(pos, answered) })))
                         if (answered.deliveryMode == AskUserDeliveryMode.SteerTurn) steerTurnWakeupCount++
                         "ask_answered:${targetId.value}:${answered.deliveryMode}"
@@ -385,7 +387,15 @@ internal class XaOracleModel {
                 mainTrackIndex = groups.lastOrNull { it.isMainTrack }?.index ?: -1
                 val existingAsks = currentAskUsers()
                 val syncCancelled = existingAsks.filter { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
-                    .associate { it.askId to it.copy(cancelled = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, OracleTimestamp)) }
+                    .associate {
+                        it.askId to it.copy(
+                            cancelled = AskUserCancellation(
+                                AskUserCancellationReason.WaiterDisconnected,
+                                OracleTimestamp,
+                                resolvedEpoch = RevertClock(revertClock),
+                            ),
+                        )
+                    }
                 if (syncCancelled.isNotEmpty()) appendGroup(listOf(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it })))
                 val removed = controls.filter { it.targetEpoch?.value?.let { e -> e <= oldClock } == true }
                 if (removed.isNotEmpty()) { controls.removeAll(removed); controlVersion++ }
@@ -407,7 +417,9 @@ internal class XaOracleModel {
 
     private fun cancelAsks(reason: AskUserCancellationReason, matches: (AskUserEntry) -> Boolean) {
         val existing = currentAskUsers()
-        val cancelled = existing.filter { it.isPending && matches(it) }.associate { it.askId to it.copy(cancelled = AskUserCancellation(reason, OracleTimestamp)) }
+        val cancelled = existing.filter { it.isPending && matches(it) }.associate {
+            it.askId to it.copy(cancelled = AskUserCancellation(reason, OracleTimestamp, resolvedEpoch = RevertClock(revertClock)))
+        }
         if (cancelled.isEmpty()) return
         appendGroup(listOf(AskUserSnapshot(existing.map { cancelled[it.askId] ?: it })))
         cancelledByAction = cancelled.values.toList()

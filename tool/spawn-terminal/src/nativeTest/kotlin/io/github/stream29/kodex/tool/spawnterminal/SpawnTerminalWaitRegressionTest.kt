@@ -259,6 +259,8 @@ val spawnTerminalVirtualRetentionRegressionTest by testSuite(
                         name = "Observe background build",
                         timeout = 0L,
                     ),
+                    EnvironmentTerminalRef.fromSequence(101L),
+                    "ticket-101",
                 )
                 val rawSession = shellClient.sessions.single()
                 rawSession.appendStdout("boot\n")
@@ -314,6 +316,8 @@ val spawnTerminalRealTimeSmokeTest by testSuite(
                         shell = spawnTerminalTestShell.path.toString(),
                         timeout = 0L,
                     ),
+                    EnvironmentTerminalRef.fromSequence(102L),
+                    "ticket-102",
                 )
                 val sessionId = started.terminalId
                 val session = assertNotNull(client.activeSessions.value[sessionId])

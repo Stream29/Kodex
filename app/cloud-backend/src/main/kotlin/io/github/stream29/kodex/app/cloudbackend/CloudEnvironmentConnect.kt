@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -327,7 +328,7 @@ internal class CloudCliAssetService(
             }
             val result = overrides.takeIf { it.isNotEmpty() }?.let {
                 val value = EnvironmentCliManifest(
-                    EnvironmentCliManifestSchemaVersion, version, version, embeddedTargets + it,
+                    EnvironmentCliManifestSchemaVersion, version, businessProtocolVersion(version), embeddedTargets + it,
                 )
                 Manifest(Json.encodeToString(value).encodeToByteArray())
             }

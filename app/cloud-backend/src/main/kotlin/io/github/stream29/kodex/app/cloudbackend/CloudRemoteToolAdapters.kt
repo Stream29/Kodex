@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -26,6 +28,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicTerminalEventState
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.readDynamicTerminalState
+import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.ContextWorkingDirectoryStatus
@@ -124,8 +132,11 @@ public class CloudEnvironmentRuntimeBridge(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     initialHub: EnvironmentConnectionHub? = null,
     sharedRedis: SharedRedisClient? = null,
+    database: PostgresDatabase? = null,
 ) {
     internal val terminalRedis: SharedRedisClient? = sharedRedis
+    @Volatile
+    private var attachedDatabase: PostgresDatabase? = database
     @Volatile
     private var attachedTerminalStore: EnvironmentTerminalStore? = null
     private val fallbackTerminalStore: EnvironmentTerminalStore? by lazy { sharedRedis?.let(::EnvironmentTerminalStore) }
@@ -133,6 +144,12 @@ public class CloudEnvironmentRuntimeBridge(
     internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
     private val stdioSettingsLock = Any()
     private var stdioSettings: StateFlow<BackendSettings>? = null
+
+    internal fun attachDatabase(database: PostgresDatabase?) {
+        attachedDatabase = database
+    }
+
+    internal fun currentDatabase(): PostgresDatabase? = attachedDatabase
 
     internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
         attachedTerminalStore = store
@@ -288,6 +305,7 @@ public class CloudEnvironmentRuntimeBridge(
             targetProvider = targetProvider,
             terminalStoreProvider = ::currentTerminalStore,
             clock = clock,
+            databaseProvider = ::currentDatabase,
         )
         val tools = listOf(
             RemoteApplyPatchTool(targetProvider),
@@ -519,6 +537,7 @@ internal class RemoteSpawnTerminalClient(
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
     private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
     private val clock: Clock = Clock.System,
+    private val databaseProvider: () -> PostgresDatabase? = { null },
 ) : SpawnTerminalClient {
     private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val emptySessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> =
@@ -529,39 +548,104 @@ internal class RemoteSpawnTerminalClient(
     override val hasActiveResidencyClaim: Boolean
         get() = inFlightStarts.load() > 0
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): SpawnTerminalStart = spawnTerminal(arguments, terminalId, dispatchTicket, null)
+
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        prepareDeadline: Instant?,
+    ): SpawnTerminalStart {
         inFlightStarts.incrementAndFetch()
         try {
             val store = terminalStoreProvider() ?: throw SpawnTerminalToolException("Terminal storage is unavailable.")
+            val db = databaseProvider()
+            val deadlineMs = prepareDeadline?.toEpochMilliseconds() ?: when (val state = db?.readDynamicTerminalState(terminalId)) {
+                null -> null // Standalone clients have no PG preparation row.
+                is DynamicTerminalEventState.Preparing -> state.deadline?.takeIf { state.payload.dispatchTicket == dispatchTicket }
+                    ?.toEpochMilliseconds() ?: throw SpawnTerminalToolException("Invalid preparing ticket for ${terminalId.value}.")
+                else -> throw SpawnTerminalToolException("Terminal ${terminalId.value} is no longer preparing.")
+            }
+            suspend fun freezeAndRetireIfUnclaimed(reason: String) {
+                withContext(NonCancellable) {
+                    val frozen = runCatching { store.freezePreparingTicket(terminalId, dispatchTicket) }.getOrDefault(false)
+                    if (frozen && db != null) {
+                        runCatching { retireTerminalPreparingInPg(db, terminalId, dispatchTicket, reason) }
+                    }
+                }
+            }
             val (environmentId, baseWorkdir, targetGateway) = targetProvider()
-            val gateway = targetGateway ?: throw SpawnTerminalToolException(offlineGatewayFailureMessage(environmentId))
+            val gateway = targetGateway ?: run {
+                freezeAndRetireIfUnclaimed("TERMINAL_ENVIRONMENT_OFFLINE")
+                throw SpawnTerminalToolException(offlineGatewayFailureMessage(environmentId))
+            }
             val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
             val resolvedShell = try {
                 gateway.hub.resolveShell(environmentId, arguments.shell)
             } catch (rejected: BusinessRejected) {
+                freezeAndRetireIfUnclaimed("TERMINAL_SHELL_INVALID")
                 throw SpawnTerminalToolException(
                     rejected.message ?: "Shell '${arguments.shell.orEmpty()}' is not registered on '${environmentId.value}'.",
                     rejected,
                 )
             }
             val startedAt = clock.now()
-            val ref = EnvironmentTerminalRef.random()
-            val initialNotifyOnExit = arguments.timeout > 0L || arguments.notifyOnExit
-            store.createPendingRunning(
-                ref = ref,
-                environmentId = environmentId,
-                environmentName = gateway.hub.resolveEnvironmentName(environmentId),
-                agentId = gateway.agentId,
-                name = arguments.name,
-                command = arguments.cmd,
-                cwd = cwd,
-                shell = resolvedShell.name,
-                ttlSeconds = null,
-                notifyOnExit = initialNotifyOnExit,
-            )
+            val rootAgentId = if (db != null && gateway.agentId != null) {
+                runCatching { db.suspendTransaction { lookupRootAgentId(gateway.agentId) } }.getOrNull()
+            } else {
+                null
+            }
+            try {
+                store.reserveTerminalTicket(
+                    ref = terminalId,
+                    dispatchTicket = dispatchTicket,
+                    prepareDeadlineEpochMs = deadlineMs,
+                    environmentId = environmentId,
+                    environmentName = gateway.hub.resolveEnvironmentName(environmentId),
+                    agentId = gateway.agentId,
+                    rootAgentId = rootAgentId,
+                    notifyOnExit = arguments.notifyOnExit,
+                    name = arguments.name,
+                    command = arguments.cmd,
+                    cwd = cwd,
+                    shell = resolvedShell.name,
+                    ttlSeconds = null,
+                )
+            } catch (cancelled: CancellationException) {
+                freezeAndRetireIfUnclaimed("TERMINAL_PREPARE_CANCELLED")
+                throw cancelled
+            } catch (failure: Exception) {
+                freezeAndRetireIfUnclaimed("TERMINAL_PREPARE_FAILED")
+                throw SpawnTerminalToolException(
+                    failure.message ?: "Terminal dispatch ticket for ${terminalId.value} could not be reserved.",
+                    failure,
+                )
+            }
+            val claimed = try {
+                store.claimDispatchTicket(terminalId, dispatchTicket, deadlineMs)
+            } catch (cancelled: CancellationException) {
+                freezeAndRetireIfUnclaimed("TERMINAL_PREPARE_CANCELLED")
+                throw cancelled
+            } catch (failure: Exception) {
+                freezeAndRetireIfUnclaimed("TERMINAL_PREPARE_FAILED")
+                throw SpawnTerminalToolException(
+                    failure.message ?: "Terminal dispatch ticket for ${terminalId.value} could not be claimed.",
+                    failure,
+                )
+            }
+            if (!claimed) {
+                freezeAndRetireIfUnclaimed("TERMINAL_TICKET_FROZEN")
+                throw SpawnTerminalToolException(
+                    "Terminal dispatch ticket for ${terminalId.value} expired or was frozen before dispatch.",
+                )
+            }
             val result = gateway.spawnTerminal(
                 EnvironmentOperation.SpawnTerminal(
-                    terminalId = ref,
+                    terminalId = terminalId,
                     command = arguments.cmd,
                     workingDirectory = cwd,
                     shellSpec = resolvedShell,
@@ -572,29 +656,95 @@ internal class RemoteSpawnTerminalClient(
             if (result is RemoteExecutionResult.Failure) {
                 if (result.state !is RemoteCallState.FailedDisconnectedUnknownOutcome) {
                     withContext(NonCancellable) {
-                        store.rollbackSpawn(ref, environmentId, gateway.agentId)
+                        store.rollbackSpawn(terminalId, environmentId, gateway.agentId, dispatchTicket)
+                        if (db != null) {
+                            runCatching { retireTerminalPreparingInPg(db, terminalId, dispatchTicket, "TERMINAL_SPAWN_FAILED") }
+                        }
                     }
                 }
                 throw SpawnTerminalToolException(result.agentFacingMessage)
             }
+            if (db != null) {
+                withContext(NonCancellable) {
+                    runCatching { confirmTerminalStartedInPg(db, terminalId, dispatchTicket) }
+                        .onFailure { failure ->
+                            remoteToolLogger.warn(failure) {
+                                "Failed to confirm terminal ${terminalId.value} started in PostgreSQL; exit bridge remains authoritative."
+                            }
+                        }
+                }
+            }
+            val exitedEventId = DynamicEventId.Exited(terminalId).encode()
             val immediate = if (arguments.timeout == 0L) {
-                snapshotTerminal(ref, arguments.maxOutputTokens, startedAt, timedOut = false)
+                snapshotTerminal(terminalId, arguments.maxOutputTokens, startedAt, timedOut = false)
                     ?: SpawnTerminalOutput(
                         chunkId = nextRemoteChunkId(),
                         wallTimeSeconds = (clock.now() - startedAt).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0,
                         exitCode = null,
                         originalTokenCount = 0L,
                         output = "",
-                        terminalId = ref,
+                        terminalId = terminalId,
                         status = TerminalExecutionStatus.Running,
                         shell = resolvedShell.name,
+                        exitedEventId = exitedEventId,
                     )
             } else {
                 null
             }
-            return SpawnTerminalStart(ref, immediate)
+            return SpawnTerminalStart(terminalId, immediate)
         } finally {
             inFlightStarts.decrementAndFetch()
+        }
+    }
+
+    override suspend fun recoverBoundTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+    ): BoundTerminalRecoveryResult {
+        val unknown = BoundTerminalRecoveryResult.UnknownOutcome(
+            "Unknown outcome for bound terminal ${terminalId.value}; the command was not re-dispatched.",
+        )
+        val database = databaseProvider() ?: return unknown
+        return when (val state = database.readDynamicTerminalState(terminalId)) {
+            is DynamicTerminalEventState.Occurred -> {
+                val exit = terminalExitBody(terminalId, state.payloadJson ?: return unknown)
+                val snapshot = try {
+                    snapshotTerminal(terminalId, arguments.maxOutputTokens, clock.now(), timedOut = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    remoteToolLogger.warn(failure) { "Retained output unavailable for ${terminalId.value}." }
+                    null
+                }
+                val output = SpawnTerminalOutput(
+                    chunkId = snapshot?.chunkId ?: nextRemoteChunkId(),
+                    wallTimeSeconds = snapshot?.wallTimeSeconds ?: 0.0,
+                    originalTokenCount = snapshot?.originalTokenCount ?: 0L,
+                    output = snapshot?.output.orEmpty(),
+                    terminalId = terminalId,
+                    shell = snapshot?.shell ?: arguments.shell,
+                    status = when (exit.status) {
+                        StableTerminalExitedEvent.Status.Exited -> TerminalExecutionStatus.Exited
+                        StableTerminalExitedEvent.Status.Killed -> TerminalExecutionStatus.Killed
+                        StableTerminalExitedEvent.Status.Disconnected -> TerminalExecutionStatus.Disconnected
+                    },
+                    exitCode = exit.exitCode,
+                    exitedEventId = DynamicEventId.Exited(terminalId).encode(),
+                )
+                BoundTerminalRecoveryResult.Exited(output)
+            }
+            is DynamicTerminalEventState.Running ->
+                if (state.payload.dispatchTicket == dispatchTicket) BoundTerminalRecoveryResult.Running else unknown
+            is DynamicTerminalEventState.Preparing -> {
+                if (state.payload.dispatchTicket == dispatchTicket &&
+                    terminalStoreProvider()?.freezePreparingTicket(terminalId, dispatchTicket) == true
+                ) {
+                    retireTerminalPreparingInPg(database, terminalId, dispatchTicket, "TERMINAL_RECOVERY_UNCLAIMED")
+                }
+                unknown
+            }
+            is DynamicTerminalEventState.Retired, null -> unknown
         }
     }
 
@@ -623,6 +773,7 @@ internal class RemoteSpawnTerminalClient(
             status = status,
             timedOut = timedOut && status == TerminalExecutionStatus.Running,
             shell = summary.shell,
+            exitedEventId = DynamicEventId.Exited(terminalId).encode(),
         )
     }
 

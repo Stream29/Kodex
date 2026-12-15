@@ -160,7 +160,7 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                 withTimeout(20.seconds) {
                     send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
                         EnvironmentControlFrame.AgentHello(
-                            CloudBackendBuildInfo.version, hub.backendInstanceId, envId,
+                            TestBusinessProtocolVersion, hub.backendInstanceId, envId,
                             "Offline ACP", OsPlatform.Linux, "offline-host", FixtureKodexHome,
                         ),
                     )))

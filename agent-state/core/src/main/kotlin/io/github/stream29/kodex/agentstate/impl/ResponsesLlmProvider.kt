@@ -16,7 +16,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
-import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
+import io.github.stream29.kodex.agentstate.tool.toPendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
@@ -409,20 +409,27 @@ public class ResponsesLlmProvider(
                 }
                 // Publish the closed call set, model output, cursor and observations in one fenced batch.
                 // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
-                val (commits, committedIndex) = try {
-                    val batch = responseCommits(result.items, clock) + listOfNotNull(
+                val (hasPendingTools, commits, committedIndex) = try {
+                    val (stableCommits, drafts) = responseCommits(result.items)
+                    val batch = stableCommits + listOfNotNull(
                         result.requestMeta(settings, runner, knownUsage, retries),
                         result.continuation(frontier, settings, runner, storeResponses),
                     )
-                    val index = if (batch.isNotEmpty()) host.append(batch) else host.currentFrontier().mainTrackIndex
-                    batch to index
+                    val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
+                    val index = if (batch.isNotEmpty() || pendingDrafts != null) {
+                        host.append(batch, pendingDrafts = pendingDrafts)
+                    } else {
+                        host.currentFrontier().mainTrackIndex
+                    }
+                    Triple(pendingDrafts != null, batch, index)
                 } catch (failure: Throwable) {
                     result.stagedCandidate?.let { turnSession?.finishWithoutBaseline(it.requestToken) }
                     throw failure
                 }
                 result.stagedCandidate?.let { candidate ->
-                    val commitConfirmed = (commits.isEmpty() && committedIndex >= candidate.expectedFrontier.mainTrackIndex) ||
-                        (commits.isNotEmpty() && committedIndex > candidate.expectedFrontier.mainTrackIndex)
+                    val committedAnything = commits.isNotEmpty() || hasPendingTools
+                    val commitConfirmed = (!committedAnything && committedIndex >= candidate.expectedFrontier.mainTrackIndex) ||
+                        (committedAnything && committedIndex > candidate.expectedFrontier.mainTrackIndex)
                     if (commitConfirmed) {
                         turnSession?.confirmCandidate(candidate.requestToken, candidate)
                     } else {
@@ -432,7 +439,7 @@ public class ResponsesLlmProvider(
                 if (storeResponses && result.response.id.isNotBlank()) {
                     recordDeliveredPrefix(result.response.id, renderedPrefix)
                 }
-                return if (result.response.endTurn == false || commits.any { it is UnstableSnapshot }) {
+                return if (result.response.endTurn == false || hasPendingTools) {
                     RequestFinish.Continue
                 } else {
                     RequestFinish.Finish
@@ -1248,38 +1255,39 @@ private data class CompletedAttempt(
     }
 }
 
-private fun responseCommits(items: List<ResponseItem.HistoryItem>, clock: Clock): List<AgentCommit> = buildList {
-    val pending = mutableListOf<PendingToolCall>()
+private fun responseCommits(items: List<ResponseItem.HistoryItem>): Pair<List<AgentCommit>, List<PendingToolDraft>> {
+    val commits = mutableListOf<AgentCommit>()
+    val pending = mutableListOf<PendingToolDraft>()
     var search: ResponseItem.ServerToolSearchCall? = null
     for (item in items) {
         when (item) {
-            is ResponseItem.Message -> add(when (item.role) {
+            is ResponseItem.Message -> commits += when (item.role) {
                 MessageRole.User -> StableUserMessage(item.content)
                 MessageRole.Developer -> StableDeveloperMessage(item.content)
                 MessageRole.Assistant -> StableAssistantMessage(item.content, item.id, item.phase)
                 MessageRole.Tool -> error("Unexpected tool-role message in Responses output.")
-            })
-            is ResponseItem.AgentMessage -> add(StableAgentMessage(item.author, item.recipient, item.content))
-            is ResponseItem.Reasoning -> add(StableReasoning(item))
-            is ResponseItem.WebSearchCall -> add(StableWebSearchCall(item))
-            is ResponseItem.ImageGenerationCall -> add(StableImageGenerationCall(item))
+            }
+            is ResponseItem.AgentMessage -> commits += StableAgentMessage(item.author, item.recipient, item.content)
+            is ResponseItem.Reasoning -> commits += StableReasoning(item)
+            is ResponseItem.WebSearchCall -> commits += StableWebSearchCall(item)
+            is ResponseItem.ImageGenerationCall -> commits += StableImageGenerationCall(item)
             is ResponseItem.ToolCall -> {
                 require(pending.none { it.callId == item.callId }) { "Duplicate pending tool call id: ${item.callId}" }
-                pending += item.toPendingToolEvent(clock.now())
+                pending += item.toPendingToolDraft()
             }
             is ResponseItem.ServerToolSearchCall -> {
                 check(search == null) { "Overlapping server tool-search calls." }
                 search = item
             }
             is ResponseItem.ServerToolSearchOutput -> {
-                add(StableServerToolSearch(checkNotNull(search) { "Server tool-search output has no call." }, item))
+                commits += StableServerToolSearch(checkNotNull(search) { "Server tool-search output has no call." }, item)
                 search = null
             }
             else -> error("Unexpected Responses output item: ${item::class.simpleName}.")
         }
     }
     check(search == null) { "Server tool-search call completed without an output." }
-    if (pending.isNotEmpty()) add(UnstableSnapshot(pending))
+    return commits to pending
 }
 
 private fun PendingToolCall.matches(completed: AgentCommit.CompletedTool): Boolean = when (this) {

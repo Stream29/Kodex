@@ -55,6 +55,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
@@ -63,7 +64,7 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import kotlinx.coroutines.CancellationException
@@ -247,10 +248,9 @@ internal class RpcAgentViewModel(
     )
     override val requestUserInput: RequestUserInputViewModel = createRequestUserInputViewModel(
         dependencies = object : RequestUserInputDependencies {
-            override val askUserUpdates = binding.askUserUpdates
-            override val turnErrors = binding.turnErrors
-            override suspend fun submitAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer) =
-                binding.admitAskUserAnswer(askId, request)
+            override val askUserUpdates = binding.askUserTrackUpdates
+            override suspend fun submitAnswer(askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse) =
+                binding.submitAskUserAnswer(askId, BusinessRequests.SubmitAnswer(expectedEpoch, response))
         },
         ownerScope = local,
     )

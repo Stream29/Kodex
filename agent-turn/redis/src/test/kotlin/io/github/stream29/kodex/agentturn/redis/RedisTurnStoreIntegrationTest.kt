@@ -4,18 +4,25 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
+import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -52,6 +59,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 private class RedisFixture(val uri: String, private val container: String? = null) : AutoCloseable {
     override fun close() {
@@ -336,6 +344,10 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val now = AtomicLong(1_000_000L)
         redis().withStore(now) { contract.testStoppedWatchdogAndReadmission(it) { ms -> now.addAndGet(ms) } }
     }
+    test("BuiltinAwaitEvent non-destructive peek/ack and Relay notAfterMs window contract holds on Redis 7") {
+        val now = AtomicLong(1_000_000L)
+        redis().withStore(now) { contract.testBuiltinAwaitNonDestructiveAndRelayWindow(it) { ms -> now.addAndGet(ms) } }
+    }
 
     test("empty live and expired lease records are corrupt, not absent") {
         val now = AtomicLong(1_000_000L)
@@ -461,6 +473,14 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                     assertEquals(TurnState.Active(oldLease), winner.expiredTurn)
                     assertEquals(TurnState.Active(live), store.getTurnState(renewed))
                     assertFailsWith<TurnInvalidException> { peer.heartbeatTurn(due, oldLease) }
+                    // Retained expired state blocks concurrent startTurn until Watchdog resolves the claim.
+                    val blocked = contend {
+                        assertFailsWith<TurnRecoveryPendingException> {
+                            (if (it % 2 == 0) store else peer).startTurn(due, TurnLeaseId("blocked-$it"))
+                        }
+                    }
+                    assertEquals(64, blocked.size)
+                    assertTrue(peer.removeWatchdogIfClaimed(winner))
                     val owners = contend {
                         try {
                             (if (it % 2 == 0) store else peer).startTurn(due, TurnLeaseId("replacement-$it"))
@@ -513,23 +533,33 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, claimTtlMs = ttlMs, nowMs = now::get).use { store ->
                     val command = TurnControl.Resume("waiting")
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     now.addAndGet(ttlMs)
                     val entry = store.claimExpiredWatchdog().single()
                     assertTrue(store.wakeWatchdogWorkIfClaimed(entry))
-                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(entry), "handed-off claim cannot re-fire")
                     withTimeout(5_000L) {
                         while (commands.exists(keys.wakeupQueuedKey(agent)).awaitRedisCancellable() != 0L) delay(10L)
                     }
-                    assertTrue(store.wakeWatchdogWorkIfClaimed(entry))
-                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    now.addAndGet(ttlMs)
+                    val reclaimed = store.claimExpiredWatchdog().single()
+                    assertNull(reclaimed.expiredTurn)
+                    assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("queued-claim")) }
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(reclaimed))
+                    assertEquals(3L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     val running = store.startTurn(agent, TurnLeaseId("run")).leaseId
                     assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, running))
-                    assertEquals(3L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertEquals(4L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     val stopping = store.startTurn(agent, TurnLeaseId("stop")).leaseId
                     assertEquals(StopResult.Requested, store.signalCancel(agent, stopping))
-                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopping))
-                    assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, stopping) }
-                    assertEquals(4L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertFailsWith<TurnCancellingException> {
+                        store.releaseAndWake(agent, stopping, stopSettled = false)
+                    }
+                    assertEquals(TurnState.Active(stopping, phase = TurnPhase.Cancelling), store.getTurnState(agent))
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopping, stopSettled = true))
+                    assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, stopping, stopSettled = true) }
+                    assertEquals(5L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     now.addAndGet(ttlMs)
                     assertEquals(1, store.claimExpiredWatchdog().size)
                     assertEquals(listOf(command), store.listControlsWithVersion(agent).commands)
@@ -1000,7 +1030,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                                 5uL, listOf("after-cancel"), 60_000L,
                             ),
                         )
-                        assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease1))
+                        assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease1, stopSettled = true))
 
                         // Replacement lease fences zombie closeTurnStream and appendTurnStreamBatch.
                         store.startTurn(agent, lease2)
@@ -1024,6 +1054,301 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                         ).awaitRedisCancellable()
                     }
                 }
+            }
+        }
+    }
+
+    test("enqueueControl notAfterMs fence enforces Redis TIME boundary without mutating state on WindowExpired") {
+        val keys = uniqueKeys()
+        val now = AtomicLong(2_000_000L)
+        val agent = AgentId(260)
+        val cmdExpired = TurnControl.Resume("window-expired", RevertClock(1))
+        val cmdBoundary = TurnControl.Resume("window-exact", RevertClock(1))
+
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = now::get).use { store ->
+                    assertEquals(2_000_000L, store.currentTimeMs())
+                    // Late packet (now > notAfterMs) returns WindowExpired with zero Redis side effects.
+                    assertEquals(
+                        ControlAdmission.WindowExpired,
+                        store.enqueueControl(agent, cmdExpired, ControlDeduplicationScope.System, notAfterMs = 1_999_999L),
+                    )
+                    assertFalse(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, cmdExpired.commandId))
+                    assertEquals(ControlsSnapshot(0L, emptyList()), store.listControlsWithVersion(agent))
+                    assertEquals(0L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+
+                    // Exact boundary (now == notAfterMs) is admitted.
+                    assertEquals(
+                        ControlAdmission.Accepted,
+                        store.enqueueControl(agent, cmdBoundary, ControlDeduplicationScope.System, notAfterMs = 2_000_000L),
+                    )
+                    assertTrue(store.hasAdmissionRecord(agent, ControlDeduplicationScope.System, cmdBoundary.commandId))
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+
+                    // Once admitted inside window, a later retry past notAfterMs still sees AlreadyAccepted (dedup wins first).
+                    now.set(2_005_000L)
+                    assertEquals(
+                        ControlAdmission.AlreadyAccepted,
+                        store.enqueueControl(agent, cmdBoundary, ControlDeduplicationScope.System, notAfterMs = 2_000_000L),
+                    )
+                    assertEquals(
+                        ControlAdmission.PayloadConflict,
+                        store.enqueueControl(
+                            agent,
+                            cmdBoundary.copy(targetEpoch = RevertClock(2)),
+                            ControlDeduplicationScope.System,
+                            notAfterMs = 2_000_000L,
+                        ),
+                    )
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                }
+                // Verify real Redis TIME sampling works when nowMs override is omitted.
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { liveStore ->
+                    val redisNow = liveStore.currentTimeMs()
+                    assertTrue(redisNow > 1_000_000_000_000L, "Expected real Redis epoch ms, got $redisNow")
+                }
+            }
+        }
+    }
+
+    test("peekHeadEntry isolates corrupted JSON and ackControl removes exact rawToken despite concurrent tail enqueues") {
+        val keys = uniqueKeys()
+        val agent = AgentId(261)
+        val lease = TurnLeaseId("peek-ack-owner")
+        val syntaxBad = "{not-valid-json"
+        val schemaBad = """{"type":"builtin_await_event","commandId":"wait:777","await_id":"777","missing_fields":true}"""
+        val firstValid = TurnControl.Steer("first-valid", RevertClock(1), listOf(StableUserMessage(listOf(ContentItem.InputText("a")))))
+        val tailValid = TurnControl.Steer("tail-valid", RevertClock(1), listOf(StableUserMessage(listOf(ContentItem.InputText("b")))))
+        val resumeTail = TurnControl.Resume("resume-tail", RevertClock(1))
+
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    store.startTurn(agent, lease)
+                    commands.rpush(keys.controlsKey(agent), syntaxBad, schemaBad).awaitRedisCancellable()
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, firstValid))
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, resumeTail))
+
+                    // listRawControlsWithVersion returns all entries without throwing on corrupted JSON.
+                    val rawSnapshot = store.listRawControlsWithVersion(agent)
+                    assertEquals(4, rawSnapshot.entries.size)
+                    val firstBad = assertIs<QueuedControlEntry.Corrupted>(rawSnapshot.entries[0])
+                    assertEquals(syntaxBad, firstBad.rawToken)
+                    assertNull(firstBad.commandId)
+                    assertNull(firstBad.awaitId)
+                    val secondBad = assertIs<QueuedControlEntry.Corrupted>(rawSnapshot.entries[1])
+                    assertEquals(schemaBad, secondBad.rawToken)
+                    assertEquals("wait:777", secondBad.commandId)
+                    assertEquals(AwaitId(777L), secondBad.awaitId)
+
+                    // ResumeBehindSteers stops cleanly at unparseable JSON head instead of crashing.
+                    assertNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers))
+
+                    // Peek corrupted head, verify wrong expectedVersion fails, then remove with exact expectedVersion.
+                    val peekBad1 = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.Head))
+                    assertEquals(syntaxBad, assertIs<QueuedControlEntry.Corrupted>(peekBad1.entry).rawToken)
+                    assertFalse(store.ackControl(agent, lease, syntaxBad, expectedVersion = peekBad1.version + 99))
+                    assertTrue(store.ackControl(agent, lease, syntaxBad, expectedVersion = peekBad1.version))
+
+                    // Peek second corrupted entry and evict it via ackControl(expectedVersion = null).
+                    val peekBad2 = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.Head))
+                    assertEquals(schemaBad, assertIs<QueuedControlEntry.Corrupted>(peekBad2.entry).rawToken)
+                    assertTrue(store.ackControl(agent, lease, schemaBad, expectedVersion = null))
+
+                    // Peek firstValid, concurrently append tailValid (bumping version), then ackControl(expectedVersion = null)
+                    // still removes ONLY firstValid while preserving resumeTail and tailValid in exact order.
+                    val peekValid = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.Head))
+                    val validEntry = assertIs<QueuedControlEntry.Valid>(peekValid.entry)
+                    assertEquals(firstValid, validEntry.control)
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, tailValid))
+                    assertFalse(
+                        store.ackControl(agent, lease, validEntry.rawToken, expectedVersion = peekValid.version),
+                        "expectedVersion must reject stale version after concurrent tail enqueue",
+                    )
+                    assertTrue(
+                        store.ackControl(agent, lease, validEntry.rawToken, expectedVersion = null),
+                        "expectedVersion=null must remove the exact peeked rawToken despite tail enqueue",
+                    )
+                    assertFalse(store.ackControl(agent, lease, validEntry.rawToken, expectedVersion = null))
+                    assertEquals(listOf(resumeTail, tailValid), store.listControlsWithVersion(agent).commands)
+
+                    // Cancelling lease still permits ackControl for an already-settled item and allowCancellingForFailTurn=true peek.
+                    val failCmd = TurnControl.FailTurn("fail-cancel", RevertClock(1), "stopped")
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, failCmd, ControlDeduplicationScope.System))
+                    assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
+                    assertFailsWith<TurnCancellingException> {
+                        store.peekHeadEntry(agent, lease, allowCancellingForFailTurn = false)
+                    }
+                    val peekFail = assertNotNull(store.peekHeadEntry(agent, lease, allowCancellingForFailTurn = true))
+                    val failEntry = assertIs<QueuedControlEntry.Valid>(peekFail.entry)
+                    assertEquals(failCmd, failEntry.control)
+                    assertTrue(store.ackControl(agent, lease, failEntry.rawToken))
+                    assertFailsWith<TurnInvalidException> {
+                        store.ackControl(agent, TurnLeaseId("wrong-lease"), failEntry.rawToken)
+                    }
+                    assertFailsWith<TurnCancellingException> {
+                        store.releaseAndWake(agent, lease, stopSettled = false)
+                    }
+                    assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, lease, stopSettled = true))
+                }
+            }
+        }
+    }
+
+    test("BuiltinAwaitEvent preserves large Int64 AwaitId through Redis Lua, ResumeBehindSteers, and pruneControls") {
+        val keys = uniqueKeys()
+        val agent = AgentId(262)
+        val lease = TurnLeaseId("await-int64-owner")
+        val bigEpoch = RevertClock(9_007_199_254_740_993L)
+        val nextEpoch = RevertClock(9_007_199_254_740_994L)
+        val bigAwaitId = AwaitId(9_007_199_254_740_997L)
+        val maxAwaitId = AwaitId(Long.MAX_VALUE)
+
+        val awaitBig = TurnControl.BuiltinAwaitEvent(
+            commandId = "wait:${bigAwaitId.value}",
+            targetEpoch = bigEpoch,
+            awaitId = bigAwaitId,
+            callId = "call-big",
+            outcome = EventOutcome.Occurred(
+                eventId = "agent:9:completed:0",
+                occurredAt = Instant.fromEpochSeconds(1_700_000_000L),
+                payloadJson = """{"outcome":"success"}""",
+                ownerAgentId = agent,
+            ),
+        )
+        val awaitMax = TurnControl.BuiltinAwaitEvent(
+            commandId = "wait:${maxAwaitId.value}",
+            targetEpoch = nextEpoch,
+            awaitId = maxAwaitId,
+            callId = "call-max",
+            outcome = EventOutcome.TimedOut(
+                eventId = "await:${maxAwaitId.value}:timeout",
+                occurredAt = Instant.fromEpochSeconds(1_700_000_060L),
+            ),
+        )
+        val leadingSteer = TurnControl.Steer(
+            commandId = "lead-steer",
+            targetEpoch = nextEpoch,
+            events = listOf(StableUserMessage(listOf(ContentItem.InputText("hi")))),
+        )
+        val trailingResume = TurnControl.Resume("bypass-resume", targetEpoch = nextEpoch)
+
+        redis().openClient().use { client ->
+            RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, leadingSteer))
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, awaitBig, ControlDeduplicationScope.System))
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, awaitMax, ControlDeduplicationScope.System))
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, trailingResume))
+
+                // Exact Int64 round-trip via listControlsWithVersion.
+                assertEquals(
+                    listOf(leadingSteer, awaitBig, awaitMax, trailingResume),
+                    store.listControlsWithVersion(agent).commands,
+                )
+
+                // ToolPending ResumeBehindSteers bypasses [Steer, BuiltinAwaitEvent, BuiltinAwaitEvent] without reordering.
+                store.startTurn(agent, lease)
+                val peekBypass = assertNotNull(store.peekHeadEntry(agent, lease, ControlSelection.ResumeBehindSteers))
+                val bypassEntry = assertIs<QueuedControlEntry.Valid>(peekBypass.entry)
+                assertEquals(trailingResume, bypassEntry.control)
+                assertEquals(3, bypassEntry.index)
+                assertTrue(store.ackControl(agent, lease, bypassEntry.rawToken))
+                assertEquals(listOf(leadingSteer, awaitBig, awaitMax), store.listControlsWithVersion(agent).commands)
+
+                // Exact 64-bit pruneControls removes bigEpoch (2^53 + 1) while retaining nextEpoch (2^53 + 2).
+                assertEquals(listOf(awaitBig), store.pruneControls(agent, bigEpoch))
+                assertEquals(listOf(leadingSteer, awaitMax), store.listControlsWithVersion(agent).commands)
+
+                // Peek and ACK the Long.MAX_VALUE BuiltinAwaitEvent losslessly.
+                val headSteer = assertNotNull(store.peekHeadEntry(agent, lease))
+                assertTrue(store.ackControl(agent, lease, headSteer.entry.rawToken))
+                val headMax = assertNotNull(store.peekHeadEntry(agent, lease))
+                val maxEntry = assertIs<QueuedControlEntry.Valid>(headMax.entry)
+                assertEquals(awaitMax, maxEntry.control)
+                assertEquals(Long.MAX_VALUE, (maxEntry.control as TurnControl.BuiltinAwaitEvent).awaitId.value)
+                assertTrue(store.ackControl(agent, lease, maxEntry.rawToken))
+                assertTrue(store.finishTurnIfIdle(agent, lease))
+            }
+        }
+    }
+
+    test("Stop recovery repairs missing FailTurn with matching admission and keeps conflicting payload fenced") {
+        val keys = uniqueKeys()
+        val now = AtomicLong(2_000_000L)
+        val agent = AgentId(264)
+        redis().openClient().use { client ->
+            RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = 5_000L, nowMs = now::get).use { store ->
+                val lease = store.startTurn(agent, TurnLeaseId("lost")).leaseId
+                val fail = TurnControl.FailTurn("stop-recovery:lost", RevertClock(1), "cancel")
+                val tail = TurnControl.Resume("tail")
+                store.enqueueControl(agent, fail, ControlDeduplicationScope.System)
+                val head = assertNotNull(store.peekHeadEntry(agent, lease))
+                assertTrue(store.ackControl(agent, lease, head.entry.rawToken, head.version))
+                store.enqueueControl(agent, tail)
+                assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
+                now.addAndGet(5_001L)
+                val claim = store.claimExpiredWatchdog().single()
+                assertFalse(store.wakeWatchdogWorkIfClaimed(claim, fail.copy(message = "other")))
+                val before = store.listControlsWithVersion(agent)
+                assertEquals(listOf(tail), before.commands)
+                assertTrue(store.wakeWatchdogWorkIfClaimed(claim, fail))
+                assertFalse(store.wakeWatchdogWorkIfClaimed(claim, fail))
+                val after = store.listControlsWithVersion(agent)
+                assertEquals(listOf(fail, tail), after.commands)
+                assertEquals(before.version + 1, after.version)
+                assertEquals(TurnRecoveryStatus(null, null, false), store.inspectTurnRecoveryState(agent))
+            }
+        }
+    }
+
+    test("TurnRecoveryPendingException blocks concurrent startTurn and inspectTurnRecoveryState reflects atomic Redis state") {
+        val keys = uniqueKeys()
+        val now = AtomicLong(3_000_000L)
+        val leaseTtlMs = 5_000L
+        val agent = AgentId(263)
+        val lease1 = TurnLeaseId("expired-lease")
+
+        redis().openClient().use { client ->
+            RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get).use { store ->
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = null, hasActiveClaim = false),
+                    store.inspectTurnRecoveryState(agent),
+                )
+                store.startTurn(agent, lease1)
+                val bound = TurnState.Active(lease1, TurnClock(11), TurnPhase.RequestLlm())
+                assertTrue(store.transitionTurnState(agent, TurnState.Active(lease1), bound))
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = bound, retainedState = bound, hasActiveClaim = false),
+                    store.inspectTurnRecoveryState(agent),
+                )
+
+                // Lease expires: liveTurn becomes null, retainedState stays until Watchdog resolves.
+                now.addAndGet(leaseTtlMs)
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = bound, hasActiveClaim = false),
+                    store.inspectTurnRecoveryState(agent),
+                )
+                assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("too-early")) }
+
+                val claimed = store.claimExpiredWatchdog().single()
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = bound, hasActiveClaim = true),
+                    store.inspectTurnRecoveryState(agent),
+                )
+                assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("still-claimed")) }
+
+                // Watchdog resolves empty queue via removeWatchdogIfClaimed -> startTurn immediately unblocks.
+                assertTrue(store.removeWatchdogIfClaimed(claimed))
+                assertEquals(
+                    TurnRecoveryStatus(liveTurn = null, retainedState = null, hasActiveClaim = false),
+                    store.inspectTurnRecoveryState(agent),
+                )
+                val lease2 = store.startTurn(agent, TurnLeaseId("after-recovery")).leaseId
+                assertEquals(TurnState.Active(lease2), store.getTurnState(agent))
+                assertTrue(store.finishTurnIfIdle(agent, lease2))
             }
         }
     }

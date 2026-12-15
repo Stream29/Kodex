@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -267,9 +268,13 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val appendEntered = CompletableDeferred<Unit>()
             val releaseAppend = CompletableDeferred<Unit>()
             val gatingHost = object : ProviderHost by host {
-                override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
+                override suspend fun append(
+                    commits: List<AgentCommit>,
+                    patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+                    pendingDrafts: List<PendingToolDraft>?,
+                ): Int {
                     appendEntered.complete(Unit); releaseAppend.await()
-                    return host.append(commits, patchSettings)
+                    return host.append(commits, patchSettings, pendingDrafts)
                 }
             }
             mockOpenAiClient { createResponse { flowOf(ResponsesStreamEvent.OutputItemDone(0, providerAnswer), ResponsesStreamEvent.Completed(Response(id = "commit-win"))) } }.use { client ->

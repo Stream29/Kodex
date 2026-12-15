@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.tool
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
@@ -38,7 +39,7 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
                 defaults.copy(timeout = 3, notifyOnExit = false, workdir = ".", maxOutputTokens = 50),
         )) {
             val call = functionCall(SpawnTerminalTools.Name, args)
-            assertEquals(PendingSpawnTerminal(call.callId, ItemId, expected), call.toPendingToolEvent(CallTimestamp))
+            assertEquals(PendingToolDraft.Ready(PendingSpawnTerminal(call.callId, ItemId, expected)), call.toPendingToolDraft())
         }
     }
 
@@ -60,11 +61,23 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("await_event projects deadline anchored to timestamp and rejects legacy/malformed payloads") {
+    test("await_event projects unanchored intent and anchors cleanly against storage clock") {
         val call = functionCall(AwaitEventTools.Name, """{"message":"Wait for terminal results","timeout":3}""")
+        val draft = assertIs<PendingToolDraft.Await>(call.toPendingToolDraft())
         assertEquals(
-            PendingAwait(call.callId, ItemId, AwaitEventArguments("Wait for terminal results", 3), CallTimestamp + 3.seconds),
-            call.toPendingToolEvent(CallTimestamp),
+            PendingAwaitIntent(call.callId, ItemId, AwaitEventArguments("Wait for terminal results", 3)),
+            draft.intent,
+        )
+        assertEquals(
+            PendingAwait(
+                call.callId,
+                ItemId,
+                AwaitEventArguments("Wait for terminal results", 3),
+                timeoutAt = CallTimestamp + 3.seconds,
+                armedForAgentId = null,
+                awaitId = AwaitId(42L),
+            ),
+            draft.intent.anchor(CallTimestamp, AwaitId(42L)),
         )
         val message = """"message":"Wait for work""""
         for (args in listOf(
@@ -88,8 +101,8 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         )) {
             val call = functionCall(name, arguments)
             assertEquals(
-                PendingInvalidToolCall(call.callId, ItemId, PendingInvalidToolInvocation.Function(name, arguments = arguments), "Unknown or unsupported tool call: $name."),
-                call.toPendingToolEvent(CallTimestamp),
+                PendingToolDraft.Ready(PendingInvalidToolCall(call.callId, ItemId, PendingInvalidToolInvocation.Function(name, arguments = arguments), "Unknown or unsupported tool call: $name.")),
+                call.toPendingToolDraft(),
             )
         }
 
@@ -97,32 +110,36 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
         val plan = UpdatePlanArgs("Cut over model surface.", listOf(PlanItemArg("Verify tools.", StepStatus.InProgress)))
         val readCall = functionCall(ReadMediaTools.Name, OpenAiJsonCodec.encodeToString(ReadMediaToolArguments.serializer(), readMedia))
         val planCall = functionCall("update_plan", OpenAiJsonCodec.encodeToString(UpdatePlanArgs.serializer(), plan))
-        assertEquals(PendingReadMedia(readCall.callId, ItemId, readMedia), readCall.toPendingToolEvent(CallTimestamp))
-        assertEquals(PendingPlanUpdate(planCall.callId, ItemId, plan), planCall.toPendingToolEvent(CallTimestamp))
+        assertEquals(PendingToolDraft.Ready(PendingReadMedia(readCall.callId, ItemId, readMedia)), readCall.toPendingToolDraft())
+        assertEquals(PendingToolDraft.Ready(PendingPlanUpdate(planCall.callId, ItemId, plan)), planCall.toPendingToolDraft())
 
         val searchArguments = buildJsonObject { put("query", "connected drive tools"); put("limit", 3) }
         val searchCall = ResponseItem.ClientToolSearchCall(id = ItemId, callId = "call_search", arguments = searchArguments)
         assertEquals(
-            PendingInvalidToolCall(
-                searchCall.callId, ItemId,
-                PendingInvalidToolInvocation.Function("tool_search", arguments = searchArguments.toString()),
-                "Client tool_search is no longer supported.",
+            PendingToolDraft.Ready(
+                PendingInvalidToolCall(
+                    searchCall.callId, ItemId,
+                    PendingInvalidToolInvocation.Function("tool_search", arguments = searchArguments.toString()),
+                    "Client tool_search is no longer supported.",
+                ),
             ),
-            searchCall.toPendingToolEvent(CallTimestamp),
+            searchCall.toPendingToolDraft(),
         )
 
         val patchText = "*** Begin Patch\n*** Delete File: obsolete.txt\n*** End Patch"
         val patchCall = ResponseItem.CustomToolCall(id = ItemId, callId = "call_patch", name = ApplyPatchTools.Name, input = patchText)
-        assertEquals(PendingPatch(patchCall.callId, ItemId, patchText.parsePatch()), patchCall.toPendingToolEvent(CallTimestamp))
+        assertEquals(PendingToolDraft.Ready(PendingPatch(patchCall.callId, ItemId, patchText.parsePatch())), patchCall.toPendingToolDraft())
 
         val namespaced = functionCall("search", """{"query":"design context"}""").copy(namespace = "google_drive")
         assertEquals(
-            PendingInvalidToolCall(
-                namespaced.callId, ItemId,
-                PendingInvalidToolInvocation.Function(namespaced.name, namespaced.namespace, namespaced.arguments),
-                "Unknown or unsupported tool call: google_drive.search.",
+            PendingToolDraft.Ready(
+                PendingInvalidToolCall(
+                    namespaced.callId, ItemId,
+                    PendingInvalidToolInvocation.Function(namespaced.name, namespaced.namespace, namespaced.arguments),
+                    "Unknown or unsupported tool call: google_drive.search.",
+                ),
             ),
-            namespaced.toPendingToolEvent(CallTimestamp),
+            namespaced.toPendingToolDraft(),
         )
     }
 }
@@ -132,7 +149,8 @@ private fun functionCall(name: String, arguments: String) =
 
 private fun assertInvalidArguments(name: String, arguments: String) {
     val call = functionCall(name, arguments)
-    val pending = assertIs<PendingInvalidToolCall>(call.toPendingToolEvent(CallTimestamp), arguments)
+    val ready = assertIs<PendingToolDraft.Ready>(call.toPendingToolDraft(), arguments)
+    val pending = assertIs<PendingInvalidToolCall>(ready.record, arguments)
     assertEquals(call.callId, pending.callId)
     assertEquals(ItemId, pending.itemId)
     assertEquals(PendingInvalidToolInvocation.Function(name, arguments = arguments), pending.invocation)

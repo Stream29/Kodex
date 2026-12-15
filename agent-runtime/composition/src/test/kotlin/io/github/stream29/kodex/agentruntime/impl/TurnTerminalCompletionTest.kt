@@ -58,13 +58,13 @@ val turnTerminalCompletionTest by testSuite {
             val releaseFirst = CompletableDeferred<Unit>()
             var outcome: AgentCompletionOutcome? = null
             val terminal = OrthogonalTerminalClient().apply {
-                start = { args ->
+                start = { args, allocatedId ->
                     if (args.name == first.arguments.name) {
                         firstStarted.complete(Unit)
                         releaseFirst.await()
-                        SpawnTerminalStart(first.terminalId, null)
+                        SpawnTerminalStart(allocatedId, null)
                     } else {
-                        SpawnTerminalStart(sibling.terminalId, null)
+                        SpawnTerminalStart(allocatedId, null)
                     }
                 }
             }
@@ -96,7 +96,7 @@ val turnTerminalCompletionTest by testSuite {
                     assertEquals(listOf(first.arguments, sibling.arguments), terminal.starts)
                     val head = f.storage.currentHead()
                     val parked = assertIs<AgentState.AwaitPending>(f.storage.getStateAt(head.revertClock, head.headIndex))
-                    assertEquals(listOf(first.terminalId, sibling.terminalId), parked.events.map { assertIs<PendingSpawnTerminalAwait>(it).terminalId })
+                    assertEquals(terminal.startedIds, parked.events.map { assertIs<PendingSpawnTerminalAwait>(it).terminalId })
                     assertTrue(f.storage.getAskUsersAt(head.headIndex).single { it.askId == ask.askId }.isPending)
                     assertTrue(f.terminalResults().isEmpty())
                     f.assertCompletionQuiet()
@@ -283,14 +283,21 @@ private fun terminalAwait(callId: String, notifyOnExit: Boolean = true) = Pendin
 
 private class OrthogonalTerminalClient : SpawnTerminalClient by NoopSpawnTerminalClient {
     val starts = mutableListOf<SpawnTerminalArguments>()
+    val startedIds = mutableListOf<EnvironmentTerminalRef>()
     val snapshots = mutableListOf<Pair<EnvironmentTerminalRef, Boolean>>()
     val disabled = mutableListOf<EnvironmentTerminalRef>()
     var snapshotStatus: TerminalExecutionStatus? = TerminalExecutionStatus.Running
-    var start: suspend (SpawnTerminalArguments) -> SpawnTerminalStart = { error("Unexpected terminal started") }
+    var start: suspend (SpawnTerminalArguments, EnvironmentTerminalRef) -> SpawnTerminalStart = { _, _ -> error("Unexpected terminal started") }
 
-    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+    override suspend fun spawnTerminal(
+        arguments: SpawnTerminalArguments,
+        terminalId: EnvironmentTerminalRef,
+        dispatchTicket: String,
+        prepareDeadline: Instant?,
+    ): SpawnTerminalStart {
         starts += arguments
-        return start(arguments)
+        startedIds += terminalId
+        return start(arguments, terminalId)
     }
 
     override suspend fun snapshotTerminal(

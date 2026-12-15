@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJso
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 val PgV7ToV8AgentFailureDrillTest by testSuite {
@@ -61,7 +62,8 @@ val PgV7ToV8AgentFailureDrillTest by testSuite {
             assertTrue(migrate().first != 0)
 
             db.migrate(v8ToV9Migration)
-            ensureKodexPostgresSchema(db)
+            val v10Gate = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             val v9Archived = sql.query("SELECT root_agent_id::text, session_lifecycle FROM session_catalog_view ORDER BY root_agent_id")
             assertEquals(
                 listOf(

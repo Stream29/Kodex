@@ -8,10 +8,13 @@ import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withTimeout
 import org.postgresql.PGConnection
 import java.sql.Connection
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.sql.DataSource
@@ -19,6 +22,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val postgresSchedulerListenerTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -178,6 +182,142 @@ val postgresSchedulerListenerTest by testSuite(compartment = { TestCompartment.R
                 }
             }
             assertEquals(FireId(def.kind, ref.key, version), deadLetters { scan(limit = 10) }.single().id)
+        }
+    }
+
+    test("external wakeups disable internal LISTEN with zero borrowed connections and trigger immediate claim") {
+        withSchedulerTestDatabase(clock = schedulerTestNow) {
+            val def = PgTestJob()
+            val wakeJob = def.ref("external-wake")
+            val fired = Channel<String>(Channel.UNLIMITED)
+            val externalWakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+            val borrowedConnections = AtomicInteger()
+            val statuses = CopyOnWriteArrayList<SchedulerListenerStatus>()
+            val guardConnections = object : DataSource by pool {
+                override fun getConnection(): Connection {
+                    borrowedConnections.incrementAndGet()
+                    error("internal LISTEN must not borrow a connection when externalWakeups is injected")
+                }
+
+                override fun getConnection(username: String?, password: String?): Connection {
+                    borrowedConnections.incrementAndGet()
+                    error("internal LISTEN must not borrow a connection when externalWakeups is injected")
+                }
+            }
+            schedule(def, wakeJob.key.value, at = schedulerTestNow + 60.seconds)
+            lateinit var engine: SchedulerEngine
+            runEngine(
+                // Large rescan proves the external pulse triggers claiming immediately rather than via polling.
+                options = schedulerTestOptions.copy(rescan = 30.seconds),
+                connections = guardConnections,
+                diagnostics = { event ->
+                    if (event is SchedulerDiagnostic.ListenerStatusChanged) {
+                        statuses += event.status
+                    }
+                },
+                externalWakeups = externalWakeups,
+                configure = {
+                    bind(def) { firing ->
+                        fired.send(firing.payload)
+                        PgEffect { }
+                    }
+                },
+            ) { running ->
+                engine = running
+                awaitStatus(engine, SchedulerListenerStatus.External)
+                withTimeout(schedulerTestTimeout) { externalWakeups.subscriptionCount.first { it > 0 } }
+                assertEquals(0, borrowedConnections.get())
+
+                setClock(schedulerTestNow + 60.seconds)
+                assertTrue(externalWakeups.tryEmit(Unit))
+                assertEquals(wakeJob.key.value, withTimeout(3.seconds) { fired.receive() })
+                eventually { Unit.takeIf { jobs { inspect(wakeJob) == null } } }
+                assertEquals(0, borrowedConnections.get())
+                assertEquals(SchedulerListenerStatus.External, engine.schedulerDiagnostics().value)
+            }
+            assertEquals(SchedulerListenerStatus.Stopped, engine.schedulerDiagnostics().value)
+            assertEquals(listOf(SchedulerListenerStatus.External, SchedulerListenerStatus.Stopped), statuses)
+            assertEquals(0, borrowedConnections.get())
+            assertEquals(0, pool.hikariPoolMXBean.activeConnections)
+        }
+    }
+
+    test("external wakeups preserve periodic rescans on small pools and degrade to Polling if the source completes") {
+        withSchedulerTestDatabase(poolSize = 1, clock = schedulerTestNow) {
+            val def = PgTestJob()
+            val pollWhileExternal = def.ref("poll-while-external")
+            val pollAfterComplete = def.ref("poll-after-complete")
+            val fired = Channel<String>(Channel.UNLIMITED)
+            val externalWakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+            val borrowedConnections = AtomicInteger()
+            val guardConnections = object : DataSource by pool {
+                override fun getConnection(): Connection {
+                    borrowedConnections.incrementAndGet()
+                    error("internal LISTEN must not borrow a connection when externalWakeups is injected")
+                }
+
+                override fun getConnection(username: String?, password: String?): Connection {
+                    borrowedConnections.incrementAndGet()
+                    error("internal LISTEN must not borrow a connection when externalWakeups is injected")
+                }
+            }
+            schedule(def, pollWhileExternal.key.value, at = schedulerTestNow + 60.seconds)
+            runEngine(
+                options = schedulerTestOptions.copy(rescan = 150.milliseconds),
+                connections = guardConnections,
+                externalWakeups = externalWakeups,
+                configure = {
+                    bind(def) { firing ->
+                        fired.send(firing.payload)
+                        PgEffect { }
+                    }
+                },
+            ) { engine ->
+                awaitStatus(engine, SchedulerListenerStatus.External)
+                withTimeout(schedulerTestTimeout) { externalWakeups.subscriptionCount.first { it > 0 } }
+                // Advance eligibility without emitting an external pulse; periodic rescan must still claim it.
+                setClock(schedulerTestNow + 60.seconds)
+                assertEquals(pollWhileExternal.key.value, withTimeout(schedulerTestTimeout) { fired.receive() })
+                eventually { Unit.takeIf { jobs { inspect(pollWhileExternal) == null } } }
+                assertEquals(SchedulerListenerStatus.External, engine.schedulerDiagnostics().value)
+                assertEquals(0, borrowedConnections.get())
+            }
+
+            // A finite external wakeup stream transitions External -> Polling and keeps periodic rescans working.
+            schedule(def, pollAfterComplete.key.value, at = schedulerTestNow + 120.seconds)
+            val completedStatuses = CopyOnWriteArrayList<SchedulerListenerStatus>()
+            runEngine(
+                options = schedulerTestOptions.copy(rescan = 150.milliseconds),
+                connections = guardConnections,
+                diagnostics = { event ->
+                    if (event is SchedulerDiagnostic.ListenerStatusChanged) {
+                        completedStatuses += event.status
+                    }
+                },
+                externalWakeups = flowOf(Unit),
+                configure = {
+                    bind(def) { firing ->
+                        fired.send(firing.payload)
+                        PgEffect { }
+                    }
+                },
+            ) { engine ->
+                awaitStatus(engine, SchedulerListenerStatus.Polling)
+                setClock(schedulerTestNow + 120.seconds)
+                assertEquals(pollAfterComplete.key.value, withTimeout(schedulerTestTimeout) { fired.receive() })
+                eventually { Unit.takeIf { jobs { inspect(pollAfterComplete) == null } } }
+                assertEquals(0, borrowedConnections.get())
+            }
+            assertEquals(
+                listOf(
+                    SchedulerListenerStatus.External,
+                    SchedulerListenerStatus.Polling,
+                    SchedulerListenerStatus.Stopped,
+                ),
+                completedStatuses,
+            )
+            assertEquals(0, borrowedConnections.get())
+            assertEquals(0, pool.hikariPoolMXBean.activeConnections)
         }
     }
 }

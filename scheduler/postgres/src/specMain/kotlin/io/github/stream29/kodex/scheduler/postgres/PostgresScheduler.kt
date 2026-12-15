@@ -8,6 +8,7 @@ import io.github.stream29.kodex.scheduler.contract.JobDeadLetters
 import io.github.stream29.kodex.scheduler.contract.JobDefinition
 import io.github.stream29.kodex.scheduler.contract.JobScheduler
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import javax.sql.DataSource
@@ -45,6 +46,7 @@ public enum class SchedulerListenerStatus {
     Connecting,
     Listening,
     Reconnecting,
+    External,
 }
 
 public sealed interface SchedulerDiagnostic {
@@ -64,8 +66,10 @@ public fun schedulerDeadLetterChannel(schema: String): String = schedulerChannel
 
 /**
  * Starts no work until [SchedulerEngine.run] is called. [transactions] must target [schema].
- * The engine borrows at most one connection from [connections] and never closes the source.
- * Known small Hikari pools use polling; other sources must leave a connection available for writes.
+ * When [externalWakeups] is null, the engine borrows at most one connection from [connections]
+ * and never closes the source; known small Hikari pools use polling and other sources must leave
+ * a connection available for writes. When [externalWakeups] is provided, the internal LISTEN loop
+ * is disabled (borrowing zero connections from [connections]) while periodic rescans remain active.
  *
  * [diagnostics] receives best-effort local observations, possibly concurrently; keep it non-blocking.
  * Dead letters are authoritative in storage, not in the callback.
@@ -76,8 +80,17 @@ public fun postgresScheduler(
     schema: String,
     options: EngineOptions,
     diagnostics: (SchedulerDiagnostic) -> Unit = {},
+    externalWakeups: Flow<Unit>? = null,
     configure: PgHandlers.() -> Unit,
-): SchedulerEngine = PostgresEngine(transactions, connections, schema, options, diagnostics, HandlerRegistry().apply(configure))
+): SchedulerEngine = PostgresEngine(
+    transactions = transactions,
+    connections = connections,
+    schema = schema,
+    options = options,
+    diagnostics = diagnostics,
+    externalWakeups = externalWakeups,
+    handlers = HandlerRegistry().apply(configure),
+)
 
 /** Statements in dependency order, for an empty target schema selected by `search_path`. */
 public val scheduledJobsDdl: List<String>

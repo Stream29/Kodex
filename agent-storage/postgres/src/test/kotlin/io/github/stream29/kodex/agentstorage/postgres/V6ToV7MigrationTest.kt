@@ -21,6 +21,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItemId
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -65,8 +66,9 @@ val v6ToV7MigrationTest by testSuite {
             assertTrue("Expected PostgreSQL schema_version = 6, found 7" in diagnostic, diagnostic)
             db.migrate(v7ToV8Migration)
             db.migrate(v8ToV9Migration)
-            requireKodexPostgresSchema(db)
             assertEquals(9L, db.scalar("SELECT version FROM schema_version"))
+            val v10Gate = assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
+            assertTrue("v$PostgresSchemaVersion" in v10Gate.message.orEmpty(), v10Gate.message)
             assertEquals(1L, db.scalar("SELECT count(*) FROM agents WHERE agent_id = 12 AND frontier_kind = 'compacted' AND has_pending_ask = TRUE"))
             assertEquals(1L, db.scalar("SELECT count(*) FROM session_catalog_view WHERE root_agent_id = 12 AND session_lifecycle = 'scheduled'"))
             assertEquals(0L, db.scalar("SELECT count(*) FROM agents WHERE turn_clock <> 0"))

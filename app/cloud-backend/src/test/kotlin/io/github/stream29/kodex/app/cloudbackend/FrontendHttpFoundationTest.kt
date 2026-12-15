@@ -5,7 +5,11 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.pgNotifyChannel
+import io.github.stream29.kodex.scheduler.postgres.schedulerWakeupChannel
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -72,6 +76,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -442,8 +447,8 @@ val frontendHttpFoundationTest by testSuite(
                     })
                 // G50 uses the real schedule repository and its Session foreign key.
                 f.seedScheduleSessions()
-                val other = f.schedules.create(AgentId(38), Clock.System.now() + 60.seconds, null, "fixture", Clock.System.now())
-                val own = f.schedules.create(FixtureAgent, Clock.System.now() + 60.seconds, null, "fixture", Clock.System.now())
+                val other = f.schedules.create(AgentId(38), ScheduleTriggerSpec.At(Clock.System.now() + 60.seconds), "fixture")
+                val own = f.schedules.create(FixtureAgent, ScheduleTriggerSpec.At(Clock.System.now() + 60.seconds), "fixture")
                 suspend fun delete(id: Long, n: String?) = f.http(client, path, HttpMethod.Post, bearer = cli,
                     commandNonce = n, json = body(BusinessRequests.DeleteSchedule.serializer(), BusinessRequests.DeleteSchedule(id)))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, delete(Long.MAX_VALUE, null))
@@ -471,8 +476,8 @@ val frontendHttpFoundationTest by testSuite(
                 val changesPath = "$catalogPath/changes"
                 f.seedScheduleSessions()
                 val now = Clock.System.now()
-                val own = f.schedules.create(FixtureAgent, now + 120.seconds, null, "own", now)
-                val other = f.schedules.create(AgentId(38), now + 60.seconds, null, "other", now)
+                val own = f.schedules.create(FixtureAgent, ScheduleTriggerSpec.At(now + 120.seconds), "own")
+                val other = f.schedules.create(AgentId(38), ScheduleTriggerSpec.At(now + 60.seconds), "other")
 
                 val catalog = f.http(client, catalogPath, bearer = cli)
                 assertEquals(200, catalog.status.value)
@@ -514,7 +519,7 @@ val frontendHttpFoundationTest by testSuite(
     test("production G73 publishes joined PG snapshots and edited triggers hand off exactly once to Redis") {
         withTimeout(30.seconds) {
             withFixture(listen = false) { f ->
-                val now = Instant.parse("2030-01-01T00:00:10Z")
+                val now = Clock.System.now()
                 val oauth = CloudOAuthCallbackHub()
                 RedisTurnStore(
                     client = f.redis,
@@ -526,7 +531,7 @@ val frontendHttpFoundationTest by testSuite(
                         home = Path(f.root.toString(), "schedule-home"),
                         codexHome = Path(f.root.toString(), "schedule-codex"),
                         agentsHome = Path(f.root.toString(), "schedule-agents"),
-                        clock = object : Clock { override fun now(): Instant = now },
+                        clock = Clock.System,
                         turnStore = turns,
                         createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
                         openOAuthListener = { _, _, _ -> error("OAuth not used in the schedule test") },
@@ -560,6 +565,7 @@ val frontendHttpFoundationTest by testSuite(
                                 try {
                                     assertTrue(snapshots.receive().isEmpty())
                                     val future = services.global.createSchedule(rootId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
+                                    assertEquals(DynamicEventId.Fired(future.scheduleId, 1L).encode(), future.nextFireEventId)
                                     val entry = snapshots.receive().single()
                                     assertEquals(
                                         ManagedScheduleEntry(future, sessionName = "Test session", cwd = "/fixture/work", environmentId = "schedule-fixture"),
@@ -573,30 +579,57 @@ val frontendHttpFoundationTest by testSuite(
                                     assertEquals(renamed, snapshots.receive().single().record)
                                     val cron = global.updateSchedule(future.scheduleId, trigger = ScheduleTriggerSpec.Cron("* * * * *"))
                                     assertEquals("* * * * *", cron.cron)
+                                    assertNotNull(cron.zoneId)
+                                    assertEquals(DynamicEventId.Fired(future.scheduleId, 1L).encode(), cron.nextFireEventId)
                                     assertEquals(renamed.description, cron.description)
                                     assertEquals(cron, snapshots.receive().single().record)
-                                    // Shortening the trigger wakes the runner promptly; converting to one-shot deletes it.
-                                    val dueOneShot = global.updateSchedule(future.scheduleId, trigger = ScheduleTriggerSpec.At(now))
+                                    // Shortening the trigger wakes the L0 scheduler promptly; converting to one-shot deletes it.
+                                    val dueOneShot = global.updateSchedule(
+                                        future.scheduleId,
+                                        trigger = ScheduleTriggerSpec.At(Clock.System.now() - 1.seconds),
+                                    )
                                     assertNull(dueOneShot.cron)
                                     var afterFire = snapshots.receive()
-                                    if (afterFire.isNotEmpty()) afterFire = snapshots.receive()
+                                    while (afterFire.isNotEmpty()) afterFire = snapshots.receive()
                                     assertTrue(afterFire.isEmpty())
+                                    val rootControls = turns.subscribeControls(rootId).first { it.commands.isNotEmpty() }
                                     assertEquals(
                                         listOf(StableScheduleEvent(future.scheduleId, "updated description")),
-                                        turns.listControlsWithVersion(rootId).commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events },
+                                        rootControls.commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events },
                                     )
 
-                                    // Observe advancement without requiring an intermediate snapshot of the due record.
-                                    val recurring = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
-                                    var advanced = snapshots.receive().single()
-                                    while (advanced.record.triggerAt <= now) advanced = snapshots.receive().single()
+                                    // Observe recurring cron advancement via L0 scheduler without waiting a full wall-clock minute.
+                                    val recurring = scheduleRepository.create(recurringRootId, ScheduleTriggerSpec.Cron("* * * * *"), "recurring")
+                                    assertEquals(DynamicEventId.Fired(recurring.scheduleId, 1L).encode(), recurring.nextFireEventId)
+                                    f.database.transaction {
+                                        exec(
+                                            """
+                                            UPDATE scheduled_jobs
+                                            SET scheduled_at = clock_timestamp() - interval '1 second',
+                                                ready_at = clock_timestamp() - interval '1 second'
+                                            WHERE kind = 'schedule.fire' AND job_key = '${recurring.scheduleId}'
+                                            """.trimIndent(),
+                                        )
+                                        pgNotifyChannel(schedulerWakeupChannel(f.database.config.schema))
+                                    }
+                                    val expectedSecondFireEventId = DynamicEventId.Fired(recurring.scheduleId, 2L).encode()
+                                    var advanced = snapshots.receive().singleOrNull { it.record.scheduleId == recurring.scheduleId }
+                                    while (advanced == null || advanced.record.nextFireEventId != expectedSecondFireEventId) {
+                                        advanced = snapshots.receive().singleOrNull { it.record.scheduleId == recurring.scheduleId }
+                                    }
                                     assertEquals(recurringRootId, advanced.rootAgentId)
                                     assertEquals(recurring.scheduleId, advanced.record.scheduleId)
-                                    assertTrue(advanced.record.triggerAt > now)
+                                    assertEquals(expectedSecondFireEventId, advanced.record.nextFireEventId)
+                                    assertTrue(advanced.record.triggerAt > Clock.System.now() - 5.seconds)
                                     assertTrue(global.deleteSchedule(recurring.scheduleId))
-                                    assertTrue(snapshots.receive().isEmpty())
-                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")),
-                                        turns.listControlsWithVersion(recurringRootId).commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events })
+                                    var afterDelete = snapshots.receive()
+                                    while (afterDelete.isNotEmpty()) afterDelete = snapshots.receive()
+                                    assertTrue(afterDelete.isEmpty())
+                                    val recurringControls = turns.subscribeControls(recurringRootId).first { it.commands.isNotEmpty() }
+                                    assertEquals(
+                                        listOf(StableScheduleEvent(recurring.scheduleId, "recurring")),
+                                        recurringControls.commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events },
+                                    )
                                     assertEquals(1, turns.listControlsWithVersion(rootId).commands.size)
                                 } finally {
                                     observer.cancelAndJoin()

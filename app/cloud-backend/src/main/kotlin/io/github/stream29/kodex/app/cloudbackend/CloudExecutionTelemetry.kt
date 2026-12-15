@@ -51,6 +51,7 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
                 ControlAdmission.Accepted -> "accepted"
                 ControlAdmission.AlreadyAccepted -> "duplicate"
                 ControlAdmission.PayloadConflict -> "conflict"
+                ControlAdmission.WindowExpired -> "window_expired"
             })
         }
     } catch (failure: Throwable) {

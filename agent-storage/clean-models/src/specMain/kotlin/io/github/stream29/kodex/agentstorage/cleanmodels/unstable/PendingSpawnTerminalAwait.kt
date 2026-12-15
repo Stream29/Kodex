@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -22,6 +25,10 @@ public data class PendingSpawnTerminalAwait(
     public val startedAt: Instant,
     @SerialName("timeout_at")
     override val timeoutAt: Instant,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("await_id")
+    public override val awaitId: AwaitId? = null,
 ) : PendingAwaitRecord {
     override val toolName: String get() = "spawn_terminal"
     override val toolNamespace: String? get() = null

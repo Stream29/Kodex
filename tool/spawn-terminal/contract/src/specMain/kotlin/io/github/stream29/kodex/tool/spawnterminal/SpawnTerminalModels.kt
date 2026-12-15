@@ -112,6 +112,9 @@ public data class SpawnTerminalOutput(
     public val timedOut: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val shell: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("exited_event_id")
+    public val exitedEventId: String? = null,
 )
 
 /** Invalid request, unavailable session, or local process failure reported by spawn terminal. */

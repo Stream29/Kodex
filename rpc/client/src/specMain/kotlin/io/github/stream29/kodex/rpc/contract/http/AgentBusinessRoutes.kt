@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
@@ -37,10 +38,10 @@ public object AgentBusinessRoutes {
         errors = arrayOf(*active, INVALID_ENVIRONMENT_OR_DIRECTORY, INVALID_SETTINGS))
         .post(agentUrl, BusinessRequests.CompareAndSet.serializer(KodexAgentSettings.serializer()), Boolean.serializer(), WX)
     /** Protected route ID. The production HTTP handler for this path is [StatelessAgentRoutes.submitAskUserAnswer]. */
-    public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, Unit> =
+    public val submitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, BusinessRequests.SubmitAnswer, AskUserEntry> =
         a("A16", AgentBusiness::submitAskUserAnswer, "/agents/{agentId}/asks/{askId}/answer",
-        Ask, errors = arrayOf(AGENT_NOT_FOUND, ASK_NOT_FOUND, ASK_ALREADY_ANSWERED))
-        .command(askUrl, BusinessRequests.SubmitAnswer.serializer(), WX)
+        Ask, errors = arrayOf(AGENT_NOT_FOUND, ASK_NOT_FOUND, ASK_ALREADY_ANSWERED, ASK_ALREADY_CANCELLED, REVERT_CLOCK_MISMATCH, GENERATION_EXHAUSTED))
+        .post(askUrl, BusinessRequests.SubmitAnswer.serializer(), AskUserEntry.serializer(), WX)
     public val cancelRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
         a("A34", AgentBusiness::cancelRunningTurn, "/agents/{agentId}/turn/stop", CurrentTurn,
         errors = arrayOf(AGENT_NOT_FOUND)).command(agentUrl, W)

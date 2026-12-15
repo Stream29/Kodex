@@ -24,7 +24,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -189,8 +192,14 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
             source.appendForkFixture(timestamp, settings)
             val firstAsk = source.createAskUser(questions, timestamp)
             val answered = source.answerAskUser(firstAsk.askId, response, timestamp)
+            val answer = assertNotNull(answered.answer)
+            assertEquals(RevertClock(1), answer.resolvedEpoch)
+            val inherited = answered.copy(answer = answer.copy(resolvedEpoch = null))
             val answerEvent = StableAskUserEvent(answered.askId, questions, response)
             val answerEventIndex = source.appendForkFixture(timestamp, answerEvent)
+            val synchronous = source.createAskUser(questions, timestamp, AskUserDeliveryMode.SynchronousCli)
+            val cancelled = assertNotNull(source.cancelAskUser(synchronous.askId, AskUserCancellationReason.WaiterDisconnected, timestamp))
+            val waiting = source.createAskUser(questions, timestamp, AskUserDeliveryMode.SynchronousCli)
             val pending = source.createAskUser(questions, timestamp)
             val await = PendingAwait(
                 callId = "source-await",
@@ -202,7 +211,11 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
                 callId = "source-terminal", arguments = SpawnTerminalArguments("true", "Run fixture", 60),
                 terminalId = EnvironmentTerminalRef.random(), startedAt = timestamp, timeoutAt = checkNotNull(await.timeoutAt),
             )
-            val awaitIndex = source.appendForkFixture(timestamp, UnstableSnapshot(listOf(await, terminal)))
+            val spawn = PendingSpawnTerminal(
+                callId = "bound-spawn", arguments = terminal.arguments,
+                terminalId = EnvironmentTerminalRef.random(), dispatchTicket = "dispatch",
+            )
+            val awaitIndex = source.appendForkFixture(timestamp, UnstableSnapshot(listOf(await, terminal, spawn)))
             val checkpoint = StableContextCompaction(encryptedContent = "checkpoint", retainedItems = listOf(answerEvent))
             val note = forkMessage("checkpoint group")
             val checkpointIndex = source.appendForkFixture(timestamp, checkpoint, note)
@@ -219,8 +232,9 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
             val copiedAsks = historicStorage.getCommitsIn(0..awaitIndex, AgentCommitType.AskUserTypes)
                 .map { (it.commit as AskUserSnapshot).entries }
             assertTrue(copiedAsks.isNotEmpty())
-            assertTrue(copiedAsks.flatten().none { it.askId == pending.askId || it.isPending })
-            assertEquals(listOf(answered), historicStorage.getAskUsersAt(awaitIndex))
+            assertTrue(copiedAsks.flatten().all { it == inherited })
+            assertEquals(listOf(inherited), historicStorage.getAskUsersAt(answerEventIndex))
+            assertEquals(listOf(inherited), historicStorage.getAskUsersAt(awaitIndex))
             assertEquals(listOf(answerEvent), historicStorage.getCommitsIn(answerEventIndex..answerEventIndex).map { it.commit })
             assertEquals(
                 listOf(UnstableSnapshot(emptyList())),
@@ -230,14 +244,17 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
 
             val compactedStorage = PostgresAgentStorage.open(db, compacted.targetAgent)
             assertEquals(settings, compactedStorage.getSettingsAt(checkpointIndex))
-            assertEquals(listOf(answered), compactedStorage.getAskUsersAt(checkpointIndex))
+            assertEquals(listOf(inherited), compactedStorage.getAskUsersAt(checkpointIndex))
             assertEquals(
-                listOf(checkpoint, note, settings, AskUserSnapshot(listOf(answered)), UnstableSnapshot(emptyList()), StableContinuationInvalid("fork")),
+                listOf(checkpoint, note, settings, AskUserSnapshot(listOf(inherited)), UnstableSnapshot(emptyList()), StableContinuationInvalid("fork")),
                 compactedStorage.getCommitsIn(checkpointIndex..checkpointIndex).map { it.commit },
             )
-            assertEquals(listOf(answered, pending), source.getAskUsersAt(checkpointIndex))
+            assertEquals(listOf(answered, cancelled, waiting, pending), source.getAskUsersAt(checkpointIndex))
             db.transaction {
-                assertEquals(listOf(sourceId.value, sourceId.value), exec("SELECT agent_id FROM pg_wakeup_outbox") { rs ->
+                val targets = "${historical.targetAgent.value},${compacted.targetAgent.value}"
+                assertEquals(0, exec("SELECT count(*) FROM event_awaits WHERE agent_id IN ($targets)") { it.next(); it.getInt(1) })
+                assertEquals(0, exec("SELECT count(*) FROM event_interests WHERE owner_agent_id IN ($targets)") { it.next(); it.getInt(1) })
+                assertEquals(listOf(sourceId.value), exec("SELECT agent_id FROM pg_wakeup_outbox") { rs ->
                     buildList { while (rs.next()) add(rs.getInt(1)) }
                 })
             }

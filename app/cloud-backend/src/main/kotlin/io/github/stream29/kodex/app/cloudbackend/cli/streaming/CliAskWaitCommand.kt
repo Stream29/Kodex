@@ -102,7 +102,11 @@ internal fun CliHandlers.registerCliAskWaitCommands(
                     is BusinessRejected -> failure.code
                     is AgentOperationRejected -> failure.code
                     is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
-                    is AskAnswerRejected -> BusinessErrorCode.ASK_NOT_FOUND
+                    is AskAnswerRejected -> when {
+                        failure.alreadyCancelled -> BusinessErrorCode.ASK_ALREADY_CANCELLED
+                        failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
+                        else -> BusinessErrorCode.ASK_NOT_FOUND
+                    }
                     is RevertClockMismatchException -> BusinessErrorCode.REVERT_CLOCK_MISMATCH
                     else -> BusinessErrorCode.INTERNAL
                 }

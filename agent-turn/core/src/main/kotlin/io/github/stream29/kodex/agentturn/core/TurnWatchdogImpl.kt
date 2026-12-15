@@ -20,26 +20,30 @@ import kotlin.uuid.Uuid
 private val watchdogLogger = KotlinLogging.logger {}
 
 /**
- * Creates a [TurnWatchdog] backed by [turnStore] and a read-only [inspectAgent].
+ * Creates a [TurnWatchdog] backed by [turnStore] and [inspectEntry].
+ *
+ * [inspectEntry] receives the complete [WatchdogEntry] so PG-backed callers can atomically
+ * execute `stopIfLeaseMatches(agentId, expiredTurn.leaseId)` and read the resulting frontier
+ * snapshot in one transaction.
  *
  * [onExpiredTurnEvicted] is a post-cleanup notification for a disarmed claim that held a durable
- * turn clock. It receives the evicted lease's clock, never the current Agent clock. It is not a
- * durable delivery mechanism: the store has already published idle and applied cleanup.
+ * turn clock. It receives the evicted lease's clock (falling back to [TurnAgentSnapshot.sealedTurnClock]
+ * when PG bound a turn before Redis recorded it), never an unrelated newer turn clock.
  */
 public fun TurnWatchdog(
     turnStore: TurnStore,
     onExpiredTurnEvicted: suspend (AgentId, TurnClock) -> Unit = { _, _ -> },
-    inspectAgent: suspend (AgentId) -> TurnAgentSnapshot?,
+    inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
 ): TurnWatchdog = TurnWatchdogImpl(
     turnStore = turnStore,
     onExpiredTurnEvicted = onExpiredTurnEvicted,
-    inspectAgent = inspectAgent,
+    inspectEntry = inspectEntry,
 )
 
 private class TurnWatchdogImpl(
     private val turnStore: TurnStore,
     private val onExpiredTurnEvicted: suspend (AgentId, TurnClock) -> Unit,
-    private val inspectAgent: suspend (AgentId) -> TurnAgentSnapshot?,
+    private val inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
 ) : TurnWatchdog {
     override suspend fun reconcileExpired(limit: Int): Int {
         require(limit > 0) { "limit must be positive, got $limit." }
@@ -64,15 +68,18 @@ private class TurnWatchdogImpl(
 
     private suspend fun reconcileExpiredEntry(entry: WatchdogEntry): Boolean {
         // Claiming evicts the expired lease and publishes NotActive. Later effects are fenced
-        // by the same claim so a new Turn or another Watchdog can supersede this inspection.
-        val snapshot = inspectAgent(entry.agentId)
+        // by the same claim; PG pre-sealing runs before deciding Stop/recovery disposition.
+        val snapshot = inspectEntry(entry)
         val removed = if (snapshot == null) {
             turnStore.discardWatchdogWorkIfClaimed(entry)
         } else {
             val expiredTurn = entry.expiredTurn
+            val matchedTurnClock = expiredTurn?.turnClock ?: snapshot.sealedTurnClock
             val cancelling = expiredTurn?.phase == TurnPhase.Cancelling
-            val recovery: TurnControl? = if (cancelling) {
-                val stopSettled = expiredTurn.turnClock != null && snapshot.lastErrorTurnClock == expiredTurn.turnClock
+            val recovery: TurnControl? = if (expiredTurn == null) {
+                null
+            } else if (cancelling) {
+                val stopSettled = matchedTurnClock != null && snapshot.lastErrorTurnClock == matchedTurnClock
                 if (stopSettled) {
                     null
                 } else {
@@ -95,7 +102,8 @@ private class TurnWatchdogImpl(
             turnStore.removeWatchdogIfClaimed(entry)
         }
         if (removed) {
-            entry.expiredTurn?.turnClock?.let { turnClock ->
+            val evictedClock = entry.expiredTurn?.turnClock ?: snapshot?.sealedTurnClock
+            evictedClock?.let { turnClock ->
                 try {
                     onExpiredTurnEvicted(entry.agentId, turnClock)
                 } catch (e: CancellationException) {
