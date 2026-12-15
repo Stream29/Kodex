@@ -22,7 +22,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -147,8 +147,8 @@ private suspend fun runTurnShutdownScenario(
     model.start()
     try {
         val provider = assertIs<ProviderMutationResult.Success>(
-            PostgresProviderRepository(database).upsertCodexApi(
-                UpsertCodexApiProviderRequest(label = "Shutdown fixture", baseUrl = model.url, apiKey = "loopback-only"),
+            PostgresProviderRepository(database).upsertApiKey(
+                UpsertApiKeyProviderRequest(label = "Shutdown fixture", baseUrl = model.url, apiKey = "loopback-only"),
                 Clock.System.now(),
             ),
         ).record

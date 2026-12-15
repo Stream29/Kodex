@@ -9,6 +9,8 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -1128,5 +1130,6 @@ private fun testHooks(
     override suspend fun validateAndNormalize(
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
+        explicit: ResponsesExplicitFields, responsesOptions: ResponsesExecutionOptions?,
     ) = validate(previous, targetCwd, targetConfig, continuation)
 }

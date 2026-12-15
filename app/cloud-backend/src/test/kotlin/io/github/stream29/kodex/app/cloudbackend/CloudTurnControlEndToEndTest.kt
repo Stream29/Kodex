@@ -53,7 +53,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.waitDeliveryCommandId
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insertReturning
@@ -219,8 +219,8 @@ internal suspend fun withDualCloudBackend(
             ) { database, _ ->
                 val tokenStore = PostgresDeviceTokenStore(database)
                 val providerRepository = PostgresProviderRepository(database)
-                val provider = assertIs<ProviderMutationResult.Success>(providerRepository.upsertCodexApi(
-                    UpsertCodexApiProviderRequest(
+                val provider = assertIs<ProviderMutationResult.Success>(providerRepository.upsertApiKey(
+                    UpsertApiKeyProviderRequest(
                         label = "Fixture Responses",
                         baseUrl = "https://responses.fixture.invalid",
                         apiKey = "fixture-only",

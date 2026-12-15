@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentturn.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
@@ -23,6 +24,21 @@ public sealed interface ExecutionConfigurationIntent {
     /** Updates part of the current execution configuration without supplying a full target. */
     @Serializable
     public sealed interface Patch : ExecutionConfigurationIntent {
+        /** Partial Responses selection; null fields are resolved only at the worker safe point. */
+        @Serializable
+        @SerialName("responses_patch")
+        public data class Responses(
+            public val cwd: AgentCwd? = null,
+            public val providerId: String? = null,
+            public val model: OpenAiModelId? = null,
+            public val reasoningEffort: ReasoningEffort? = null,
+            public val serviceTier: ServiceTier? = null,
+        ) : Patch {
+            init {
+                require(providerId == null || providerId.isNotBlank()) { "Provider id must not be blank." }
+            }
+        }
+
         @Serializable
         @SerialName("model")
         public data class Model(public val value: OpenAiModelId) : Patch

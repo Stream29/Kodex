@@ -149,9 +149,13 @@ val openAiResponseReadTimingTest by testSuite {
             frame("created") + "data: [DONE]\n\n" + frame("completed"),
         ) {
             val flow = readObserved(FrameClock())
-            repeat(3) {
+            repeat(3) { attempt ->
                 val events = flow.toList()
-                assertIs<ResponsesStreamEvent.Completed>(events.last().event)
+                when (attempt) {
+                    0 -> assertIs<ResponsesStreamEvent.Failed>(events.last().event)
+                    1 -> assertIs<ResponsesStreamEvent.Incomplete>(events.last().event)
+                    else -> assertIs<ResponsesStreamEvent.Created>(events.single().event)
+                }
                 assertEquals(emptyList(), events.mapNotNull { it.completion })
             }
         }

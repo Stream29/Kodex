@@ -1290,7 +1290,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
             loginTargets += target
             intents.trySend(GlobalSettingsEffect.OpenLogin(target))
         }
-        override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
             error("Not used in root fixture")
         override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
             error("Not used in root fixture")

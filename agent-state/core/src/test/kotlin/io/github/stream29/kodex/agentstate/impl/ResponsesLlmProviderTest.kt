@@ -814,7 +814,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
                 requests += req
                 when (requests.size) {
                     1 -> flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError("The encrypted content for item cmp_old could not be verified.", "invalid_encrypted_content", "invalid_request_error"))))
-                    2 -> flowOf(ResponsesStreamEvent.OutputTextDelta("sum", 0, 0, "Healed plaintext summary."), ResponsesStreamEvent.Completed(Response(id = "summary-resp")))
+                    2 -> flowOf(summaryCompletion("Healed plaintext summary."))
                     else -> flowOf(ResponsesStreamEvent.OutputItemDone(0, providerAnswer), ResponsesStreamEvent.Completed(Response(id = "final-resp")))
                 }
             }
@@ -835,7 +835,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
         mockOpenAiClient {
             createResponse { req ->
                 requests += req
-                if (requests.size == 2) flowOf(ResponsesStreamEvent.OutputTextDelta("sum", 0, 0, "Healed once."), ResponsesStreamEvent.Completed(Response(id = "summary-resp")))
+                if (requests.size == 2) flowOf(summaryCompletion("Healed once."))
                 else flowOf(ResponsesStreamEvent.Failed(FailedResponse(ResponseError("The encrypted content could not be verified.", "invalid_encrypted_content", "invalid_request_error"))))
             }
         }.use { client -> assertFailsWith<IllegalStateException> { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) } }
@@ -853,7 +853,7 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             if (attempt == 1) {
                 respondText("""{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}""", ContentType.Application.Json, HttpStatusCode.BadRequest)
             } else {
-                respondText(sseFrame(ResponsesStreamEvent.OutputTextDelta("sum", 0, 0, "Compaction fallback summary.")) + sseFrame(ResponsesStreamEvent.Completed(Response(id = "summary-compact"))), ContentType.Text.EventStream)
+                respondText(sseFrame(summaryCompletion("Compaction fallback summary.")), ContentType.Text.EventStream)
             }
         }) { client, attempts ->
             testResponsesProvider(client).compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)

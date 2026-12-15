@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
@@ -66,24 +67,6 @@ public sealed interface OpenAiModelCatalogFetchResult {
     ) : OpenAiModelCatalogFetchResult
     /** Decode details are reported at the client boundary; this marker preserves existing consumers. */
     public data object DecodeFailure : OpenAiModelCatalogFetchResult
-}
-
-/**
- * Explicit upstream provider protocol supplied when opening or using a
- * Turn-scoped Responses transport session.
- *
- * Transport code must never guess protocol capabilities from an endpoint URL
- * or account header alone.
- */
-public enum class OpenAiResponsesProtocol {
-    /** Verified ChatGPT OAuth subscription protocol (`chatgpt_oauth`). */
-    ChatGptOAuth,
-
-    /** OpenAI-compatible API-key or relay protocol (`codex_api`), locked to stateless HTTP SSE (L0). */
-    CodexApi,
-
-    /** Protocol evidence was not supplied; treated conservatively as stateless HTTP SSE (L0). */
-    Unknown,
 }
 
 /** Concrete wire transport chosen for one Responses attempt. */

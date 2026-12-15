@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.auth
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -15,7 +16,11 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
@@ -70,13 +75,107 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("API key protocols preserve identity and URL across patches and enforce final capability bounds") {
+        val repo = InMemoryProviderRepository()
+        val now = Clock.System.now()
+        val request = UpsertApiKeyProviderRequest(
+            label = "gateway", protocol = ProviderProtocol.DeepSeekResponses, apiKey = "synthetic-catalog-fixture",
+        )
+        assertFailsWith<IllegalArgumentException> { request.copy(baseUrl = " ") }
+        assertFailsWith<IllegalArgumentException> { request.copy(protocol = ProviderProtocol.CodexApi) }
+        assertFailsWith<IllegalArgumentException> { request.copy(apiKey = null) }
+        assertFailsWith<IllegalArgumentException> { request.copy(imageModel = "image") }
+        assertFailsWith<IllegalArgumentException> { request.copy(compactionStrategy = ProviderCompactionStrategy.RemoteV2) }
+        assertIs<ProviderMutationResult.Invalid>(
+            repo.upsertApiKey(request.copy(capabilities = setOf(ProviderCapability.WebSearch)), now),
+        )
+        val row = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
+        assertEquals("https://api.deepseek.com", row.baseUrl)
+        assertFalse(requireNotNull(request.apiKey) in row.toSummary().toString())
+        assertNull(row.toProviderTarget("unused", "unused")?.chatGptAccountId)
+        assertIs<ProviderMutationResult.Invalid>(
+            repo.upsertApiKey(request.copy(id = row.id, expectedGeneration = 0, protocol = ProviderProtocol.CodexApi, baseUrl = row.baseUrl), now),
+        )
+        val patch = UpdateProviderRequest(row.id, 0, label = "renamed")
+        assertIs<ProviderMutationResult.Invalid>(repo.updateProvider(patch.copy(imageModel = ProviderImageModelPatch("img")), now))
+        assertIs<ProviderMutationResult.Invalid>(repo.updateProvider(patch.copy(compactionStrategy = ProviderCompactionStrategy.RemoteV2), now))
+        val changed = assertIs<ProviderMutationResult.Success>(repo.updateProvider(patch, now)).record
+        assertEquals(row.baseUrl, changed.baseUrl)
+        assertEquals(row.apiKey, changed.apiKey)
+        assertEquals(ProviderMutationResult.GenerationConflict, repo.updateProvider(patch, now))
+    }
+
+    test("DeepSeek and OpenAI defaults follow the target protocol without reviving tool routes") {
+        coroutineScope {
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val store = BackendProviderStore(
+                owner = this, repository = InMemoryProviderRepository(), settingsStore = unified.backendStore,
+                loginClient = ControlledRefreshLoginClient(),
+                openAiClient = mockOpenAiClient { fetchModelCatalogWithTarget { OpenAiModelCatalogFetchResult.HttpFailure(401) } },
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+                val ds = UpsertApiKeyProviderRequest(
+                    label = "ds", protocol = ProviderProtocol.DeepSeekResponses, apiKey = "fixture",
+                    extraModelIds = listOf(OpenAiModelId("deepseek-flash-extra")),
+                )
+                val deep = store.upsertApiKeyProvider(ds)
+                fun selection() = unified.backendStore.settings.value.newSession.providerConfig as AgentProviderSelection.Responses
+                assertEquals(OpenAiModelId("deepseek-flash"), selection().model)
+                assertEquals(ReasoningEffort.High, selection().reasoningEffort)
+                assertEquals(ReasoningEffort.High, unified.backendStore.settings.value.sessionTitle.reasoningEffort)
+                val route = assertNotNull(store.resolveSessionTitleTarget())
+                assertEquals(OpenAiResponsesProtocol.DeepSeekResponses, route.target.protocol)
+                assertEquals(selection(), route.selection)
+                val flash = selection().bind(deep.id)
+                assertEquals(flash, store.resolveResponses(null, Patch.Responses(providerId = deep.id)))
+                val pro = OpenAiModelId("deepseek-v4-pro")
+                assertEquals(flash.copy(model = pro), store.resolveResponses(
+                    flash.copy(reasoningEffort = ReasoningEffort.Low), Patch.Responses(model = pro),
+                ))
+                assertNull(store.resolveResponses(flash, Patch.Responses(reasoningEffort = ReasoningEffort.Custom("ultra"))))
+                val savedTitle = unified.backendStore.settings.value.sessionTitle
+                unified.backendStore.update { it.copy(sessionTitle = savedTitle.copy(model = OpenAiModelId("revoked"))) }
+                assertNull(store.resolveSessionTitleTarget())
+                unified.backendStore.update { it.copy(sessionTitle = savedTitle) }
+                val entry = store.providerCatalogs.value.single()
+                assertNull(entry.chooseResponses(model = OpenAiModelId("deepseek-flash-extra"), reasoningEffort = ReasoningEffort.High))
+                assertNull(entry.chooseResponses(model = OpenAiModelId("deepseek-flash-preview")))
+                assertEquals(1_048_576L, store.resolveModelInfo(deep.id, OpenAiModelId("deepseek-flash-preview")).contextWindow)
+                assertNull(entry.chooseResponses(reasoningEffort = ReasoningEffort.Custom("ultra")))
+                assertNull(entry.copy(baseModels = emptyList()).chooseResponses())
+                val missingDefault = entry.copy(baseModels = listOf(entry.baseModels.first().copy(defaultReasoningLevel = null)))
+                assertNull(missingDefault.chooseResponses())
+                assertNotNull(missingDefault.chooseResponses(reasoningEffort = ReasoningEffort.Low))
+                val api = store.upsertApiKeyProvider(UpsertApiKeyProviderRequest(
+                    label = "api", baseUrl = "https://fixture.invalid", apiKey = "fixture",
+                    capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
+                ))
+                store.deleteProvider(deep.id)
+                assertEquals(api.id, selection().providerId)
+                assertEquals(OpenAiModelId("gpt-6.2-sol"), selection().model)
+                assertEquals(ReasoningEffort.Medium, selection().reasoningEffort)
+                assertNull(unified.backendStore.settings.value.sessionTitle.providerId)
+                assertNull(unified.backendStore.settings.value.toolRouting.imageProviderId)
+                val next = store.upsertApiKeyProvider(ds)
+                store.deleteProvider(api.id)
+                assertEquals(next.id, selection().providerId)
+                assertEquals(ReasoningEffort.High, selection().reasoningEffort)
+                assertNull(unified.backendStore.settings.value.sessionTitle.providerId)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
     test("ProviderRepository enforces capability upper bounds, unique labels, and protocol restrictions") {
         val now = Instant.parse("2026-12-08T00:00:00Z")
         val repo = InMemoryProviderRepository()
 
         // CodexApi rejects WebSearch capability (upper bound is {Llm, Image}) and empty capabilities.
         assertFailsWith<IllegalArgumentException> {
-            UpsertCodexApiProviderRequest(
+            UpsertApiKeyProviderRequest(
                 label = "bad-codex-api",
                 baseUrl = "https://api.example.test/v1",
                 apiKey = "sk-secret-key-123456",
@@ -84,7 +183,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
             )
         }
         assertFailsWith<IllegalArgumentException> {
-            UpsertCodexApiProviderRequest(
+            UpsertApiKeyProviderRequest(
                 label = "empty-caps",
                 baseUrl = "https://api.example.test/v1",
                 apiKey = "sk-secret-key-123456",
@@ -94,8 +193,8 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
 
         // Valid CodexApi with Llm + Image succeeds and masks API key in summary.
         val created = assertIs<ProviderMutationResult.Success>(
-            repo.upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            repo.upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "proxy-api",
                     baseUrl = "https://api.example.test/v1",
                     apiKey = "sk-test-secret-abcdef",
@@ -113,8 +212,8 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
         // Duplicate label rejected on create and update.
         assertEquals(
             ProviderMutationResult.LabelConflict,
-            repo.upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            repo.upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "proxy-api",
                     baseUrl = "https://api2.example.test/v1",
                     apiKey = "sk-other-key-999999",
@@ -220,14 +319,14 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 repository = repo,
                 settingsStore = unified.backendStore,
                 loginClient = ControlledRefreshLoginClient(),
-                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } },
+                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(OpenAiResponsesProtocol.ChatGptOAuth.builtInCatalog)) } },
                 clock = clock,
                 waitMaintenance = { awaitCancellation() },
             )
             try {
                 store.start()
 
-                // First OAuth provider binds empty defaults (webSearch, image, newSession, sessionTitle).
+                // First OAuth provider binds new session and title; null tool routes stay disabled.
                 val p1 = store.commitOAuthLogin(
                     OpenAiOAuthTarget.CreateNew("p1-oauth"),
                     providerTokens("acct-1", "p1@example.com", "plus", "acc-1", "ref-1", clock.now() + 2.hours),
@@ -242,8 +341,8 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertNull(store.resolveSessionTitleTarget())
                 // Second provider (CodexApi with Llm + Image) created afterwards.
                 clock.current += 1.hours
-                val p2 = store.upsertCodexApiProvider(
-                    UpsertCodexApiProviderRequest(
+                val p2 = store.upsertApiKeyProvider(
+                    UpsertApiKeyProviderRequest(
                         label = "p2-api",
                         baseUrl = "https://api.example.test/v1",
                         apiKey = "sk-p2-secret-123456",
@@ -476,16 +575,16 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
             )
             try {
                 store.start()
-                val imageOnly = store.upsertCodexApiProvider(
-                    UpsertCodexApiProviderRequest(
+                val imageOnly = store.upsertApiKeyProvider(
+                    UpsertApiKeyProviderRequest(
                         label = "image-only",
                         baseUrl = "https://image-only.invalid/v1",
                         apiKey = "sk-image-only",
                         capabilities = setOf(ProviderCapability.Image),
                     ),
                 )
-                val llmRelay = store.upsertCodexApiProvider(
-                    UpsertCodexApiProviderRequest(
+                val llmRelay = store.upsertApiKeyProvider(
+                    UpsertApiKeyProviderRequest(
                         label = "llm-relay",
                         baseUrl = "https://llm-relay.invalid/v1",
                         apiKey = "sk-llm-relay",

@@ -17,6 +17,8 @@ private fun ExecutionConfigurationIntent.orderedIncludes(): ExecutionConfigurati
     is ExecutionConfigurationIntent.Target -> copy(runner = runner.orderedIncludes())
     is ExecutionConfigurationIntent.Patch.Runner -> copy(value = value.orderedIncludes())
     is ExecutionConfigurationIntent.Patch.Includes -> copy(value = value.sortedBy { it.name }.toSet())
+    // Omitted selection fields and explicit defaults have different identities until dequeue.
+    is ExecutionConfigurationIntent.Patch.Responses -> this
     else -> this
 }
 

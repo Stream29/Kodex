@@ -245,8 +245,7 @@ internal class OpenAiModelCatalogStoreImpl(
         if (authInitialized && nextConfig == currentProviderConfig) return
         val previousConfig = currentProviderConfig
         val nextTarget = nextConfig.target
-        val nextKey = nextTarget.providerTargetAccountKey()
-        val accountChanged = !authInitialized || nextKey != currentAccountKey
+        val accountChanged = !authInitialized || previousConfig?.sameConnection(nextConfig) != true
         val tokenChanged = !accountChanged && nextTarget != previousConfig?.target
         val projectionChanged = previousConfig == null ||
             nextConfig.extraModelIds != previousConfig.extraModelIds ||
@@ -257,7 +256,6 @@ internal class OpenAiModelCatalogStoreImpl(
         currentProviderConfig = nextConfig
 
         if (accountChanged) {
-            currentAccountKey = nextKey
             rawRemoteModels = null
             generation++
             cancelInFlightAndTimerLocked(ModelCatalogRefreshOutcome.Superseded)
@@ -770,9 +768,6 @@ private fun projectProviderModels(
         }
     }
 }
-
-private fun ProviderTarget?.providerTargetAccountKey(): String? =
-    this?.let { "${it.baseUrl.trimEnd('/')}|${it.chatGptAccountId?.takeIf(String::isNotBlank).orEmpty()}" }
 
 private fun OpenAiAuthState?.accountKey(): String? =
     (this as? OpenAiAuthState.Authenticated)?.credentials?.let {

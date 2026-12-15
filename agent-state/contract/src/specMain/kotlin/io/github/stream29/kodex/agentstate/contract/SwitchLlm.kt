@@ -14,6 +14,14 @@ import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 
+/** Fields supplied by this change, before filling omissions from the current binding. */
+public data class ResponsesExplicitFields(
+    public val providerId: Boolean = true,
+    public val model: Boolean = true,
+    public val reasoningEffort: Boolean = true,
+    public val serviceTier: Boolean = true,
+)
+
 /** Caller-controlled Responses options not carried by [AgentProviderConfig.Responses]. */
 public data class ResponsesExecutionOptions(
     public val reasoningSummary: ReasoningSummary,
@@ -35,6 +43,7 @@ public data class SwitchLlmRequest(
     public val providerConfig: AgentProviderConfig,
     public val expectedRevertClock: RevertClock? = null,
     public val responsesOptions: ResponsesExecutionOptions? = null,
+    public val explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
 ) {
     init {
         require(responsesOptions == null || providerConfig is AgentProviderConfig.Responses)

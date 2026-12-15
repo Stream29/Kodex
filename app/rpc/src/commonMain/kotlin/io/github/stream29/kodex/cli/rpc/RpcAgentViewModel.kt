@@ -615,9 +615,7 @@ internal class RpcAgentViewModel(
 
     override suspend fun updateModelConfiguration(
         model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
-    ): Unit = reconfigureResponses {
-        it.copy(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier)
-    }
+    ): Unit = updateModelConfiguration(null, model, reasoningEffort, serviceTier)
 
     override suspend fun updateModelConfiguration(
         providerId: String?,

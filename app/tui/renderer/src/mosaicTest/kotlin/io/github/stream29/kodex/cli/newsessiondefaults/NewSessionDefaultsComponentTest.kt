@@ -61,7 +61,7 @@ val newSessionDefaultsComponentTest by testSuite {
             }
         }
     }
-    test("complete model reasoning tier and questions menus write one typed field each") {
+    test("complete model reasoning tier and questions menus commit whole execution groups and independent questions") {
         val ports = DefaultsRenderPorts()
         withDefaults(ports) { vm ->
             runMosaicTest {
@@ -78,7 +78,7 @@ val newSessionDefaultsComponentTest by testSuite {
                 snapshot = defaultsSnapshot("Model [catalog-b]")
                 clickDefaults(snapshot, "Reasoning [medium]", "Reasoning [".length)
                 snapshot = defaultsSnapshot("[max")
-                for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")) {
+                for (effort in listOf("medium", "max")) {
                     assertTrue("[$effort" in snapshot, snapshot)
                 }
                 clickDefaults(snapshot, "[max")
@@ -95,7 +95,7 @@ val newSessionDefaultsComponentTest by testSuite {
                 assertTrue("[ask user" in snapshot, snapshot)
                 clickDefaults(snapshot, "[no question")
                 defaultsSnapshot("Questions [no question]")
-                assertEquals(listOf("model", "effort", "tier", "questions"), ports.admissions)
+                assertEquals(listOf("execution", "execution", "execution", "questions"), ports.admissions)
                 assertEquals(
                     KodexNewSessionSettings(
                         providerConfig = AgentProviderSelection.Responses(
@@ -126,17 +126,17 @@ val newSessionDefaultsComponentTest by testSuite {
                 defaultsSnapshot("[flex")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 snapshot = defaultsSnapshot("Service tier [fast]")
-                assertEquals(listOf("tier"), ports.admissions)
+                assertEquals(listOf("execution"), ports.admissions)
                 clickDefaults(snapshot, "Model [orphan]", "Model [".length)
                 defaultsSnapshot("[catalog-a")
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
                 snapshot = defaultsSnapshot("Model behavior")
                 assertFalse("[catalog-a" in snapshot, snapshot)
-                assertEquals(listOf("tier"), ports.admissions)
+                assertEquals(listOf("execution"), ports.admissions)
             }
         }
     }
-    test("custom stored effort is displayed but known menu remains fixed, catalog updates do not edit defaults") {
+    test("empty catalog disables effort menu without erasing stored custom value") {
         val ports = DefaultsRenderPorts()
         ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = ReasoningEffort.Custom("provider-effort")))
         withDefaults(ports) { vm ->
@@ -147,14 +147,13 @@ val newSessionDefaultsComponentTest by testSuite {
                     }
                 }
                 assertTrue("Reasoning [provider-effort]" in snapshot, snapshot)
-                ports.models.value = emptyList()
+                ports.providerCatalogs.value = listOf(ports.providerCatalogs.value.single().copy(baseModels = emptyList()))
+                snapshot = defaultsSnapshot("Reasoning [provider-effort]")
                 assertEquals(0L, vm.state.value.revision)
+                assertTrue(vm.state.value.reasoningOptions.isEmpty())
                 clickDefaults(snapshot, "Reasoning [provider-effort]", "Reasoning [".length)
-                snapshot = defaultsSnapshot("[max")
-                assertTrue("[none" in snapshot, snapshot)
-                assertTrue("[xhigh" in snapshot, snapshot)
-                sendKeyEvent(KeyboardEvent(codepoint = 27))
-                defaultsSnapshot("Model behavior")
+                snapshot = defaultsSnapshot("Model behavior")
+                assertFalse("[max" in snapshot, snapshot)
                 assertTrue(ports.admissions.isEmpty())
             }
         }
@@ -243,9 +242,11 @@ private suspend fun TestMosaic<String>.clickDefaults(snapshot: String, text: Str
 
 private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("orphan"))))
-    val models = MutableStateFlow(
-        listOf(ModelInfo(OpenAiModelId("catalog-a"), "a"), ModelInfo(OpenAiModelId("catalog-b"), "b")),
-    )
+    private val models = listOf("catalog-a", "catalog-b", "orphan").map { id ->
+        ModelInfo(OpenAiModelId(id), id, ReasoningEffort.Medium,
+            listOf(ReasoningEffort.Medium, ReasoningEffort.Max).map { ReasoningEffortPreset(it, it.wireName) },
+            listOf(ServiceTier.Fast, ServiceTier.Flex, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, "", "") })
+    }
     override val providerCatalogs = MutableStateFlow(
         listOf(
             io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry(
@@ -257,26 +258,21 @@ private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
                     compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
                     updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
                 ),
-                baseModels = models.value,
+                baseModels = models,
                 catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
                     source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
-                    modelCount = models.value.size,
+                    modelCount = models.size,
                 ),
             ),
         ),
     )
     val admissions = mutableListOf<String>()
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) {
-        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).model, expected)
-        admissions += "model"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(model = requested))
-    }
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) {
-        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).reasoningEffort, expected)
-        admissions += "effort"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = requested))
-    }
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) {
-        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).serviceTier, expected)
-        admissions += "tier"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = requested))
+    override fun admitExecutionDefaults(
+        expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection,
+    ) {
+        assertEquals(defaults.value, expected)
+        admissions += "execution"
+        defaults.value = expected.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig)
     }
     override fun admitRequestUserInputMode(
         expected: RequestUserInputMode, requested: RequestUserInputMode,

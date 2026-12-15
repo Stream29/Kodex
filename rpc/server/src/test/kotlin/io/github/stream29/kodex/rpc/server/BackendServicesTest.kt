@@ -31,7 +31,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
@@ -318,8 +318,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(unavailable, services.global.spawnSession(SessionSpawnRequest(cwd)))
             assertTrue(services.global.getSessionCatalog(includeArchived = true).isEmpty())
 
-            suspend fun register(label: String) = services.providerStore.upsertCodexApiProvider(
-                UpsertCodexApiProviderRequest(
+            suspend fun register(label: String) = services.providerStore.upsertApiKeyProvider(
+                UpsertApiKeyProviderRequest(
                     label = label,
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",
@@ -863,8 +863,8 @@ internal suspend fun withServices(
     }
     val providerRepo = InMemoryProviderRepository().apply {
         if (seedDefaultProvider) {
-            upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "Test Fixture Provider",
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",

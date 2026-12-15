@@ -25,7 +25,7 @@ import io.github.stream29.kodex.app.mcpsettings.McpSettingsEffect
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsState
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.AcpClientEditorDraft
-import io.github.stream29.kodex.app.providerssettings.AddCodexApiDraft
+import io.github.stream29.kodex.app.providerssettings.AddApiKeyDraft
 import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.providerssettings.ConnectionDraft
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
@@ -180,9 +180,9 @@ private class StubGlobalSettingsViewModel(
         override fun setShowAllEffectiveModels(showAll: Boolean) = Unit
         override fun requestAddChatGptOAuth(label: String?) = Unit
         override fun requestReloginProvider(providerId: String) = Unit
-        override fun openAddCodexApi() = Unit
-        override fun updateAddCodexApiDraft(token: Long, transform: (AddCodexApiDraft) -> AddCodexApiDraft) = Unit
-        override fun saveAddCodexApi(token: Long) = Unit
+        override fun openAddApiKey(protocol: ProviderProtocol) = Unit
+        override fun updateAddApiKeyDraft(token: Long, transform: (AddApiKeyDraft) -> AddApiKeyDraft) = Unit
+        override fun saveAddApiKey(token: Long) = Unit
         override fun openEditConnection(providerId: String) = Unit
         override fun updateConnectionDraft(token: Long, transform: (ConnectionDraft) -> ConnectionDraft) = Unit
         override fun saveConnectionDraft(token: Long) = Unit

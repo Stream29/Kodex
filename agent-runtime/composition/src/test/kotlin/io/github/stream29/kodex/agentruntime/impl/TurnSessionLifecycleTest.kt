@@ -9,7 +9,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
@@ -382,9 +382,8 @@ val turnSessionLifecycleTest by testSuite(compartment = { TestCompartment.RealTi
             val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                 ProviderExecutionTarget(
                     providerId = id,
-                    target = ProviderTarget(baseUrl, RuntimeWsToken, RuntimeWsAccountId),
+                    target = ProviderTarget(baseUrl, RuntimeWsToken, RuntimeWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                     compactionMode = ResponsesCompactionMode.RemoteV2,
-                    protocol = ResponsesProviderProtocol.ChatGptOAuth,
                 )
             }
             OpenAiClient(

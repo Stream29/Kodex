@@ -56,13 +56,16 @@ val responsesStreamEventMapperTest by testSuite(compartment = { TestCompartment.
         assertEquals(listOf(AgentStreamEvent.ToolInputDelta("custom-call", "<path>")), mapper.map(ResponsesStreamEvent.ToolCallInputDelta(itemId = "custom-item", delta = "<path>")))
         assertEquals(
             listOf(AgentStreamEvent.ToolInputDelta("function-call", "\"q\":")),
-            mapper.map(ResponsesStreamEvent.Other(buildJsonObject {
-                put("type", "response.function_call_arguments.delta")
-                put("output_index", 3)
-                put("item_id", "function-item")
-                put("delta", "\"q\":")
-            })),
+            mapper.map(ResponsesStreamEvent.FunctionCallArgumentsDelta(
+                outputIndex = 3, itemId = "function-item", delta = "\"q\":",
+            )),
         )
+        assertTrue(mapper.map(ResponsesStreamEvent.FunctionCallArgumentsDone(
+            outputIndex = 3, callId = "function-call", arguments = "{\"q\":",
+        )).isEmpty())
+        assertTrue(mapper.map(ResponsesStreamEvent.ToolCallInputDone(
+            outputIndex = 1, itemId = "custom-item", input = "<path>",
+        )).isEmpty())
         assertEquals(listOf(AgentStreamEvent.ToolInputDelta("custom-call", "\n")), mapper.map(ResponsesStreamEvent.ToolCallInputDelta(callId = "custom-call", delta = "\n")))
         assertTrue(mapper.map(ResponsesStreamEvent.ToolCallInputDelta(delta = "unknown")).isEmpty())
         assertTrue(mapper.map(ResponsesStreamEvent.ToolCallInputDelta(itemId = "missing", delta = "unknown")).isEmpty())

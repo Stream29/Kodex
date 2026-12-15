@@ -58,15 +58,14 @@ val sessionTitleSettingsComponentTest by testSuite {
                 val disabled = titleSnapshot("Title model")
                 assertFalse("[first" in disabled, disabled)
                 assertFalse("[max" in disabled, disabled)
-                assertTrue(deps.modelWrites.isEmpty())
-                assertTrue(deps.reasoningWrites.isEmpty())
+                assertTrue(deps.writes.isEmpty())
                 clickTitleText(disabled, "[Disabled")
                 clickTitleText(titleSnapshot("[Default"), "[Default")
-                assertEquals(listOf<String?>("provider-1"), deps.providerWrites)
+                assertEquals(SessionTitleSettings(providerId = "provider-1"), deps.writes.single())
             }
         }
     }
-    test("full model menu keeps unavailable current option and keyboard selects catalog model") {
+    test("missing title model is display-only and keyboard selects a catalog model") {
         val deps = TitleRenderPorts()
         deps.settings.value = deps.settings.value.copy(model = OpenAiModelId("unavailable"))
         withTitleRenderer(deps) { vm ->
@@ -80,16 +79,16 @@ val sessionTitleSettingsComponentTest by testSuite {
                 val menu = titleSnapshot("[first")
                 assertTrue("unavailable" in menu, menu)
                 assertTrue("[second" in menu, menu)
-                // Focus starts at selected unavailable (last); Up selects second.
-                sendKeyEvent(KeyboardEvent(codepoint = 57352))
+                // Focus starts at the first available model.
+                sendKeyEvent(KeyboardEvent(codepoint = 57353))
                 titleSnapshot("[second")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 titleSnapshot("Title generation")
-                assertEquals(listOf(OpenAiModelId("second")), deps.modelWrites)
+                assertEquals(deps.settings.value.copy(model = OpenAiModelId("second")), deps.writes.single())
             }
         }
     }
-    test("full reasoning menu renders fixed options keyboard choice and Escape without acceptance") {
+    test("full reasoning menu renders catalog options keyboard choice and Escape without acceptance") {
         val deps = TitleRenderPorts()
         withTitleRenderer(deps) { vm ->
             runMosaicTest {
@@ -100,20 +99,20 @@ val sessionTitleSettingsComponentTest by testSuite {
                 }
                 clickTitleText(snapshot, "[low]")
                 val menu = titleSnapshot("[max")
-                for (option in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max")) {
+                for (option in listOf("low", "medium", "max")) {
                     assertTrue("[$option" in menu, menu)
                 }
                 sendKeyEvent(KeyboardEvent(codepoint = 57353))
                 titleSnapshot("[medium")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 titleSnapshot("Title generation")
-                assertEquals<List<ReasoningEffort>>(listOf(ReasoningEffort.Medium), deps.reasoningWrites)
+                assertEquals(deps.settings.value.copy(reasoningEffort = ReasoningEffort.Medium), deps.writes.single())
                 clickTitleText(titleSnapshot("Title reasoning"), "[low]")
                 titleSnapshot("[max")
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
                 val closed = titleSnapshot("Title generation")
                 assertFalse("[max" in closed, closed)
-                assertEquals(1, deps.reasoningWrites.size)
+                assertEquals(1, deps.writes.size)
             }
         }
     }
@@ -171,9 +170,10 @@ private suspend fun TestMosaic<String>.clickTitleText(snapshot: String, text: St
 
 private class TitleRenderPorts : SessionTitleSettingsDependencies {
     override val settings = MutableStateFlow(SessionTitleSettings(providerId = "provider-1"))
-    val models = MutableStateFlow(
-        listOf(ModelInfo(OpenAiModelId("first"), "first"), ModelInfo(OpenAiModelId("second"), "second")),
-    )
+    private val models = listOf("first", "second", "gpt-6-luna").map { id ->
+        ModelInfo(OpenAiModelId(id), id, ReasoningEffort.Low,
+            listOf(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.Max).map { ReasoningEffortPreset(it, it.wireName) })
+    }
     override val providerCatalogs = MutableStateFlow(
         listOf(
             io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry(
@@ -185,25 +185,18 @@ private class TitleRenderPorts : SessionTitleSettingsDependencies {
                     compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
                     updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
                 ),
-                baseModels = models.value,
+                baseModels = models,
                 catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
                     source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
-                    modelCount = models.value.size,
+                    modelCount = models.size,
                 ),
             ),
         ),
     )
-    val providerWrites = mutableListOf<String?>()
-    val modelWrites = mutableListOf<OpenAiModelId>()
-    val reasoningWrites = mutableListOf<ReasoningEffort>()
-    override fun setProviderId(expected: String?, providerId: String?) {
-        providerWrites += providerId
-    }
-    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) {
-        modelWrites += model
-    }
-    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort) {
-        reasoningWrites += reasoningEffort
+    val writes = mutableListOf<SessionTitleSettings>()
+    override fun setSettings(expected: SessionTitleSettings, requested: SessionTitleSettings) {
+        assertEquals(settings.value, expected)
+        writes += requested
     }
     override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected title settings failure", failure) }
     override fun dismissFailure() = Unit

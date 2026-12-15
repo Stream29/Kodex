@@ -126,7 +126,9 @@ internal object CloudOpenAiCredentialsTable : Table("cloud_openai_credentials") 
 internal object CloudProvidersTable : Table("cloud_providers") {
     val id = text("id")
     val label = text("label").uniqueIndex("uq_cloud_providers_label")
-    val protocol = text("protocol").check("chk_cloud_providers_protocol") { it inList listOf("chatgpt_oauth", "codex_api") }
+    val protocol = text("protocol").check("chk_cloud_providers_protocol") {
+        it inList listOf("chatgpt_oauth", "codex_api", "deepseek_responses")
+    }
     val capabilitiesJson = text("capabilities_json")
     val compactionStrategyJson = text("compaction_strategy_json")
     val baseUrl = text("base_url").nullable()

@@ -20,7 +20,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -374,7 +375,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         )
     }
 
-    command(CliCommandId.ProviderAddCodexApi) { args ->
+    fun addApiKeyProvider(protocol: ProviderProtocol): CliHandler = { args ->
         args.operands(0)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
@@ -383,18 +384,16 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             )
         }
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
-        val baseUrl = args.option("--base-url")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --base-url.")
-        val inlineKey = args.option("--api-key")
-        val stdinKey = args.flag("--stdin")
-        if ((inlineKey == null) == !stdinKey) cliUsage("Provide exactly one of --api-key or --stdin.")
-        val secret = (if (stdinKey) args.stdin ?: cliUsage("--stdin requires standard input.") else inlineKey!!).trim()
+        val baseUrl = args.option("--base-url")?.trim()
+        if ((baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) cliUsage("Missing or blank --base-url.")
+        val secret = checkNotNull(args.textInput("--api-key")).trim()
         if (secret.isEmpty()) cliUsage("API key must not be blank.")
         val capabilities = args.values("--capability").map(::parseProviderCapability).toSet().ifEmpty { setOf(ProviderCapability.Llm) }
         val summaryModel = args.option("--summary-model")?.trim()?.also {
             if (it.isEmpty()) cliUsage("Summary model must not be blank.")
         }?.let(::OpenAiModelId)
         val strategy = parseCompactionStrategy(args.option("--compaction"), summaryModel)
-            ?: ProviderCompactionStrategy.LocalSummary()
+            ?: ProviderCompactionStrategy.LocalSummary(summaryModel)
         val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
         val overrideValues = args.values("--model-override")
         val overrideJson = args.option("--model-override-json")
@@ -406,8 +405,9 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
             overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
             else -> emptyList()
         }
-        val created = backend.upsertCodexApiProvider(
-            UpsertCodexApiProviderRequest(
+        val request = try {
+            UpsertApiKeyProviderRequest(
+                protocol = protocol,
                 id = null,
                 expectedGeneration = null,
                 label = label,
@@ -418,10 +418,14 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
                 imageModel = args.option("--image-model")?.trim()?.takeIf { it.isNotEmpty() },
                 extraModelIds = extraModelIds,
                 modelOverrides = modelOverrides,
-            ),
-        )
-        cliJson(ProviderSummary.serializer(), created)
+            )
+        } catch (invalid: IllegalArgumentException) {
+            cliUsage(invalid.message ?: "Invalid provider configuration.")
+        }
+        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(request))
     }
+    command(CliCommandId.ProviderAddCodexApi, addApiKeyProvider(ProviderProtocol.CodexApi))
+    command(CliCommandId.ProviderAddDeepSeekResponses, addApiKeyProvider(ProviderProtocol.DeepSeekResponses))
 
     command(CliCommandId.ProviderUpdate) { args ->
         args.operands(1)

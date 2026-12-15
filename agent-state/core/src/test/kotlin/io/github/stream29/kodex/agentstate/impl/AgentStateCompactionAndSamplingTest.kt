@@ -34,6 +34,8 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         val limitReqs = mutableListOf<ResponsesApiRequest>()
         val autoCompact = ResponseItem.Compaction(encryptedContent = "auto")
         val limitQ = testUserMessage("Finish.")
+        val prior = testAssistantMessage("Earlier work that can be compacted.")
+        limitStorage.appendTestCommits(prior)
         withTestExecution(limitStorage, mock = {
             createResponse { req ->
                 limitReqs += req
@@ -47,8 +49,9 @@ val agentStateCompactionAndSamplingTest by testSuite(compartment = { TestCompart
         }
         val limitInput = limitQ.toResponseHistoryItems()
         assertEquals(3, limitReqs.size)
-        assertEquals(limitInput, limitReqs[0].input.withoutRenderedPrefix())
-        assertEquals(limitInput + ResponseItem.CompactionTrigger, limitReqs[1].input)
+        val before = prior.toResponseHistoryItems() + limitInput
+        assertEquals(before, limitReqs[0].input.withoutRenderedPrefix())
+        assertEquals(before + ResponseItem.CompactionTrigger, limitReqs[1].input)
         assertEquals(limitInput + autoCompact, limitReqs[2].input.withoutRenderedPrefix())
         val limitRetry = assertIs<StableRetry>(limitStorage.recordsOf(AgentCommitType.Retry).single())
         assertEquals(1, limitRetry.attempt)

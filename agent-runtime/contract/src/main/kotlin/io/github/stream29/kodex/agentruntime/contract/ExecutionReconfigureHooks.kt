@@ -1,14 +1,22 @@
 package io.github.stream29.kodex.agentruntime.contract
 
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 
 /** Host-side validation and resource lifecycle for a reconfiguration at an owned Turn safe point. */
 public interface ExecutionReconfigureHooks {
+    /** Resolve a sparse entry from ACP when there is no Responses binding to inherit. */
+    public suspend fun resolveResponsesEntry(
+        patch: ExecutionConfigurationIntent.Patch.Responses,
+    ): AgentProviderConfig.Responses? = null
+
     /**
      * Validates and normalizes the resolved target without writing Agent history or mutating live
      * ACP sessions. [previous] and [continuation] come from the same durable frontier. For a
@@ -25,6 +33,8 @@ public interface ExecutionReconfigureHooks {
         targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
+        explicit: ResponsesExplicitFields,
+        responsesOptions: ResponsesExecutionOptions?,
     ): Validation
 
     /**
@@ -57,6 +67,7 @@ public interface ExecutionReconfigureHooks {
         public data class Accepted(
             public val normalizedCwd: AgentCwd,
             public val normalizedConfig: AgentProviderConfig,
+            public val normalizedResponsesOptions: ResponsesExecutionOptions? = null,
             /**
              * Releases the host admission guard. If non-null, the caller must invoke this exactly
              * once in `finally` after the commit attempt or on any earlier exit. Must not throw.
@@ -89,6 +100,8 @@ public interface ExecutionReconfigureHooks {
             targetCwd: AgentCwd,
             targetConfig: AgentProviderConfig,
             continuation: ContinuationCursor?,
-        ): Validation = Validation.Accepted(targetCwd, targetConfig)
+            explicit: ResponsesExplicitFields,
+            responsesOptions: ResponsesExecutionOptions?,
+        ): Validation = Validation.Accepted(targetCwd, targetConfig, responsesOptions)
     }
 }

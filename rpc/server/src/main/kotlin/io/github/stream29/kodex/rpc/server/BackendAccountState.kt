@@ -12,7 +12,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
@@ -87,8 +87,8 @@ internal class BackendAccountState(
         return providerStore.consumeUsageReset(targetId, creditId)
     }
 
-    suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-        providerStore.upsertCodexApiProvider(request)
+    suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+        providerStore.upsertApiKeyProvider(request)
 
     suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
         providerStore.updateProvider(request)

@@ -43,6 +43,8 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -168,6 +170,7 @@ internal class FakeAgentBackend(
     internal val groupsNonce = MutableStateFlow(1L)
     private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
     // The global fixture owns the provider catalog and supplies its current default.
+    internal var responsesCatalogs: () -> List<ProviderCatalogEntry> = { emptyList() }
     internal var defaultResponsesProviderId: () -> String? = { "fixture-provider" }
     internal var hasSchedules: (AgentId) -> Boolean = { false }
 
@@ -723,7 +726,8 @@ internal class FakeAgentBackend(
                 if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
                     controlFailure("AcpEnvironmentMismatch", "The ACP client is configured for a different environment.")
                 }
-                val workspacePatch = command.intent is Patch.WorkingDirectory || command.intent is Patch.Workspace
+                val workspacePatch = command.intent is Patch.WorkingDirectory || command.intent is Patch.Workspace ||
+                    (command.intent as? Patch.Responses)?.cwd != null
                 if (workspacePatch && next.cwd != current.cwd) {
                     val normalized = normalizeWorkspace(current.cwd, next.cwd)
                     writeSettings(agent, current, next.copy(cwd = normalized))
@@ -836,6 +840,17 @@ internal class FakeAgentBackend(
         val nextRunner = when (intent) {
             is ExecutionConfigurationIntent.Target -> intent.runner.bind(fallback)
             is Patch.Runner -> intent.value.bind(fallback)
+            is Patch.Responses -> {
+                val id = intent.providerId ?: fallback ?: return null
+                val entry = responsesCatalogs().firstOrNull { it.provider.id == id } ?: return null
+                val old = responses?.providerConfig
+                val selected = entry.chooseResponses(
+                    old?.toSelection(), intent.model, intent.reasoningEffort, intent.serviceTier,
+                )?.bind(id) ?: return null
+                if (responses != null && old?.providerId == id && old.model == selected.model) {
+                    responses.copy(providerConfig = selected)
+                } else AgentRunnerSettings.Responses(selected)
+            }
             is Patch.Model -> responses?.copy(providerConfig = responses.providerConfig.copy(model = intent.value))
             is Patch.Provider -> responses?.let {
                 val id = intent.value ?: it.providerConfig.providerId
@@ -867,6 +882,7 @@ internal class FakeAgentBackend(
         } ?: return null
         val nextCwd = when (intent) {
             is ExecutionConfigurationIntent.Target -> intent.cwd
+            is Patch.Responses -> intent.cwd ?: cwd
             is Patch.Workspace -> intent.cwd
             is Patch.WorkingDirectory -> cwd.copy(path = intent.value)
             else -> cwd

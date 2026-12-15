@@ -13,8 +13,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.flow.StateFlow
 
@@ -99,19 +97,8 @@ internal class RpcSessionTitleSettingsDependencies(
     private val writes: RpcConfigurationWrites,
 ) : SessionTitleSettingsDependencies {
     override val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
-    override fun setProviderId(expected: String?, providerId: String?) =
-        writes.edit(expected, { it.sessionTitle.providerId }) {
-            it.copy(sessionTitle = it.sessionTitle.copy(providerId = providerId))
-        }
-    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) =
-        writes.edit(expected, { it.sessionTitle.model }) {
-            it.copy(sessionTitle = it.sessionTitle.copy(model = model))
-        }
-    override fun setReasoningEffort(
-        expected: ReasoningEffort, reasoningEffort: ReasoningEffort,
-    ) = writes.edit(expected, { it.sessionTitle.reasoningEffort }) {
-        it.copy(sessionTitle = it.sessionTitle.copy(reasoningEffort = reasoningEffort))
-    }
+    override fun setSettings(expected: SessionTitleSettings, requested: SessionTitleSettings) =
+        writes.edit(expected, { it.sessionTitle }) { it.copy(sessionTitle = requested) }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Session title settings operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
 }

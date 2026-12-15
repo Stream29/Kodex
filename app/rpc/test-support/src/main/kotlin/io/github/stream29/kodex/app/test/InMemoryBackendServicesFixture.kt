@@ -51,7 +51,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
@@ -178,8 +178,8 @@ public suspend fun <R> withInMemoryBackendServices(
     var seededProviderId: String? = null
     val activeProviderRepository = providerRepository ?: InMemoryProviderRepository().also { repo ->
         if (seedDefaultProvider) {
-            val result = repo.upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            val result = repo.upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "Fixture Provider",
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-000000",

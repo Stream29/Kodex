@@ -16,7 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -93,10 +93,10 @@ public object GlobalBusinessRoutes {
     public val getProvidersFlow: BusinessHttpRoute<Unit, Unit, List<ProviderSummary>> =
         g("G89", GlobalBusiness::getProvidersFlow, "/providers/changes", Provider, legacy = null)
         .watch(noUrl, ListSerializer(ProviderSummary.serializer()))
-    public val upsertCodexApiProvider: BusinessHttpRoute<Unit, UpsertCodexApiProviderRequest, ProviderSummary> =
-        g("G90", GlobalBusiness::upsertCodexApiProvider, "/providers/codex-api", Provider, legacy = null,
+    public val upsertApiKeyProvider: BusinessHttpRoute<Unit, UpsertApiKeyProviderRequest, ProviderSummary> =
+        g("G90", GlobalBusiness::upsertApiKeyProvider, "/providers/codex-api", Provider, legacy = null,
         errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
-        .post(UpsertCodexApiProviderRequest.serializer(), ProviderSummary.serializer(), W)
+        .post(UpsertApiKeyProviderRequest.serializer(), ProviderSummary.serializer(), W)
     public val updateProvider: BusinessHttpRoute<Unit, UpdateProviderRequest, ProviderSummary> =
         g("G91", GlobalBusiness::updateProvider, "/providers/update", Provider, legacy = null,
         errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
@@ -378,7 +378,7 @@ public object GlobalBusinessRoutes {
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateDirectory, listDirectories, evaluateContextPaths, getFrontendSettings,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettings, getSettingsFlow, compareAndSetSettings,
-        listProviders, getProvidersFlow, upsertCodexApiProvider, updateProvider, deleteProvider, testProviderConnection,
+        listProviders, getProvidersFlow, upsertApiKeyProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogs, getProviderCatalogsFlow, refreshProviderModelCatalog,
         getProviderAccountUsage, getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
         listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,

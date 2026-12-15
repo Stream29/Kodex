@@ -4,7 +4,10 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.sessiontitle.DefaultSessionTitleModel
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -25,12 +28,55 @@ import kotlin.time.Clock
 val cloudProvidersMigrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
+    test("fresh and old protocol constraints accept DeepSeek, preserving old rows and check identity on restart") {
+        withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "mig_protocol", enableReadOnlyPool = false) { db, _ ->
+            val repo = PostgresProviderRepository(db)
+            val request = UpsertApiKeyProviderRequest(
+                protocol = ProviderProtocol.DeepSeekResponses, label = "ds", apiKey = "synthetic-only",
+            )
+            val now = Clock.System.now()
+            val fresh = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
+            assertEquals(ProviderProtocol.DeepSeekResponses, fresh.protocol)
+            assertTrue(repo.delete(fresh.id))
+            val old = assertIs<ProviderMutationResult.Success>(
+                repo.upsertApiKey(request.copy(protocol = ProviderProtocol.CodexApi, baseUrl = fresh.baseUrl, label = "old"), now),
+            ).record
+            db.transaction {
+                exec(
+                    """ALTER TABLE cloud_providers DROP CONSTRAINT chk_cloud_providers_protocol,
+                        ADD CONSTRAINT chk_cloud_providers_protocol CHECK (protocol IN ('chatgpt_oauth', 'codex_api'))""",
+                )
+            }
+            fun constraintId(): Long = db.transaction {
+                exec(
+                    """SELECT oid FROM pg_constraint WHERE conrelid='cloud_providers'::regclass
+                        AND conname='chk_cloud_providers_protocol' AND convalidated""",
+                ) { rows -> check(rows.next()); rows.getLong(1) } ?: error("Missing validated constraint")
+            }
+            val original = constraintId()
+            migrateCloudProvidersAndSettingsBeforeLoad(db)
+            val upgraded = constraintId()
+            assertTrue(original != upgraded)
+            val ds = assertIs<ProviderMutationResult.Success>(repo.upsertApiKey(request, now)).record
+            assertIs<ProviderMutationResult.Invalid>(
+                repo.updateProvider(UpdateProviderRequest(ds.id, ds.generation, imageModel = ProviderImageModelPatch("img")), now),
+            )
+            assertIs<ProviderMutationResult.Invalid>(
+                repo.upsertApiKey(request.copy(id = old.id, expectedGeneration = old.generation), now),
+            )
+            migrateCloudProvidersAndSettingsBeforeLoad(db)
+            assertEquals(upgraded, constraintId())
+            assertEquals(old, repo.findById(old.id))
+            assertEquals(ds, repo.findById(ds.id))
+        }
+    }
+
     test("strict PG settings load upgrades legacy title shapes exactly once") {
         withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "mig_title", enableReadOnlyPool = false) { db, _ ->
             val repository = PostgresProviderRepository(db)
             suspend fun provider(label: String, capability: ProviderCapability) = assertIs<ProviderMutationResult.Success>(
-                repository.upsertCodexApi(
-                    UpsertCodexApiProviderRequest(
+                repository.upsertApiKey(
+                    UpsertApiKeyProviderRequest(
                         label = label,
                         baseUrl = "https://fixture.invalid/v1",
                         apiKey = "fixture-only",

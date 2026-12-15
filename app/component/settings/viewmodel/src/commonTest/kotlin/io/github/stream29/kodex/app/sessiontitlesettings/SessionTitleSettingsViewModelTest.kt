@@ -19,100 +19,73 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val sessionTitleSettingsViewModelTest by testSuite {
-    test("disabled shows only the stored model; selected provider shows its catalog and stored model") {
+    test("disabled and withdrawn bindings keep saved values for display only") {
         runTest {
             val deps = TitlePorts()
-            val first = OpenAiModelId("first")
-            val other = OpenAiModelId("other-model")
-            deps.providerCatalogs.value = listOf(
-                titleCatalog("p-1", listOf(ModelInfo(first, "first"), ModelInfo(first, "duplicate"))),
-                titleCatalog("p-2", listOf(ModelInfo(other, "other"))),
-            )
             val vm = createSessionTitleSettingsViewModel(deps, backgroundScope)
             assertEquals(DefaultSessionTitleModel, vm.state.value.effectiveModel)
-            assertEquals(listOf("p-1", "p-2"), vm.state.value.providerOptions.map { it.id })
-            assertEquals(listOf(DefaultSessionTitleModel), vm.state.value.modelOptions)
+            assertTrue(vm.state.value.modelOptions.isEmpty())
+            assertTrue(vm.state.value.reasoningOptions.isEmpty())
+            vm.setModel(OpenAiModelId("first"))
+            vm.setReasoningEffort(ReasoningEffort.Max)
+            deps.settings.value = SessionTitleSettings("p-1", OpenAiModelId("withdrawn"), ReasoningEffort.Custom("legacy"))
             runCurrent()
-
-            deps.settings.value = deps.settings.value.copy(providerId = "p-1")
-            runCurrent()
-            assertEquals(listOf(first, DefaultSessionTitleModel), vm.state.value.modelOptions)
-            // Switch to p-2 -> model options dynamically project p-2's catalog
-            deps.settings.value = deps.settings.value.copy(providerId = "p-2")
-            runCurrent()
-            assertEquals(listOf(other, DefaultSessionTitleModel), vm.state.value.modelOptions)
-            assertFalse(vm.state.value.selectedProviderUnavailable)
-
-            val unavailable = OpenAiModelId("unavailable")
-            deps.settings.value = deps.settings.value.copy(providerId = "missing-provider", model = unavailable)
+            assertEquals(listOf("first", "new"), vm.state.value.modelOptions.map { it.value })
+            assertTrue(vm.state.value.reasoningOptions.isEmpty())
+            assertEquals("legacy", vm.state.value.reasoningEffort.wireName)
+            deps.providerCatalogs.value = emptyList()
             runCurrent()
             assertTrue(vm.state.value.selectedProviderUnavailable)
-            assertEquals(unavailable, vm.state.value.effectiveModel)
-            assertEquals(listOf(unavailable), vm.state.value.modelOptions)
-            assertTrue(deps.modelsWritten.isEmpty())
-            assertTrue(deps.providersWritten.isEmpty())
+            assertTrue(vm.state.value.modelOptions.isEmpty())
+            assertTrue(deps.writes.isEmpty())
             vm.close()
         }
     }
 
-    test("setProviderId admits provider baseline and adapts model when target catalog omits effective model") {
+    test("switching to DeepSeek and back resolves title defaults in one CAS per choice") {
         runTest {
             val deps = TitlePorts()
-            deps.providerCatalogs.value = listOf(
-                titleCatalog("p-1", listOf(ModelInfo(OpenAiModelId("m-1"), "m-1"))),
-                titleCatalog("p-2", listOf(ModelInfo(OpenAiModelId("m-2"), "m-2"))),
-            )
+            val protocol = ProviderProtocol.DeepSeekResponses
+            val ds = titleCatalog("ds", protocol.responsesProtocol.builtInCatalog)
+            deps.providerCatalogs.value += ds.copy(provider = ds.provider.copy(protocol = protocol))
             val vm = createSessionTitleSettingsViewModel(deps, backgroundScope)
-            vm.setProviderId("p-2")
-            assertEquals(listOf<Pair<String?, String?>>(null to "p-2"), deps.providersWritten)
-            assertEquals(listOf(DefaultSessionTitleModel to OpenAiModelId("m-2")), deps.modelsWritten)
+            val before = deps.settings.value
+            vm.setProviderId("ds")
+            val flash = SessionTitleSettings("ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
+            assertEquals(before to flash, deps.writes.single())
+            assertEquals(before, deps.settings.value)
+            deps.drain()
+            runCurrent()
+            assertEquals(listOf(ReasoningEffort.Low, ReasoningEffort.High, ReasoningEffort.Max), vm.state.value.reasoningOptions)
+            vm.setReasoningEffort(ReasoningEffort.Auto)
+            assertEquals(1, deps.failures.size)
+            assertEquals(1, deps.writes.size)
+            vm.setProviderId("p-1")
+            val openAi = SessionTitleSettings("p-1", OpenAiModelId("first"), ReasoningEffort.Low)
+            assertEquals(flash to openAi, deps.writes.last())
             deps.drain()
             vm.setProviderId(null)
             deps.drain()
-            assertNull(deps.settings.value.providerId)
-            assertEquals(OpenAiModelId("m-2"), deps.settings.value.model)
-            assertEquals(1, deps.modelsWritten.size)
+            assertEquals(openAi.copy(providerId = null), deps.settings.value)
             vm.close()
         }
     }
 
-    test("fixed reasoning options do not depend on model support or auto-correct custom effort") {
+    test("without a catalog default the explicit effort completes the pending model in one write") {
         runTest {
             val deps = TitlePorts()
-            val custom = ReasoningEffort.Custom("provider-effort")
-            deps.settings.value = deps.settings.value.copy(reasoningEffort = custom)
+            deps.settings.value = SessionTitleSettings("p-1", OpenAiModelId("first"))
+            val current = deps.settings.value
+            deps.providerCatalogs.value = listOf(titleCatalog("p-1", listOf(titleModel("new").copy(defaultReasoningLevel = null))))
             val vm = createSessionTitleSettingsViewModel(deps, backgroundScope)
-            assertEquals(custom, vm.state.value.reasoningEffort)
-            assertEquals(
-                listOf(
-                    ReasoningEffort.None, ReasoningEffort.Minimal, ReasoningEffort.Low,
-                    ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh, ReasoningEffort.Max,
-                ),
-                vm.state.value.reasoningOptions,
-            )
-            assertTrue(deps.reasoningWritten.isEmpty())
-            vm.close()
-        }
-    }
-
-    test("disabled controls do not reject public commands and baselines use current field") {
-        runTest {
-            val deps = TitlePorts()
-            val vm = createSessionTitleSettingsViewModel(deps, backgroundScope)
-            val original = OpenAiModelId("original")
-            val updated = OpenAiModelId("updated")
-            deps.settings.value = deps.settings.value.copy(model = original, reasoningEffort = ReasoningEffort.High)
-            vm.setModel(updated)
+            vm.setModel(OpenAiModelId("new"))
+            assertTrue(deps.writes.isEmpty())
+            assertEquals(OpenAiModelId("new"), vm.state.value.pendingResponses?.model)
             vm.setReasoningEffort(ReasoningEffort.Max)
-            assertEquals(original to updated, deps.modelsWritten.single())
-            assertEquals(ReasoningEffort.High to ReasoningEffort.Max, deps.reasoningWritten.single())
-            assertNull(vm.state.value.providerId)
-            assertEquals(DefaultSessionTitleModel, vm.state.value.effectiveModel)
-            vm.close()
+            assertEquals(current to SessionTitleSettings("p-1", OpenAiModelId("new"), ReasoningEffort.Max), deps.writes.single())
             deps.drain()
-            assertNull(deps.settings.value.providerId)
-            assertEquals(updated, deps.settings.value.model)
-            assertEquals(ReasoningEffort.Max, deps.settings.value.reasoningEffort)
+            assertEquals(deps.writes.single().second, deps.settings.value)
+            vm.close()
         }
     }
 
@@ -126,10 +99,11 @@ val sessionTitleSettingsViewModelTest by testSuite {
             assertSame(rejected, deps.failures.single())
             val failure = IllegalStateException("Remote title settings details")
             deps.failure = failure
+            deps.settings.value = SessionTitleSettings("p-1", OpenAiModelId("first"))
             vm.setModel(OpenAiModelId("new"))
             assertEquals(2, deps.failures.size)
             assertSame(failure, deps.failures.last())
-            assertTrue(deps.providersWritten.isEmpty())
+            assertTrue(deps.writes.isEmpty())
             vm.close()
             val next = createSessionTitleSettingsViewModel(deps, backgroundScope)
             next.dismissFailure()
@@ -161,15 +135,17 @@ val sessionTitleSettingsViewModelTest by testSuite {
             vm.dismissFailure()
             runCurrent()
             assertEquals(frozen, vm.state.value)
-            assertEquals(1, deps.providersWritten.size)
-            assertTrue(deps.modelsWritten.isEmpty())
+            assertEquals(1, deps.writes.size)
             vm.close()
             deps.drain()
-            assertEquals("p-1", deps.settings.value.providerId)
+            assertNull(deps.settings.value.providerId)
             assertEquals(OpenAiModelId("later"), deps.settings.value.model)
         }
     }
 }
+
+private fun titleModel(id: String) = ModelInfo(OpenAiModelId(id), id, ReasoningEffort.Low,
+    listOf(ReasoningEffort.Low, ReasoningEffort.Max).map { ReasoningEffortPreset(it, it.wireName) })
 
 private fun titleCatalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
     provider = ProviderSummary(
@@ -187,33 +163,17 @@ private fun titleCatalog(id: String, models: List<ModelInfo>) = ProviderCatalogE
 
 private class TitlePorts : SessionTitleSettingsDependencies {
     override val settings = MutableStateFlow(SessionTitleSettings())
-    override val providerCatalogs = MutableStateFlow(emptyList<ProviderCatalogEntry>())
-    val providersWritten = mutableListOf<Pair<String?, String?>>()
-    val modelsWritten = mutableListOf<Pair<OpenAiModelId, OpenAiModelId>>()
-    val reasoningWritten = mutableListOf<Pair<ReasoningEffort, ReasoningEffort>>()
+    override val providerCatalogs = MutableStateFlow(listOf(titleCatalog("p-1", listOf(titleModel("first"), titleModel("new")))))
+    val writes = mutableListOf<Pair<SessionTitleSettings, SessionTitleSettings>>()
     val failures = mutableListOf<Throwable>()
     private val queue = mutableListOf<() -> Unit>()
     var dismissals = 0
     var failure: Throwable? = null
 
-    private fun admit(action: () -> Unit) {
+    override fun setSettings(expected: SessionTitleSettings, requested: SessionTitleSettings) {
         failure?.let { throw it }
-        action()
-    }
-
-    override fun setProviderId(expected: String?, providerId: String?) = admit {
-        providersWritten += expected to providerId
-        queue += { settings.value = settings.value.copy(providerId = providerId) }
-    }
-
-    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) = admit {
-        modelsWritten += expected to model
-        queue += { settings.value = settings.value.copy(model = model) }
-    }
-
-    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort) = admit {
-        reasoningWritten += expected to reasoningEffort
-        queue += { settings.value = settings.value.copy(reasoningEffort = reasoningEffort) }
+        writes += expected to requested
+        queue += { settings.compareAndSet(expected, requested) }
     }
 
     override fun reportFailure(failure: Throwable) {

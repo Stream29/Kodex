@@ -12,7 +12,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
@@ -214,7 +214,14 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         assertNull(extractStrictIncrementalDelta(listOf(ResponseItem.Other), emptyList(), listOf(ResponseItem.Other, d0)))
     }
 
-    test("mergeCompletedOutputs rejects index gaps, conflicts, unprojected items, and unencrypted reasoning for baseline") {
+    test("only wire-aligned outputs that survive storage replay qualify for a WS baseline") {
+        fun baseline(
+            done: Map<Long, ResponseItem>, completed: List<ResponseItem>, conflict: Boolean = false,
+        ): List<ResponseItem.HistoryItem>? {
+            val merged = io.github.stream29.kodex.openai.client.contract.mergeCompletedOutputs(done, completed, conflict)
+            val items = merged.output.filterIsInstance<ResponseItem.HistoryItem>()
+            return items.takeIf { merged.outputAligned && it.size == merged.output.size && it.canReplayWebSocketBaseline() }
+        }
         val msg = ResponseItem.Message(
             id = ResponseItemId("m1"),
             role = MessageRole.Assistant,
@@ -224,22 +231,19 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         val encryptedReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_1"), encryptedContent = "enc_ok")
         val plainReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_plain"), encryptedContent = null)
 
-        val aligned = mergeCompletedOutputs(mapOf(0L to encryptedReasoning, 1L to msg), listOf(encryptedReasoning, msg), false)
-        assertEquals(listOf(encryptedReasoning, msg), aligned.baselineItems)
-
-        val alignedFromDoneOnly = mergeCompletedOutputs(mapOf(0L to msg), emptyList(), false)
-        assertEquals(listOf(msg), alignedFromDoneOnly.baselineItems)
+        assertEquals(listOf(encryptedReasoning, msg), baseline(mapOf(0L to encryptedReasoning, 1L to msg), listOf(encryptedReasoning, msg)))
+        assertEquals(listOf(msg), baseline(mapOf(0L to msg), emptyList()))
 
         // Gap in done indices -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(1L to msg), emptyList(), false).baselineItems)
+        assertNull(baseline(mapOf(1L to msg), emptyList()))
         // Conflict between done and completed.output -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(0L to msg), listOf(msg.copy(id = ResponseItemId("m2"))), false).baselineItems)
+        assertNull(baseline(mapOf(0L to msg), listOf(msg.copy(id = ResponseItemId("m2")))))
         // Output conflict flag -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(0L to msg), listOf(msg), true).baselineItems)
+        assertNull(baseline(mapOf(0L to msg), listOf(msg), true))
         // Dropped non-HistoryItem -> baseline discarded
-        assertNull(mergeCompletedOutputs(emptyMap(), listOf(msg, ResponseItem.Other), false).baselineItems)
+        assertNull(baseline(emptyMap(), listOf(msg, ResponseItem.Other)))
         // Unencrypted reasoning (dropped by ModelHistoryProjection) -> baseline discarded
-        assertNull(mergeCompletedOutputs(emptyMap(), listOf(plainReasoning, msg), false).baselineItems)
+        assertNull(baseline(emptyMap(), listOf(plainReasoning, msg)))
     }
 }
 
@@ -323,9 +327,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
 
@@ -439,9 +442,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
 
@@ -537,9 +539,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -602,9 +603,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -667,9 +667,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -722,9 +721,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     val failAppend = AtomicBoolean(true)
@@ -784,9 +782,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -825,9 +822,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, chatGptAccountId = null),
+                        target = ProviderTarget(baseUrl, StateWsToken, protocol = OpenAiResponsesProtocol.CodexApi),
                         compactionMode = ResponsesCompactionMode.Disabled,
-                        protocol = ResponsesProviderProtocol.CodexApi,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->
@@ -880,9 +876,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.LocalSummary(),
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->
@@ -959,9 +954,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->

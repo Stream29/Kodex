@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+
 import io.github.stream29.kodex.openai.FreeformTool
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
@@ -133,7 +135,8 @@ internal fun OpenAiTransportObserver.begin(
     operation: OpenAiOperation,
     hasTurnState: Boolean,
 ): ObservedOpenAiCall {
-    val provider = if (target == null) "openai" else when (runCatching { URI(target.baseUrl).host?.lowercase() }.getOrNull()) {
+    val provider = if (target?.protocol == OpenAiResponsesProtocol.DeepSeekResponses) "deepseek"
+    else if (target == null) "openai" else when (runCatching { URI(target.baseUrl).host?.lowercase() }.getOrNull()) {
         "api.openai.com", "chatgpt.com" -> "openai"
         "code4ai.top", "api.code4ai.top" -> "code4ai"
         else -> "other"
@@ -145,12 +148,15 @@ internal fun OpenAiTransportObserver.begin(
         tools.count { it is FreeformTool },
         hasTurnState || request.previousResponseId != null || request.clientMetadata != null,
         request.store, request.parallelToolCalls,
-    )))
+    )), target?.protocol ?: OpenAiResponsesProtocol.Unknown)
 }
 
 internal val ObservedOpenAiCallKey = AttributeKey<ObservedOpenAiCall>("ObservedOpenAiCall")
 
-internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
+internal class ObservedOpenAiCall(
+    private val observer: OpenAiCallObservation,
+    private val protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
+) {
     private var count = 0
     private var attempt: ObservedAttempt? = null
     private var last: OpenAiCallOutcome? = null
@@ -255,9 +261,9 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
     ) {
         attempt?.let {
             it.status = status
-            it.requestId = headers["x-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
-            it.oaiRequestId = headers["x-oai-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
-            it.cfRay = headers["cf-ray"]?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.requestId = headers.providerRequestId(protocol)?.let(text::clean)
+            it.oaiRequestId = headers.firstNonBlank("x-oai-request-id")?.let(text::clean)
+            it.cfRay = headers.firstNonBlank("cf-ray")?.let(text::clean)
             it.responseEncoding = if (readResponseEncoding) {
                 headers[InternalResponseEncodingMarkerHeader]
                     ?.takeIf(OpenAiHttpEncoding.Known::contains)

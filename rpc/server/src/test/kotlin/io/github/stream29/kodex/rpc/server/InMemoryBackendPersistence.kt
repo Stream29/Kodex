@@ -73,7 +73,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupS
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
@@ -144,8 +144,8 @@ internal val FixtureAgentSettings: KodexAgentSettings =
 
 internal suspend fun testLlmProviderRepository(): ProviderRepository =
     InMemoryProviderRepository().apply {
-        upsertCodexApi(
-            UpsertCodexApiProviderRequest(
+        upsertApiKey(
+            UpsertApiKeyProviderRequest(
                 label = "Test Fixture Provider",
                 baseUrl = "https://fixture.invalid/v1",
                 apiKey = "sk-fixture-0000",

@@ -277,6 +277,7 @@ public class CloudEnvironmentRuntimeBridge(
             currentHub()?.listEnvironments().orEmpty().associate { it.environmentId.value to it.displayName }
         },
         providerResolver = base.providerResolver,
+        resolveResponses = base.resolveResponses,
         modelResolver = base.modelResolver,
     )
 

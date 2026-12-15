@@ -105,6 +105,7 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     McpLogin("mcp", "login"),
     ProviderList("provider", "list"),
     ProviderAddCodexApi("provider", "add-codex-api"),
+    ProviderAddDeepSeekResponses("provider", "add-deepseek-responses"),
     ProviderUpdate("provider", "update"),
     ProviderDelete("provider", "delete"),
     ProviderTest("provider", "test"),

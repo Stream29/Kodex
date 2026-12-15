@@ -151,7 +151,7 @@ public suspend fun createPostgresBackendPersistence(
             executionReconfigureHooks = CloudExecutionReconfigureHooks(
                 CloudExecutionTargetValidator(
                     activeBridge, acpClientConfigService::getClientConfig,
-                    providerAvailable = { effectiveDependencies.providerResolver?.invoke(it) != null },
+                    resolveResponses = { previous, patch -> effectiveDependencies.resolveResponses?.invoke(previous, patch) },
                 ),
                 activeBridge,
                 acpBridges,

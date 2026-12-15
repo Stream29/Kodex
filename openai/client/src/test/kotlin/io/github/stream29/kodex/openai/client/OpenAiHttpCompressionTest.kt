@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.client.contract.encodeResponsesBody
+
 import com.github.luben.zstd.ZstdInputStream
 import com.github.luben.zstd.ZstdOutputStream
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -371,9 +373,10 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
         }
 
         val largeRequest = compressibleRequest("snapshot")
+        val rawBytes = largeRequest.encodeResponsesBody(null)
         for (compression in listOf(OpenAiRequestCompression.Gzip, OpenAiRequestCompression.Zstd)) {
-            val prepared = prepareResponsesRequestBody(
-                request = largeRequest,
+            val prepared = prepareResponsesRequestBodyBytes(
+                rawBytes = rawBytes,
                 rawBaseUrl = "https://chatgpt.com/backend-api/codex",
                 target = null,
                 hasAuthenticatedSubscriptionAuthStore = true,
@@ -395,8 +398,8 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
         }
 
         // Pre-existing Content-Encoding in any case or repeated values fails before sending
-        val preparedIdentity = prepareResponsesRequestBody(
-            request = largeRequest,
+        val preparedIdentity = prepareResponsesRequestBodyBytes(
+            rawBytes = rawBytes,
             rawBaseUrl = "https://code4ai.top/v1",
             target = null,
             hasAuthenticatedSubscriptionAuthStore = false,
@@ -404,8 +407,8 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
             rejectedEndpoints = emptySet(),
             zstdSupport = ProcessOpenAiZstdSupport,
         )
-        val preparedZstd = prepareResponsesRequestBody(
-            request = largeRequest,
+        val preparedZstd = prepareResponsesRequestBodyBytes(
+            rawBytes = rawBytes,
             rawBaseUrl = "https://chatgpt.com/backend-api/codex",
             target = null,
             hasAuthenticatedSubscriptionAuthStore = true,

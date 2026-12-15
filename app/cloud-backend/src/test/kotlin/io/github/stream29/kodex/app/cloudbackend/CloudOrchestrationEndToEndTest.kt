@@ -31,7 +31,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -205,8 +205,8 @@ private suspend fun withLiveTlsCloudBackend(
                     } else {
                         InMemoryProviderRepository().apply {
                             assertIs<ProviderMutationResult.Success>(
-                                upsertCodexApi(
-                                    UpsertCodexApiProviderRequest(
+                                upsertApiKey(
+                                    UpsertApiKeyProviderRequest(
                                         label = "Loopback Responses",
                                         baseUrl = responsesBaseUrl,
                                         apiKey = "loopback-only",

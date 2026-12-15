@@ -4,6 +4,11 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -83,6 +88,38 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                 // 1. Auth unavailable does not hit HTTP
                 assertEquals(OpenAiModelCatalogFetchResult.AuthUnavailable, client.fetchModelCatalog())
                 assertEquals(0, hitCount.value)
+
+                val ds = ProviderTarget(config.baseUrl, "synthetic", protocol = OpenAiResponsesProtocol.DeepSeekResponses)
+                nextResponse.value = FakeModelsHttpResponse(body = """
+                    {"data":[
+                        {"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash","context_window":1048576,
+                         "max_output_tokens":393216,"effort":{"default_level":"high",
+                         "supported_levels":["low","high","low","max","ultra","none","auto"]}},
+                        {"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}
+                    ]}
+                """.trimIndent())
+                val dsCatalog = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ds)).response
+                assertEquals(dsCatalog, assertIs<OpenAiResult.Success<*>>(client.listModels(ds)).value)
+                assertNull(lastClientVersion)
+                assertNull(lastOriginator)
+                assertNull(lastAccountId)
+                assertEquals("Bearer synthetic", lastAuthorization)
+                val flash = dsCatalog.models.first()
+                assertEquals(2, dsCatalog.models.size)
+                assertEquals("DeepSeek-V4.1-Flash", flash.displayName)
+                assertEquals(1_048_576L, flash.contextWindow)
+                assertEquals(393_216L, flash.maxOutputTokens)
+                assertEquals(ReasoningEffort.High, flash.defaultReasoningLevel)
+                assertEquals(
+                    listOf(ReasoningEffort.Low, ReasoningEffort.High, ReasoningEffort.Max),
+                    flash.availableReasoningEfforts(ds.protocol),
+                )
+                assertNull(dsCatalog.models.last().defaultReasoningLevel)
+                nextResponse.value = FakeModelsHttpResponse(body = """{"data":[]}""")
+                assertTrue(assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ds)).response.models.isEmpty())
+                nextResponse.value = FakeModelsHttpResponse(body = """{"data":[{"name":"bad"}]}""")
+                assertEquals(OpenAiModelCatalogFetchResult.DecodeFailure, client.fetchModelCatalog(ds))
+                hitCount.value = 0
 
                 // Authenticate for subsequent requests
                 authStore.state.value = OpenAiAuthState.Authenticated(

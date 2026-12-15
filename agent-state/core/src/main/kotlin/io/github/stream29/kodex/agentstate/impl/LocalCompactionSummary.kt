@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.OpenAiOperation
 import io.github.stream29.kodex.openai.client.OpenAiOperationContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import kotlinx.coroutines.withContext
 
 private const val LocalCompactionInstructions: String =
@@ -136,13 +138,13 @@ public suspend fun requestLocalCompactionSummary(
     target: ProviderTarget?,
     model: OpenAiModelId,
     historyInput: List<ResponseItem.HistoryItem>,
+    reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
 ): String {
     val summaryPrompt = ResponseItem.Message(
         role = MessageRole.User,
         content = listOf(ContentItem.InputText(LocalCompactionUserPrompt)),
     )
-    val deltaBuf = StringBuilder()
-    var finalText: String? = null
+    var completed: ResponsesStreamEvent.Completed? = null
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
         client.createResponse(
@@ -151,22 +153,16 @@ public suspend fun requestLocalCompactionSummary(
             instructions = LocalCompactionInstructions,
             store = false,
             tools = emptyList(),
-            reasoning = Reasoning(effort = ReasoningEffort.Low),
+            reasoning = Reasoning(effort = reasoningEffort),
             target = target,
-        ).collect { event ->
-            when (event) {
-                is ResponsesStreamEvent.OutputTextDelta -> deltaBuf.append(event.delta)
-                is ResponsesStreamEvent.OutputTextDone -> {
-                    if (event.text.isNotBlank()) finalText = event.text
+        ).collectResponseEvents(target?.protocol ?: OpenAiResponsesProtocol.Unknown) { observed ->
+            when (val event = observed.event) {
+                is ResponsesStreamEvent.Completed -> {
+                    check(observed.outputAligned) { "Conflicting local summary output." }
+                    completed = event
                 }
-                is ResponsesStreamEvent.OutputItemDone -> {
-                    val msg = event.item as? ResponseItem.Message
-                    val text = msg?.content
-                        ?.filterIsInstance<ContentItem.OutputText>()
-                        ?.joinToString("\n") { it.text }
-                        ?.trim()
-                    if (!text.isNullOrBlank()) finalText = text
-                }
+                is ResponsesStreamEvent.Incomplete -> error("Incomplete local summary: ${event.response.incompleteDetails}")
+                is ResponsesStreamEvent.Error -> error("Local summary stream failed: ${event.error.message}")
                 is ResponsesStreamEvent.Failed -> {
                     val msg = event.response.error?.message ?: "Local compaction summary request failed."
                     throw IllegalStateException(msg)
@@ -176,7 +172,12 @@ public suspend fun requestLocalCompactionSummary(
         }
     }
 
-    val resolved = (finalText ?: deltaBuf.toString()).trim()
+    val output = checkNotNull(completed) { "Local summary stream ended before completion." }.response.output
+    check(output.all { it is ResponseItem.Reasoning || it is ResponseItem.Message && it.role == MessageRole.Assistant }) {
+        "Unexpected non-summary output."
+    }
+    val resolved = output.filterIsInstance<ResponseItem.Message>().flatMap { it.content }
+        .filterIsInstance<ContentItem.OutputText>().joinToString("\n") { it.text }.trim()
     require(resolved.isNotBlank()) { "Local compaction summary model returned an empty summary." }
     return resolved
 }

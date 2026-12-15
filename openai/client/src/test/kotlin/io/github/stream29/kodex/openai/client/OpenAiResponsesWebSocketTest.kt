@@ -19,7 +19,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesDispatch
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesRequestMode
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
@@ -150,7 +150,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
         )
 
         // CodexApi and Unknown are locked to L0 even on DefaultCodexResponsesEndpoint or loopback override.
-        for (protocol in listOf(OpenAiResponsesProtocol.CodexApi, OpenAiResponsesProtocol.Unknown)) {
+        for (protocol in OpenAiResponsesProtocol.entries - OpenAiResponsesProtocol.ChatGptOAuth) {
             assertEquals(
                 WebSocketPolicyDecision.Disabled,
                 selectResponsesWebSocketPolicy(

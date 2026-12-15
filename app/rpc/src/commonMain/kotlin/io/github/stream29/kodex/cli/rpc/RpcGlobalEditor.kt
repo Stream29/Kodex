@@ -114,8 +114,8 @@ public actual class RpcGlobalEditor actual constructor(
                 scope.launch { effectsChannel.send(GlobalSettingsEffect.OpenLogin(target)) }
             }
 
-            override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-                rpc.upsertCodexApiProvider(request)
+            override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+                rpc.upsertApiKeyProvider(request)
 
             override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
                 rpc.updateProvider(request)

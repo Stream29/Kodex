@@ -8,14 +8,14 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.auth.StoredProvider
-import io.github.stream29.kodex.cli.auth.validateProviderCapabilities
-import io.github.stream29.kodex.cli.auth.validateProviderModelConfig
+import io.github.stream29.kodex.cli.auth.disabledCapabilityError
+import io.github.stream29.kodex.cli.auth.validatePatch
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -207,25 +207,20 @@ internal class PostgresProviderRepository(
         }
     }
 
-    override suspend fun upsertCodexApi(
-        request: UpsertCodexApiProviderRequest,
+    override suspend fun upsertApiKey(
+        request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult = providerIo("Saving API provider") {
-        validateProviderCapabilities(ProviderProtocol.CodexApi, request.capabilities)?.let {
-            return@providerIo ProviderMutationResult.Invalid(it)
-        }
-        validateProviderModelConfig(request.extraModelIds, request.modelOverrides)?.let {
-            return@providerIo ProviderMutationResult.Invalid(it)
-        }
+        request.protocol.disabledCapabilityError(request.capabilities)?.let { return@providerIo it }
         val trimmedLabel = request.label.trim()
-        val trimmedBaseUrl = request.baseUrl.trim()
+        val trimmedBaseUrl = request.resolvedBaseUrl
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)
         try {
             database.transaction {
                 if (existingId != null) {
                     val existing = findByIdLocked(existingId) ?: return@transaction ProviderMutationResult.NotFound
-                    if (existing.protocol != ProviderProtocol.CodexApi) {
-                        return@transaction ProviderMutationResult.Invalid("Provider '$existingId' is not a CodexApi provider.")
+                    if (existing.protocol != request.protocol) {
+                        return@transaction ProviderMutationResult.Invalid("Provider protocol cannot be changed.")
                     }
                     val expectedGeneration = request.expectedGeneration
                         ?: return@transaction ProviderMutationResult.Invalid("Updating an existing provider requires expectedGeneration.")
@@ -257,12 +252,12 @@ internal class PostgresProviderRepository(
                     else ProviderMutationResult.Success(checkNotNull(findByIdLocked(existingId)))
                 } else {
                     val apiKey = request.apiKey?.trim()?.takeIf(String::isNotBlank)
-                        ?: return@transaction ProviderMutationResult.Invalid("API key is required when creating a CodexApi provider.")
+                        ?: return@transaction ProviderMutationResult.Invalid("API key is required on creation.")
                     val newId = Uuid.random().toString()
                     CloudProvidersTable.insert {
                         it[id] = newId
                         it[label] = trimmedLabel
-                        it[protocol] = ProviderProtocol.CodexApi.dbValue
+                        it[protocol] = request.protocol.dbValue
                         it[capabilitiesJson] = ProviderJson.encodeToString(CapabilitySetSerializer, request.capabilities)
                         it[compactionStrategyJson] = ProviderJson.encodeToString(
                             ProviderCompactionStrategy.serializer(),
@@ -297,14 +292,9 @@ internal class PostgresProviderRepository(
                     return@transaction ProviderMutationResult.GenerationConflict
                 }
                 val nextCaps = request.capabilities ?: existing.capabilities
-                validateProviderCapabilities(existing.protocol, nextCaps)?.let {
-                    return@transaction ProviderMutationResult.Invalid(it)
-                }
+                existing.validatePatch(request)?.let { return@transaction it }
                 val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
                 val nextModelOverrides = request.modelOverrides ?: existing.modelOverrides
-                validateProviderModelConfig(nextExtraModelIds, nextModelOverrides)?.let {
-                    return@transaction ProviderMutationResult.Invalid(it)
-                }
                 val nextLabel = request.label?.trim() ?: existing.label
                 if (nextLabel.isBlank()) return@transaction ProviderMutationResult.Invalid("Provider label must not be blank.")
                 val reqBaseUrl = request.baseUrl
@@ -369,6 +359,7 @@ private fun ResultRow.toStoredProvider(): StoredProvider {
     val protocol = when (val raw = this[CloudProvidersTable.protocol]) {
         "chatgpt_oauth" -> ProviderProtocol.ChatGptOAuth
         "codex_api" -> ProviderProtocol.CodexApi
+        "deepseek_responses" -> ProviderProtocol.DeepSeekResponses
         else -> error("Unknown provider protocol '$raw'.")
     }
     val health = when (val raw = this[CloudProvidersTable.health]) {
@@ -419,6 +410,7 @@ private val ProviderProtocol.dbValue: String
     get() = when (this) {
         ProviderProtocol.ChatGptOAuth -> "chatgpt_oauth"
         ProviderProtocol.CodexApi -> "codex_api"
+        ProviderProtocol.DeepSeekResponses -> "deepseek_responses"
     }
 
 private val ProviderHealth.dbValue: String

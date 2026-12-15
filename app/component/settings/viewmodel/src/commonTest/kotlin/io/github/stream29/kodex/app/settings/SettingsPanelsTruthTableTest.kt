@@ -422,8 +422,8 @@ val settingsPanelsTruthTableTest by testSuite {
             try {
                 // Non-LLM provider excluded from providerOptions.
                 assertEquals(listOf("prov-a", "prov-b"), vm.state.value.providerOptions.map { it.id })
-                // Initial Responses default has providerId=null -> picks first LLM catalog's models + orphan current model.
-                assertEquals(listOf("a-1", "a-2", "orphan"), vm.state.value.modelOptions.map { it.value })
+                // Initial Responses default has providerId=null -> picks first LLM catalog's executable models.
+                assertEquals(listOf("a-1", "a-2"), vm.state.value.modelOptions.map { it.value })
                 assertFalse(vm.state.value.selectedProviderUnavailable)
 
                 // Revoked and unknown environments are rejected without admission.
@@ -448,7 +448,7 @@ val settingsPanelsTruthTableTest by testSuite {
                 assertEquals(1, ports.executionAdmissions.size)
                 vm.updateProvider(rev, null)
                 assertEquals(
-                    Triple(ports.defaults.value, null, AgentProviderSelection.Responses(null, OpenAiModelId("b-1"))),
+                    Triple(ports.defaults.value, null, AgentProviderSelection.Responses(null, OpenAiModelId("a-1"))),
                     ports.executionAdmissions.last(),
                 )
 
@@ -459,14 +459,18 @@ val settingsPanelsTruthTableTest by testSuite {
                 vm.updateRequestUserInputMode(rev, RequestUserInputMode.NoQuestion)
                 assertEquals(
                     listOf<Pair<String, Pair<Any, Any>>>(
-                        "model" to (OpenAiModelId("b-1") to OpenAiModelId("b-2")),
-                        "effort" to (ReasoningEffort.Medium to ReasoningEffort.XHigh),
-                        "tier" to (ServiceTier.Default to ServiceTier.Ultrafast),
                         "questions" to (RequestUserInputMode.AskUser to RequestUserInputMode.NoQuestion),
                     ),
                     ports.fieldAdmissions,
                 )
                 assertEquals(ports.defaults.value, vm.state.value.settings)
+
+                val old = ports.defaults.value.providerConfig as AgentProviderSelection.Responses
+                assertEquals(listOf(
+                    old.copy(model = OpenAiModelId("b-2")),
+                    old.copy(reasoningEffort = ReasoningEffort.XHigh),
+                    old.copy(serviceTier = ServiceTier.Ultrafast),
+                ), ports.executionAdmissions.drop(2).map { it.third })
 
                 // ACP mode ignores Responses-only field updates (model/effort/tier) while still admitting questions.
                 ports.defaults.value = KodexNewSessionSettings(
@@ -730,15 +734,6 @@ private class TruthDefaultsPorts : NewSessionDefaultsDependencies {
     override fun admitExecutionDefaults(expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection) {
         executionAdmissions += Triple(expected, environmentId, providerConfig)
     }
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) {
-        fieldAdmissions += "model" to (expected to requested)
-    }
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) {
-        fieldAdmissions += "effort" to (expected to requested)
-    }
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) {
-        fieldAdmissions += "tier" to (expected to requested)
-    }
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) {
         fieldAdmissions += "questions" to (expected to requested)
     }
@@ -756,7 +751,11 @@ private fun provCatalog(id: String, models: List<String>, capabilities: Set<Prov
         baseUrl = "https://relay.example/v1",
         updatedAt = Instant.fromEpochMilliseconds(0L),
     ),
-    baseModels = models.map { ModelInfo(OpenAiModelId(it), it) },
+    baseModels = models.map { slug ->
+        ModelInfo(OpenAiModelId(slug), slug, ReasoningEffort.Medium,
+            listOf(ReasoningEffort.Medium, ReasoningEffort.XHigh).map { ReasoningEffortPreset(it, it.wireName) },
+            listOf(ModelServiceTier(ServiceTier.Ultrafast.requestValue, "", "")))
+    },
     catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, models.size),
 )
 

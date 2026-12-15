@@ -26,6 +26,10 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.ModelServiceTier
+import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -149,14 +153,16 @@ public suspend fun startRpcFrontendFixture(
             listModels {
                 OpenAiResult.Success(
                     ModelsResponse(
-                        listOf(
+                        listOf("test-model", "from-settings", "selected", "shared-model").map { id ->
                             ModelInfo(
-                                OpenAiModelId("test-model"),
-                                "Test Model",
-                                contextWindow = 100_000,
-                                maxContextWindow = 100_000,
-                            ),
-                        ),
+                                OpenAiModelId(id), if (id == "test-model") "Test Model" else id,
+                                contextWindow = 100_000, maxContextWindow = 100_000,
+                                defaultReasoningLevel = ReasoningEffort.Medium,
+                                supportedReasoningLevels = listOf(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.Max)
+                                    .map { ReasoningEffortPreset(it, it.wireName) },
+                                serviceTiers = listOf(ServiceTier.Fast, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, it.name, "") },
+                            )
+                        },
                     ),
                 )
             }

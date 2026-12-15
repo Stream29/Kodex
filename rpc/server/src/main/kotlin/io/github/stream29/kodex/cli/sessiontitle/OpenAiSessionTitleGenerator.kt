@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.cli.sessiontitle
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -12,6 +14,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.TextFormat
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlin.uuid.Uuid
 import kotlin.uuid.ExperimentalUuidApi
@@ -19,10 +22,14 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 
+internal data class SessionTitleTarget(
+    val target: ProviderTarget,
+    val selection: AgentProviderSelection.Responses,
+)
+
 internal class OpenAiSessionTitleGenerator(
     private val client: OpenAiClient,
-    private val requireTarget: Boolean = false,
-    private val targetResolver: suspend () -> ProviderTarget? = { null },
+    private val targetResolver: (suspend () -> SessionTitleTarget?)? = null,
 ) : SessionTitleGenerator {
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun generateTitle(
@@ -30,12 +37,14 @@ internal class OpenAiSessionTitleGenerator(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
     ): SessionTitleGenerationResult {
-        val target = targetResolver()
-        if (requireTarget && target == null) {
-            return SessionTitleGenerationResult.Rejected("No title provider is configured.")
+        val target = targetResolver?.let { resolve ->
+            val current = resolve()
+                ?: return SessionTitleGenerationResult.Rejected("No title provider is configured.")
+            if (current.selection.model != model || current.selection.reasoningEffort != reasoningEffort) {
+                return SessionTitleGenerationResult.Rejected("The title model or reasoning effort has changed.")
+            }
+            current.target
         }
-        val streamedText = StringBuilder()
-        val completedItemsText = StringBuilder()
         var terminal: TitleStreamTerminal = TitleStreamTerminal.Open
         val threadId = Uuid.generateV7().toString()
         val turnId = Uuid.generateV7().toString()
@@ -68,16 +77,12 @@ internal class OpenAiSessionTitleGenerator(
                 ),
             ),
             target = target,
-        ).collect { event ->
-            when (event) {
-                is ResponsesStreamEvent.OutputTextDelta -> streamedText.append(event.delta)
-                is ResponsesStreamEvent.OutputItemDone -> {
-                    if (streamedText.isEmpty()) {
-                        event.item.outputTextOrNull()?.let(completedItemsText::append)
-                    }
-                }
-
+        ).collectResponseEvents(target?.protocol ?: OpenAiResponsesProtocol.Unknown) { observed ->
+            when (val event = observed.event) {
                 is ResponsesStreamEvent.Completed -> terminal = TitleStreamTerminal.Completed(event.response)
+                is ResponsesStreamEvent.Error -> terminal = TitleStreamTerminal.Rejected(
+                    event.error.message ?: "The title stream failed.",
+                )
                 is ResponsesStreamEvent.Failed -> terminal = TitleStreamTerminal.Rejected(
                     event.response.error?.message ?: "The title response failed.",
                 )
@@ -98,10 +103,8 @@ internal class OpenAiSessionTitleGenerator(
             is TitleStreamTerminal.Rejected -> return SessionTitleGenerationResult.Rejected(result.reason)
             is TitleStreamTerminal.Completed -> result.response
         }
-        val rawTitle = streamedText.toString()
-            .ifBlank { completedItemsText.toString() }
+        val rawTitle = completed.output.joinToString(separator = "") { item -> item.outputTextOrNull().orEmpty() }
             .ifBlank { completed.outputText.orEmpty() }
-            .ifBlank { completed.output.joinToString(separator = "") { item -> item.outputTextOrNull().orEmpty() } }
         if (rawTitle.isBlank()) {
             return SessionTitleGenerationResult.Rejected("The completed title response contained no text.")
         }

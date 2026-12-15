@@ -16,7 +16,10 @@ import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.RuleDraft
+import io.github.stream29.kodex.app.providerssettings.compactionKinds
+import io.github.stream29.kodex.app.providerssettings.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
+import io.github.stream29.kodex.app.providerssettings.settingsCapabilities
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -24,7 +27,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
-import io.github.stream29.kodex.app.settings.contract.maxCapabilities
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
@@ -46,6 +49,7 @@ import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.matchesModelPattern
 import io.github.stream29.kodex.openai.parseHumanTokenCount
 import io.github.stream29.kodex.openai.projectEffectiveModel
@@ -112,13 +116,16 @@ private fun ProvidersOverviewContent(
                     autoFocus = false,
                     role = UiActionRole.Secondary,
                 )
-                renderer.Action(
-                    label = "+ Add Codex API",
-                    onClick = viewModel::openAddCodexApi,
-                    enabled = true,
-                    autoFocus = false,
-                    role = UiActionRole.Secondary,
-                )
+                for (protocol in ProviderProtocol.entries) {
+                    if (!protocol.isApiKey) continue
+                    renderer.Action(
+                        label = "+ Add ${protocol.displayLabel()}",
+                        onClick = { viewModel.openAddApiKey(protocol) },
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Secondary,
+                    )
+                }
             }
             if (!loginAvailable) {
                 UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
@@ -199,7 +206,7 @@ private fun ProvidersOverviewContent(
                 },
                 enabled = true,
                 supportingText = if (state.webSearchProviders.isEmpty()) {
-                    "Requires a ChatGPT OAuth provider with Web search enabled."
+                    "Enable Web search on a supported provider to use this tool."
                 } else {
                     "Provider used by built-in web search tools."
                 },
@@ -223,7 +230,7 @@ private fun ProvidersOverviewContent(
                 },
                 enabled = true,
                 supportingText = if (state.imageProviders.isEmpty()) {
-                    "Enable Image capability on any provider to use image generation."
+                    "Enable Image on a ChatGPT OAuth or Codex API provider to generate and edit images."
                 } else {
                     "Provider used by built-in image generation and editing tools."
                 },
@@ -329,8 +336,8 @@ private fun ProviderDetailContent(
         // 1. Connection
         renderer.Section("Connection") {
             when (provider.protocol) {
-                ProviderProtocol.CodexApi -> {
-                    UiText("Protocol: ${provider.protocol.settingsLabel()}", UiTextRole.Supporting)
+                ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> {
+                    UiText("Protocol: ${provider.protocol.displayLabel()}", UiTextRole.Supporting)
                     UiText("Base URL: ${provider.baseUrl ?: "(not set)"}")
                     UiText("API key: ${provider.apiKeyMasked ?: "(not set)"}")
                     when (testState) {
@@ -376,7 +383,7 @@ private fun ProviderDetailContent(
                     }
                 }
                 ProviderProtocol.ChatGptOAuth -> {
-                    UiText("Protocol: ${provider.protocol.settingsLabel()}", UiTextRole.Supporting)
+                    UiText("Protocol: ${provider.protocol.displayLabel()}", UiTextRole.Supporting)
                     UiText("Account: ${provider.oauthIdentityLabel()}")
                     if (provider.health == ProviderHealth.RefreshFailed) {
                         val reason = provider.lastError?.takeIf(String::isNotBlank)?.let { ": $it" }.orEmpty()
@@ -412,14 +419,10 @@ private fun ProviderDetailContent(
 
         // 2. Capabilities
         renderer.Section("Capabilities") {
-            val allowedCaps = provider.protocol.maxCapabilities()
+            val allowedCaps = provider.protocol.settingsCapabilities()
             renderer.Item(
                 label = "Enabled capabilities",
-                supportingText = if (provider.protocol == ProviderProtocol.CodexApi) {
-                    "Codex API supports LLM and Image. At least one capability must remain enabled."
-                } else {
-                    "At least one capability must remain enabled."
-                },
+                supportingText = "At least one capability must remain enabled.",
                 enabled = !state.detailUpdating,
             ) {
                 for (cap in ProviderCapability.entries) {
@@ -455,23 +458,11 @@ private fun ProviderDetailContent(
         // 3. Compaction (visible only when LLM is enabled)
         if (llmEnabled) {
             renderer.Section("Compaction") {
-                val strategyKind = provider.compactionStrategy.toKind()
-                renderer.Choice(
-                    fieldKey = ProvidersChoiceField.CompactionStrategy.name,
-                    label = "Compaction strategy",
-                    options = listOf(
-                        UiChoiceOption(CompactionStrategyKind.RemoteV2.name, "Remote V2"),
-                        UiChoiceOption(CompactionStrategyKind.LocalSummary.name, "Local summary"),
-                        UiChoiceOption(CompactionStrategyKind.Disabled.name, "Disabled"),
-                    ),
-                    selectedKey = strategyKind.name,
-                    onSelect = { picked ->
-                        val kind = CompactionStrategyKind.entries.firstOrNull { it.name == picked } ?: return@Choice
-                        viewModel.setProviderCompactionKind(provider.id, kind)
-                    },
+                renderer.CompactionChoice(
+                    protocol = provider.protocol,
+                    selected = provider.compactionStrategy.toKind(),
                     enabled = !state.detailUpdating,
-                    supportingText = "Remote V2 encrypted compaction cannot migrate directly across providers and fails without automatic downgrade.",
-                )
+                ) { kind -> viewModel.setProviderCompactionKind(provider.id, kind) }
                 val localSummary = provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary
                 if (localSummary != null) {
                     val selectedSummaryModel = localSummary.summaryModel?.value.orEmpty()
@@ -492,7 +483,7 @@ private fun ProviderDetailContent(
             }
         }
 
-        // 4. Models (visible only when LLM is enabled; available for both OAuth and CodexApi)
+        // 4. Models (visible only when LLM is enabled)
         if (llmEnabled) {
             renderer.Section("Models") {
                 ModelCatalogStatusContent(
@@ -573,6 +564,7 @@ private fun ProviderDetailContent(
                         baseModel = base,
                         rules = provider.modelOverrides,
                         catalogSource = entry.catalogStatus.source,
+                        builtInCatalog = provider.protocol.responsesProtocol.builtInCatalog,
                     )
                 }
                 val changedProjections = projections.filter { it.hasOverrideChange }
@@ -651,8 +643,8 @@ public actual fun ProvidersSettingsDialogHost(
 
     when (val dialog = state.dialog) {
         ProvidersDialog.Hidden -> Unit
-        is ProvidersDialog.AddCodexApi -> key(viewModel, dialog.token) {
-            AddCodexApiModal(
+        is ProvidersDialog.AddApiKey -> key(viewModel, dialog.token) {
+            AddApiKeyModal(
                 dialog = dialog,
                 renderer = renderer,
                 viewModel = viewModel,
@@ -760,8 +752,29 @@ public actual fun ProvidersSettingsDialogHost(
 }
 
 @Composable
-private fun AddCodexApiModal(
-    dialog: ProvidersDialog.AddCodexApi,
+private fun SettingsRenderer.CompactionChoice(
+    protocol: ProviderProtocol,
+    selected: CompactionStrategyKind,
+    enabled: Boolean,
+    onSelect: (CompactionStrategyKind) -> Unit,
+) {
+    val kinds = protocol.compactionKinds()
+    Choice(
+        fieldKey = ProvidersChoiceField.CompactionStrategy.name,
+        label = "Compaction strategy",
+        options = kinds.map { UiChoiceOption(it.name, it.settingsLabel()) },
+        selectedKey = selected.name,
+        onSelect = { picked -> kinds.firstOrNull { it.name == picked }?.let(onSelect) },
+        enabled = enabled,
+        supportingText = if (CompactionStrategyKind.RemoteV2 in kinds) {
+            "Remote V2 encrypted compaction cannot migrate directly across providers and fails without automatic downgrade."
+        } else null,
+    )
+}
+
+@Composable
+private fun AddApiKeyModal(
+    dialog: ProvidersDialog.AddApiKey,
     renderer: PasswordSettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
@@ -769,40 +782,40 @@ private fun AddCodexApiModal(
     val draft = dialog.draft
     val editable = !dialog.saving
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val allowedCaps = ProviderProtocol.CodexApi.maxCapabilities()
+    val allowedCaps = draft.protocol.settingsCapabilities()
 
-    frame("Add Codex API provider", dismiss) {
+    frame("Add ${draft.protocol.displayLabel()} provider", dismiss) {
         UiColumn {
             renderer.TextField(
-                token = "add-codex-label-${dialog.token}",
+                token = "add-api-key-label-${dialog.token}",
                 label = "Label",
                 value = draft.label,
                 autoFocus = true,
                 onChange = { value ->
-                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(label = value) }
+                    viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(label = value) }
                 },
             )
             renderer.TextField(
-                token = "add-codex-baseurl-${dialog.token}",
+                token = "add-api-key-baseurl-${dialog.token}",
                 label = "Base URL",
                 value = draft.baseUrl,
                 autoFocus = false,
                 onChange = { value ->
-                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(baseUrl = value) }
+                    viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(baseUrl = value) }
                 },
             )
             renderer.PasswordField(
-                token = "add-codex-apikey-${dialog.token}",
+                token = "add-api-key-secret-${dialog.token}",
                 label = "API key",
                 value = draft.apiKey,
                 autoFocus = false,
                 onChange = { value ->
-                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(apiKey = value) }
+                    viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(apiKey = value) }
                 },
             )
             renderer.Item(
                 label = "Capabilities",
-                supportingText = "Codex API supports LLM and Image.",
+                supportingText = "At least one capability must remain enabled.",
                 enabled = editable,
             ) {
                 for (cap in ProviderCapability.entries) {
@@ -813,52 +826,39 @@ private fun AddCodexApiModal(
                         contentDescription = "${cap.settingsLabel()} capability",
                         checked = checked,
                         onChange = { next ->
-                            viewModel.updateAddCodexApiDraft(dialog.token) { cur ->
+                            viewModel.updateAddApiKeyDraft(dialog.token) { cur ->
                                 val updated = if (next) cur.capabilities + cap else cur.capabilities - cap
                                 cur.copy(capabilities = updated)
                             }
                         },
-                        enabled = editable,
+                        enabled = editable && (!checked || draft.capabilities.size > 1),
                     )
                 }
             }
             if (ProviderCapability.Llm in draft.capabilities) {
-                renderer.Choice(
-                    fieldKey = ProvidersChoiceField.CompactionStrategy.name,
-                    label = "Compaction strategy",
-                    options = listOf(
-                        UiChoiceOption(CompactionStrategyKind.RemoteV2.name, "Remote V2"),
-                        UiChoiceOption(CompactionStrategyKind.LocalSummary.name, "Local summary"),
-                        UiChoiceOption(CompactionStrategyKind.Disabled.name, "Disabled"),
-                    ),
-                    selectedKey = draft.compactionKind.name,
-                    onSelect = { picked ->
-                        val kind = CompactionStrategyKind.entries.firstOrNull { it.name == picked } ?: return@Choice
-                        viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(compactionKind = kind) }
-                    },
-                    enabled = editable,
-                    supportingText = "Remote V2 encrypted compaction cannot migrate directly across providers and fails without automatic downgrade.",
-                )
+                renderer.CompactionChoice(draft.protocol, draft.compactionKind, editable) { kind ->
+                    viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(compactionKind = kind) }
+                }
                 if (draft.compactionKind == CompactionStrategyKind.LocalSummary) {
                     renderer.TextField(
-                        token = "add-codex-summary-${dialog.token}",
+                        token = "add-api-key-summary-${dialog.token}",
                         label = "Summary model (optional)",
                         value = draft.summaryModel,
                         autoFocus = false,
                         onChange = { value ->
-                            viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(summaryModel = value) }
+                            viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(summaryModel = value) }
                         },
                     )
                 }
             }
             if (ProviderCapability.Image in draft.capabilities) {
                 renderer.TextField(
-                    token = "add-codex-image-${dialog.token}",
+                    token = "add-api-key-image-${dialog.token}",
                     label = "Image model (optional)",
                     value = draft.imageModel,
                     autoFocus = false,
                     onChange = { value ->
-                        viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(imageModel = value) }
+                        viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(imageModel = value) }
                     },
                 )
             }
@@ -867,7 +867,7 @@ private fun AddCodexApiModal(
                 UiAction("Cancel", onClick = dismiss, enabled = editable)
                 UiAction(
                     label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveAddCodexApi(dialog.token) },
+                    onClick = { viewModel.saveAddApiKey(dialog.token) },
                     enabled = editable,
                     role = UiActionRole.Primary,
                 )
@@ -886,7 +886,7 @@ private fun EditConnectionModal(
     val draft = dialog.draft
     val editable = !dialog.saving
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val title = if (draft.protocol == ProviderProtocol.CodexApi) "Edit connection" else "Rename provider"
+    val title = if (draft.protocol.isApiKey) "Edit connection" else "Rename provider"
 
     frame(title, dismiss) {
         UiColumn {
@@ -899,7 +899,7 @@ private fun EditConnectionModal(
                     viewModel.updateConnectionDraft(dialog.token) { it.copy(label = value) }
                 },
             )
-            if (draft.protocol == ProviderProtocol.CodexApi) {
+            if (draft.protocol.isApiKey) {
                 renderer.TextField(
                     token = "edit-conn-baseurl-${dialog.token}-${dialog.expectedGeneration}",
                     label = "Base URL",
@@ -1199,11 +1199,13 @@ private fun RuleLivePreviewSection(
                     baseModel = base,
                     rules = baselineRules,
                     catalogSource = entry.catalogStatus.source,
+                    builtInCatalog = entry.provider.protocol.responsesProtocol.builtInCatalog,
                 )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
                     catalogSource = entry.catalogStatus.source,
+                    builtInCatalog = entry.provider.protocol.responsesProtocol.builtInCatalog,
                 )
                 UiText("${base.slug.value}: ${formatProjectionDiff(before, after)}")
                 for (warning in after.warnings) {
@@ -1423,17 +1425,19 @@ private fun buildSummaryModelOptions(
     val seen = LinkedHashSet<String>()
     for (model in entry.models) {
         if (seen.add(model.slug.value)) {
-            add(UiChoiceOption(model.slug.value, model.displayName.ifBlank { model.slug.value }))
+            val usable = entry.provider.protocol != ProviderProtocol.DeepSeekResponses ||
+                entry.chooseResponses(model = model.slug) != null
+            add(UiChoiceOption(model.slug.value, model.displayName.ifBlank { model.slug.value }, enabled = usable))
         }
     }
     if (selected != null && seen.add(selected.value)) {
-        add(UiChoiceOption(selected.value, selected.value))
+        add(UiChoiceOption(selected.value, selected.value, enabled = entry.provider.protocol != ProviderProtocol.DeepSeekResponses))
     }
 }
 
 private fun ProviderSummary.overviewIdentity(): String = when (protocol) {
     ProviderProtocol.ChatGptOAuth -> oauthIdentityLabel()
-    ProviderProtocol.CodexApi -> extractUrlHost(baseUrl) ?: "Codex API"
+    ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> extractUrlHost(baseUrl) ?: protocol.displayLabel()
 }
 
 private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
@@ -1441,7 +1445,7 @@ private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
     if (ProviderCapability.Llm in capabilities && entry.catalogStatus.lastAttempt?.succeeded == false) {
         return "Refresh failed"
     }
-    return protocol.settingsLabel()
+    return protocol.displayLabel()
 }
 
 private fun ProviderSummary.oauthIdentityLabel(): String {

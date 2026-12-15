@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -23,6 +25,17 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val turnModelsSerializationTest by testSuite {
+    test("queued sparse Responses choices retain omission and raw effort identity") {
+        val patch = ExecutionConfigurationIntent.Patch.Responses(
+            providerId = "gateway", reasoningEffort = ReasoningEffort.Custom("ultra"),
+        )
+        val command = TurnControl.ReconfigureExecution("select", RevertClock(2), patch)
+        val wire = TurnControlJson.encodeToString(TurnControl.serializer(), command)
+        assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), wire))
+        assertNotEquals(command.canonicalIdentity(), command.copy(intent = patch.copy(serviceTier = ServiceTier.Default)).canonicalIdentity())
+        assertNotEquals(command.canonicalIdentity(), command.copy(intent = patch.copy(reasoningEffort = ReasoningEffort.Max)).canonicalIdentity())
+    }
+
     test("TurnState JSON round-trip") {
         val states = listOf(
             TurnState.Active(leaseId = TurnLeaseId("turn-1")),

@@ -1,6 +1,14 @@
 package io.github.stream29.kodex.openai.client
 
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
+
+internal fun Headers.firstNonBlank(name: String): String? = getAll(name)?.firstOrNull(String::isNotBlank)
+
+internal fun Headers.providerRequestId(protocol: OpenAiResponsesProtocol): String? =
+    firstNonBlank(if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) "x-ds-trace-id" else "x-oai-request-id")
+        ?: firstNonBlank("x-request-id")
 
 /** Codex CLI origin marker header used by OpenAI subscription endpoints. */
 internal val HttpHeaders.CodexOriginator: String

@@ -8,7 +8,7 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTurnSession
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWebSocketContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
@@ -301,44 +301,9 @@ internal class ResponsesTurnSession(
     }
 }
 
-internal data class MergedResponseOutput(
-    val historyItems: List<ResponseItem.HistoryItem>,
-    /** Non-null only when output indices and items strictly align with persisted projection. */
-    val baselineItems: List<ResponseItem>?,
-)
-
-/**
- * Merges `response.output_item.done` items with `response.completed.response.output`
- * by output index without duplicating items, and verifies strict alignment with what
- * will be persisted and re-projected into subsequent model inputs.
- */
-internal fun mergeCompletedOutputs(
-    done: Map<Long, ResponseItem>,
-    completedOutput: List<ResponseItem>,
-    hadOutputConflict: Boolean,
-): MergedResponseOutput {
-    val rawOrdered: List<ResponseItem> = if (completedOutput.isEmpty()) {
-        done.entries.sortedBy { it.key }.map { it.value }
-    } else {
-        completedOutput
-    }
-    val historyItems = rawOrdered.filterIsInstance<ResponseItem.HistoryItem>()
-    if (hadOutputConflict) {
-        return MergedResponseOutput(historyItems = historyItems, baselineItems = null)
-    }
-    val indicesAligned = if (completedOutput.isEmpty()) {
-        done.size == rawOrdered.size &&
-            (0L until done.size.toLong()).all { it in done }
-    } else {
-        done.all { (index, doneItem) ->
-            index in 0L until completedOutput.size.toLong() &&
-                responseItemsStrictlyEqual(completedOutput[index.toInt()], doneItem)
-        }
-    }
-    if (!indicesAligned || historyItems.size != rawOrdered.size) {
-        return MergedResponseOutput(historyItems = historyItems, baselineItems = null)
-    }
-    val allRoundTripProjected = historyItems.all { item ->
+/** Wire alignment alone does not prove that storage will replay every output item. */
+internal fun List<ResponseItem.HistoryItem>.canReplayWebSocketBaseline(): Boolean =
+    all { item ->
         when (item) {
             is ResponseItem.Reasoning -> !item.encryptedContent.isNullOrBlank()
             is ResponseItem.Message -> item.role != MessageRole.Tool &&
@@ -346,11 +311,6 @@ internal fun mergeCompletedOutputs(
             else -> true
         }
     }
-    return MergedResponseOutput(
-        historyItems = historyItems,
-        baselineItems = if (allRoundTripProjected) historyItems else null,
-    )
-}
 
 private val IgnoredIncrementalWireKeys: Set<String> = setOf(
     "input",

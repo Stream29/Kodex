@@ -307,6 +307,7 @@ internal suspend fun <R> withBackendServicesCore(
                 clock = clock,
                 turnStore = turnStore,
                 providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
+                resolveResponses = providerStore::resolveResponses,
                 modelResolver = { providerId, model -> providerStore.resolveModelInfo(providerId, model) },
             )
             var persistence: BackendPersistence? = null
@@ -331,10 +332,10 @@ internal suspend fun <R> withBackendServicesCore(
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
-                    ?: OpenAiSessionTitleGenerator(api, requireTarget = true, targetResolver = providerStore::resolveSessionTitleTarget)
+                    ?: OpenAiSessionTitleGenerator(api, targetResolver = providerStore::resolveSessionTitleTarget)
                 val creation = AgentCreationResolver(
                     defaults = { store.settings.value.newSession },
-                    resolveResponsesProvider = providerStore::resolveCreationLlmProviderId,
+                    resolveCatalog = providerStore::resolveCreationCatalog,
                     acpService = activePersistence.acpClientConfigService,
                     environments = activePersistence::getEnvironments,
                     validateDirectory = activePersistence::validateEnvironmentDirectory,

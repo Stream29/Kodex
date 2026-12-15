@@ -102,10 +102,15 @@ internal class ApplicationFixtureChild(
 internal fun applicationClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
 ): OpenAiClient = mockOpenAiClient {
-    listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
-        OpenAiModelId("test-model"), "Test", contextWindow = 100_000, maxContextWindow = 100_000,
-        serviceTiers = listOf(ModelServiceTier(ServiceTier.Ultrafast.requestValue, "Ultrafast", "Fixture support")),
-    )))) }
+    listModels { OpenAiResult.Success(ModelsResponse(listOf("test-model", "from-settings", "from-singleton").map { id ->
+        ModelInfo(
+            OpenAiModelId(id), id, contextWindow = 100_000, maxContextWindow = 100_000,
+            defaultReasoningLevel = ReasoningEffort.Medium,
+            supportedReasoningLevels = listOf(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.Max)
+                .map { ReasoningEffortPreset(it, it.wireName) },
+            serviceTiers = listOf(ServiceTier.Fast, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, it.name, "") },
+        )
+    })) }
     createResponse { flow { response() } }
 }
 

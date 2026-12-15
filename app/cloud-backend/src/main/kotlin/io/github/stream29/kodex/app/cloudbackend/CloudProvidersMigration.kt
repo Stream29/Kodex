@@ -79,6 +79,30 @@ internal fun migrateCloudProvidersAndSettings(conn: Connection) {
         stmt.execute("ALTER TABLE cloud_providers ADD COLUMN IF NOT EXISTS model_overrides_json TEXT NOT NULL DEFAULT '[]'")
     }
 
+    // PostgreSQL deparses the original TEXT IN check as = ANY (ARRAY[...]).
+    // Match the whole legacy expression; never drop a custom or newer constraint.
+    conn.createStatement().use { statement ->
+        val legacyCheck = statement.executeQuery(
+            """
+            SELECT pg_get_expr(conbin, conrelid)
+            FROM pg_constraint WHERE conrelid = 'cloud_providers'::regclass
+              AND conname = 'chk_cloud_providers_protocol' AND contype = 'c'
+            """.trimIndent(),
+        ).use { rows ->
+            rows.next() && rows.getString(1) == "(protocol = ANY (ARRAY['chatgpt_oauth'::text, 'codex_api'::text]))"
+        }
+        if (legacyCheck) {
+            statement.execute(
+                """
+                ALTER TABLE cloud_providers
+                  DROP CONSTRAINT chk_cloud_providers_protocol,
+                  ADD CONSTRAINT chk_cloud_providers_protocol
+                    CHECK (protocol IN ('chatgpt_oauth', 'codex_api', 'deepseek_responses'))
+                """.trimIndent(),
+            )
+        }
+    }
+
     val hasLegacyCustomModelsColumn = conn.prepareStatement(
         """
         SELECT 1 FROM information_schema.columns
@@ -210,29 +234,28 @@ internal fun migrateCloudProvidersAndSettings(conn: Connection) {
         ?.takeIf { it.isNotBlank() }
 
     val availableProviders = conn.prepareStatement(
-        "SELECT id, protocol FROM cloud_providers ORDER BY created_at ASC, id ASC",
+        "SELECT id, capabilities_json FROM cloud_providers ORDER BY created_at ASC, id ASC",
     ).use { ps ->
         ps.executeQuery().use { rs ->
-            buildList {
-                while (rs.next()) add(rs.getString(1) to rs.getString(2))
+            buildMap {
+                while (rs.next()) {
+                    val caps = MigrationJson.parseToJsonElement(rs.getString(2)) as kotlinx.serialization.json.JsonArray
+                    put(rs.getString(1), caps)
+                }
             }
         }
     }
-    val providerProtocols = availableProviders.toMap()
-    val defaultProviderId = legacyActiveId?.takeIf { it in providerProtocols }
-        ?: availableProviders.firstOrNull()?.first
-    val defaultWebSearchProviderId = defaultProviderId?.takeIf { providerProtocols[it] == "chatgpt_oauth" }
-        ?: availableProviders.firstOrNull { it.second == "chatgpt_oauth" }?.first
+    fun firstEnabled(capability: String, preferred: String? = legacyActiveId): String? {
+        val required = JsonPrimitive(capability)
+        return preferred?.takeIf { required in availableProviders[it].orEmpty() }
+            ?: availableProviders.entries.firstOrNull { required in it.value }?.key
+    }
+    val defaultProviderId = firstEnabled("llm")
+    val defaultWebSearchProviderId = firstEnabled("web_search")
     val firstTitleProvider = if (upgradeTitle && title["enabled"] != JsonPrimitive(false) &&
         (title["providerId"] == null || title["providerId"] == JsonNull)
     ) {
-        conn.prepareStatement(
-            """
-            SELECT id FROM cloud_providers
-            WHERE capabilities_json::jsonb @> '["llm"]'::jsonb
-            ORDER BY created_at ASC, id ASC LIMIT 1
-            """.trimIndent(),
-        ).use { ps -> ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null } }
+        firstEnabled("llm", preferred = null)
     } else null
 
     val upgraded = buildJsonObject {
@@ -291,7 +314,7 @@ internal fun migrateCloudProvidersAndSettings(conn: Connection) {
                 "toolRouting",
                 buildJsonObject {
                     put("webSearchProviderId", defaultWebSearchProviderId?.let(::JsonPrimitive) ?: JsonNull)
-                    put("imageProviderId", defaultProviderId?.let(::JsonPrimitive) ?: JsonNull)
+                    put("imageProviderId", firstEnabled("image")?.let(::JsonPrimitive) ?: JsonNull)
                 },
             )
         }

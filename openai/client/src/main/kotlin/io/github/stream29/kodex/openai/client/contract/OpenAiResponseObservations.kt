@@ -10,6 +10,8 @@ import kotlin.time.Duration
 public data class ObservedResponseEvent(
     public val event: ResponsesStreamEvent,
     public val completion: ObservedResponseCompletion? = null,
+    /** False if the final output is unsafe as an incremental WebSocket baseline. */
+    public val outputAligned: Boolean = true,
 )
 
 /** Missing timing or reported usage is not a measured zero. These fields are not provider wire fields. */

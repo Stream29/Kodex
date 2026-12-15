@@ -245,7 +245,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             Triple(150_000L, 170_000L, null),
             Triple(165_000L, 190_000L, SwitchReplayFailure.ContextBudgetExceeded),
         )) {
-            val codec = ResponsesSwitchCodec(null, { _, limit -> model.compactionThreshold(limit) }) { _, _, _ -> estimated }
+            val codec = ResponsesSwitchCodec(null, { _, limit -> model.compactionThreshold(limit) }) { _, _, _, _ -> estimated }
             assertEquals(
                 expectedFailure,
                 codec.validateReplay(SwitchReplayInput(emptyList()), req, sourceSettings.copy(runner = AgentRunnerSettings.Responses(targetCfg), autoCompactionTokenLimit = sessionLimit), null)?.reason,
@@ -291,7 +291,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                     flowOf(
                         ResponsesStreamEvent.OutputTextDelta("msg-1", 0, 0, "Summary of "),
                         ResponsesStreamEvent.OutputTextDelta("msg-1", 0, 0, "work done."),
-                        ResponsesStreamEvent.Completed(Response(id = "sum-1", endTurn = true)),
+                        summaryCompletion("Summary of work done."),
                     )
                 }
             },

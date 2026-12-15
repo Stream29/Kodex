@@ -19,7 +19,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -115,13 +115,14 @@ val providersSettingsViewModelTest by testSuite {
             val ds = FakeProvidersDataSource()
             val vm = createProvidersSettingsViewModel(ds, this)
             try {
-                vm.openAddCodexApi()
-                val add = assertIs<ProvidersDialog.AddCodexApi>(vm.state.value.dialog)
+                vm.openAddApiKey(ProviderProtocol.CodexApi)
+                val add = assertIs<ProvidersDialog.AddApiKey>(vm.state.value.dialog)
+                assertEquals("", add.draft.baseUrl)
                 // Missing label -> error
-                vm.saveAddCodexApi(add.token)
-                assertNotNull((vm.state.value.dialog as ProvidersDialog.AddCodexApi).error)
+                vm.saveAddApiKey(add.token)
+                assertNotNull((vm.state.value.dialog as ProvidersDialog.AddApiKey).error)
 
-                vm.updateAddCodexApiDraft(add.token) {
+                vm.updateAddApiKeyDraft(add.token) {
                     it.copy(
                         label = "Code4AI Plus",
                         baseUrl = "https://code4ai.top/v1",
@@ -133,13 +134,14 @@ val providersSettingsViewModelTest by testSuite {
                         imageModel = "gpt-image-1.5",
                     )
                 }
-                val updatedDraft = (vm.state.value.dialog as ProvidersDialog.AddCodexApi).draft
+                val updatedDraft = (vm.state.value.dialog as ProvidersDialog.AddApiKey).draft
                 assertEquals(setOf(ProviderCapability.Llm, ProviderCapability.Image), updatedDraft.capabilities)
 
-                vm.saveAddCodexApi(add.token)
+                vm.saveAddApiKey(add.token)
                 runCurrent()
                 assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
-                val req = ds.upsertedCodexApi.single()
+                val req = ds.upsertedApiKeys.single()
+                assertEquals(ProviderProtocol.CodexApi, req.protocol)
                 assertNull(req.id)
                 assertNull(req.expectedGeneration)
                 assertEquals("Code4AI Plus", req.label)
@@ -148,6 +150,109 @@ val providersSettingsViewModelTest by testSuite {
                 assertEquals(setOf(ProviderCapability.Llm, ProviderCapability.Image), req.capabilities)
                 assertEquals(ProviderCompactionStrategy.LocalSummary(OpenAiModelId("gpt-5.6-terra")), req.compactionStrategy)
                 assertEquals("gpt-image-1.5", req.imageModel)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("DeepSeek creation pins protocol, prefills the official URL and allows only supported settings") {
+        runTest {
+            val ds = FakeProvidersDataSource()
+            val vm = createProvidersSettingsViewModel(ds, this)
+            try {
+                vm.openAddApiKey(ProviderProtocol.ChatGptOAuth)
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+                vm.openAddApiKey(ProviderProtocol.CodexApi)
+                val stale = assertIs<ProvidersDialog.AddApiKey>(vm.state.value.dialog)
+                vm.openAddApiKey(ProviderProtocol.DeepSeekResponses)
+                val add = assertIs<ProvidersDialog.AddApiKey>(vm.state.value.dialog)
+                assertEquals("https://api.deepseek.com", add.draft.baseUrl)
+                assertEquals(setOf(ProviderCapability.Llm), add.draft.capabilities)
+                assertEquals(CompactionStrategyKind.LocalSummary, add.draft.compactionKind)
+                vm.updateAddApiKeyDraft(stale.token) { it.copy(apiKey = "stale-key") }
+                vm.updateAddApiKeyDraft(add.token) { it.copy(label = "DeepSeek") }
+                vm.saveAddApiKey(add.token)
+                assertNotNull(assertIs<ProvidersDialog.AddApiKey>(vm.state.value.dialog).error)
+                vm.updateAddApiKeyDraft(add.token) { it.copy(baseUrl = " ", apiKey = "test-key") }
+                vm.saveAddApiKey(add.token)
+                assertNotNull(assertIs<ProvidersDialog.AddApiKey>(vm.state.value.dialog).error)
+                vm.updateAddApiKeyDraft(add.token) {
+                    it.copy(
+                        protocol = ProviderProtocol.CodexApi,
+                        baseUrl = " https://relay.example.test/v1 ",
+                        capabilities = ProviderCapability.entries.toSet(),
+                        imageModel = "unsupported",
+                        compactionKind = CompactionStrategyKind.RemoteV2,
+                        summaryModel = "deepseek-flash",
+                    )
+                }
+                vm.saveAddApiKey(add.token)
+                runCurrent()
+                val request = ds.upsertedApiKeys.single()
+                assertEquals(ProviderProtocol.DeepSeekResponses, request.protocol)
+                assertEquals("https://relay.example.test/v1", request.baseUrl)
+                assertEquals(setOf(ProviderCapability.Llm), request.capabilities)
+                assertEquals(ProviderCompactionStrategy.LocalSummary(OpenAiModelId("deepseek-flash")), request.compactionStrategy)
+                assertNull(request.imageModel)
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("DeepSeek details keep the key on blank edits, support key rotation and reject unsupported operations") {
+        runTest {
+            val ds = FakeProvidersDataSource()
+            val provider = codexApiProvider("ds", "DeepSeek", generation = 7L).copy(
+                protocol = ProviderProtocol.DeepSeekResponses,
+                baseUrl = "https://api.deepseek.com",
+                capabilities = setOf(ProviderCapability.Llm),
+                compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+                imageModel = null,
+            )
+            ds.providerCatalogs.value = listOf(ProviderCatalogEntry(provider, emptyList(), catalogStatus(0)))
+            val vm = createProvidersSettingsViewModel(ds, this)
+            try {
+                vm.openProviderDetail(provider.id)
+                vm.toggleProviderCapability(provider.id, ProviderCapability.WebSearch, true)
+                vm.toggleProviderCapability(provider.id, ProviderCapability.Image, true)
+                vm.setProviderCompactionKind(provider.id, CompactionStrategyKind.RemoteV2)
+                vm.openEditImageModel(provider.id)
+                vm.setImageProvider(provider.id)
+                vm.setWebSearchProvider(provider.id)
+                runCurrent()
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+                assertTrue(ds.toolRoutingWrites.isEmpty())
+                assertTrue(ds.updatedProviders.isEmpty())
+                assertTrue(ds.usageRefreshes.isEmpty())
+                vm.testProviderConnection(provider.id)
+                runCurrent()
+                assertIs<ProviderConnectionTestState.Completed>(vm.state.value.testStates[provider.id])
+                vm.openEditConnection(provider.id)
+                val edit = assertIs<ProvidersDialog.EditConnection>(vm.state.value.dialog)
+                assertEquals("", edit.draft.apiKey)
+                vm.updateConnectionDraft(edit.token) {
+                    it.copy(protocol = ProviderProtocol.ChatGptOAuth, baseUrl = "https://relay.example.test", apiKey = " ")
+                }
+                vm.saveConnectionDraft(edit.token)
+                runCurrent()
+                val patch = ds.updatedProviders.single()
+                assertEquals(7L, patch.expectedGeneration)
+                assertEquals("https://relay.example.test", patch.baseUrl)
+                assertNull(patch.apiKey)
+                assertNull(vm.state.value.testStates[provider.id])
+                vm.openEditConnection(provider.id)
+                val rotate = assertIs<ProvidersDialog.EditConnection>(vm.state.value.dialog)
+                vm.updateConnectionDraft(rotate.token) { it.copy(apiKey = " replacement ") }
+                vm.saveConnectionDraft(rotate.token)
+                runCurrent()
+                assertEquals(8L, ds.updatedProviders.last().expectedGeneration)
+                assertEquals("replacement", ds.updatedProviders.last().apiKey)
+                vm.setProviderCompactionKind(provider.id, CompactionStrategyKind.Disabled)
+                runCurrent()
+                assertEquals(ProviderCompactionStrategy.Disabled, ds.updatedProviders.last().compactionStrategy)
             } finally {
                 vm.close()
             }
@@ -926,7 +1031,7 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     val operationFailure = MutableStateFlow(false)
 
     val loginTargets = mutableListOf<OpenAiOAuthTarget>()
-    val upsertedCodexApi = mutableListOf<UpsertCodexApiProviderRequest>()
+    val upsertedApiKeys = mutableListOf<UpsertApiKeyProviderRequest>()
     val updatedProviders = mutableListOf<UpdateProviderRequest>()
     val deletedProviders = mutableListOf<String>()
     val usageRefreshes = mutableListOf<String>()
@@ -993,15 +1098,15 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
         loginTargets += target
     }
 
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary {
-        upsertedCodexApi += request
+    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary {
+        upsertedApiKeys += request
         val summary = ProviderSummary(
-            id = request.id ?: "prov-new-${upsertedCodexApi.size}",
+            id = request.id ?: "prov-new-${upsertedApiKeys.size}",
             label = request.label,
-            protocol = ProviderProtocol.CodexApi,
+            protocol = request.protocol,
             capabilities = request.capabilities,
             compactionStrategy = request.compactionStrategy,
-            baseUrl = request.baseUrl,
+            baseUrl = request.resolvedBaseUrl,
             apiKeyMasked = "sk-...xxxx",
             imageModel = request.imageModel,
             extraModelIds = request.extraModelIds,

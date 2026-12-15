@@ -601,7 +601,11 @@ private class NormalizingHooks : ExecutionReconfigureHooks {
     override suspend fun validateAndNormalize(
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
-    ) = ExecutionReconfigureHooks.Validation.Accepted(targetCwd.copy(path = "${targetCwd.path}/normalized"), targetConfig)
+        explicit: io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields,
+        responsesOptions: io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions?,
+    ) = ExecutionReconfigureHooks.Validation.Accepted(
+        targetCwd.copy(path = "${targetCwd.path}/normalized"), targetConfig, responsesOptions,
+    )
 
     override suspend fun onReconfigured(
         agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,

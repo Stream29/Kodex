@@ -16,9 +16,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
-import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
@@ -475,55 +474,60 @@ private class DefaultProvidersSettingsViewModel(
         dataSource.openChatGptOAuthLogin(OpenAiOAuthTarget.Relogin(providerId))
     }
 
-    override fun openAddCodexApi() {
-        if (!active) return
+    override fun openAddApiKey(protocol: ProviderProtocol) {
+        if (!active || !protocol.isApiKey) return
         dismissUsageReset()
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             returnFocusProviderId = null,
-            dialog = ProvidersDialog.AddCodexApi(
+            dialog = ProvidersDialog.AddApiKey(
                 token = token,
-                draft = AddCodexApiDraft(),
+                draft = AddApiKeyDraft(protocol),
             ),
         )
     }
 
-    override fun updateAddCodexApiDraft(token: Long, transform: (AddCodexApiDraft) -> AddCodexApiDraft) {
+    override fun updateAddApiKeyDraft(token: Long, transform: (AddApiKeyDraft) -> AddApiKeyDraft) {
         if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddCodexApi ?: return
+        val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
         if (current.token != token || current.saving) return
+        val protocol = current.draft.protocol
+        val allowed = protocol.settingsCapabilities()
         val updated = transform(current.draft)
         val bounded = updated.copy(
-            capabilities = updated.capabilities.intersect(ProviderProtocol.CodexApi.maxCapabilities()),
+            protocol = protocol,
+            capabilities = updated.capabilities.intersect(allowed),
+            imageModel = if (ProviderCapability.Image in allowed) updated.imageModel else "",
+            compactionKind = updated.compactionKind.takeIf { it in protocol.compactionKinds() }
+                ?: current.draft.compactionKind,
         )
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(draft = bounded, error = null),
         )
     }
 
-    override fun saveAddCodexApi(token: Long) {
+    override fun saveAddApiKey(token: Long) {
         if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddCodexApi ?: return
+        val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
         if (current.token != token || current.saving) return
         val draft = current.draft
         val label = draft.label.trim()
         if (label.isEmpty()) {
-            setAddCodexApiError(token, "Provider label is required.")
+            setAddApiKeyError(token, "Provider label is required.")
             return
         }
         val baseUrl = draft.baseUrl.trim()
         if (baseUrl.isEmpty()) {
-            setAddCodexApiError(token, "Base URL is required for Codex API providers.")
+            setAddApiKeyError(token, "Base URL is required.")
             return
         }
         val apiKey = draft.apiKey.trim()
         if (apiKey.isEmpty()) {
-            setAddCodexApiError(token, "API key is required for a new Codex API provider.")
+            setAddApiKeyError(token, "API key is required for a new provider.")
             return
         }
-        val boundedCaps = draft.capabilities.intersect(ProviderProtocol.CodexApi.maxCapabilities())
-        if (boundedCaps.isEmpty()) {
-            setAddCodexApiError(token, "At least one capability must be enabled.")
+        if (draft.capabilities.isEmpty()) {
+            setAddApiKeyError(token, "At least one capability must be enabled.")
             return
         }
         val compactionStrategy = buildCompactionStrategy(draft.compactionKind, draft.summaryModel)
@@ -533,14 +537,15 @@ private class DefaultProvidersSettingsViewModel(
         )
         scope.launch {
             try {
-                dataSource.upsertCodexApiProvider(
-                    UpsertCodexApiProviderRequest(
+                dataSource.upsertApiKeyProvider(
+                    UpsertApiKeyProviderRequest(
+                        protocol = draft.protocol,
                         id = null,
                         expectedGeneration = null,
                         label = label,
                         baseUrl = baseUrl,
                         apiKey = apiKey,
-                        capabilities = boundedCaps,
+                        capabilities = draft.capabilities,
                         compactionStrategy = compactionStrategy,
                         imageModel = imageModel,
                     ),
@@ -553,7 +558,7 @@ private class DefaultProvidersSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 if (active && currentDialogToken() == token) {
-                    setAddCodexApiError(token, failure.diagnosticMessage("Could not add Codex API provider."))
+                    setAddApiKeyError(token, failure.diagnosticMessage("Could not add ${draft.protocol.displayLabel()} provider."))
                 }
                 dataSource.reportFailure(failure)
             }
@@ -597,17 +602,17 @@ private class DefaultProvidersSettingsViewModel(
             setEditConnectionError(token, "Provider label is required.", generationConflict = false)
             return
         }
-        val baseUrl = if (draft.protocol == ProviderProtocol.CodexApi) {
+        val baseUrl = if (draft.protocol.isApiKey) {
             val trimmed = draft.baseUrl.trim()
             if (trimmed.isEmpty()) {
-                setEditConnectionError(token, "Base URL is required for Codex API providers.", generationConflict = false)
+                setEditConnectionError(token, "Base URL is required.", generationConflict = false)
                 return
             }
             trimmed
         } else {
             null
         }
-        val apiKey = if (draft.protocol == ProviderProtocol.CodexApi) {
+        val apiKey = if (draft.protocol.isApiKey) {
             draft.apiKey.trim().takeIf(String::isNotEmpty)
         } else {
             null
@@ -657,6 +662,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun openEditImageModel(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
+        if (ProviderCapability.Image !in provider.capabilities) return
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -725,7 +731,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        val allowed = provider.protocol.maxCapabilities()
+        val allowed = provider.protocol.settingsCapabilities()
         if (enabled && capability !in allowed) {
             setDetailError(providerId, "${provider.protocol.displayLabel()} does not support ${capability.name}.")
             return
@@ -778,6 +784,10 @@ private class DefaultProvidersSettingsViewModel(
         if (!active) return
         val provider = findProvider(providerId) ?: return
         if (provider.compactionStrategy == strategy) return
+        if (strategy == ProviderCompactionStrategy.RemoteV2 && CompactionStrategyKind.RemoteV2 !in provider.protocol.compactionKinds()) {
+            setDetailError(providerId, "${provider.protocol.displayLabel()} does not support remote compaction.")
+            return
+        }
         if (strategy is ProviderCompactionStrategy.LocalSummary && strategy.summaryModel != null) {
             mutableState.value = mutableState.value.copy(
                 rememberedSummaryModels = mutableState.value.rememberedSummaryModels + (providerId to strategy.summaryModel!!),
@@ -1623,6 +1633,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun setWebSearchProvider(providerId: String?) {
         if (!active) return
         val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
+        if (normalized != null && mutableState.value.webSearchProviders.none { it.id == normalized }) return
         val expected = dataSource.toolRouting.value
         val requested = expected.copy(webSearchProviderId = normalized)
         dataSource.admitToolRouting(expected, requested)
@@ -1631,6 +1642,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun setImageProvider(providerId: String?) {
         if (!active) return
         val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
+        if (normalized != null && mutableState.value.imageProviders.none { it.id == normalized }) return
         val expected = dataSource.toolRouting.value
         val requested = expected.copy(imageProviderId = normalized)
         dataSource.admitToolRouting(expected, requested)
@@ -1778,7 +1790,7 @@ private class DefaultProvidersSettingsViewModel(
 
     private fun currentDialogToken(): Long? = when (val dlg = mutableState.value.dialog) {
         ProvidersDialog.Hidden -> null
-        is ProvidersDialog.AddCodexApi -> dlg.token
+        is ProvidersDialog.AddApiKey -> dlg.token
         is ProvidersDialog.EditConnection -> dlg.token
         is ProvidersDialog.EditImageModel -> dlg.token
         is ProvidersDialog.EditRule -> dlg.token
@@ -1788,8 +1800,8 @@ private class DefaultProvidersSettingsViewModel(
         is ProvidersDialog.DeleteAcpClient -> dlg.token
     }
 
-    private fun setAddCodexApiError(token: Long, message: String) {
-        val current = mutableState.value.dialog as? ProvidersDialog.AddCodexApi ?: return
+    private fun setAddApiKeyError(token: Long, message: String) {
+        val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
         if (current.token != token) return
         mutableState.value = mutableState.value.copy(dialog = current.copy(saving = false, error = message))
     }
@@ -1846,7 +1858,7 @@ private fun ProvidersDialog.targetProviderId(): String? = when (this) {
     is ProvidersDialog.AddExtraModel -> providerId
     is ProvidersDialog.DeleteProvider -> provider.id
     ProvidersDialog.Hidden,
-    is ProvidersDialog.AddCodexApi,
+    is ProvidersDialog.AddApiKey,
     is ProvidersDialog.EditAcpClient,
     is ProvidersDialog.DeleteAcpClient,
     -> null
@@ -1984,8 +1996,3 @@ private data class AcpLaunchIdentity(
 
 private fun AcpClientConfig.acpLaunchIdentity(): AcpLaunchIdentity =
     AcpLaunchIdentity(environmentId, command, args)
-
-private fun ProviderProtocol.displayLabel(): String = when (this) {
-    ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
-    ProviderProtocol.CodexApi -> "Codex API"
-}

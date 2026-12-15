@@ -134,7 +134,7 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     // Providers, Catalogs & Account Usage
     unary(G.listProviders) { _, _ -> global.listProviders() }
     stream(G.getProvidersFlow) { _, _ -> global.getProvidersFlow() }
-    unary(G.upsertCodexApiProvider) { _, body -> global.upsertCodexApiProvider(body) }
+    unary(G.upsertApiKeyProvider) { _, body -> global.upsertApiKeyProvider(body) }
     unary(G.updateProvider) { _, body -> global.updateProvider(body) }
     unary(G.deleteProvider) { _, body -> global.deleteProvider(body.providerId) }
     unary(G.testProviderConnection) { _, body -> global.testProviderConnection(body.providerId) }

@@ -995,28 +995,19 @@ private suspend fun verifyFailedStreamCase(case: FailedStreamCase) {
                 observed.mapNotNull { it.completion }.isEmpty(),
                 "Failed/incomplete/truncated stream must never yield ObservedResponseCompletion (mode=${case.mode}).",
             )
-            val hasSpuriousCompleted = case.mode in setOf(
-                FailureStreamMode.ResponseFailedThenSpuriousCompleted,
-                FailureStreamMode.ResponseIncompleteThenSpuriousCompleted,
-                FailureStreamMode.DoneThenSpuriousCompleted,
+            assertTrue(
+                observed.none { it.event is ResponsesStreamEvent.Completed },
+                "Failed/incomplete/truncated stream must never emit Completed event (mode=${case.mode}).",
             )
-            if (!hasSpuriousCompleted) {
-                assertTrue(
-                    observed.none { it.event is ResponsesStreamEvent.Completed },
-                    "Failed/incomplete/truncated stream must never emit Completed event (mode=${case.mode}).",
-                )
-                assertTrue(
-                    observer.finalOutcome != OpenAiCallOutcome.Success,
-                    "Observer must never record Success for failed stream (mode=${case.mode}, got=${observer.finalOutcome}).",
-                )
-            }
-            if (case.mode != FailureStreamMode.DoneThenSpuriousCompleted) {
-                val reduced = reduceOrdinarySseEvents(observed.map { it.event })
-                assertNull(
-                    reduced.completedResponse,
-                    "Ordinary SSE reduction must never produce a completed response on ${case.mode}.",
-                )
-            }
+            assertTrue(
+                observer.finalOutcome != OpenAiCallOutcome.Success,
+                "Observer must never record Success for failed stream (mode=${case.mode}, got=${observer.finalOutcome}).",
+            )
+            val reduced = reduceOrdinarySseEvents(observed.map { it.event })
+            assertNull(
+                reduced.completedResponse,
+                "Ordinary SSE reduction must never produce a completed response on ${case.mode}.",
+            )
         }
 
         FailureStreamMode.ModerationFailedThenSpuriousCompleted -> {

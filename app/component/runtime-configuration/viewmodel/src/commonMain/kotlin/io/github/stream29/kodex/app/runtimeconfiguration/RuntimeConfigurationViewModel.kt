@@ -3,14 +3,13 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.models
-import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.availableReasoningEfforts
-import io.github.stream29.kodex.openai.availableServiceTiers
+import io.github.stream29.kodex.app.settings.contract.availableReasoningEfforts
+import io.github.stream29.kodex.app.settings.contract.availableServiceTiers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -156,17 +155,19 @@ private fun project(
                 providerId = entry.provider.id,
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
-                models = projectModelOptions(
-                    models = entry.models,
-                    currentModel = responses?.takeIf { it.providerId == entry.provider.id && entry.models.isNotEmpty() }?.model,
-                    fallbackReasoning = responses?.reasoning ?: ReasoningEffort.None,
-                ),
+                models = entry.baseModels.distinctBy { it.slug }.mapNotNull { row ->
+                    val efforts = entry.availableReasoningEfforts(row.slug)
+                    val tiers = entry.availableServiceTiers(row.slug)
+                    if (efforts.isEmpty() || tiers.isEmpty()) null else RuntimeConfigurationModelOption(
+                        row.slug, efforts, tiers, entry.chooseResponses(model = row.slug)?.reasoningEffort,
+                    )
+                },
+                defaultModel = entry.chooseResponses()?.model,
                 health = entry.provider.health,
             )
         }
     val activeModelOptions = responses?.let {
-        providerOptions.firstOrNull { provider -> provider.providerId == it.providerId }?.models?.takeIf { it.isNotEmpty() }
-            ?: listOf(RuntimeConfigurationModelOption(it.model, listOf(it.reasoning), listOf(it.tier)))
+        providerOptions.firstOrNull { provider -> provider.providerId == it.providerId }?.models
     }.orEmpty()
     return RuntimeConfigurationState(
         runner = runner,
@@ -175,21 +176,4 @@ private fun project(
         effectiveEnvironmentId = effectiveEnvironmentId,
         acpClients = acpClients,
     )
-}
-
-private fun projectModelOptions(
-    models: List<ModelInfo>,
-    currentModel: OpenAiModelId?,
-    fallbackReasoning: ReasoningEffort,
-): List<RuntimeConfigurationModelOption> {
-    val slugs = (models.map(ModelInfo::slug) + listOfNotNull(currentModel)).distinct()
-    return slugs.map { slug ->
-        val info = models.firstOrNull { it.slug == slug }
-        RuntimeConfigurationModelOption(
-            model = slug,
-            efforts = info?.availableReasoningEfforts().orEmpty()
-                .ifEmpty { listOf(fallbackReasoning) },
-            tiers = info?.availableServiceTiers().orEmpty().ifEmpty { listOf(ServiceTier.Default) },
-        )
-    }
 }
