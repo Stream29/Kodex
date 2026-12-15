@@ -1021,6 +1021,8 @@ private fun awaitTimeoutId(epoch: RevertClock, callId: String) = "await-timeout:
 
 private fun forkRows(rows: List<IndexedAgentCommit>): List<IndexedAgentCommit> {
     val checkpoint = rows.lastOrNull { it.commit.commitType in AgentCommitType.CompactionCheckpointTypes }
+        // A switch can still need pre-boundary inputs, execution state and readback history.
+        ?.takeUnless { it.commit.commitType == AgentCommitType.SwitchBoundary }
     val from = checkpoint?.index ?: 0
     val retained = rows.filter { it.index == 0 || it.index >= from }
     fun sanitizeAsk(snapshot: AskUserSnapshot): AskUserSnapshot = AskUserSnapshot(

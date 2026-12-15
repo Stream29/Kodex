@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
@@ -30,11 +31,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchBoundary
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
+import io.github.stream29.kodex.agentstorage.contract.ext.historyReadInstruction
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -376,6 +383,34 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(AgentId(2), created)
             assertFalse(repository.getEntry(created).lifecycle.isArchived)
             assertEquals(listOf(fork, created), repository.listEntries().map { it.rootAgentId })
+        }
+
+        test("fork preserves delayed switch input and readback until an independent compaction") {
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
+            val settings = fixtureSettings("switch")
+            val sourceId = repository.createInitialized(settings)
+            val source = assertNotNull(repository.storageOrNull(sourceId))
+            val original = userMessage("original task")
+            val first = source.append(original)
+            val switched = source.append(settings, StableSwitchHandoff(SwitchMode.Replay, 2))
+            val cutoff = HistoryPosition(switched, 1)
+            val input = userMessage("new input")
+            source.append(input)
+            val summary = StableSummaryCompaction("old task", handoff = SwitchBoundary(cutoff))
+            val compacted = source.append(summary, settings, StableSwitchHandoff(SwitchMode.Compact, 1, through = cutoff))
+            val read = StableSummaryCompaction("read history", handoff = SwitchBoundary(cutoff, readHistory = true))
+            val recovered = source.append(read, settings, StableSwitchHandoff(SwitchMode.ReadHistory, 0, through = cutoff))
+            val independent = source.append(StableSummaryCompaction("later independent window"))
+
+            suspend fun forkAt(index: Int) = assertNotNull(
+                repository.storageOrNull(assertNotNull(repository.createAgentFork(sourceId, index + 1)).rootAgentId),
+            )
+            assertEquals(listOf(summary, input), forkAt(compacted).activeMessageWindowAt(compacted))
+            val target = forkAt(recovered)
+            assertEquals(original, target.getCommitExact(first).single().commit)
+            val instruction = target.historyReadInstruction(cutoff, target.currentHead().revertClock)
+            assertEquals(listOf(read.copy(summary = instruction), input), target.activeMessageWindowAt(recovered))
+            assertTrue(forkAt(independent).getCommitExact(first).isEmpty())
         }
 
         test("fork copies only the bounded source history, not its descendants") {
