@@ -17,6 +17,13 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -157,7 +164,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
     val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
-        SelectionContainer {
+        SelectionContainer(if (raw || frame == null) Modifier else rememberMarkdownSelectionFocus()) {
             if (raw || frame == null) {
                 Text(
                     value,
@@ -200,6 +207,26 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
             }
         }
     }
+}
+
+@Composable
+private fun rememberMarkdownSelectionFocus(): Modifier = remember {
+    val requester = FocusRequester()
+    var childFocused = false
+    Modifier.focusRequester(requester)
+        .onFocusChanged { childFocused = it.hasFocus && !it.isFocused }
+        .pointerInput(requester) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    // Complete the transfer from a toolbar button before BasicText starts
+                    // selection in Main. Losing descendant focus can clear a new selection.
+                    if (childFocused && event.type == PointerEventType.Press && event.buttons.isPrimaryPressed) {
+                        requester.requestFocus()
+                    }
+                }
+            }
+        }
 }
 
 private data class AssistantMarkdownMathItem(
@@ -330,8 +357,16 @@ private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathConte
             setextHeading1 = math.textComponent(CurrentComponentsBridge.setextHeading1),
             setextHeading2 = math.textComponent(CurrentComponentsBridge.setextHeading2),
             codeFence = { model ->
-                MarkdownCodeFence(content = model.content, node = model.node, style = model.typography.code) { code, language, style ->
-                    AssistantCodeBlockBox(code = code, language = language, style = style)
+                val cache = LocalMermaidCache.current
+                val diagram = remember(model.node) { mermaidFenceSource(model.content, model.node) }
+                if (diagram != null && cache != null) {
+                    key(model.node.startOffset, diagram) {
+                        AssistantMermaidBlock(diagram, model.typography.code, cache)
+                    }
+                } else {
+                    MarkdownCodeFence(content = model.content, node = model.node, style = model.typography.code) { code, language, style ->
+                        AssistantCodeBlockBox(code = code, language = language, style = style)
+                    }
                 }
             },
             codeBlock = { model ->
@@ -384,17 +419,22 @@ private fun AssistantCodeBlockBox(code: String, language: String?, style: TextSt
         language = language?.takeIf { it.isNotBlank() } ?: "code",
         code = code,
     ) {
-        Text(
-            text = code,
-            style = style,
-            color = colors.onSurface,
-            softWrap = false,
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-        )
+        AssistantCodeText(code, style)
     }
+}
+
+@Composable
+internal fun AssistantCodeText(code: String, style: TextStyle) {
+    Text(
+        text = code,
+        style = style,
+        color = MaterialTheme.colorScheme.onSurface,
+        softWrap = false,
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    )
 }
 
 @Composable

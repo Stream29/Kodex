@@ -55,6 +55,12 @@ val prepareMermaidAssets = tasks.register<DownloadMermaidAssets>("prepareMermaid
     destination.set(layout.buildDirectory.dir("generated/web-mermaid"))
 }
 
+configurations.create("mermaidAssetsElements") {
+    isCanBeConsumed = true
+    isCanBeResolved = false
+    outgoing.artifact(prepareMermaidAssets.flatMap { it.destination }) { builtBy(prepareMermaidAssets) }
+}
+
 kotlin {
     wasmJs { browser { commonWebpackConfig { outputFileName = "kodex-web.js" } } }
     sourceSets {

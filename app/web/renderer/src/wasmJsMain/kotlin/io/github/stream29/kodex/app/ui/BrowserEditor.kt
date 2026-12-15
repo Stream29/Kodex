@@ -613,16 +613,16 @@ internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     return height;
 }""")
 
-private fun HTMLTextAreaElement.nativeFocused(): Boolean = nativeInputFocused(this)
+internal fun HTMLElement.nativeFocused(): Boolean = nativeInputFocused(this)
 
-private fun nativeInputFocused(input: HTMLTextAreaElement): Boolean =
+private fun nativeInputFocused(input: HTMLElement): Boolean =
     js("input.getRootNode().activeElement === input")
 
-private fun HTMLTextAreaElement.focusCanvas() {
+internal fun HTMLElement.focusCanvas() {
     editorCanvas(this)?.focus()
 }
 
-private fun editorCanvas(input: HTMLTextAreaElement): HTMLElement? = js("""{
+private fun editorCanvas(input: HTMLElement): HTMLElement? = js("""{
     const find = root => {
         const direct = root.querySelector("canvas");
         if (direct) return direct;

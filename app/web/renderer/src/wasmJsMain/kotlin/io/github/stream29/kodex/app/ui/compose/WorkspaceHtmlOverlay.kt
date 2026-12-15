@@ -14,10 +14,13 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.viewinterop.HtmlElementView
+import io.github.stream29.kodex.app.ui.focusCanvas
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
+import io.github.stream29.kodex.app.ui.nativeFocused
 import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
 import kotlinx.browser.document
+import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLIFrameElement
 
 internal class WorkspaceHtmlPlacement {
@@ -71,18 +74,8 @@ internal fun WorkspaceHtmlOverlay(
     placement: WorkspaceHtmlPlacement,
     visible: Boolean,
 ) {
-    val density = LocalDensity.current
     val bounds = placement.bounds().takeIf { visible }
     val source = remember(srcdoc) { "data:text/html;charset=utf-8;base64,${Base64.encode(srcdoc.encodeToByteArray())}" }
-    val modifier = if (bounds == null) {
-        // Do not unplace the interop view when a drawer, another tool, or a popup hides it.
-        Modifier.size(with(density) { 1.toDp() })
-    } else {
-        Modifier.absoluteOffset {
-            val origin = placement.workspaceOrigin
-            IntOffset(bounds.left - origin.x.roundToInt(), bounds.top - origin.y.roundToInt())
-        }.size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() })
-    }
     HtmlElementView(
         factory = {
             (document.createElement("iframe") as HTMLIFrameElement).apply {
@@ -92,13 +85,51 @@ internal fun WorkspaceHtmlOverlay(
                 style.cssText = "display:block;width:100%;height:100%;border:0;background:white;visibility:hidden"
             }
         },
-        modifier = modifier,
+        modifier = workspaceFrameModifier(bounds, placement.workspaceOrigin),
         update = { frame ->
             frame.title = title
             // Do not reassign src on geometry, title or visibility updates: it reloads the page.
             if (frame.getAttribute("src") != source) frame.src = source
-            frame.style.visibility = if (bounds != null) "visible" else "hidden"
-            frame.tabIndex = if (bounds != null) 0 else -1
+            frame.showWorkspaceFrame(bounds != null)
         },
+        onRelease = { it.releaseWorkspaceFocus() },
     )
+}
+
+@Composable
+internal fun workspaceFrameModifier(bounds: IntRect?, origin: Offset): Modifier {
+    val density = LocalDensity.current
+    // Keep interop placed while hidden: detaching an iframe destroys its document.
+    if (bounds == null) return Modifier.size(with(density) { 1.toDp() })
+    return Modifier.absoluteOffset {
+        IntOffset(bounds.left - origin.x.roundToInt(), bounds.top - origin.y.roundToInt())
+    }.size(with(density) { bounds.width.toDp() }, with(density) { bounds.height.toDp() })
+}
+
+internal fun HTMLIFrameElement.releaseWorkspaceFocus() {
+    if (!isConnected || !nativeFocused()) return
+    focusCanvas()
+    if (nativeFocused()) blur()
+}
+
+internal fun HTMLIFrameElement.showWorkspaceFrame(visible: Boolean) {
+    if (!visible) releaseWorkspaceFocus()
+    style.visibility = if (visible) "visible" else "hidden"
+    tabIndex = if (visible) 0 else -1
+    fun HTMLElement.setInteractive() {
+        if (visible) {
+            if (!hasAttribute("data-kodex-pointer-events")) return
+            style.setProperty("pointer-events", getAttribute("data-kodex-pointer-events").orEmpty())
+            removeAttribute("data-kodex-pointer-events")
+            removeAttribute("aria-hidden")
+        } else {
+            if (!hasAttribute("data-kodex-pointer-events")) {
+                setAttribute("data-kodex-pointer-events", style.getPropertyValue("pointer-events"))
+            }
+            style.setProperty("pointer-events", "none")
+            setAttribute("aria-hidden", "true")
+        }
+    }
+    setInteractive()
+    (parentElement as? HTMLElement)?.setInteractive()
 }
