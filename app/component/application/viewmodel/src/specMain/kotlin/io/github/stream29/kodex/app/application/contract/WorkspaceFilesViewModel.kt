@@ -36,6 +36,9 @@ public interface WorkspaceFilesViewModel {
     /** Expands a readable, listed directory lazily or collapses it without evicting loaded children. */
     public fun toggleDirectory(path: String)
 
-    /** Replaces the request for the root or a currently expanded directory, including after a failure. */
+    /**
+     * Replaces requests for the root or a currently expanded directory and its currently visible
+     * expanded descendants, including after a failure, and evicts stale collapsed descendants.
+     */
     public fun refreshDirectory(path: String)
 }

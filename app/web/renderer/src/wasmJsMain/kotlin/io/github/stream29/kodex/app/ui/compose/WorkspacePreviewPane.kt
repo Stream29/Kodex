@@ -99,6 +99,11 @@ internal fun WorkspacePreviewPane(
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                 }
             }
+            if (file != null) {
+                ToolWindowIconButton(
+                    "Refresh file", ToolWindowIcon.Refresh, viewModel::retryFile, size = 26.dp,
+                )
+            }
             if (location != null || review != null) {
                 ToolWindowIconButton(
                     "Preview details", ToolWindowIcon.Details, { detailsOpen = true }, size = 26.dp,

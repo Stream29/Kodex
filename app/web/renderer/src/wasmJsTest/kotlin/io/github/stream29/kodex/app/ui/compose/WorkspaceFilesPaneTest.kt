@@ -41,6 +41,9 @@ val workspaceFilesPaneTest by testSuite {
         }.use { scene ->
             scene.settle("tree root and truncation") { scene.hasText("Showing 1 of 17 entries") }
             assertFalse(scene.hasText("readme.md"))
+            scene.clickDescription("Refresh files")
+            assertEquals(root, retried)
+            retried = null
             scene.click("doc")
             assertEquals(directory, toggled)
             state = state.copy(

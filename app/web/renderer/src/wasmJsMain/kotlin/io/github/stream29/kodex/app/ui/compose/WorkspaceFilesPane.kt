@@ -43,7 +43,7 @@ internal fun WorkspaceFilesPane(
         ) {
             Text("Files", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             if (location != null) {
-                ToolWindowIconButton("Refresh root directory", ToolWindowIcon.Refresh, { onRefreshDirectory(location.rootDirectory) })
+                ToolWindowIconButton("Refresh files", ToolWindowIcon.Refresh, { onRefreshDirectory(location.rootDirectory) })
             }
             ToolWindowIconButton("Collapse left sidebar", ToolWindowIcon.Collapse, onCollapse)
         }

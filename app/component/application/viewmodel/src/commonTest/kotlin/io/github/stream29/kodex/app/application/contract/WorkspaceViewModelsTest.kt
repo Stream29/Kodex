@@ -123,6 +123,151 @@ class WorkspaceViewModelsTest {
     }
 
     @Test
+    fun refreshRootRefreshesVisibleExpandedSubdirectoriesEvictsCollapsedCacheAndReloadsNestedOnReexpand() = runTest {
+        var version = 1
+        val calls = mutableListOf<String>()
+        val tree = WorkspaceFilesViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
+            list = { _, directory, _ ->
+                calls += directory
+                when (directory) {
+                    "/repo-link" -> WorkspaceDirectoryPage(
+                        "/repo", "/",
+                        listOf(
+                            directoryEntry("docs", "/repo/docs"),
+                            directoryEntry("src", "/repo/src"),
+                        ),
+                        truncated = false, totalCount = 2,
+                    )
+                    "/repo/docs" -> WorkspaceDirectoryPage(
+                        "/repo/docs", "/repo",
+                        listOf(
+                            directoryEntry("api", "/repo/docs/api"),
+                            WorkspaceEntry("guide-v$version.md", "/repo/docs/guide-v$version.md", WorkspaceEntryKind.File, 10, false, true),
+                        ),
+                        truncated = false, totalCount = 2,
+                    )
+                    "/repo/docs/api" -> WorkspaceDirectoryPage(
+                        "/repo/docs/api", "/repo/docs",
+                        listOf(WorkspaceEntry("spec-v$version.md", "/repo/docs/api/spec-v$version.md", WorkspaceEntryKind.File, 10, false, true)),
+                        truncated = false, totalCount = 1,
+                    )
+                    "/repo/src" -> WorkspaceDirectoryPage(
+                        "/repo/src", "/repo",
+                        listOf(
+                            directoryEntry("nested", "/repo/src/nested"),
+                            WorkspaceEntry("main-v$version.kt", "/repo/src/main-v$version.kt", WorkspaceEntryKind.File, 10, false, true),
+                        ),
+                        truncated = false, totalCount = 2,
+                    )
+                    "/repo/src/nested" -> WorkspaceDirectoryPage(
+                        "/repo/src/nested", "/repo/src",
+                        listOf(WorkspaceEntry("deep-v$version.kt", "/repo/src/nested/deep-v$version.kt", WorkspaceEntryKind.File, 10, false, true)),
+                        truncated = false, totalCount = 1,
+                    )
+                    else -> emptyPage(directory)
+                }
+            },
+        ))
+
+        tree.selectLocation(WorkspaceFilesLocation("a", "Desk", "/repo-link"))
+        runCurrent()
+        tree.toggleDirectory("/repo/docs")
+        runCurrent()
+        tree.toggleDirectory("/repo/docs/api")
+        runCurrent()
+        tree.toggleDirectory("/repo/src")
+        runCurrent()
+        tree.toggleDirectory("/repo/src/nested")
+        runCurrent()
+        // Collapse /repo/src while keeping /repo/src/nested in expanded.
+        tree.toggleDirectory("/repo/src")
+        calls.clear()
+
+        version = 2
+        tree.refreshDirectory("/repo-link")
+        runCurrent()
+
+        assertEquals(listOf("/repo-link", "/repo/docs", "/repo/docs/api"), calls)
+        assertEquals(
+            listOf("api", "guide-v2.md"),
+            assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/docs")).page.entries.map { it.name },
+        )
+        assertEquals(
+            listOf("spec-v2.md"),
+            assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/docs/api")).page.entries.map { it.name },
+        )
+        assertNull(tree.directory("/repo/src"))
+        assertNull(tree.directory("/repo/src/nested"))
+
+        calls.clear()
+        tree.toggleDirectory("/repo/src")
+        runCurrent()
+        assertEquals(listOf("/repo/src", "/repo/src/nested"), calls)
+        assertEquals(
+            listOf("nested", "main-v2.kt"),
+            assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/src")).page.entries.map { it.name },
+        )
+        assertEquals(
+            listOf("deep-v2.kt"),
+            assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/src/nested")).page.entries.map { it.name },
+        )
+    }
+
+    @Test
+    fun overlappingRefreshWhileRootLoadingStillReloadsExpandedSubdirectory() = runTest {
+        val firstRoot = CompletableDeferred<WorkspaceDirectoryPage>()
+        var rootCalls = 0
+        var docsVersion = 1
+        val tree = WorkspaceFilesViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
+            list = { _, directory, _ ->
+                when (directory) {
+                    "/repo" -> when (++rootCalls) {
+                        1 -> WorkspaceDirectoryPage("/repo", "/", listOf(directoryEntry("docs", "/repo/docs")), false, 1)
+                        2 -> withContext(NonCancellable) { firstRoot.await() }
+                        else -> WorkspaceDirectoryPage("/repo", "/", listOf(directoryEntry("docs", "/repo/docs")), false, 1)
+                    }
+                    "/repo/docs" -> WorkspaceDirectoryPage(
+                        "/repo/docs", "/repo",
+                        listOf(WorkspaceEntry("v$docsVersion.md", "/repo/docs/v$docsVersion.md", WorkspaceEntryKind.File, 4, false, true)),
+                        false, 1,
+                    )
+                    else -> emptyPage(directory)
+                }
+            },
+        ))
+        try {
+            tree.selectLocation(WorkspaceFilesLocation("a", "Desk", "/repo"))
+            runCurrent()
+            tree.toggleDirectory("/repo/docs")
+            runCurrent()
+            assertEquals(
+                listOf("v1.md"),
+                assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/docs")).page.entries.map { it.name },
+            )
+
+            docsVersion = 2
+            tree.refreshDirectory("/repo")
+            runCurrent()
+            // Root is still loading; a second refresh must still end up reloading /repo/docs.
+            docsVersion = 3
+            tree.refreshDirectory("/repo")
+            runCurrent()
+            assertEquals(
+                listOf("v3.md"),
+                assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/docs")).page.entries.map { it.name },
+            )
+            firstRoot.complete(WorkspaceDirectoryPage("/repo", "/", listOf(directoryEntry("docs", "/repo/docs")), false, 1))
+            runCurrent()
+            assertEquals(
+                listOf("v3.md"),
+                assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo/docs")).page.entries.map { it.name },
+            )
+        } finally {
+            firstRoot.cancel()
+        }
+    }
+
+    @Test
     fun modeFollowsCanonicalDocumentAcrossAliasesAndReviewButNotAcrossDevices() = runTest {
         val canonical = "/repo/docs/guide.md"
         val preview = WorkspacePreviewViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
@@ -250,6 +395,54 @@ class WorkspaceViewModelsTest {
         assertTrue("Device offline" in failed.message)
         assertSame(content, preview.file().loadState)
         assertEquals(DocumentPreviewMode.Raw, preview.file().documentMode)
+    }
+
+    @Test
+    fun retryFileRefreshesLoadedDocumentPreservingModeAndRebundlingHtmlWithoutReactivating() = runTest {
+        var markdownVersion = 1
+        var htmlVersion = 1
+        val preview = WorkspacePreviewViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
+            read = { _, path, _ ->
+                when (path) {
+                    "/repo/notes.md" -> WorkspaceFilePayload(
+                        path, "text/markdown", WorkspaceFileKind.Markdown, 10,
+                        textContent = "# Version $markdownVersion",
+                    )
+                    "/repo/page.html" -> WorkspaceFilePayload(
+                        path, "text/html", WorkspaceFileKind.Html, 20,
+                        textContent = "<p>HTML v$htmlVersion</p>",
+                    )
+                    else -> error("Unexpected read: $path")
+                }
+            },
+        ))
+
+        preview.openFile("a", "Desk", "/repo", "/repo/notes.md")
+        runCurrent()
+        preview.setMode(DocumentPreviewMode.Raw)
+        assertEquals("# Version 1", assertIs<WorkspaceFileLoadState.Loaded>(preview.file().loadState).payload.textContent)
+        assertEquals(1L, preview.activationRequests.value)
+
+        markdownVersion = 2
+        preview.retryFile()
+        assertEquals(WorkspaceFileLoadState.Loading, preview.file().loadState)
+        runCurrent()
+        assertEquals("# Version 2", assertIs<WorkspaceFileLoadState.Loaded>(preview.file().loadState).payload.textContent)
+        assertEquals(DocumentPreviewMode.Raw, preview.file().documentMode)
+        assertEquals(1L, preview.activationRequests.value)
+
+        preview.openFile("a", "Desk", "/repo", "/repo/page.html")
+        runCurrent()
+        val firstBundle = assertIs<WorkspaceHtmlBundleState.Loaded>(preview.file().htmlBundleState).bundle
+        assertTrue("HTML v1" in firstBundle.srcdoc)
+        assertEquals(2L, preview.activationRequests.value)
+
+        htmlVersion = 2
+        preview.retryFile()
+        runCurrent()
+        val refreshedBundle = assertIs<WorkspaceHtmlBundleState.Loaded>(preview.file().htmlBundleState).bundle
+        assertTrue("HTML v2" in refreshedBundle.srcdoc)
+        assertEquals(2L, preview.activationRequests.value)
     }
 
     private fun WorkspaceFilesViewModel.directory(path: String) = state.value.directories[path]
