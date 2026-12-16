@@ -14,6 +14,9 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
+import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.canResume
+import io.github.stream29.kodex.agentstate.contract.AgentStateAndPending
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
@@ -63,6 +66,7 @@ import io.github.stream29.kodex.rpc.models.AgentCoreView
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.Metadata
@@ -99,7 +103,6 @@ public data class AgentStatusSnapshot(
     public val currentStopEventId: String?,
     public val lastStopEventId: String?,
     public val nextStopEventId: String?,
-    public val completionEpoch: Long,
     public val completionEventId: String?,
 )
 
@@ -192,17 +195,19 @@ public class BackendAgentService internal constructor(
     public suspend fun getAgentStatusSnapshot(agentId: AgentId): AgentStatusSnapshot {
         val record = access.record(agentId)
         val storage = access.storage(agentId)
-        val barrier = storage.currentTurnBarrier()
-        val active = barrier.activeLeaseId != null
-        val turnClock = barrier.turnClock
+        val live = turnStore.getTurnState(agentId) as? TurnState.Active
+        val stop = storage.currentTurnStop()
+        val turnClock = stop.turnClock
+        val active = live != null
         return AgentStatusSnapshot(
             agentId = record.agentId,
             rootAgentId = record.rootAgentId,
             parentAgentId = record.parentAgentId,
             active = active,
             turnClock = turnClock,
-            currentStopEventId = if (active) DynamicEventId.Stopped(agentId, turnClock).encode() else null,
-            lastStopEventId = barrier.stoppedThrough
+            currentStopEventId = live?.turnClock?.takeIf { it == turnClock && it.value > 0 }
+                ?.let { DynamicEventId.Stopped(agentId, it).encode() },
+            lastStopEventId = stop.lastStopped
                 .takeIf { it.value > 0L }
                 ?.let { DynamicEventId.Stopped(agentId, it).encode() },
             nextStopEventId = if (turnClock.value < Long.MAX_VALUE) {
@@ -210,7 +215,6 @@ public class BackendAgentService internal constructor(
             } else {
                 null
             },
-            completionEpoch = record.completionEpoch,
             completionEventId = record.completionEventId,
         )
     }
@@ -241,7 +245,7 @@ public class BackendAgentService internal constructor(
         if (commitIndex > head.headIndex) {
             throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
         }
-        storage.getStateAt(revertClock, commitIndex).toSnapshot(storage, revertClock, commitIndex)
+        storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock, commitIndex)
     }
 
     public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
@@ -441,7 +445,7 @@ private suspend fun KodexAgentStorage.readCore(head: TimelineHead, updatedAt: In
     val response = meta as? LlmRequestMeta.Response ?: if (meta == null) null
         else latest(setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response
     return AgentCoreView(
-        state = frontier.state.toSnapshot(this, clock, index),
+        state = frontier.toSnapshot(this, clock, index),
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.index,
         previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
@@ -476,24 +480,27 @@ public fun StoredAgentSummary.toSubagentSummary(
     hasError = hasError,
 )
 
-private suspend fun AgentState.toSnapshot(
+private suspend fun AgentStateAndPending.toSnapshot(
     storage: KodexAgentStorage,
     revertClock: RevertClock,
     commitIndex: Int,
-): AgentStateSnapshot = when (this) {
-    AgentState.Empty -> AgentStateSnapshot.Empty
-    AgentState.UserMessage -> AgentStateSnapshot.UserMessage
-    AgentState.AssistantCommentary -> AgentStateSnapshot.AssistantCommentary
-    AgentState.AssistantFinal -> AgentStateSnapshot.AssistantFinal
-    is AgentState.ToolPending -> AgentStateSnapshot.ToolPending(events)
-    is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
-    AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
-    AgentState.Compacted -> AgentStateSnapshot.Compacted
-    AgentState.Error -> {
-        val predecessor = storage.errorPredecessorAt(revertClock, commitIndex)
-        AgentStateSnapshot.Error(
-            canResume = predecessor.canResumeFromErrorPredecessor,
-            canCompact = predecessor.canCompactFromErrorPredecessor,
-        )
+): AgentStateSnapshot {
+    val phase = state
+    val value = when (phase) {
+        AgentState.Empty -> AgentStateValue.Empty
+        AgentState.UserMessage -> AgentStateValue.UserMessage
+        AgentState.AssistantCommentary -> AgentStateValue.AssistantMessage
+        AgentState.Completed.Success -> AgentStateValue.Completed.Success
+        is AgentState.Completed.Failure -> AgentStateValue.Completed.Failure(phase.reason, phase.cancelled)
+        is AgentState.ToolPending -> AgentStateValue.ToolPending(phase.events)
+        is AgentState.AwaitPending -> AgentStateValue.AwaitPending(phase.events)
+        AgentState.ToolCompleted -> AgentStateValue.ToolCompleted
+        AgentState.Resuming -> AgentStateValue.Resuming
     }
+    val predecessor = if (phase is AgentState.Completed.Failure) storage.errorPredecessorAt(revertClock, commitIndex) else null
+    return AgentStateSnapshot(
+        value, pending,
+        canResume = predecessor?.canResumeFromErrorPredecessor ?: phase.canResume,
+        canCompact = predecessor?.canCompactFromErrorPredecessor ?: phase.canCompact,
+    )
 }

@@ -29,7 +29,7 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableServerToolSearch -> toResponseHistoryItems()
         is StableWebSearchCall -> toResponseHistoryItems()
         is StableImageGenerationCall -> toResponseHistoryItems()
-        is StableError -> emptyList()
+        is StableError, is StableAgentCompleted, is StableAgentReopened -> emptyList()
         is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
         is ContinuationCommit, is StableRetry, is StableMessageCommit, is StableSwitchHandoff, is StableResponsesObservation,
         ->

@@ -102,47 +102,14 @@ public object OutputPresentation {
     public data class UnknownDiagnostic(public val payload: JsonElement)
 }
 
-/** Durable phases at one history position. Live execution is reported by TurnState. */
+/** Durable state and operation capabilities at one history position. */
 @Serializable
-public sealed interface AgentStateSnapshot {
-    @Serializable @SerialName("empty")
-    public data object Empty : AgentStateSnapshot
-
-    @Serializable @SerialName("user_message")
-    public data object UserMessage : AgentStateSnapshot
-
-    @Serializable @SerialName("assistant_commentary")
-    public data object AssistantCommentary : AgentStateSnapshot
-
-    @Serializable @SerialName("assistant_final")
-    public data object AssistantFinal : AgentStateSnapshot
-
-    @Serializable @SerialName("error")
-    public data class Error(
-        public val canResume: Boolean,
-        public val canCompact: Boolean,
-    ) : AgentStateSnapshot
-
-    @Serializable @SerialName("tool_pending")
-    public data class ToolPending(public val events: List<PendingRecord>) : AgentStateSnapshot {
-        init {
-            require(events.any { it !is PendingAwaitRecord }) { "ToolPending requires an ordinary pending record." }
-        }
-    }
-
-    @Serializable @SerialName("await_pending")
-    public data class AwaitPending(public val events: List<PendingAwaitRecord>) : AgentStateSnapshot {
-        init {
-            require(events.isNotEmpty()) { "AwaitPending requires at least one pending await." }
-        }
-    }
-
-    @Serializable @SerialName("tool_completed")
-    public data object ToolCompleted : AgentStateSnapshot
-
-    @Serializable @SerialName("compacted")
-    public data object Compacted : AgentStateSnapshot
-}
+public data class AgentStateSnapshot(
+    public val value: AgentStateValue,
+    public val pending: List<PendingRecord> = emptyList(),
+    public val canResume: Boolean = false,
+    public val canCompact: Boolean = false,
+)
 
 public const val ActiveTextMaxChunkBytes: Int = 16 * 1024
 public const val ActiveTextMaxEncodedFrameBytes: Int = 128 * 1024

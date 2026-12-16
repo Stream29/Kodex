@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -23,9 +22,8 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnBarrierSnapshot
+import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.TurnStopResult
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -45,7 +43,7 @@ public expect class InMemoryKodexAgentStorage(
     override suspend fun currentHead(): TimelineHead
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier
     override suspend fun lastErrorTurnClock(): TurnClock?
-    override suspend fun currentTurnBarrier(): TurnBarrierSnapshot
+    override suspend fun currentTurnStop(): TurnStopSnapshot
     override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
         expectedRevertClock: RevertClock?,
@@ -54,17 +52,12 @@ public expect class InMemoryKodexAgentStorage(
         stopCommandId: String,
         expectedRevertClock: RevertClock?,
     ): Boolean
-    public suspend fun currentFrontierKind(): ExecutionFrontierKind
     public suspend fun hasPendingAsk(): Boolean
     override suspend fun beginTurn(
-        leaseId: String?,
         expectedTurnClock: TurnClock?,
-        confirmedClosedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): Pair<TimelineHead, MainTrackFrontier>
-    override suspend fun stopTurn(
-        turnClock: TurnClock,
-        leaseId: String,
-    ): TurnStopResult
+    override suspend fun stopTurn(turnClock: TurnClock): Boolean
     override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int
     override suspend fun getFirstCommitsIn(
         range: IntRange,

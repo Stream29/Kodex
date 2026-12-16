@@ -2,19 +2,21 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.postgres.completionOutcomeSql
+
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleTriggerAndRecord
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
+import io.github.stream29.kodex.agentstorage.postgres.rootAgentIdSql
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.DefaultCatalogPageLimit
@@ -201,18 +203,18 @@ internal class PostgresUnifiedSessionCatalog(
                 SELECT * FROM unnest(?::text[], ?::text[], ?::integer[]) WITH ORDINALITY
                     AS r(environment, path, page_size, seq)
             )
-            SELECT p.hidden, s.root_agent_id, a.provider_config, a.cwd_environment, a.cwd_path, s.name,
-                   s.archived_at, a.frontier_kind, a.has_pending_ask, s.created_at, s.updated_at,
-                   EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id), r.seq
+            SELECT p.hidden, a.agent_id, a.provider_config, a.cwd_environment, a.cwd_path, a.name,
+                   a.archived_at, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")}, a.created_at, a.updated_at,
+                   a.session_type, r.seq
             FROM requested r
             CROSS JOIN LATERAL (
                 WITH visible AS (
-                    SELECT s.root_agent_id, s.updated_at
-                    FROM agents a JOIN sessions s ON s.root_agent_id = a.agent_id
+                    SELECT a.agent_id AS root_agent_id, a.updated_at
+                    FROM agents a
                     WHERE a.parent_agent_id IS NULL AND a.cwd_environment = r.environment
                       AND a.cwd_path IS NOT DISTINCT FROM r.path
-                      AND (? OR s.archived_at IS NULL)
-                      AND (? OR NOT EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id))
+                      AND (? OR a.archived_at IS NULL)
+                      AND (? OR a.session_type <> 'Root.Scheduled')
                 ), limited AS (
                     SELECT root_agent_id FROM visible
                     ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT r.page_size
@@ -220,9 +222,8 @@ internal class PostgresUnifiedSessionCatalog(
                 SELECT l.root_agent_id, greatest(0, totals.n - r.page_size) AS hidden
                 FROM (SELECT count(*) AS n FROM visible) totals LEFT JOIN limited l ON TRUE
             ) p
-            LEFT JOIN sessions s ON s.root_agent_id = p.root_agent_id
             LEFT JOIN agents a ON a.agent_id = p.root_agent_id
-            ORDER BY r.seq, s.updated_at DESC NULLS LAST, s.root_agent_id DESC
+            ORDER BY r.seq, a.updated_at DESC NULLS LAST, a.agent_id DESC
             """.trimIndent(),
         ).use { statement ->
             statement.setBoolean(4, includeArchived)
@@ -251,12 +252,12 @@ internal class PostgresUnifiedSessionCatalog(
             prepareStatement(
                 """
                 WITH visible AS (
-                    SELECT s.root_agent_id, s.updated_at, (NOT a.has_pending_ask AND NOT (a.agent_id = ANY(?))
-                        AND a.frontier_kind NOT IN ('await_pending', 'error')) AS capped
-                    FROM sessions s JOIN agents a ON a.agent_id = s.root_agent_id
+                    SELECT a.agent_id AS root_agent_id, a.updated_at, (NOT ${pendingAskSql("a.agent_id")} AND NOT (a.agent_id = ANY(?))
+                        AND agent_history_frontier(a.agent_id) NOT IN ('await_pending', 'error')) AS capped
+                    FROM agents a
                     WHERE a.parent_agent_id IS NULL
-                      AND (? OR s.archived_at IS NULL)
-                      AND (? OR NOT EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id))
+                      AND (? OR a.archived_at IS NULL)
+                      AND (? OR a.session_type <> 'Root.Scheduled')
                 ), limited AS (
                     SELECT root_agent_id FROM visible WHERE capped
                     ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT ?
@@ -266,13 +267,12 @@ internal class PostgresUnifiedSessionCatalog(
                 ), counts AS (
                     SELECT count(*) - (SELECT count(*) FROM limited) AS hidden FROM visible WHERE capped
                 )
-                SELECT counts.hidden, s.root_agent_id, a.provider_config, a.cwd_environment, a.cwd_path, s.name,
-                       s.archived_at, a.frontier_kind, a.has_pending_ask, s.created_at, s.updated_at,
-                       EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id), 1 AS seq
+                SELECT counts.hidden, a.agent_id, a.provider_config, a.cwd_environment, a.cwd_path, a.name,
+                       a.archived_at, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")}, a.created_at, a.updated_at,
+                       a.session_type, 1 AS seq
                 FROM counts LEFT JOIN chosen c ON TRUE
-                LEFT JOIN sessions s ON s.root_agent_id = c.root_agent_id
                 LEFT JOIN agents a ON a.agent_id = c.root_agent_id
-                ORDER BY s.updated_at DESC NULLS LAST, s.root_agent_id DESC
+                ORDER BY a.updated_at DESC NULLS LAST, a.agent_id DESC
                 """.trimIndent(),
             ).use { statement ->
                 statement.setBoolean(2, query.includeArchived)
@@ -297,23 +297,15 @@ internal class PostgresUnifiedSessionCatalog(
             withIds(query.agentIds) { ids ->
                 prepareStatement(
                     """
-                    SELECT r.id, a.root_agent_id, a.parent_agent_id, a.cwd_environment, a.cwd_path,
-                           a.completion_status, a.frontier_kind, s.name, s.archived_at,
-                           EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id),
-                           settings.name
+                    SELECT r.id, ${rootAgentIdSql("a.agent_id")}, a.parent_agent_id, a.cwd_environment, a.cwd_path,
+                           ${completionOutcomeSql("a.agent_id")}, agent_history_frontier(a.agent_id), a.name, a.archived_at,
+                           a.session_type
                     FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
                     LEFT JOIN agents a ON a.agent_id = r.id
-                    LEFT JOIN sessions s ON s.root_agent_id = a.agent_id AND a.parent_agent_id IS NULL
-                    LEFT JOIN LATERAL (
-                        SELECT payload_json::json ->> 'name' AS name FROM agent_commits
-                        WHERE a.parent_agent_id IS NOT NULL AND agent_id = a.agent_id AND type = ?
-                        ORDER BY commit_index DESC, ordinal DESC LIMIT 1
-                    ) settings ON TRUE
                     ORDER BY r.seq
                     """.trimIndent(),
                 ).use { statement ->
                     statement.setArray(1, ids)
-                    statement.setString(2, AgentCommitType.SettingsSnapshot.wireName)
                     statement.executeQuery().use { rows ->
                         TabsSnapshot(buildList {
                             while (rows.next()) add(rows.tab(running))
@@ -352,12 +344,11 @@ internal class PostgresUnifiedSessionCatalog(
                 """
                 SELECT sc.schedule_id, sc.root_agent_id, sc.description, sc.created_at,
                        j.scheduled_at, j.cron, j.zone_id, j.fire_seq, j.status, j.last_error,
-                       a.cwd_environment, a.cwd_path, s.name, a.frontier_kind, a.has_pending_ask,
-                       s.created_at AS session_created_at, s.updated_at
+                       a.cwd_environment, a.cwd_path, a.name, agent_history_frontier(a.agent_id), ${pendingAskSql("a.agent_id")},
+                       a.created_at AS session_created_at, a.updated_at
                 FROM schedules sc
                 JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = sc.schedule_id::text
-                JOIN sessions s ON s.root_agent_id = sc.root_agent_id
-                JOIN agents a ON a.agent_id = s.root_agent_id
+                JOIN agents a ON a.agent_id = sc.root_agent_id
                 ORDER BY j.scheduled_at ASC, sc.schedule_id ASC
                 """.trimIndent(),
             ).use { statement ->
@@ -366,7 +357,7 @@ internal class PostgresUnifiedSessionCatalog(
                         while (rows.next()) {
                             val record = decodeScheduleTriggerAndRecord(rows)
                             val environmentId = rows.getString(11)
-                            val frontier = ExecutionFrontierKind.fromWireName(rows.getString(14))
+                            val frontier = rows.getString(14)
                             add(ManagedScheduleEntry(
                                 record = record,
                                 rootAgentId = record.agentId,
@@ -375,8 +366,8 @@ internal class PostgresUnifiedSessionCatalog(
                                 environmentId = environmentId,
                                 sessionRunning = record.agentId in running,
                                 sessionHasPendingAsk = rows.getBoolean(15),
-                                sessionAwaitingEvent = frontier.isAwaitPending,
-                                sessionHasError = frontier.isError,
+                                sessionAwaitingEvent = frontier == "await_pending",
+                                sessionHasError = frontier == "error",
                                 environmentOnline = environmentId in online,
                                 createdAt = rows.instant(16),
                                 updatedAt = rows.instant(17),
@@ -405,12 +396,12 @@ private fun ResultSet.tab(running: Set<AgentId>): TabLookup {
         agentId = agent,
         rootAgentId = AgentId(root),
         parentAgentId = parent,
-        name = if (parent == null) getString(8)?.takeIf(String::isNotBlank) else getString(11),
+        name = getString(8)?.takeIf(String::isNotBlank),
         cwd = AgentCwd(getString(4), getString(5)),
-        lifecycle = if (parent == null) SessionLifecycle.fromFacts(instant(9), getBoolean(10)) else null,
+        lifecycle = if (parent == null) PostgresSessionType.fromWireName(getString(10)).rootLifecycle(instant(9)) else null,
         completionStatus = getString(6)?.let(AgentCompletionOutcome::fromWireName),
         running = agent in running,
-        hasError = ExecutionFrontierKind.fromWireName(getString(7)).isError,
+        hasError = getString(7) == "error",
     )
 }
 
@@ -428,7 +419,7 @@ private fun ResultSet.readPages(
         if (wasNull()) continue
         val root = AgentId(id)
         val provider = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), getString(3))
-        val frontier = ExecutionFrontierKind.fromWireName(getString(8))
+        val frontier = getString(8)
         val environmentId = getString(4)
         entries[page] += UnifiedSessionEntry(
             rootAgentId = root,
@@ -439,11 +430,11 @@ private fun ResultSet.readPages(
             environmentId = environmentId,
             cwd = getString(5),
             name = getString(6)?.takeIf(String::isNotBlank),
-            lifecycle = SessionLifecycle.fromFacts(instant(7), getBoolean(12)),
+            lifecycle = PostgresSessionType.fromWireName(getString(12)).rootLifecycle(instant(7)),
             running = root in running,
             hasPendingAsk = getBoolean(9),
-            awaitingEvent = frontier.isAwaitPending,
-            hasError = frontier.isError,
+            awaitingEvent = frontier == "await_pending",
+            hasError = frontier == "error",
             environmentOnline = environmentId in online,
             createdAt = instant(10),
             updatedAt = instant(11),

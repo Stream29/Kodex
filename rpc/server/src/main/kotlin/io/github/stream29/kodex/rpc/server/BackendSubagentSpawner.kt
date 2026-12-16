@@ -56,7 +56,7 @@ internal class BackendSubagentSpawner(
             rootAgentId = child.rootAgentId,
             parentAgentId = parentId,
             agentId = child.agentId,
-            completionEventId = DynamicEventId.Completed(child.agentId, 0L).encode(),
+            completionEventId = DynamicEventId.Completed(child.agentId).encode(),
         )
     }
 }

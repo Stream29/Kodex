@@ -13,6 +13,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -301,12 +303,18 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
     is StableTurnAborted -> HistoryIndexEntryKind.TurnAborted
     is StableError -> HistoryIndexEntryKind.TurnAborted
+    is StableAgentCompleted -> if (outcome == AgentCompletionOutcome.Failure) {
+        HistoryIndexEntryKind.TurnAborted
+    } else HistoryIndexEntryKind.AgentMessage
+    is StableAgentReopened -> HistoryIndexEntryKind.AgentMessage
 }
 
 private fun IndexCommit.toHistoryIndexTitleOverride(): String? = when (this) {
     is StableSubagentCreatedEvent -> "Subagent created"
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
     is StableError -> "Turn failed"
+    is StableAgentCompleted -> completionTitle()
+    is StableAgentReopened -> "Agent reopened"
     is StableUserMessage -> if (authorAgentId != null || authorName != null) {
         "Subagent ${subagentIndexIdentity(authorAgentId, authorName)}"
     } else null
@@ -336,6 +344,8 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
     is StableError -> message.toSummary()
+    is StableAgentCompleted -> (reason ?: completionTitle()).toSummary()
+    is StableAgentReopened -> "Agent reopened"
     is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
@@ -366,6 +376,8 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
     is StableSubagentCompletedEvent -> notice
     is StableError -> message
+    is StableAgentCompleted -> reason ?: completionTitle()
+    is StableAgentReopened -> "Agent reopened"
     is PlanCommit -> toPlanDetail()
     is StableTurnAborted -> buildList {
         add(turnAbortTitle())
@@ -375,6 +387,9 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
         }
     }.joinToString("\n").toDetail()
 }
+
+private fun StableAgentCompleted.completionTitle(): String =
+    if (outcome == AgentCompletionOutcome.Failure) "Agent failed" else "Agent completed"
 
 private fun StableTurnAborted.isIndexCancellation(): Boolean =
     reason == TurnAbortReason.Cancelled ||

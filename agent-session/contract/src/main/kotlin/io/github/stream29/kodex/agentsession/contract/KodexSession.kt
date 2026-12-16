@@ -53,28 +53,17 @@ public data class StoredAgent(
     public val rootAgentId: AgentId,
     public val parentAgentId: AgentId?,
     public val completionStatus: AgentCompletionOutcome?,
-    public val completionEpoch: Long = 0L,
 ) {
-    init {
-        require(parentAgentId != null || completionStatus == null) {
-            "Root Agent $agentId cannot carry completionStatus."
-        }
-        require(completionEpoch >= 0L) {
-            "Agent $agentId completionEpoch must be non-negative: $completionEpoch"
-        }
-    }
-
     public val completed: Boolean get() = completionStatus != null
 
     /**
-     * Current generation's completion event ID (`agent:<id>:completed:<epoch>`) for subagents;
-     * always `null` for root Sessions (roots never emit `Completed`).
+     * Stable address for observing completion (`agent:<id>:completed`).
      */
     public val completionEventId: String?
-        get() = if (parentAgentId != null) DynamicEventId.Completed(agentId, completionEpoch).encode() else null
+        get() = DynamicEventId.Completed(agentId).encode()
 
     public constructor(agentId: AgentId, rootAgentId: AgentId, parentAgentId: AgentId?, completed: Boolean) :
-        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed }, 0L)
+        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed })
 }
 
 /** An unopened, independent Session and its source settings at the captured fork boundary. */

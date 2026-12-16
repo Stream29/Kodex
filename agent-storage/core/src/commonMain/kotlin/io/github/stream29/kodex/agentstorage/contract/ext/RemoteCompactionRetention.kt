@@ -106,7 +106,7 @@ private fun CompactionRetainedItem.approximateTokenCount(): Int =
         is StableAskUserEvent ->
             (
                 24L +
-                    askId.value.toLong().decimalDigitCount() +
+                    askId.value.decimalDigitCount() +
                     arguments.approximateTokenCount() +
                     response.approximateTokenCount()
                 ).toApproximateTokenCount()

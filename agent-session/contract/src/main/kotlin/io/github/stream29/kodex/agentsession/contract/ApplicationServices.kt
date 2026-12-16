@@ -37,14 +37,12 @@ public data class ChildCompletionResult(
 public data class AgentCompletionResult(
     public val outcome: AgentCompletionOutcome,
     public val transitioned: Boolean,
-    public val completionEpoch: Long = 0L,
     public val completionEventId: String? = null,
 )
 
 /** Result of a subagent reopen transaction, projecting the exact transaction's completion event ID. */
 public data class AgentReopenResult(
     public val transitioned: Boolean,
-    public val completionEpoch: Long = 0L,
     public val completionEventId: String? = null,
 )
 
@@ -125,8 +123,7 @@ public interface SessionApplicationService : AgentReadService {
      * without borrowing a nested database connection. Only when [admit] returns
      * [ControlAdmission.Accepted] (first admission, never [ControlAdmission.AlreadyAccepted] or
      * [ControlAdmission.PayloadConflict]) does this transaction perform the entity-scoped reversal:
-     * clearing `sessions.archived_at` when [agentId] is a root Session, or clearing
-     * `agents.completion_status` when [agentId] is a subagent.
+     * unarchiving a root Session or recording a reopen on a completed subagent.
      *
      * Returns `null` if [agentId] does not exist when the lock is acquired.
      */
@@ -138,6 +135,8 @@ public interface SessionApplicationService : AgentReadService {
 
     /** Returns the persisted root title, or `null` if it is absent or blank. */
     public suspend fun getSessionName(rootAgentId: AgentId): String?
+
+    public suspend fun getAgentName(agentId: AgentId): String? = getSessionName(agentId)
 
     /** Sets the title of an existing root Session and publishes a catalog change. */
     public suspend fun renameSession(rootAgentId: AgentId, name: String)
@@ -170,15 +169,13 @@ public interface SessionApplicationService : AgentReadService {
     public suspend fun reopenAgent(agentId: AgentId): Boolean
 
     /**
-     * Same as [reopenAgent], returning the exact transaction's post-reopen `completionEpoch` and
-     * `completionEventId` without a racy follow-up read.
+     * Same as [reopenAgent], also returning the stable completion address.
      */
     public suspend fun reopenAgentWithResult(agentId: AgentId): AgentReopenResult {
         val transitioned = reopenAgent(agentId)
         val record = getAgentRecord(agentId)
         return AgentReopenResult(
             transitioned = transitioned,
-            completionEpoch = record?.completionEpoch ?: 0L,
             completionEventId = record?.completionEventId,
         )
     }

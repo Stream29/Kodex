@@ -3,293 +3,225 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventException
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventRecordPayload
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.emitDynamicEventInTx
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensurePendingDynamicEventInTx
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.insertWakeupOutboxInTx
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.lockDynamicEventsAscending
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.registerOwnerInterestInTx
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
+import java.time.OffsetDateTime
 import kotlin.time.Instant
+import kotlin.time.toKotlinInstant
 
 public data class PostgresAgentCompletion(
     public val outcome: AgentCompletionOutcome,
     public val transitioned: Boolean,
-    public val completionEpoch: Long = 0L,
-    public val completionEventId: String = "",
+    public val completionEventId: String,
 )
 
 public data class PostgresAgentReopenResult(
     public val transitioned: Boolean,
-    public val completionEpoch: Long,
     public val completionEventId: String?,
 )
 
-/**
- * Registers the initial `Completed(childAgentId, completionEpoch)` Pending fact and direct-parent
- * Owner interest inside the child creation (or migration) transaction.
- */
-public fun JdbcTransaction.registerSubagentCompletionInterestInTx(
-    childAgentId: AgentId,
-    parentAgentId: AgentId,
-    completionEpoch: Long = 0L,
-): String {
-    val eventId = DynamicEventId.Completed(childAgentId, completionEpoch).encode()
-    ensurePendingDynamicEventInTx(eventId)
-    registerOwnerInterestInTx(eventId, ownerAgentId = parentAgentId, ownerEpoch = null)
-    return eventId
+public data class EffectiveCompletion(
+    public val outcome: AgentCompletionOutcome,
+    public val reason: String?,
+    public val createdAt: Instant,
+)
+
+/** SQL consumers share the same history projection; a reopened or active frontier has no result. */
+public fun completionOutcomeSql(agentIdSql: String, throughIndexSql: String = "2147483647"): String = """
+    CASE agent_history_frontier($agentIdSql, $throughIndexSql)
+        WHEN 'assistant_final' THEN 'success'
+        WHEN 'error' THEN 'failure'
+        ELSE NULL
+    END
+""".trimIndent()
+
+public fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveCompletion? = prepareStatement(
+    """
+    SELECT projection.outcome, result.reason, result.created_at
+    FROM (SELECT ${completionOutcomeSql("?")} AS outcome) projection
+    JOIN LATERAL (
+        SELECT CASE c.type
+                   WHEN 'agent_completed' THEN c.payload_json::jsonb->>'reason'
+                   WHEN 'error' THEN c.payload_json::jsonb->>'message'
+               END AS reason, c.created_at
+        FROM agent_commits c
+        WHERE c.agent_id = ?
+          AND c.type IN ('agent_completed', 'error', 'turn_aborted', 'assistant_message_final',
+                         'compaction_replay', 'summary_compaction')
+        ORDER BY c.commit_index DESC, c.ordinal DESC LIMIT 1
+    ) result ON projection.outcome IS NOT NULL
+    """.trimIndent(),
+).use { stmt ->
+    stmt.setInt(1, agentId.value)
+    stmt.setInt(2, agentId.value)
+    stmt.executeQuery().use { rows ->
+        if (!rows.next()) null else EffectiveCompletion(
+            AgentCompletionOutcome.fromWireName(rows.getString(1)),
+            rows.getString(2),
+            rows.getObject(3, OffsetDateTime::class.java).toInstant().toKotlinInstant(),
+        )
+    }
 }
 
-/**
- * Marks a subagent completed (`Open -> Success/Failure`) in the current `completion_epoch` `E` and
- * emits `DynamicEventId.Completed(child, E)` to the unified ledger (which writes the direct-parent
- * Owner outbox using the parent's current `cache_nonce`). Rejects root Sessions.
- *
- * Lock order (§四.1): acquires Level 1 shared lock on `root_agent_id`, then Level 2 locks on
- * `(parent_agent_id, child_agent_id)` strictly in ascending `agent_id` order (`FOR NO KEY UPDATE`
- * on child, `FOR KEY SHARE` on parent). Safe to call when the caller already holds these locks in
- * ascending order (such as `PostgresStorage.commitIfAt` with `StableError`).
- */
+private fun Connection.appendCompletionMarker(agentId: AgentId, record: AgentCommit): Long = prepareStatement(
+    """
+    INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json)
+    SELECT ?, COALESCE(max(commit_index), -1) + 1, 0, ?, statement_timestamp(), ?
+    FROM agent_commits WHERE agent_id = ?
+    RETURNING id
+    """.trimIndent(),
+).use { stmt ->
+    stmt.setInt(1, agentId.value)
+    stmt.setString(2, record.commitType.wireName)
+    stmt.setString(3, record.encodePayloadJson())
+    stmt.setInt(4, agentId.value)
+    stmt.executeQuery().use { rows -> check(rows.next()); rows.getLong(1) }
+}
+
+/** The caller owns the source Agent row; observers register under the same lock. */
+internal fun JdbcTransaction.publishCompletionInTx(
+    schema: String,
+    source: LockedAgentMetadata,
+    commitId: Long,
+    outcome: AgentCompletionOutcome,
+    reason: String?,
+    now: Instant,
+) {
+    val jdbc = connection.connection as Connection
+    val eventId = "completion-commit:$commitId"
+    val publicId = DynamicEventId.Completed(source.agentId).encode()
+    ensurePendingDynamicEventInTx(eventId)
+    val event = lockDynamicEventsAscending(listOf(eventId, publicId))[eventId]
+    if (event?.isOccurred == true) return
+    val parent = source.parentAgentId
+    if (parent != null) registerOwnerInterestInTx(eventId, ownerAgentId = parent, ownerEpoch = null)
+    // Detach this cohort from the stable address before publishing. Future registrations
+    // remain on the stable address and cannot be matched by delivery of this occurrence.
+    jdbc.prepareStatement(
+        "UPDATE event_interests SET event_id = ? WHERE event_id = ? AND await_id IS NOT NULL",
+    ).use { stmt ->
+        stmt.setString(1, eventId)
+        stmt.setString(2, publicId)
+        stmt.executeUpdate()
+    }
+    emitDynamicEventInTx(
+        schema = schema,
+        eventId = eventId,
+        payload = DynamicEventRecordPayload(
+            ownerAgentId = parent,
+            authScope = DynamicEventAuthScope(source.rootAgentId, source.agentId, parent),
+            body = DynamicEventBody.SubagentCompleted(source.agentId, parent, outcome, reason),
+        ),
+        now = now,
+        allowInsertOnEmit = false,
+    )
+}
+
+internal fun JdbcTransaction.publishBatchCompletionInTx(
+    schema: String,
+    source: LockedAgentMetadata,
+    index: Int,
+    commits: List<AgentCommit>,
+    timestamp: Instant,
+) {
+    val ordinal = commits.indexOfLast { it.commitType.isExecutionResult() }
+    if (ordinal < 0) return
+    val record = commits[ordinal]
+    val jdbc = connection.connection as Connection
+    val result = jdbc.readEffectiveCompletion(source.agentId) ?: return
+    val commitId = jdbc.prepareStatement(
+        "SELECT id FROM agent_commits WHERE agent_id = ? AND commit_index = ? AND ordinal = ?",
+    ).use { stmt ->
+        stmt.setInt(1, source.agentId.value)
+        stmt.setInt(2, index)
+        stmt.setInt(3, ordinal)
+        stmt.executeQuery().use { rows -> check(rows.next()); rows.getLong(1) }
+    }
+    publishCompletionInTx(schema, source, commitId, result.outcome, (record as? StableError)?.message ?: result.reason, timestamp)
+}
+
+internal fun AgentCommitType.isExecutionResult(): Boolean =
+    this == AgentCommitType.AssistantMessageFinal || this == AgentCommitType.Error ||
+        this == AgentCommitType.TurnAborted
+
+private fun JdbcTransaction.lockCompletionSource(agentId: AgentId): LockedAgentMetadata? {
+    val jdbc = connection.connection as Connection
+    val (root, parent) = jdbc.prepareStatement(
+        "SELECT ${rootAgentIdSql("agent_id")}, parent_agent_id FROM agents WHERE agent_id = ?",
+    ).use { stmt ->
+        stmt.setInt(1, agentId.value)
+        stmt.executeQuery().use { rows ->
+            if (!rows.next()) return null
+            AgentId(rows.getInt(1)) to rows.getInt(2).let { if (rows.wasNull()) null else AgentId(it) }
+        }
+    }
+    acquireSessionTreeSharedLock(root)
+    val locks = linkedMapOf(agentId to RowLockMode.NoKeyUpdate)
+    if (parent != null) mergeRowLock(locks, parent, RowLockMode.KeyShare)
+    val source = lockAgentsAscending(locks)[agentId] ?: return null
+    if (source.rootAgentId != root || source.parentAgentId != parent) {
+        throw LockOrderDriftException("Agent $agentId hierarchy drifted during completion.")
+    }
+    return source
+}
+
 public fun JdbcTransaction.markAgentCompletedInTransaction(
     agentId: AgentId,
     outcome: AgentCompletionOutcome,
     reason: String?,
-    schema: String? = null,
+    schema: String,
 ): PostgresAgentCompletion? {
+    val source = lockCompletionSource(agentId) ?: return null
+    require(!source.isRoot) { "Root Session $agentId cannot be explicitly completed; use session archive instead." }
     val jdbc = connection.connection as Connection
-    val effectiveSchema = schema ?: checkNotNull(jdbc.schema?.takeIf(String::isNotBlank)) {
-        "Active JDBC schema is required for markAgentCompletedInTransaction."
+    val eventId = DynamicEventId.Completed(agentId).encode()
+    jdbc.readEffectiveCompletion(agentId)?.let {
+        return PostgresAgentCompletion(it.outcome, false, eventId)
     }
-
-    val pre = jdbc.prepareStatement(
-        "SELECT root_agent_id, parent_agent_id FROM agents WHERE agent_id = ?",
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.executeQuery().use { rs ->
-            if (!rs.next()) return null
-            val root = AgentId(rs.getInt(1))
-            val parent = rs.getInt(2).let { id -> if (rs.wasNull()) null else AgentId(id) }
-            root to parent
-        }
-    }
-    val (preRoot, preParent) = pre
-    requireNotNull(preParent) {
-        "Root Session $agentId cannot be completed; use session archive instead."
-    }
-
-    // Level 1: Shared session-tree lock.
-    acquireSessionTreeSharedLock(preRoot)
-
-    // Level 2: Ascending (parent, child) locks so parent FK / cache_nonce reads never invert order.
-    val locks = LinkedHashMap<AgentId, RowLockMode>()
-    mergeRowLock(locks, preParent, RowLockMode.KeyShare)
-    mergeRowLock(locks, agentId, RowLockMode.NoKeyUpdate)
-    val locked = lockAgentsAscending(locks)
-    val child = locked[agentId] ?: return null
-    val parent = locked[preParent]
-    if (child.rootAgentId != preRoot || child.parentAgentId != preParent) {
-        throw LockOrderDriftException("Subagent $agentId hierarchy drifted during completion.")
-    }
-
-    val epoch = child.completionEpoch
-    val eventId = DynamicEventId.Completed(agentId, epoch).encode()
-    val existing = child.completionStatus
-    if (existing != null) {
-        return PostgresAgentCompletion(
-            outcome = existing,
-            transitioned = false,
-            completionEpoch = epoch,
-            completionEventId = eventId,
-        )
-    }
-
-    jdbc.prepareStatement("UPDATE agents SET completion_status = ? WHERE agent_id = ?").use { stmt ->
-        stmt.setString(1, outcome.wireName)
-        stmt.setInt(2, agentId.value)
-        check(stmt.executeUpdate() == 1)
-    }
-
-    val now = pgClockTimestamp()
-    if (parent != null) {
-        // Ensure the Pending event + direct parent Owner interest exist before emitting (idempotent).
-        ensurePendingDynamicEventInTx(eventId)
-        registerOwnerInterestInTx(eventId, ownerAgentId = parent.agentId, ownerEpoch = null)
-        emitDynamicEventInTx(
-            schema = effectiveSchema,
-            eventId = eventId,
-            payload = DynamicEventRecordPayload(
-                ownerAgentId = parent.agentId,
-                authScope = DynamicEventAuthScope(
-                    rootAgentId = child.rootAgentId,
-                    agentId = agentId,
-                    parentAgentId = parent.agentId,
-                ),
-                body = DynamicEventBody.SubagentCompleted(
-                    childAgentId = agentId,
-                    parentAgentId = parent.agentId,
-                    completionEpoch = epoch,
-                    outcome = outcome,
-                    reason = reason,
-                ),
-            ),
-            now = now,
-            allowInsertOnEmit = true,
-            ownerTargetEpochOverride = parent.revertClock,
-        )
-    }
-
-    return PostgresAgentCompletion(
-        outcome = outcome,
-        transitioned = true,
-        completionEpoch = epoch,
-        completionEventId = eventId,
-    )
+    val id = jdbc.appendCompletionMarker(agentId, StableAgentCompleted(outcome, reason))
+    publishCompletionInTx(schema, source, id, outcome, reason, pgClockTimestamp())
+    return PostgresAgentCompletion(outcome, true, eventId)
 }
 
-/**
- * Sole incrementer of `agents.completion_epoch`: conditionally clears `completion_status` and
- * increments `completion_epoch` by 1 iff the agent is a completed subagent (`parent_agent_id IS NOT NULL`
- * AND `completion_status IS NOT NULL`), then registers the new generation's `Completed(child, E+1)`
- * Pending event and direct-parent Owner interest in the same transaction.
- *
- * Precondition (§四.1): Caller MUST already hold Level 1 shared lock on the tree and Level 2
- * ascending locks on `(parent_agent_id, agent_id)` so inserting the parent FK in `event_interests`
- * never acquires a late lock on `parent_agent_id`.
- *
- * Throws [DynamicEventException] (`GENERATION_EXHAUSTED`) if `completion_epoch == Long.MAX_VALUE`.
- */
-public fun Connection.reopenAgentWithEpochInTransaction(agentId: AgentId): PostgresAgentReopenResult {
-    // Check overflow explicitly before the conditional update so exhaustion is reported cleanly.
-    val state = prepareStatement(
-        "SELECT parent_agent_id, completion_status, completion_epoch FROM agents WHERE agent_id = ?",
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.executeQuery().use { rs ->
-            if (!rs.next()) return PostgresAgentReopenResult(false, 0L, null)
-            val parent = rs.getInt(1).let { if (rs.wasNull()) null else AgentId(it) }
-            val status = rs.getString(2)
-            val epoch = rs.getLong(3)
-            Triple(parent, status, epoch)
-        }
-    }
-    val (parentId, status, currentEpoch) = state
-    if (parentId == null || status == null) {
-        return PostgresAgentReopenResult(
-            transitioned = false,
-            completionEpoch = currentEpoch,
-            completionEventId = parentId?.let { DynamicEventId.Completed(agentId, currentEpoch).encode() },
-        )
-    }
-    if (currentEpoch == Long.MAX_VALUE) {
-        throw DynamicEventException(
-            DynamicEventErrorCode.GenerationExhausted,
-            "Subagent $agentId completion_epoch is exhausted.",
-        )
-    }
-
-    val newEpoch = prepareStatement(
-        """
-        UPDATE agents
-        SET completion_status = NULL, completion_epoch = completion_epoch + 1
-        WHERE agent_id = ? AND parent_agent_id IS NOT NULL AND completion_status IS NOT NULL
-          AND completion_epoch < ?
-        RETURNING completion_epoch
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.setLong(2, Long.MAX_VALUE)
-        stmt.executeQuery().use { rs ->
-            if (rs.next()) rs.getLong(1) else null
-        }
-    } ?: return PostgresAgentReopenResult(
-        transitioned = false,
-        completionEpoch = currentEpoch,
-        completionEventId = DynamicEventId.Completed(agentId, currentEpoch).encode(),
-    )
-
-    val eventId = DynamicEventId.Completed(agentId, newEpoch).encode()
-    prepareStatement("INSERT INTO dynamic_events (event_id) VALUES (?) ON CONFLICT (event_id) DO NOTHING").use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.executeUpdate()
-    }
-    prepareStatement(
-        """
-        INSERT INTO event_interests (event_id, owner_agent_id, await_id, owner_epoch, position)
-        VALUES (?, ?, NULL, NULL, NULL)
-        ON CONFLICT (event_id, owner_agent_id, await_id) DO NOTHING
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.setInt(2, parentId.value)
-        stmt.executeUpdate()
-    }
-    return PostgresAgentReopenResult(
-        transitioned = true,
-        completionEpoch = newEpoch,
-        completionEventId = eventId,
-    )
+/** Requires the source Agent row lock; does not create a new subscription. */
+public fun Connection.reopenAgentWithResultInTransaction(agentId: AgentId): PostgresAgentReopenResult {
+    val eventId = DynamicEventId.Completed(agentId).encode()
+    if (readEffectiveCompletion(agentId) == null) return PostgresAgentReopenResult(false, eventId)
+    appendCompletionMarker(agentId, StableAgentReopened())
+    return PostgresAgentReopenResult(true, eventId)
 }
 
-/**
- * Clears `completion_status`, increments `completion_epoch`, and registers the next generation's
- * parent completion interest inside the caller's JDBC transaction. Returns `true` iff the subagent
- * transitioned from completed to open. Root Sessions are never modified.
- */
-public fun Connection.reopenAgentInTransaction(agentId: AgentId): Boolean =
-    reopenAgentWithEpochInTransaction(agentId).transitioned
-
-/**
- * Transaction-scoped variant that acquires Level 1 shared lock and Level 2 ascending `(parent, child)`
- * locks when invoked directly, then delegates to [Connection.reopenAgentWithEpochInTransaction].
- */
-public fun JdbcTransaction.reopenAgentWithEpochInTransaction(agentId: AgentId): PostgresAgentReopenResult {
-    val jdbc = connection.connection as Connection
-    val pre = jdbc.prepareStatement("SELECT root_agent_id, parent_agent_id FROM agents WHERE agent_id = ?").use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.executeQuery().use { rs ->
-            if (!rs.next()) return PostgresAgentReopenResult(false, 0L, null)
-            val root = AgentId(rs.getInt(1))
-            val parent = rs.getInt(2).let { if (rs.wasNull()) null else AgentId(it) }
-            root to parent
-        }
-    }
-    val (preRoot, preParent) = pre
-    if (preParent == null) return PostgresAgentReopenResult(false, 0L, null)
-    acquireSessionTreeSharedLock(preRoot)
-    val locks = LinkedHashMap<AgentId, RowLockMode>()
-    mergeRowLock(locks, preParent, RowLockMode.KeyShare)
-    mergeRowLock(locks, agentId, RowLockMode.NoKeyUpdate)
-    val locked = lockAgentsAscending(locks)
-    val child = locked[agentId] ?: return PostgresAgentReopenResult(false, 0L, null)
-    if (child.rootAgentId != preRoot || child.parentAgentId != preParent) {
-        throw LockOrderDriftException("Subagent $agentId hierarchy drifted during reopen.")
-    }
-    return jdbc.reopenAgentWithEpochInTransaction(agentId)
+public fun JdbcTransaction.reopenAgentWithResultInTransaction(agentId: AgentId): PostgresAgentReopenResult {
+    val source = lockCompletionSource(agentId)
+    if (source == null || source.isRoot) return PostgresAgentReopenResult(false, null)
+    return (connection.connection as Connection).reopenAgentWithResultInTransaction(agentId)
 }
 
-/**
- * Clears `completion_status` on a completed subagent inside the caller's transaction.
- * Returns `true` iff the subagent transitioned to open.
- */
 public fun JdbcTransaction.reopenAgentInTransaction(agentId: AgentId): Boolean =
-    reopenAgentWithEpochInTransaction(agentId).transitioned
+    reopenAgentWithResultInTransaction(agentId).transitioned
 
-/**
- * Advances a root session's catalog `updated_at` timestamp after an index-only commit
- * (such as `event_subagent_created`) without recomputing frontier projections or clearing
- * `agents.last_error_turn_clock`.
- */
+/** Advances the root catalog's updated timestamp after an index-only commit. */
 public fun JdbcTransaction.touchSessionCatalogTimestamp(rootAgentId: AgentId, timestamp: Instant) {
-    val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId.value }) {
-        it[SessionsTable.updatedAt] = timestamp
+    val updated = AgentsTable.update({ AgentsTable.agentId eq rootAgentId.value }) {
+        it[AgentsTable.updatedAt] = timestamp
     }
     check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
 }

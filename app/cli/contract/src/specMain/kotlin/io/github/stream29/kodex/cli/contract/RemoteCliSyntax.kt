@@ -8,7 +8,7 @@ private val timeoutSeconds = Regex("^[1-9][0-9]*$")
 private const val eventAwaitExamples =
     "Managed ACP: kodex event await --timeout 60 --message 'Waiting for a child'\n\n" +
         "External script (replace the sample IDs with yours):\n\n" +
-        "kodex event await --event agent:43:completed:0 --event schedule:8:fired:12"
+        "kodex event await --event agent:43:completed --event schedule:8:fired:12"
 
 private const val eventAwaitHelp =
     "Managed ACP requires --timeout. Wait for your own notifications by default; add --event for other targets, " +
@@ -24,6 +24,34 @@ private const val eventAwaitHelp =
         "schedule create/update/list: next_fire_event_id\n\n" +
         "If disconnected before the first resume cursor, the outcome is unknown. Check the target's state before " +
         "retrying. Do not poll with status, read or sleep.\n\n$eventAwaitExamples"
+
+private val askCreateHelp = """
+    Provide one JSON object with either --json JSON or --stdin, not both. The same input works with --wait.
+
+    Required: questions is an array of objects. Each question needs string fields id, header, and question. Use a distinct, non-empty id for each question; the answer uses it as a key.
+
+    Optional per question: options is an array of objects with string fields label and description. Omit options or set it to null for free text. Do not add an Other choice yourself. isOther, isSecret, and isMultiSelect are booleans and default to false.
+
+    Omit the optional top-level autoResolutionMs (nullable integer in the signed 64-bit range). It is accepted for compatibility but does not automatically answer a question.
+
+    Example (see kodex ask answer --help for the matching answer):
+
+    kodex ask create --json '{"questions":[{"id":"q","header":"Name","question":"Project name?"}]}'
+
+    If the outcome is unknown, check kodex ask list or kodex ask get before creating another question. Use kodex ask wait to observe an existing one.
+""".trimIndent()
+
+private val askAnswerHelp = """
+    Use the full ASK-ID (AGENT:LOCAL) from ask_id and the non-negative --expected-epoch from expected_epoch in the same question receipt or kodex ask list/get result.
+
+    Provide one JSON object with either --json JSON or --stdin, not both. Its required answers object is keyed by the question IDs (questions[].id), not ASK-ID. Each value is an object with a required answers array of strings. Pass the user's selected labels or exact free-text answers; do not invent an answer.
+
+    Example for question id q (see kodex ask create --help). Replace 3483:7 and 0 with values from the same question, and Atlas with the user's answer:
+
+    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
+
+    On an epoch conflict or if the question has already been answered or cancelled, inspect the original question with kodex ask get. Do not retry blindly with a different epoch.
+""".trimIndent()
 
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
@@ -66,7 +94,7 @@ private val agentOrCaller = agent.copy(description = "Target Agent ID, including
 private val env = opt("env", "ENV", "Target environment name or ID.", "e")
 private val id = opt("id", "ID", "ACP client profile ID.")
 private val server = operand("SERVER")
-private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Opaque terminal reference. Use -- before a reference beginning with '-'."))
+private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Terminal address AGENT:LOCAL or cli:LOCAL. Existing opaque references still work; use -- if one begins with '-'."))
 private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
 private val shellName = operand("NAME")
@@ -199,22 +227,21 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         agentOrCaller, json, stdin, flag("wait", "Wait synchronously and return the answer to this call instead " +
             "of notifying the Agent. If this creator stays disconnected past the reconnect grace period, " +
             "the pending question is cancelled."),
-    ), epilog = "If the outcome is unknown, check ask list before creating another question. " +
-        "Use ask wait to observe an existing one.", stdin = textStdin) { either("--json", "--stdin") },
+    ), epilog = askCreateHelp, stdin = textStdin) { either("--json", "--stdin") },
     CliLeaf(AskList, "List questions with expected_epoch and resolved_event_id when available.", listOf(agentOrCaller)),
-    CliLeaf(AskGet, "Inspect a question by local ID, including expected_epoch and resolved_event_id when available.", listOf(agentOrCaller), askId) {
+    CliLeaf(AskGet, "Inspect a question by its full ASK-ID, including expected_epoch and resolved_event_id when available.", operands = askId) {
         validateAskId(positionals.single())
     },
     CliLeaf(
         AskAnswer,
         "Submit a structured answer to an Agent question.",
         listOf(
-            agentOrCaller,
             opt("expected-epoch", "EPOCH", "Use expected_epoch from the question receipt, ask list or ask get."),
             json,
             stdin,
         ),
         askId,
+        epilog = askAnswerHelp,
         stdin = textStdin,
     ) {
         validateAskId(positionals.single())
@@ -225,12 +252,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
         either("--json", "--stdin")
     },
-    CliLeaf(AskWait, "Observe an existing question. Return the answer or report cancellation.", listOf(
-        agentOrCaller, opt("ask", "ID", "Existing AskUser ID to wait on."),
-    ), operand("ASK-ID", optional = true), epilog = "This observer does not take ownership or redirect notifications. " +
+    CliLeaf(AskWait, "Observe an existing question. Return the answer or report cancellation.", operands = askId,
+        epilog = "This observer does not take ownership or redirect notifications. " +
         "Disconnecting it never cancels the question. For a new synchronous question use kodex ask create --wait.") {
-        requireSyntax(positionals.isNotEmpty() != flag("--ask")) { "Specify either ASK-ID or --ask." }
-        validateAskId(option("--ask") ?: positionals.single())
+        validateAskId(positionals.single())
     },
     CliLeaf(EnvironmentList, "List registered execution environments and their status as JSON."),
     CliLeaf(EnvironmentConnect, "Generate a one-time onboarding command to install kodex and connect a new remote environment.", listOf(
@@ -522,5 +547,5 @@ private fun CliArguments.validateSpawnOptions() {
 }
 
 private fun validateAskId(raw: String) {
-    requireSyntax(raw.toIntOrNull()?.let { it > 0 } == true) { "ASK-ID must be a positive integer." }
+    requireSyntax(CliAskAddress.parse(raw) != null) { "ASK-ID must have the form AGENT:LOCAL." }
 }

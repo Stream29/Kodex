@@ -15,6 +15,7 @@ import kotlinx.serialization.Serializable
 public sealed interface CompactionCheckpoint : IndexCommit {
     public val retainedItems: List<CompactionRetainedItem>
     public val handoff: SwitchBoundary?
+    public val resume: Boolean
 }
 
 /**
@@ -28,6 +29,7 @@ public data class StableSummaryCompaction(
     @SerialName("retained_items")
     override val retainedItems: List<CompactionRetainedItem> = emptyList(),
     override val handoff: SwitchBoundary? = null,
+    override val resume: Boolean = true,
 ) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {

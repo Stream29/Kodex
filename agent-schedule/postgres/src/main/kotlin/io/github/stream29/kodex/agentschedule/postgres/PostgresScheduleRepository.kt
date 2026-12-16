@@ -15,7 +15,7 @@ import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
 import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventAuthScope
@@ -136,7 +136,7 @@ public fun JdbcTransaction.fireScheduleInTx(
     // Level 1: Root tree Shared lock.
     acquireSessionTreeSharedLock(preRoot)
     // Level 2: Root agent KEY SHARE (for Owner outbox FK & cache_nonce).
-    val lockedRoot = lockAgentsAscending(mapOf(preRoot to RowLockMode.KeyShare))[preRoot] ?: return
+    val lockedRoot = lockAgentsAscending(mapOf(preRoot to RowLockMode.NoKeyUpdate))[preRoot] ?: return
     if (lockedRoot.rootAgentId != preRoot) {
         throw LockOrderDriftException("Schedule $scheduleId root $preRoot drifted.")
     }
@@ -199,6 +199,7 @@ public fun JdbcTransaction.fireScheduleInTx(
     } else {
         // OneShot: delete ONLY the business schedules row; L0 JobStore.succeed deletes scheduled_jobs.
         SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
+        refreshScheduleSessionType(rootAgentId)
     }
 
     pgNotifyChannel(schedulesChangedChannel(schema))
@@ -298,7 +299,7 @@ public class PostgresScheduleRepository internal constructor(
                 requireAccess()
                 // Level 1 -> Level 2 -> Level 3: lock root tree, root agent, and session (unarchiving if needed).
                 acquireSessionTreeSharedLock(agentId)
-                lockAndUnarchiveRootSession(agentId)
+                lockRootForScheduleCreation(agentId)
 
                 val pgNow = pgClockTimestamp()
                 val scheduleId = SchedulesTable.insertReturning(listOf(SchedulesTable.scheduleId)) {
@@ -306,6 +307,7 @@ public class PostgresScheduleRepository internal constructor(
                     it[SchedulesTable.description] = description
                     it[createdAt] = pgNow
                 }.single()[SchedulesTable.scheduleId]
+                refreshScheduleSessionType(agentId)
 
                 // Level 6 & 7: register Fired(scheduleId, 1) Pending + root Owner interest in the same tx.
                 val firstEventId = DynamicEventId.Fired(scheduleId, 1L).encode()
@@ -435,6 +437,7 @@ public class PostgresScheduleRepository internal constructor(
                     reason = "SCHEDULE_DELETED",
                     now = now,
                     extraTreeLocks = mapOf(preRoot to TreeLockMode.Shared),
+                    extraAgentLocks = mapOf(preRoot to RowLockMode.NoKeyUpdate),
                     lockScheduleIds = setOf(scheduleId),
                     extraLevel9JobCancels = listOf(fireScheduleJobRef(scheduleId)),
                     verifyAfterLevel4 = { _, lockedScheduleRoots ->
@@ -459,6 +462,7 @@ public class PostgresScheduleRepository internal constructor(
 
                 val removed = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
                 if (removed == 0) return@suspendTransactionRetryingDrift false
+                refreshScheduleSessionType(preRoot)
                 pgNotifyChannel(schedulesChangedChannel(schema))
                 true
             }
@@ -583,26 +587,32 @@ public fun decodeScheduleTriggerAndRecord(row: ResultSet): ScheduleRecord {
     )
 }
 
-/**
- * Acquires locks in global DAG order (`agents -> sessions`, after caller holds Level 1 shared tree lock)
- * before inserting a schedule, validating root membership and clearing `sessions.archived_at` if archived.
- */
-private fun JdbcTransaction.lockAndUnarchiveRootSession(agentId: AgentId) {
-    val agentRow = AgentsTable.select(AgentsTable.parentAgentId)
+/** Caller holds the tree lock; the root row serializes membership with archive and fire. */
+private fun JdbcTransaction.lockRootForScheduleCreation(agentId: AgentId) {
+    val agentRow = AgentsTable.select(AgentsTable.sessionType)
         .where { AgentsTable.agentId eq agentId.value }
         .forUpdate(PostgreSQL.ForNoKeyUpdate())
         .singleOrNull()
         ?: throw IllegalArgumentException("Schedule target agent ${agentId.value} does not exist.")
-    if (agentRow[AgentsTable.parentAgentId] != null) throw NonRootScheduleTargetException(agentId)
+    when (PostgresSessionType.fromWireName(agentRow[AgentsTable.sessionType])) {
+        PostgresSessionType.Subagent -> throw NonRootScheduleTargetException(agentId)
+        PostgresSessionType.Archived -> throw IllegalArgumentException("Unarchive session ${agentId.value} before adding a schedule.")
+        PostgresSessionType.Active, PostgresSessionType.Scheduled -> Unit
+    }
+}
 
-    val sessionRow = SessionsTable.select(SessionsTable.archivedAt)
-        .where { SessionsTable.rootAgentId eq agentId.value }
-        .forUpdate(PostgreSQL.ForUpdate())
-        .singleOrNull()
-        ?: throw IllegalArgumentException("Schedule target session ${agentId.value} does not exist.")
-    if (sessionRow[SessionsTable.archivedAt] != null) {
-        SessionsTable.update({ SessionsTable.rootAgentId eq agentId.value }) {
-            it[archivedAt] = null
-        }
+private fun JdbcTransaction.refreshScheduleSessionType(agentId: AgentId) {
+    val jdbc = connection.connection as Connection
+    jdbc.prepareStatement(
+        """
+        UPDATE agents SET session_type = CASE
+            WHEN EXISTS (SELECT 1 FROM schedules WHERE root_agent_id = ?) THEN 'Root.Scheduled'
+            ELSE 'Root.Active' END
+        WHERE agent_id = ? AND session_type IN ('Root.Active', 'Root.Scheduled')
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, agentId.value)
+        stmt.setInt(2, agentId.value)
+        check(stmt.executeUpdate() == 1) { "Schedule target $agentId is not an active or scheduled session." }
     }
 }

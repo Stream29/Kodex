@@ -76,16 +76,14 @@ public interface KodexAgentStorage {
     public suspend fun currentMainTrackFrontier(): MainTrackFrontier
 
     /**
-     * Returns the durable turn clock that committed the current `Error` execution frontier,
-     * or `null` when the frontier is not `Error` or when the error was backfilled, reverted,
-     * forked, or re-exposed by orphan pending cleanup.
+     * Returns the last error commit's turn on the current history branch, if known.
      */
     public suspend fun lastErrorTurnClock(): TurnClock? = null
 
-    /** Reads the durable turn barrier (`turn_clock`, `stopped_through`, `active_lease_id`). */
-    public suspend fun currentTurnBarrier(): TurnBarrierSnapshot {
+    /** Reads the current durable turn and last settled stop, not the live lease. */
+    public suspend fun currentTurnStop(): TurnStopSnapshot {
         val turn = currentMainTrackFrontier().turnClock
-        return TurnBarrierSnapshot(turnClock = turn, stoppedThrough = turn, activeLeaseId = null)
+        return TurnStopSnapshot(turn, turn)
     }
 
     /** Returns the subset of [sourceEventIds] already persisted on the current retained timeline. */
@@ -169,38 +167,19 @@ public interface KodexAgentStorage {
 /** Mutable form of [KodexAgentStorage]. */
 public interface MutableKodexAgentStorage : KodexAgentStorage {
     /**
-     * Activates or idempotently re-reads the durable turn barrier and advances `turn_clock` when starting
-     * a new turn.
-     *
-     * When [leaseId] is supplied:
-     * - If the barrier is already active for [leaseId], idempotently returns the current head and frontier.
-     * - Otherwise [expectedTurnClock] (when supplied) must equal the current `turn_clock`. If the
-     *   previous turn is still unclosed, it may be sealed in-transaction only when [confirmedClosedLeaseId]
-     *   matches the current `active_lease_id` (proving the prior lease already released cleanly).
-     * - Any mismatch throws [TurnBarrierMismatchException].
-     *
-     * Only the initial state or an open standalone turn accepts a null lease for starting or writing.
-     * Managed lease IDs must be nonblank and cannot use the reserved `unmanaged:` prefix.
+     * Checks [expectedTurnClock], settles the previous stop if needed and advances the durable
+     * clock. [verifyLease] runs under the same storage lock immediately before activation.
      */
     public suspend fun beginTurn(
-        leaseId: String? = null,
         expectedTurnClock: TurnClock? = null,
-        confirmedClosedLeaseId: String? = null,
+        verifyLease: (() -> Unit)? = null,
     ): Pair<TimelineHead, MainTrackFrontier>
 
     /**
-     * Closes the durable turn barrier iff `turn_clock == turnClock && active_lease_id == leaseId && stopped_through < turn_clock`,
-     * publishing `DynamicEventId.Stopped(agentId, turnClock)` in the same durable transaction where supported.
+     * Settles the current turn's stop once, without revoking writes for that turn. Call only after
+     * releasing the lease or claiming its expiry. Returns true on first settlement.
      */
-    public suspend fun stopTurn(
-        turnClock: TurnClock,
-        leaseId: String,
-    ): TurnStopResult = TurnStopResult(
-        turnClock = turnClock,
-        stoppedThrough = turnClock,
-        transitioned = false,
-        matchedLease = false,
-    )
+    public suspend fun stopTurn(turnClock: TurnClock): Boolean = false
 
     /**
      * Persists [commits] at index `0` iff the timeline is empty, without starting a turn.

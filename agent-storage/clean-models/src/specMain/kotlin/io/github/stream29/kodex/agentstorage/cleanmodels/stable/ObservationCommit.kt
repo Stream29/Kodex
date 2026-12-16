@@ -29,6 +29,24 @@ public data class StableError(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("stop_command_id")
     public val stopCommandId: String? = null,
+    @SerialName("turn_clock")
+    public val turnClock: Long? = null,
+    @SerialName("revert_clock")
+    public val revertClock: Long? = null,
+) : IndexCommit
+
+/** A completion explicitly recorded for an Agent, independently of provider output. */
+@Serializable
+@SerialName("agent_completed")
+public data class StableAgentCompleted(
+    public val outcome: AgentCompletionOutcome,
+    public val reason: String? = null,
+) : IndexCommit
+
+@Serializable
+@SerialName("agent_reopened")
+public data class StableAgentReopened(
+    @SerialName("command_id") public val commandId: String? = null,
 ) : IndexCommit
 
 /** A progress note on the timeline, not replay input. */

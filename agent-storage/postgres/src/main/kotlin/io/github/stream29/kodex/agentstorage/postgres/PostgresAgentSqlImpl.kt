@@ -459,12 +459,12 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
     examples = listOf(
         PostgresAgentSqlExample(
             title = "Recently updated sessions (Responses and ACP)",
-            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, session_lifecycle, frontier_is_error, updated_at FROM session_catalog_view " +
+            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, session_type, frontier_is_error, updated_at FROM session_catalog_view " +
                 "WHERE archived_at IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Turn and revert clocks for Agent 12",
-            sql = "SELECT agent_id, turn_clock, cache_nonce FROM agents WHERE agent_id = 12",
+            sql = "SELECT agent_id, turn_clock, revert_clock FROM agents WHERE agent_id = 12",
         ),
         PostgresAgentSqlExample(
             title = "Timeline previews for Agent 12 (up to 10 older index groups before 42)",

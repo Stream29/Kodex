@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 public actual fun AgentIdleControl.label(): String = when (this) {
     AgentIdleControl.ClearPending -> "Clear pending"
@@ -14,20 +15,11 @@ public actual fun AgentIdleControl.label(): String = when (this) {
     AgentIdleControl.Compact -> "Compact"
 }
 
-public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> =
-    when (this) {
-        AgentStateSnapshot.Empty, AgentStateSnapshot.Compacted -> emptyList()
-        AgentStateSnapshot.AssistantFinal -> listOf(AgentIdleControl.Compact)
-        AgentStateSnapshot.UserMessage, AgentStateSnapshot.AssistantCommentary,
-        AgentStateSnapshot.ToolCompleted ->
-            listOf(AgentIdleControl.Resume, AgentIdleControl.Compact)
-        is AgentStateSnapshot.Error -> buildList {
-            if (canResume) add(AgentIdleControl.Resume)
-            if (canCompact) add(AgentIdleControl.Compact)
-        }
-        is AgentStateSnapshot.ToolPending -> listOf(AgentIdleControl.Resume, AgentIdleControl.ClearPending)
-        is AgentStateSnapshot.AwaitPending -> listOf(AgentIdleControl.ClearPending)
-    }
+public actual fun AgentStateSnapshot.idleControls(): List<AgentIdleControl> = buildList {
+    if (canResume) add(AgentIdleControl.Resume)
+    if (canCompact) add(AgentIdleControl.Compact)
+    if (value is AgentStateValue.ToolPending || value is AgentStateValue.AwaitPending) add(AgentIdleControl.ClearPending)
+}
 
 public actual fun TurnState.isCancelling(): Boolean =
     (this as? TurnState.Active)?.phase == TurnPhase.Cancelling

@@ -16,8 +16,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.LockOrderDriftException
-import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
+import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentstorage.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRecord
@@ -25,7 +25,7 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.retireEventsIn
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
-import io.github.stream29.kodex.agentstorage.postgres.registerSubagentCompletionInterestInTx
+import io.github.stream29.kodex.agentstorage.postgres.readEffectiveCompletion
 import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -83,30 +83,35 @@ internal object PostgresAgentRecords {
 
     fun JdbcTransaction.lockAgentCacheNonce(agentId: AgentId): Long? =
         AgentsTable
-            .select(AgentsTable.cacheNonce)
+            .select(AgentsTable.revertClock)
             .where { AgentsTable.agentId eq agentId.value }
             .forUpdate()
             .singleOrNull()
-            ?.get(AgentsTable.cacheNonce)
+            ?.get(AgentsTable.revertClock)
 
     fun JdbcTransaction.idsInSession(rootAgentId: AgentId): List<AgentId> =
-        AgentsTable
-            .select(AgentsTable.agentId)
-            .where { AgentsTable.rootAgentId eq rootAgentId.value }
-            .map { AgentId(it[AgentsTable.agentId]) }
+        (connection.connection as Connection).prepareStatement(
+            """
+            WITH RECURSIVE descendants AS (
+                SELECT agent_id FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL
+                UNION ALL
+                SELECT a.agent_id FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
+            ) SELECT agent_id FROM descendants ORDER BY agent_id
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, rootAgentId.value)
+            stmt.executeQuery().use { rs -> buildList { while (rs.next()) add(AgentId(rs.getInt(1))) } }
+        }
 
     fun JdbcTransaction.get(agentId: AgentId): StoredAgent? =
         AgentsTable
             .select(
                 AgentsTable.agentId,
-                AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
-                AgentsTable.completionStatus,
-                AgentsTable.completionEpoch,
             )
             .where { AgentsTable.agentId eq agentId.value }
             .singleOrNull()
-            ?.toStoredAgent()
+            ?.let { row -> lookupRootAgentId(agentId)?.let { root -> row.toStoredAgent(root, completionOutcome(agentId)) } }
 
     fun JdbcTransaction.createRoot(
         cwd: AgentCwd,
@@ -116,34 +121,36 @@ internal object PostgresAgentRecords {
         val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
         AgentsTable.insert {
             it[agentId] = nextId
-            it[rootAgentId] = nextId
             it[parentAgentId] = null
+            it[sessionType] = PostgresSessionType.Active.wireName
+            it[name] = sessionName
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
-        }
-        SessionsTable.insert {
-            it[rootAgentId] = nextId
-            it[name] = sessionName
         }
         return AgentId(nextId)
     }
 
     fun JdbcTransaction.readRootName(rootAgentId: AgentId): String? =
-        SessionsTable
-            .select(SessionsTable.name)
-            .where { SessionsTable.rootAgentId eq rootAgentId.value }
+        AgentsTable
+            .select(AgentsTable.name)
+            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
             .singleOrNull()
-            ?.get(SessionsTable.name)
+            ?.get(AgentsTable.name)
             ?.takeIf(String::isNotBlank)
+
+    fun JdbcTransaction.readAgentName(agentId: AgentId): String? =
+        AgentsTable.select(AgentsTable.name)
+            .where { AgentsTable.agentId eq agentId.value }
+            .singleOrNull()?.get(AgentsTable.name)?.takeIf(String::isNotBlank)
 
     fun JdbcTransaction.renameRoot(rootAgentId: AgentId, name: String) {
         acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) {
             throw SessionNotFound()
         }
-        val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId.value }) {
-            it[SessionsTable.name] = name
+        val updated = AgentsTable.update({ AgentsTable.agentId eq rootAgentId.value }) {
+            it[AgentsTable.name] = name
         }
         check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
     }
@@ -151,37 +158,29 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.setDefaultRootName(rootAgentId: AgentId, name: String): Boolean {
         acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
-        val trimmedName = CustomFunction("btrim", TextColumnType(), SessionsTable.name)
-        return SessionsTable.update({
-            (SessionsTable.rootAgentId eq rootAgentId.value) and
-                (SessionsTable.name.isNull() or (trimmedName eq ""))
+        val trimmedName = CustomFunction("btrim", TextColumnType(), AgentsTable.name)
+        return AgentsTable.update({
+            (AgentsTable.agentId eq rootAgentId.value) and
+                (AgentsTable.name.isNull() or (trimmedName eq ""))
         }) {
-            it[SessionsTable.name] = name
+            it[AgentsTable.name] = name
         } != 0
     }
 
     fun JdbcTransaction.lockAgentForChildInsert(parentAgentId: AgentId): StoredAgent? {
-        val initialRootId = AgentsTable
-            .select(AgentsTable.rootAgentId)
-            .where { AgentsTable.agentId eq parentAgentId.value }
-            .singleOrNull()
-            ?.get(AgentsTable.rootAgentId)
-            ?: return null
-        acquireSessionTreeSharedLock(AgentId(initialRootId))
+        val initialRootId = lookupRootAgentId(parentAgentId) ?: return null
+        acquireSessionTreeSharedLock(initialRootId)
         val locked = AgentsTable
             .select(
                 AgentsTable.agentId,
-                AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
-                AgentsTable.completionStatus,
-                AgentsTable.completionEpoch,
             )
             .where { AgentsTable.agentId eq parentAgentId.value }
             .forUpdate()
             .singleOrNull()
-            ?.toStoredAgent()
+            ?.let { row -> lookupRootAgentId(parentAgentId)?.let { root -> row.toStoredAgent(root, completionOutcome(parentAgentId)) } }
             ?: return null
-        if (locked.rootAgentId.value != initialRootId) {
+        if (locked.rootAgentId != initialRootId) {
             throw LockOrderDriftException("Parent Agent $parentAgentId root changed from $initialRootId to ${locked.rootAgentId.value}.")
         }
         return locked
@@ -192,26 +191,24 @@ internal object PostgresAgentRecords {
         parentRootId: AgentId,
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
+        agentName: String? = null,
     ): Pair<StoredAgent, RevertClock> {
         val row = AgentsTable.insertReturning(
             listOf(
                 AgentsTable.agentId,
-                AgentsTable.rootAgentId,
                 AgentsTable.parentAgentId,
-                AgentsTable.completionStatus,
-                AgentsTable.completionEpoch,
-                AgentsTable.cacheNonce,
+                AgentsTable.revertClock,
             ),
         ) {
-            it[rootAgentId] = parentRootId.value
+            it[sessionType] = PostgresSessionType.Subagent.wireName
+            it[name] = agentName
             it[AgentsTable.parentAgentId] = parentAgentId.value
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
             it[AgentsTable.providerConfig] = providerConfig
         }.single()
-        val child = row.toStoredAgent()
-        registerSubagentCompletionInterestInTx(child.agentId, parentAgentId, completionEpoch = child.completionEpoch)
-        return child to RevertClock(row[AgentsTable.cacheNonce])
+        val child = row.toStoredAgent(parentRootId)
+        return child to RevertClock(row[AgentsTable.revertClock])
     }
 
     fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
@@ -223,28 +220,14 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.archiveRootSession(rootAgentId: AgentId, now: Instant): SessionArchiveResult? {
         // Level 1 -> Level 2 -> Level 3.
         acquireSessionTreeSharedLock(rootAgentId)
-        val agentRow = AgentsTable
-            .select(AgentsTable.parentAgentId)
-            .where { AgentsTable.agentId eq rootAgentId.value }
+        val row = AgentsTable
+            .select(AgentsTable.sessionType, AgentsTable.archivedAt)
+            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
             .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
             ?: return null
-        if (agentRow[AgentsTable.parentAgentId] != null) return null
-
-        val sessionRow = SessionsTable
-            .select(SessionsTable.archivedAt)
-            .where { SessionsTable.rootAgentId eq rootAgentId.value }
-            .forUpdate()
-            .singleOrNull()
-            ?: error("Missing session catalog row for root agent $rootAgentId.")
-        val existingArchivedAt = sessionRow[SessionsTable.archivedAt]
-
-        val hasSchedule = SchedulesTable
-            .select(SchedulesTable.scheduleId)
-            .where { SchedulesTable.rootAgentId eq rootAgentId.value }
-            .limit(1)
-            .firstOrNull() != null
-        if (hasSchedule) throw SchedulesPreventArchiving()
+        val existingArchivedAt = row[AgentsTable.archivedAt]
+        if (row[AgentsTable.sessionType] == PostgresSessionType.Scheduled.wireName) throw SchedulesPreventArchiving()
 
         if (existingArchivedAt != null) {
             return SessionArchiveResult(SessionLifecycle.Archived(existingArchivedAt), changed = false)
@@ -253,7 +236,7 @@ internal object PostgresAgentRecords {
         val normalizedNow = now.normalizeToPostgresMicros()
         val jdbc = connection.connection as Connection
         val storedArchivedAt = jdbc.prepareStatement(
-            "UPDATE sessions SET archived_at = COALESCE(archived_at, ?) WHERE root_agent_id = ? RETURNING archived_at",
+            "UPDATE agents SET session_type = 'Root.Archived', archived_at = ? WHERE agent_id = ? RETURNING archived_at",
         ).use { stmt ->
             stmt.setObject(
                 1,
@@ -275,37 +258,18 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.unarchiveRootSession(rootAgentId: AgentId): SessionArchiveResult? {
         // Level 1 -> Level 2 -> Level 3.
         acquireSessionTreeSharedLock(rootAgentId)
-        val agentRow = AgentsTable
-            .select(AgentsTable.parentAgentId)
-            .where { AgentsTable.agentId eq rootAgentId.value }
+        val row = AgentsTable
+            .select(AgentsTable.sessionType, AgentsTable.archivedAt)
+            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
             .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
             ?: return null
-        if (agentRow[AgentsTable.parentAgentId] != null) return null
-
-        val sessionRow = SessionsTable
-            .select(SessionsTable.archivedAt)
-            .where { SessionsTable.rootAgentId eq rootAgentId.value }
-            .forUpdate()
-            .singleOrNull()
-            ?: error("Missing session catalog row for root agent $rootAgentId.")
-        val existingArchivedAt = sessionRow[SessionsTable.archivedAt]
-
-        val hasSchedule = SchedulesTable
-            .select(SchedulesTable.scheduleId)
-            .where { SchedulesTable.rootAgentId eq rootAgentId.value }
-            .limit(1)
-            .firstOrNull() != null
-
-        if (existingArchivedAt == null) {
-            return SessionArchiveResult(SessionLifecycle.fromFacts(null, hasSchedule), changed = false)
+        val type = PostgresSessionType.fromWireName(row[AgentsTable.sessionType])
+        if (type != PostgresSessionType.Archived) {
+            return SessionArchiveResult(type.rootLifecycle(row[AgentsTable.archivedAt]), changed = false)
         }
-
-        val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId.value }) {
-            it[archivedAt] = null
-        }
-        check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
-        return SessionArchiveResult(SessionLifecycle.fromFacts(null, hasSchedule), changed = true)
+        check(unarchiveAgentIfArchived(rootAgentId))
+        return SessionArchiveResult(SessionLifecycle.Active, changed = true)
     }
 
     fun JdbcTransaction.discardUninitializedChild(
@@ -338,8 +302,8 @@ internal object PostgresAgentRecords {
                 }
                 if (plan.agentIds.any { id ->
                         val child = lockedAgents[id]
-                        child == null || child.parentAgentId == null || child.completionStatus != null ||
-                            child.completionEpoch != 0L || child.turnClock.value != 0L
+                        child == null || child.parentAgentId == null || child.turnClock.value != 0L ||
+                            completionOutcome(child.agentId) != null
                     }
                 ) {
                     return@retireEventsInStrictOrder false
@@ -361,10 +325,12 @@ internal object PostgresAgentRecords {
         reopenAgentInTransaction(agentId)
 }
 
-private fun ResultRow.toStoredAgent(): StoredAgent = StoredAgent(
+private fun JdbcTransaction.completionOutcome(agentId: AgentId): AgentCompletionOutcome? =
+    (connection.connection as Connection).readEffectiveCompletion(agentId)?.outcome
+
+private fun ResultRow.toStoredAgent(rootId: AgentId, outcome: AgentCompletionOutcome? = null): StoredAgent = StoredAgent(
     agentId = AgentId(this[AgentsTable.agentId]),
-    rootAgentId = AgentId(this[AgentsTable.rootAgentId]),
+    rootAgentId = rootId,
     parentAgentId = this[AgentsTable.parentAgentId]?.let(::AgentId),
-    completionStatus = this[AgentsTable.completionStatus]?.let(AgentCompletionOutcome::fromWireName),
-    completionEpoch = this[AgentsTable.completionEpoch],
+    completionStatus = outcome,
 )

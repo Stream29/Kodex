@@ -2,8 +2,6 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.coroutines.CoroutineDispatcher
@@ -15,7 +13,7 @@ import kotlin.time.toKotlinInstant
 
 /**
  * Advisory lock tag (`'KDXS'`) partitioning Level 1 session-tree locks in the global lock order:
- * `Tree(root_agent_id ↑) -> agents(agent_id ↑) -> sessions(root_agent_id ↑) -> schedules(schedule_id ↑)`
+ * `Tree(root agent ID ↑) -> agents(agent_id ↑) -> schedules(schedule_id ↑)`
  * `-> event_awaits(await_id ↑) -> dynamic_events(event_id COLLATE "C" ↑) -> event_interests`
  * `-> pg_wakeup_outbox(agent_id, id ↑) -> scheduled_jobs(kind COLLATE "C", job_key COLLATE "C" ↑)`.
  */
@@ -116,25 +114,45 @@ public fun JdbcTransaction.acquireSessionTreeLocks(locks: Map<AgentId, TreeLockM
     }
 }
 
-/** Unlocked pre-read of `agents.root_agent_id` for Level 1 lock planning. */
-public fun JdbcTransaction.lookupRootAgentId(agentId: AgentId): AgentId? {
-    val jdbc = connection.connection as Connection
-    return jdbc.prepareStatement("SELECT root_agent_id FROM agents WHERE agent_id = ?").use { stmt ->
+/** Scalar SQL expression for the root of an Agent; the expression must be trusted SQL. */
+public fun rootAgentIdSql(agentIdExpression: String): String = """
+    (WITH RECURSIVE ancestors AS (
+        SELECT seed.agent_id, seed.parent_agent_id
+        FROM agents seed WHERE seed.agent_id = ($agentIdExpression)
+        UNION
+        SELECT p.agent_id, p.parent_agent_id
+        FROM agents p JOIN ancestors c ON p.agent_id = c.parent_agent_id
+    ) SELECT agent_id FROM ancestors WHERE parent_agent_id IS NULL)
+""".trimIndent()
+
+/** Unlocked parent-chain lookup for Level 1 lock planning. */
+public fun Connection.lookupRootAgentId(agentId: AgentId): AgentId? =
+    prepareStatement("SELECT ${rootAgentIdSql("?")}").use { stmt ->
         stmt.setInt(1, agentId.value)
         stmt.executeQuery().use { rs ->
-            if (rs.next()) AgentId(rs.getInt(1)) else null
+            if (!rs.next()) null else rs.getInt(1).let { if (rs.wasNull()) null else AgentId(it) }
         }
     }
-}
 
-/** Unlocked batch pre-read of `agent_id -> root_agent_id` for Level 1 lock planning. */
+public fun JdbcTransaction.lookupRootAgentId(agentId: AgentId): AgentId? =
+    (connection.connection as Connection).lookupRootAgentId(agentId)
+
+/** Unlocked batch parent-chain lookup for Level 1 lock planning. */
 public fun JdbcTransaction.lookupRootAgentIds(agentIds: Collection<AgentId>): Map<AgentId, AgentId> {
     if (agentIds.isEmpty()) return emptyMap()
     val jdbc = connection.connection as Connection
     val distinct = agentIds.mapTo(LinkedHashSet()) { it.value }.toTypedArray()
     val array = jdbc.createArrayOf("int4", distinct)
     return try {
-        jdbc.prepareStatement("SELECT agent_id, root_agent_id FROM agents WHERE agent_id = ANY(?)").use { stmt ->
+        jdbc.prepareStatement(
+            """
+            WITH RECURSIVE ancestors AS (
+                SELECT agent_id AS origin, agent_id, parent_agent_id FROM agents WHERE agent_id = ANY(?)
+                UNION
+                SELECT c.origin, p.agent_id, p.parent_agent_id FROM agents p JOIN ancestors c ON p.agent_id = c.parent_agent_id
+            ) SELECT origin, agent_id FROM ancestors WHERE parent_agent_id IS NULL
+            """.trimIndent(),
+        ).use { stmt ->
             stmt.setArray(1, array)
             stmt.executeQuery().use { rs ->
                 buildMap {
@@ -152,15 +170,8 @@ public data class LockedAgentMetadata(
     public val agentId: AgentId,
     public val rootAgentId: AgentId,
     public val parentAgentId: AgentId?,
-    public val completionStatus: AgentCompletionOutcome?,
-    public val completionEpoch: Long,
     public val revertClock: RevertClock,
     public val turnClock: TurnClock,
-    public val stoppedThrough: TurnClock,
-    public val activeLeaseId: String?,
-    public val frontierKind: ExecutionFrontierKind,
-    public val lastErrorTurnClock: TurnClock?,
-    public val hasPendingAsk: Boolean,
 ) {
     public val isRoot: Boolean get() = parentAgentId == null
 }
@@ -176,10 +187,9 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
     for ((agentId, mode) in locks.entries.sortedBy { it.key.value }) {
         val row = jdbc.prepareStatement(
             """
-            SELECT agent_id, root_agent_id, parent_agent_id, completion_status, completion_epoch,
-                   cache_nonce, turn_clock, stopped_through, active_lease_id,
-                   frontier_kind, last_error_turn_clock, has_pending_ask
-            FROM agents
+            SELECT a.agent_id, ${rootAgentIdSql("a.agent_id")}, parent_agent_id,
+                   revert_clock, turn_clock
+            FROM agents a
             WHERE agent_id = ?
             ${mode.sqlClause}
             """.trimIndent(),
@@ -190,15 +200,8 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
                     agentId = AgentId(rs.getInt(1)),
                     rootAgentId = AgentId(rs.getInt(2)),
                     parentAgentId = rs.getInt(3).let { if (rs.wasNull()) null else AgentId(it) },
-                    completionStatus = rs.getString(4)?.let(AgentCompletionOutcome::fromWireName),
-                    completionEpoch = rs.getLong(5),
-                    revertClock = RevertClock(rs.getLong(6)),
-                    turnClock = TurnClock(rs.getLong(7)),
-                    stoppedThrough = TurnClock(rs.getLong(8)),
-                    activeLeaseId = rs.getString(9),
-                    frontierKind = ExecutionFrontierKind.fromWireName(rs.getString(10)),
-                    lastErrorTurnClock = rs.getLong(11).let { if (rs.wasNull()) null else TurnClock(it) },
-                    hasPendingAsk = rs.getBoolean(12),
+                    revertClock = RevertClock(rs.getLong(4)),
+                    turnClock = TurnClock(rs.getLong(5)),
                 )
             }
         }

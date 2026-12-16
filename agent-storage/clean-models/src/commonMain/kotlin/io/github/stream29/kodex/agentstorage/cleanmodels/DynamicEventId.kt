@@ -7,7 +7,7 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Exited -> "terminal:${ref.value}:exited"
     is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${epoch.value}:${ask.value}:resolved"
-    is DynamicEventId.Completed -> "agent:${agent.value}:completed:$completionEpoch"
+    is DynamicEventId.Completed -> "agent:${agent.value}:completed"
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"
     is DynamicEventId.Fired -> "schedule:$scheduleId:fired:$fireSeq"
     is DynamicEventId.Timeout -> "await:${awaitId.value}:timeout"
@@ -21,25 +21,23 @@ public actual fun parseDynamicEventIdOrNull(text: String): DynamicEventId? {
     val parts = text.split(':')
     return when (parts.firstOrNull()) {
         "terminal" -> {
-            if (parts.size != 3 || parts[2] != "exited") return null
-            val rawRef = parts[1]
+            if (parts.size !in 3..4 || parts.last() != "exited") return null
+            val rawRef = text.removePrefix("terminal:").removeSuffix(":exited")
             if (!EnvironmentTerminalRef.isValid(rawRef)) return null
             DynamicEventId.Exited(EnvironmentTerminalRef(rawRef))
         }
         "agent" -> when (parts.size) {
+            3 -> if (parts[2] == "completed") {
+                parseNatInt(parts[1])?.let { DynamicEventId.Completed(AgentId(it)) }
+            } else null
             6 -> {
                 if (parts[2] != "ask" || parts[5] != "resolved") return null
                 val agent = parseNatInt(parts[1]) ?: return null
                 val epoch = parseNatLong(parts[3]) ?: return null
-                val ask = parseNatInt(parts[4]) ?: return null
+                val ask = parseNatLong(parts[4]) ?: return null
                 DynamicEventId.Resolved(AgentId(agent), RevertClock(epoch), AskId(ask))
             }
             4 -> when (parts[2]) {
-                "completed" -> {
-                    val agent = parseNatInt(parts[1]) ?: return null
-                    val epoch = parseNatLong(parts[3]) ?: return null
-                    DynamicEventId.Completed(AgentId(agent), epoch)
-                }
                 "stopped" -> {
                     val agent = parseNatInt(parts[1]) ?: return null
                     val turn = parsePosLong(parts[3]) ?: return null

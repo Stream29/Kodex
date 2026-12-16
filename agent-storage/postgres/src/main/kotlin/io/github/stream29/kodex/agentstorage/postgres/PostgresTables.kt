@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
@@ -88,18 +87,17 @@ private class RawJsonbColumnType : ColumnType<String>() {
 /** Canonical Exposed table mapping for `agents`. */
 public object AgentsTable : Table("agents") {
     public val agentId: Column<Int> = integer("agent_id").autoIncrement()
-    public val rootAgentId: Column<Int> = integer("root_agent_id")
+    public val sessionType: Column<String> = text("session_type")
+    public val name: Column<String?> = text("name").nullable()
+    public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
+    public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
+    public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val parentAgentId: Column<Int?> =
         integer("parent_agent_id").references(agentId, onDelete = ReferenceOption.CASCADE).nullable()
-    public val completionStatus: Column<String?> = text("completion_status").nullable()
-    public val completionEpoch: Column<Long> = long("completion_epoch").default(0L)
-    public val cacheNonce: Column<Long> = long("cache_nonce").default(1L)
+    public val revertClock: Column<Long> = long("revert_clock").default(1L)
+    public val askClock: Column<Long> = long("ask_clock").default(0L)
+    public val terminalSessionClock: Column<Long> = long("terminal_session_clock").default(0L)
     public val turnClock: Column<Long> = long("turn_clock").default(0L)
-    public val stoppedThrough: Column<Long> = long("stopped_through").default(0L)
-    public val activeLeaseId: Column<String?> = text("active_lease_id").nullable()
-    public val frontierKind: Column<String> = text("frontier_kind").default(ExecutionFrontierKind.Empty.wireName)
-    public val lastErrorTurnClock: Column<Long?> = long("last_error_turn_clock").nullable()
-    public val hasPendingAsk: Column<Boolean> = bool("has_pending_ask").default(false)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
@@ -131,20 +129,10 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val name: Column<String?> = text("name").nullable()
     public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val sessionLifecycle: Column<String> = text("session_lifecycle")
+    public val sessionType: Column<String> = text("session_type")
     public val frontierIsError: Column<Boolean> = bool("frontier_is_error")
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
-}
-
-/** Root session metadata (including the independent title) and derived catalog fields. */
-public object SessionsTable : Table("sessions") {
-    public val rootAgentId: Column<Int> = integer("root_agent_id")
-    public val name: Column<String?> = text("name").nullable()
-    public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
-    public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
-    public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
-
-    override val primaryKey: PrimaryKey = PrimaryKey(rootAgentId)
 }
 
 /** Operator-managed ACP client configurations. */
@@ -164,7 +152,7 @@ public object AcpClientConfigsTable : Table("acp_client_configs") {
 /** Canonical Exposed table mapping for `schedules` (schedule timing lives in `scheduled_jobs`). */
 public object SchedulesTable : Table("schedules") {
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
-    public val rootAgentId: Column<Int> = integer("root_agent_id").references(SessionsTable.rootAgentId, onDelete = ReferenceOption.CASCADE)
+    public val rootAgentId: Column<Int> = integer("root_agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
     public val description: Column<String> = text("description")
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
 
@@ -189,7 +177,7 @@ public object EventAwaitsTable : Table("event_awaits") {
     public val hostBinding: Column<String?> = registerColumn("host_binding", RawJsonbColumnType()).nullable()
     public val agentId: Column<Int?> = integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE).nullable()
     public val epoch: Column<Long?> = long("epoch").nullable()
-    public val askId: Column<Int?> = integer("ask_id").nullable()
+    public val askId: Column<Long?> = long("ask_id").nullable()
     public val turnClock: Column<Long?> = long("turn_clock").nullable()
     public val leaseId: Column<String?> = text("lease_id").nullable()
     public val promptSeq: Column<Long?> = long("prompt_seq").nullable()

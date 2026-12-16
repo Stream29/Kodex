@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -688,10 +690,10 @@ internal class FakeGlobalBackend(
             return kernel.agents.values.filter { it.agentId == it.rootAgentId }.map { agent ->
                 val entry = kernel.catalogEntry(agent)
                 val acp = entry.providerConfig as? AgentProviderConfig.Acp
-                val frontier = agent.storage.currentFrontierKind()
+                val frontier = agent.durableState()
                 val ask = agent.storage.hasPendingAsk()
-                val wait = frontier.isAwaitPending
-                val hasError = frontier.isError
+                val wait = frontier is AgentState.AwaitPending
+                val hasError = frontier is AgentState.Completed.Failure
                 UnifiedSessionEntry(
                     rootAgentId = entry.rootAgentId,
                     runnerKind = if (acp != null) SessionRunnerKind.Acp else SessionRunnerKind.Responses,

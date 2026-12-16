@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.businessProtocolVersion
+import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
@@ -35,8 +36,16 @@ import kotlinx.serialization.json.booleanOrNull
 internal data class CloudBackendConfig(
     val backendUrl: String,
     val token: String,
+    val credentialSource: CloudCredentialSource = CloudCredentialSource.Unsaved,
 ) {
     override fun toString(): String = "CloudBackendConfig(backendUrl=$backendUrl, token=<redacted>)"
+}
+
+internal sealed interface CloudCredentialSource {
+    data class File(val path: Path) : CloudCredentialSource
+    data object Argument : CloudCredentialSource
+    data object Environment : CloudCredentialSource
+    data object Unsaved : CloudCredentialSource
 }
 
 internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
@@ -67,16 +76,17 @@ internal suspend fun resolveCloudBackendConfig(
     val selectedUrl = explicitUrl ?: envUrl
     val selectedEndpoint = selectedUrl?.let { parseNormalizedBackendEndpoint(parseCloudBackendUrl(it)) }
     val envCredentialMatches = envToken != null && envEndpoint != null && envEndpoint == selectedEndpoint
-    val savedConfig = if (selectedEndpoint == null || (explicitToken == null && !envCredentialMatches)) {
-        val configPath = resolveClientConfigPath(explicitPath = null, env = env, defaultHome = defaultHome)
+    val configPath = resolveClientConfigPath(env = env, defaultHome = defaultHome)
+    val savedPath = if (selectedEndpoint == null || (explicitToken == null && !envCredentialMatches)) {
         if (fileSystem.exists(configPath)) {
-            ClientConfigStore.load(configPath, fileSystem)
+            ClientAgentConfigStore.resolveAuthPath(configPath, fileSystem)
         } else {
             null
         }
     } else {
         null
     }
+    val savedConfig = savedPath?.let { ClientConfigStore.load(it, fileSystem) }
 
     val resolvedEndpoint = selectedEndpoint
         ?: savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
@@ -98,7 +108,12 @@ internal suspend fun resolveCloudBackendConfig(
                 "pass --token <token>, or set $KodexBackendTokenEnvironmentVariable.",
         )
     val token = validateBackendTokenValue(rawToken)
-    return CloudBackendConfig(backendUrl = url, token = token)
+    val source = when {
+        explicitToken != null -> CloudCredentialSource.Argument
+        matchedEnvToken != null -> CloudCredentialSource.Environment
+        else -> CloudCredentialSource.File(checkNotNull(savedPath))
+    }
+    return CloudBackendConfig(backendUrl = url, token = token, credentialSource = source)
 }
 
 internal fun normalizeCloudBackendUrl(value: String): String {

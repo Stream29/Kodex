@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchE
 import io.github.stream29.kodex.agentstorage.contract.ext.switchHandoffAt
 import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
 import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.canRequestLlm
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstate.tool.toPendingToolDraft
@@ -995,10 +996,16 @@ public class ResponsesLlmProvider(
                 }
             }
         }
-        validateCheckpoint(checkpoint)
+        val resume = phase != CompactionPhase.StandaloneTurn ||
+            host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canRequestLlm
+        val statefulCheckpoint = when (checkpoint) {
+            is StableContextCompaction -> checkpoint.copy(resume = resume)
+            is StableSummaryCompaction -> checkpoint.copy(resume = resume)
+        }
+        validateCheckpoint(statefulCheckpoint)
         val nextSettings = settings.nextContextWindow()
         return host.commit(frontier, listOf(
-            checkpoint, nextSettings, LlmRequestMeta.Compaction(0),
+            statefulCheckpoint, nextSettings, LlmRequestMeta.Compaction(0),
             StableContinuationInvalid(if (checkpoint is StableSummaryCompaction) "compaction_summary" else "compaction"),
         ), replayThrough = headIndex)
     }

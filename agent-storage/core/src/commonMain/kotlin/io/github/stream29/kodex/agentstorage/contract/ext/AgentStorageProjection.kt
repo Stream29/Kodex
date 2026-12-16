@@ -94,7 +94,7 @@ public actual fun KodexAgentStorage.historyReadInstruction(
     kodex agent sql --stdin <<'SQL'
     SELECT c.commit_index,c.ordinal,c.type,left(c.payload_json,240) AS preview
     FROM agent_commits c JOIN agents a USING(agent_id)
-    WHERE c.agent_id=${checkNotNull(agentId).value} AND a.cache_nonce=${expectedRevertClock.value}
+    WHERE c.agent_id=${checkNotNull(agentId).value} AND a.revert_clock=${expectedRevertClock.value}
       AND (c.commit_index,c.ordinal)<(${through.index},${through.ordinal})
       AND (c.commit_index,c.ordinal)>(-1,-1)
       AND c.type NOT IN ('settings_snapshot','unstable_snapshot','continuation','continuation_invalid',
@@ -103,7 +103,7 @@ public actual fun KodexAgentStorage.historyReadInstruction(
     SQL
     Page from the last returned pair instead of (-1,-1); check truncated. For exact bodies use
     substr(c.payload_json,1,8192) at a single pair, advancing the offset with the same agent and
-    generation filters. If history is missing, check cache_nonce; report changed or inaccessible
+    generation filters. If history is missing, check revert_clock; report changed or inaccessible
     history instead of guessing. Preserve newer messages following this instruction.
 """.trimIndent()
 

@@ -28,7 +28,8 @@ public value class AgentId(public val value: Int) : Comparable<AgentId> {
  */
 @JvmInline
 @Serializable
-public value class AskId(public val value: Int) : Comparable<AskId> {
+public value class AskId(public val value: Long) : Comparable<AskId> {
+    public constructor(value: Int) : this(value.toLong())
     init {
         require(value >= 0) { "AskId must be non-negative: $value" }
     }

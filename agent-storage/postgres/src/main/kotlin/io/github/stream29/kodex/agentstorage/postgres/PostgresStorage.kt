@@ -17,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
@@ -26,7 +25,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
@@ -37,10 +35,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.pendingFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stateFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -66,10 +61,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnBarrierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.TurnBarrierSnapshot
+import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
+import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.TurnStopResult
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
@@ -124,12 +118,6 @@ private data class WriteOutcome<out T>(
     val changedTypes: Set<AgentCommitType>? = null,
 )
 
-private data class BatchProjection(
-    val frontierKind: ExecutionFrontierKind,
-    val lastErrorTurnClock: TurnClock?,
-    val hasPendingAsk: Boolean,
-)
-
 private data class RawIndexedCommitRow(
     val index: Int,
     val ordinal: Int,
@@ -138,27 +126,15 @@ private data class RawIndexedCommitRow(
     val createdAt: Instant,
 )
 
-/** Atomic Watchdog / eviction turn-barrier seal & snapshot returned by [stopAgentTurnIfLeaseMatches]. */
-public data class WatchdogTurnBarrierSnapshot(
-    public val agentId: AgentId,
-    public val rootAgentId: AgentId,
-    public val revertClock: RevertClock,
-    public val turnClock: TurnClock,
-    public val stoppedThrough: TurnClock,
-    public val activeLeaseId: String?,
-    public val sealedTurnClock: TurnClock?,
-    public val transitioned: Boolean,
-    public val frontierKind: ExecutionFrontierKind,
-    public val lastErrorTurnClock: TurnClock?,
-    public val mainTrackIndex: Int,
-)
+public fun JdbcTransaction.latestErrorTurnClock(id: Int, clock: RevertClock): TurnClock? {
+    val error = latestSnapshot(id, AgentCommitType.Error) as? StableError ?: return null
+    return error.turnClock?.takeIf { error.revertClock == clock.value }?.let(::TurnClock)
+}
 
 /** One unclosed turn row returned by [scanUnclosedTurnAgents]. */
 public data class UnclosedTurnAgentRow(
     public val agentId: AgentId,
     public val turnClock: TurnClock,
-    public val stoppedThrough: TurnClock,
-    public val activeLeaseId: String,
 )
 
 private val MaxCommitIndexExpr = AgentCommitsTable.commitIndex.max()
@@ -187,11 +163,11 @@ private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead =
 private fun JdbcTransaction.timelineHeadOrNull(sqlAgentId: Int): TimelineHead? {
     val latestExpr = correlatedLatestCommitIndexExpression()
     val row = AgentsTable
-        .select(latestExpr, AgentsTable.cacheNonce)
+        .select(latestExpr, AgentsTable.revertClock)
         .where { AgentsTable.agentId eq sqlAgentId }
         .singleOrNull() ?: return null
     return TimelineHead(
-        revertClock = RevertClock(row[AgentsTable.cacheNonce]),
+        revertClock = RevertClock(row[AgentsTable.revertClock]),
         headIndex = row[latestExpr] ?: -1,
     )
 }
@@ -295,77 +271,6 @@ private fun JdbcTransaction.resolveBatchSourceEventIds(
     return assigned
 }
 
-private fun computeBatchProjection(
-    sqlAgentId: Int,
-    locked: LockedAgentMetadata,
-    commitIndex: Int,
-    commits: List<AgentCommit>,
-): BatchProjection {
-    val batchAsk = commits.filterIsInstance<AskUserSnapshot>().lastOrNull()
-    val nextHasPendingAsk = batchAsk?.entries?.any { it.isPending } ?: locked.hasPendingAsk
-
-    val batchStateType = commits.lastOrNull { it.commitType in AgentCommitType.StateHistoryTypes }?.commitType
-    val batchPending = commits.filterIsInstance<UnstableSnapshot>().lastOrNull()
-
-    val (nextFrontier, nextLastErrorTurnClock) = when {
-        batchStateType == null && batchPending == null ->
-            locked.frontierKind to locked.lastErrorTurnClock
-
-        batchStateType != null && batchPending != null -> {
-            val kind = determineExecutionFrontierKind(
-                stateIndex = commitIndex,
-                stateType = batchStateType,
-                pendingIndex = commitIndex,
-                pending = batchPending.events,
-            )
-            kind to locked.turnClock.takeIf { kind == ExecutionFrontierKind.Error }
-        }
-
-        batchStateType != null -> {
-            if (batchStateType == AgentCommitType.Error) {
-                ExecutionFrontierKind.Error to locked.turnClock
-            } else if (locked.frontierKind.isPending) {
-                locked.frontierKind to null
-            } else if (locked.frontierKind == ExecutionFrontierKind.Error) {
-                val priorPending = latestPendingSnapshotWithIndex(sqlAgentId)
-                val kind = determineExecutionFrontierKind(
-                    stateIndex = commitIndex,
-                    stateType = batchStateType,
-                    pendingIndex = priorPending?.first,
-                    pending = priorPending?.second.orEmpty(),
-                )
-                kind to null
-            } else {
-                stateFrontierKind(batchStateType) to null
-            }
-        }
-
-        else -> {
-            val events = checkNotNull(batchPending).events
-            if (events.isNotEmpty()) {
-                pendingFrontierKind(events) to null
-            } else if (locked.frontierKind.isPending) {
-                val priorState = latestStateHistoryCommit(sqlAgentId)
-                val kind = determineExecutionFrontierKind(
-                    stateIndex = priorState?.first,
-                    stateType = priorState?.second,
-                    pendingIndex = commitIndex,
-                    pending = emptyList(),
-                )
-                kind to null
-            } else {
-                locked.frontierKind to locked.lastErrorTurnClock
-            }
-        }
-    }
-
-    return BatchProjection(
-        frontierKind = nextFrontier,
-        lastErrorTurnClock = nextLastErrorTurnClock,
-        hasPendingAsk = nextHasPendingAsk,
-    )
-}
-
 private fun <T> JdbcTransaction.appendBatch(
     sqlAgentId: Int,
     locked: LockedAgentMetadata,
@@ -378,9 +283,14 @@ private fun <T> JdbcTransaction.appendBatch(
 ): WriteOutcome<T> {
     val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
     validateCommitBatch(commits)
-    val projection = computeBatchProjection(sqlAgentId, locked, commitIndex, commits)
     val resolvedSourceIds = resolveBatchSourceEventIds(sqlAgentId, commits, explicitSourceEventIds)
-    val encoded = commits.map { it.commitType.wireName to it.encodePayloadJson(OpenAiJsonCodec) }
+    val encoded = commits.map {
+        val record = if (it is StableError) it.copy(
+            turnClock = locked.turnClock.value,
+            revertClock = locked.revertClock.value,
+        ) else it
+        record.commitType.wireName to record.encodePayloadJson(OpenAiJsonCodec)
+    }
     AgentCommitsTable.batchInsert(encoded.withIndex().asIterable(), shouldReturnGeneratedValues = false) { row ->
         this[AgentCommitsTable.agentId] = sqlAgentId
         this[AgentCommitsTable.commitIndex] = commitIndex
@@ -391,21 +301,11 @@ private fun <T> JdbcTransaction.appendBatch(
         this[AgentCommitsTable.sourceEventId] = resolvedSourceIds[row.index]
     }
     val settings = commits.filterIsInstance<KodexAgentSettings>().singleOrNull()
-    val projectionChanged = projection.frontierKind != locked.frontierKind ||
-        projection.lastErrorTurnClock != locked.lastErrorTurnClock ||
-        projection.hasPendingAsk != locked.hasPendingAsk
-    if (settings != null || projectionChanged) {
+    if (settings != null) {
         AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) {
-            if (settings != null) {
-                it[cwdEnvironment] = settings.cwd.environmentId
-                it[cwdPath] = settings.cwd.path
-                it[providerConfig] = settings.runner.providerConfig
-            }
-            if (projectionChanged) {
-                it[frontierKind] = projection.frontierKind.wireName
-                it[lastErrorTurnClock] = projection.lastErrorTurnClock?.value
-                it[hasPendingAsk] = projection.hasPendingAsk
-            }
+            it[cwdEnvironment] = settings.cwd.environmentId
+            it[cwdPath] = settings.cwd.path
+            it[providerConfig] = settings.runner.providerConfig
         }
     }
     if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, normalizedTimestamp, clearArchivedAt = clearArchivedAt)
@@ -492,63 +392,17 @@ public fun JdbcTransaction.cancelPendingAskUsersInTransaction(
     return cancelPendingAskUsersLocked(effectiveSchema, locked, reason, timestamp).result
 }
 
-/**
- * Watchdog / eviction pre-step (§四.2): inside ONE transaction obeying §四.1 lock order, seals
- * `stopped_through = turn_clock, active_lease_id = NULL` and emits `Stopped(agent, turn_clock)` iff
- * `active_lease_id == expectedLeaseId && stopped_through < turn_clock`, returning the matched turn
- * clock, transition flag, and consistent durable snapshot (or `null` if the agent does not exist).
- */
-public suspend fun PostgresDatabase.stopAgentTurnIfLeaseMatches(
+/** Records the stop only if this exact turn is still current. */
+public suspend fun PostgresDatabase.settleAgentStop(
     agentId: AgentId,
-    expectedLeaseId: String?,
-): WatchdogTurnBarrierSnapshot? = suspendTransactionRetryingDrift {
+    turnClock: TurnClock,
+): Boolean = suspendTransactionRetryingDrift {
     val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
-        ?: return@suspendTransactionRetryingDrift null
-    val jdbc = connection.connection as Connection
-    var stoppedThrough = locked.stoppedThrough
-    var activeLeaseId = locked.activeLeaseId
-    var sealedTurnClock: TurnClock? = null
-    var transitioned = false
-
-    if (expectedLeaseId != null &&
-        locked.activeLeaseId == expectedLeaseId &&
-        locked.stoppedThrough.value < locked.turnClock.value
-    ) {
-        jdbc.prepareStatement(
-            "UPDATE agents SET stopped_through = turn_clock, active_lease_id = NULL WHERE agent_id = ? AND active_lease_id = ? AND stopped_through < turn_clock",
-        ).use { stmt ->
-            stmt.setInt(1, agentId.value)
-            stmt.setString(2, expectedLeaseId)
-            if (stmt.executeUpdate() == 1) {
-                stoppedThrough = locked.turnClock
-                activeLeaseId = null
-                sealedTurnClock = locked.turnClock
-                transitioned = true
-                emitAgentStoppedInTx(config.schema, locked, locked.turnClock, pgClockTimestamp())
-            }
-        }
-    }
-
-    val mainTrackIndex = AgentCommitsTable.select(MaxCommitIndexExpr)
-        .where { (AgentCommitsTable.agentId eq agentId.value) and (AgentCommitsTable.type notInList NonMainTrackWireTypes) }
-        .single()[MaxCommitIndexExpr] ?: -1
-
-    WatchdogTurnBarrierSnapshot(
-        agentId = agentId,
-        rootAgentId = locked.rootAgentId,
-        revertClock = locked.revertClock,
-        turnClock = locked.turnClock,
-        stoppedThrough = stoppedThrough,
-        activeLeaseId = activeLeaseId,
-        sealedTurnClock = sealedTurnClock,
-        transitioned = transitioned,
-        frontierKind = locked.frontierKind,
-        lastErrorTurnClock = locked.lastErrorTurnClock,
-        mainTrackIndex = mainTrackIndex,
-    )
+        ?: return@suspendTransactionRetryingDrift false
+    locked.turnClock == turnClock && emitAgentStoppedInTx(config.schema, locked, turnClock, pgClockTimestamp())
 }
 
-/** Scans `idx_agents_unclosed_turn` for fallback unclosed-turn reconciliation (§四.2). */
+/** Finds issued turns whose current stop fact has not yet been recorded. */
 public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
     limit: Int = 100,
     afterAgentId: AgentId? = null,
@@ -557,10 +411,15 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
         val jdbc = connection.connection as Connection
         jdbc.prepareStatement(
             """
-            SELECT agent_id, turn_clock, stopped_through, active_lease_id
-            FROM agents
-            WHERE stopped_through < turn_clock
+            SELECT a.agent_id, a.turn_clock
+            FROM agents a
+            WHERE turn_clock > 0
               AND agent_id > ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM dynamic_events d
+                  WHERE d.event_id = format('agent:%s:stopped:%s', a.agent_id, a.turn_clock)
+                    AND d.occurred_at IS NOT NULL
+              )
             ORDER BY agent_id ASC
             LIMIT ?
             """.trimIndent(),
@@ -570,13 +429,10 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
             stmt.executeQuery().use { rs ->
                 buildList {
                     while (rs.next()) {
-                        val lease = rs.getString(4) ?: continue
                         add(
                             UnclosedTurnAgentRow(
                                 agentId = AgentId(rs.getInt(1)),
                                 turnClock = TurnClock(rs.getLong(2)),
-                                stoppedThrough = TurnClock(rs.getLong(3)),
-                                activeLeaseId = lease,
                             ),
                         )
                     }
@@ -590,10 +446,10 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
     now: Instant,
-) {
-    if (turnClock.value <= 0L) return
+): Boolean {
+    if (turnClock.value <= 0L) return false
     val eventId = DynamicEventId.Stopped(locked.agentId, turnClock).encode()
-    emitDynamicEventInTx(
+    return emitDynamicEventInTx(
         schema = schema,
         eventId = eventId,
         payload = DynamicEventRecordPayload(
@@ -607,7 +463,7 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
         ),
         now = now,
         allowInsertOnEmit = true,
-    )
+    ) is io.github.stream29.kodex.agentstorage.postgres.eventrouter.EmitDynamicEventResult.Transitioned
 }
 
 /** Borrows the caller's repeatable-read transaction; no second connection or observable state. */
@@ -741,7 +597,7 @@ public class PostgresAgentStorage private constructor(
 
     private fun JdbcTransaction.lockSelfInTree(lockParentAscending: Boolean): LockedAgentMetadata {
         val jdbc = connection.connection as Connection
-        val pre = jdbc.prepareStatement("SELECT root_agent_id, parent_agent_id FROM agents WHERE agent_id = ?").use { stmt ->
+        val pre = jdbc.prepareStatement("SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id FROM agents a WHERE agent_id = ?").use { stmt ->
             stmt.setInt(1, sqlAgentId)
             stmt.executeQuery().use { rs ->
                 if (!rs.next()) throw NoSuchElementException("Missing agent $agentId.")
@@ -775,102 +631,39 @@ public class PostgresAgentStorage private constructor(
             .single()[MaxCommitIndexExpr] ?: -1
 
     public override suspend fun beginTurn(
-        leaseId: String?,
         expectedTurnClock: TurnClock?,
-        confirmedClosedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): Pair<TimelineHead, MainTrackFrontier> = database.suspendTransactionRetryingDrift {
         requireAccess()
         val locked = lockSelfInTree(lockParentAscending = false)
         val jdbc = connection.connection as Connection
-        val currentBarrier = TurnBarrierSnapshot(locked.turnClock, locked.stoppedThrough, locked.activeLeaseId)
-
-        currentBarrier.checkStartLease(leaseId, expectedTurnClock)
-        if (leaseId == null) {
-            if (locked.turnClock.value == Long.MAX_VALUE) {
-                throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId turn_clock is exhausted.")
-            }
-            val nextTurn = locked.turnClock.value + 1L
-            val syntheticLease = "unmanaged:$nextTurn"
-            jdbc.prepareStatement(
-                "UPDATE agents SET stopped_through = turn_clock, turn_clock = ?, active_lease_id = ? WHERE agent_id = ?",
-            ).use { stmt ->
-                stmt.setLong(1, nextTurn)
-                stmt.setString(2, syntheticLease)
-                stmt.setInt(3, sqlAgentId)
-                check(stmt.executeUpdate() == 1)
-            }
-            return@suspendTransactionRetryingDrift TimelineHead(locked.revertClock, tailUnsafe(sqlAgentId)) to
-                MainTrackFrontier(locked.revertClock, TurnClock(nextTurn), mainTrackIndex())
-        }
-
-        // Idempotent re-read if this exact lease already activated the current open turn.
-        if (locked.activeLeaseId == leaseId && locked.stoppedThrough.value < locked.turnClock.value) {
-            return@suspendTransactionRetryingDrift TimelineHead(locked.revertClock, tailUnsafe(sqlAgentId)) to
-                MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex())
-        }
-
         if (expectedTurnClock != null && expectedTurnClock != locked.turnClock) {
-            throw TurnBarrierMismatchException(expectedTurnClock, leaseId, currentBarrier)
-        }
-
-        if (locked.stoppedThrough.value < locked.turnClock.value) {
-            if (confirmedClosedLeaseId != null && locked.activeLeaseId == confirmedClosedLeaseId) {
-                // Seal the confirmed-released prior turn before advancing to the new turn.
-                jdbc.prepareStatement(
-                    "UPDATE agents SET stopped_through = turn_clock, active_lease_id = NULL WHERE agent_id = ?",
-                ).use { stmt ->
-                    stmt.setInt(1, sqlAgentId)
-                    check(stmt.executeUpdate() == 1)
-                }
-                emitAgentStoppedInTx(schema, locked, locked.turnClock, pgClockTimestamp())
-            } else {
-                throw TurnBarrierMismatchException(expectedTurnClock, leaseId, currentBarrier)
-            }
+            throw MainTrackFrontierMismatchException(
+                expectedTurnClock, null, MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
+            )
         }
 
         if (locked.turnClock.value == Long.MAX_VALUE) {
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId turn_clock is exhausted.")
         }
+        verifyLease?.invoke()
+        emitAgentStoppedInTx(schema, locked, locked.turnClock, pgClockTimestamp())
         val nextTurn = locked.turnClock.value + 1L
         jdbc.prepareStatement(
-            "UPDATE agents SET turn_clock = ?, active_lease_id = ? WHERE agent_id = ?",
+            "UPDATE agents SET turn_clock = ? WHERE agent_id = ?",
         ).use { stmt ->
             stmt.setLong(1, nextTurn)
-            stmt.setString(2, leaseId)
-            stmt.setInt(3, sqlAgentId)
+            stmt.setInt(2, sqlAgentId)
             check(stmt.executeUpdate() == 1)
         }
         TimelineHead(locked.revertClock, tailUnsafe(sqlAgentId)) to
             MainTrackFrontier(locked.revertClock, TurnClock(nextTurn), mainTrackIndex())
     }
 
-    public override suspend fun stopTurn(
-        turnClock: TurnClock,
-        leaseId: String,
-    ): TurnStopResult = database.suspendTransactionRetryingDrift {
+    public override suspend fun stopTurn(turnClock: TurnClock): Boolean = database.suspendTransactionRetryingDrift {
         requireAccess()
         val locked = lockSelfInTree(lockParentAscending = false)
-        val jdbc = connection.connection as Connection
-        if (locked.turnClock == turnClock &&
-            locked.activeLeaseId == leaseId &&
-            locked.stoppedThrough.value < locked.turnClock.value
-        ) {
-            jdbc.prepareStatement(
-                "UPDATE agents SET stopped_through = turn_clock, active_lease_id = NULL WHERE agent_id = ?",
-            ).use { stmt ->
-                stmt.setInt(1, sqlAgentId)
-                check(stmt.executeUpdate() == 1)
-            }
-            emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
-            TurnStopResult(turnClock = turnClock, stoppedThrough = turnClock, transitioned = true, matchedLease = true)
-        } else {
-            TurnStopResult(
-                turnClock = locked.turnClock,
-                stoppedThrough = locked.stoppedThrough,
-                transitioned = false,
-                matchedLease = false,
-            )
-        }
+        locked.turnClock == turnClock && emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
     }
 
     public override suspend fun commitInitial(
@@ -905,7 +698,7 @@ public class PostgresAgentStorage private constructor(
                 "replayThrough ($replayThrough) must be >= mainTrackIndex ($expectedMain)."
             }
         }
-        val containsFailure = commits.any { it is StableError }
+        val containsCompletion = commits.any { it.commitType.isExecutionResult() }
         val drafts = pendingDrafts.orEmpty().filterIsInstance<PendingToolDraft.Await>()
         val parsed = drafts.associateWith { draft ->
             try {
@@ -919,7 +712,7 @@ public class PostgresAgentStorage private constructor(
         val lockBatch: (JdbcTransaction.() -> LockedAgentMetadata)? = if (targets.isEmpty()) null else ({
             val root = lookupRootAgentId(agentId) ?: throw NoSuchElementException("Missing agent $agentId")
             val agents = mutableMapOf(agentId to RowLockMode.NoKeyUpdate)
-            if (containsFailure) {
+            if (containsCompletion) {
                 AgentsTable.select(AgentsTable.parentAgentId).where { AgentsTable.agentId eq sqlAgentId }
                     .singleOrNull()?.get(AgentsTable.parentAgentId)?.let { agents[AgentId(it)] = RowLockMode.KeyShare }
             }
@@ -931,7 +724,7 @@ public class PostgresAgentStorage private constructor(
             targetLocks = locks
             locks.agents[agentId] ?: throw NoSuchElementException("Missing agent $agentId")
         })
-        return writeTimeline(lockParentAscending = containsFailure, lockForWrite = lockBatch) { locked ->
+        return writeTimeline(lockParentAscending = containsCompletion, lockForWrite = lockBatch) { locked ->
             checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId, mainTrackIndex)
             val currentHead = tailUnsafe(sqlAgentId)
             if (replayThrough != null && currentHead > replayThrough && ReplayDriftWireTypes.isNotEmpty()) {
@@ -1031,11 +824,6 @@ public class PostgresAgentStorage private constructor(
                         survivingAwaitIds = emptySet(),
                         reason = "TURN_FAILED",
                     )
-                    if (!locked.isRoot) {
-                        checkNotNull(
-                            markAgentCompletedInTransaction(agentId, AgentCompletionOutcome.Failure, failure.message, schema),
-                        )
-                    }
                 } else if (snapshot != null) {
                     terminateActiveBuiltinWaitsInTx(
                         locked = locked,
@@ -1044,13 +832,14 @@ public class PostgresAgentStorage private constructor(
                     )
                 }
             }
+            if (containsCompletion) publishBatchCompletionInTx(schema, locked, index, effectiveCommits, timestamp)
             outcome
         }
     }
 
     /**
      * Two-step durable pre-allocation for `PendingSpawnTerminal` (§四.4):
-     * Atomically allocates `ref` from `terminal_ref_seq`, updates `PendingSpawnTerminal` with
+     * Atomically allocates `ref` from the creating Agent's terminal clock, updates `PendingSpawnTerminal` with
      * `(terminalId = ref, dispatchTicket)`, inserts the terminal preparing ticket in `dynamic_events`,
      * and registers Owner interest iff `pending.arguments.notifyOnExit`.
      * Idempotent if `pending` is already bound to `(ref, ticket)`.
@@ -1081,7 +870,7 @@ public class PostgresAgentStorage private constructor(
                 ),
             )
         }
-        val ref = allocateTerminalRef(schema)
+        val ref = allocateTerminalRef(schema, creator = agentId)
         val bound = existing.copy(terminalId = ref, dispatchTicket = dispatchTicket)
         val updated = previous.toMutableList().apply { this[position] = bound }
         val index = nextIndex(tailUnsafe(sqlAgentId))
@@ -1583,8 +1372,6 @@ public class PostgresAgentStorage private constructor(
         expectedMainTrackIndex: MainTrackCommitIndex? = null,
     ) {
         checkRevertClock(revertClock, locked.revertClock)
-        TurnBarrierSnapshot(locked.turnClock, locked.stoppedThrough, locked.activeLeaseId)
-            .checkWriteLease(expectedLeaseId, turnClock)
         val actualIndex = if (expectedMainTrackIndex != null) mainTrackIndex() else null
         if (locked.turnClock != turnClock || expectedMainTrackIndex != actualIndex) {
             throw MainTrackFrontierMismatchException(
@@ -1775,11 +1562,13 @@ public class PostgresAgentStorage private constructor(
             throw AskUserDisabledException(agentId)
         }
         val normalizedTimestamp = (timestamp ?: pgClockTimestamp()).normalizeToPostgresMicros()
-        val maxAskId = entries.maxOfOrNull { it.askId.value } ?: 0
-        if (maxAskId == Int.MAX_VALUE) {
+        val maxAskId = AgentsTable.select(AgentsTable.askClock)
+            .where { AgentsTable.agentId eq sqlAgentId }.single()[AgentsTable.askClock]
+        if (maxAskId == Long.MAX_VALUE) {
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId AskId is exhausted.")
         }
         val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode, source = source)
+        AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) { it[askClock] = entry.askId.value }
         val outcome = appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
         // Register Resolved(agent, epoch, ask) Pending event + SteerTurn Owner interest in same tx (§二.3).
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, entry.askId).encode()
@@ -1802,7 +1591,7 @@ public class PostgresAgentStorage private constructor(
      * - Locks `Tree(root)` Shared -> ascending `(parent, agentId)` so subagent soft-reopen never
      *   inverts parent FK lock order.
      * - Transitions `Pending -> Answered(response, ts, resolvedEpoch = locked.revertClock)`.
-     * - Unarchives root or soft-reopens subagent (`completion_epoch + 1` + next-gen parent interest).
+     * - Unarchives the root or records a reopen on the completed subagent timeline.
      * - Emits `DynamicEventId.Resolved(agentId, locked.revertClock, askId)` via the unified ledger
      *   (which writes the Owner outbox iff `SteerTurn`, never via dedicated `askUserAnswerSteer`!).
      */
@@ -1825,7 +1614,7 @@ public class PostgresAgentStorage private constructor(
             answer = AskUserAnswer(response, normalizedTimestamp, resolvedEpoch = locked.revertClock),
         )
         entries[position] = answered
-        if (!locked.isRoot) reopenAgentWithEpochInTransaction(agentId)
+        if (!locked.isRoot) waitConnection.reopenAgentWithResultInTransaction(agentId)
         val outcome = appendBatch(
             sqlAgentId = sqlAgentId,
             locked = locked,
@@ -1887,7 +1676,7 @@ public class PostgresAgentStorage private constructor(
      * 2. Closes all old-generation waits (`event_awaits`), interests, L0 expiry jobs, and wait outbox rows.
      * 3. Inspects suffix evidence (`commit_index > commitIndex`) BEFORE truncating so any reappearing
      *    `PendingSpawnTerminal` whose binding happened in the truncated suffix is never re-dispatched.
-     * 4. Truncates commits `> commitIndex` and advances `cache_nonce`.
+     * 4. Truncates commits `> commitIndex` and advances `revert_clock`.
      * 5. On the new branch: re-registers retained `SteerTurn` pending asks, cancels retained
      *    `SynchronousCli` pending asks as `WaiterDisconnected`, and appends a normalized `UnstableSnapshot`
      *    stripping reappearing `PendingAwait` / `PendingSpawnTerminalAwait` / bound-or-proven-dispatched
@@ -2015,14 +1804,13 @@ public class PostgresAgentStorage private constructor(
             cleanupWaitOutboxObligationsInTx(agentId, oldWaitIds)
             cancelWaitExpiryJobs(oldWaitIds)
 
-            // 3. Truncate commits > commitIndex and advance cache_nonce.
+            // 3. Truncate commits > commitIndex and advance revert_clock.
             val deleted = AgentCommitsTable.deleteWhere {
                 (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater commitIndex)
             }
             val nextClock = RevertClock(locked.revertClock.value + 1L)
             AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) {
-                it[cacheNonce] = nextClock.value
-                it[lastErrorTurnClock] = null
+                it[AgentsTable.revertClock] = nextClock.value
             }
 
             // 4. Normalize retained AskUser snapshot on nextClock.
@@ -2289,9 +2077,9 @@ private abstract class AgentReads(
     ): T
 
     protected fun readRevertClock(): RevertClock = snapshot?.revertClock ?: RevertClock(
-        AgentsTable.select(AgentsTable.cacheNonce)
+        AgentsTable.select(AgentsTable.revertClock)
             .where { AgentsTable.agentId eq sqlAgentId }
-            .single()[AgentsTable.cacheNonce],
+            .single()[AgentsTable.revertClock],
     )
 
     override suspend fun currentHead(): TimelineHead = read { snapshot ?: readTimelineHeadFor(sqlAgentId) }
@@ -2303,29 +2091,32 @@ private abstract class AgentReads(
             AgentCommitsTable.select(CoalescedMaxCommitIndexExpr)
                 .where { (AgentCommitsTable.agentId eq AgentsTable.agentId) and (AgentCommitsTable.type notInList NonMainTrackWireTypes) },
         )
-        val row = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.turnClock, mainTrackExpr)
+        val row = AgentsTable.select(AgentsTable.revertClock, AgentsTable.turnClock, mainTrackExpr)
             .where { AgentsTable.agentId eq sqlAgentId }
             .single()
-        MainTrackFrontier(RevertClock(row[AgentsTable.cacheNonce]), TurnClock(row[AgentsTable.turnClock]), row[mainTrackExpr] ?: -1)
+        MainTrackFrontier(RevertClock(row[AgentsTable.revertClock]), TurnClock(row[AgentsTable.turnClock]), row[mainTrackExpr] ?: -1)
     }
 
-    override suspend fun currentTurnBarrier(): TurnBarrierSnapshot = read {
-        val row = AgentsTable
-            .select(AgentsTable.turnClock, AgentsTable.stoppedThrough, AgentsTable.activeLeaseId)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()
-        TurnBarrierSnapshot(
-            turnClock = TurnClock(row[AgentsTable.turnClock]),
-            stoppedThrough = TurnClock(row[AgentsTable.stoppedThrough]),
-            activeLeaseId = row[AgentsTable.activeLeaseId],
-        )
+    override suspend fun currentTurnStop(): TurnStopSnapshot = read {
+        (connection.connection as Connection).prepareStatement(
+            """
+            SELECT a.turn_clock, d.occurred_at IS NOT NULL
+            FROM agents a
+            LEFT JOIN dynamic_events d ON d.event_id = format('agent:%s:stopped:%s', a.agent_id, a.turn_clock)
+            WHERE a.agent_id = ?
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, sqlAgentId)
+            stmt.executeQuery().use { rs ->
+                check(rs.next())
+                val turn = rs.getLong(1)
+                TurnStopSnapshot(TurnClock(turn), TurnClock(if (rs.getBoolean(2)) turn else (turn - 1).coerceAtLeast(0)))
+            }
+        }
     }
 
     override suspend fun lastErrorTurnClock(): TurnClock? = read {
-        AgentsTable.select(AgentsTable.lastErrorTurnClock)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()[AgentsTable.lastErrorTurnClock]
-            ?.let(::TurnClock)
+        latestErrorTurnClock(sqlAgentId, readRevertClock())
     }
 
     override suspend fun findCommittedSourceEventIds(

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
+import io.github.stream29.kodex.app.cloudbackend.cli.core.parseTerminalRef
 import io.github.stream29.kodex.app.cloudbackend.requireChunk
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
@@ -36,10 +37,10 @@ internal fun CliHandlers.registerCliTerminalFollowCommand(backend: CliTerminalFo
         backend.validateFollow(ref, offset)
         return CliResult.Stream(backend.streamTerminalFollow(ref, offset))
     }
-    resumeTerminal = { cursor -> open(parseStreamingTerminalRef(cursor.terminalId), cursor.offset) }
+    resumeTerminal = { cursor -> open(parseTerminalRef(cursor.terminalId), cursor.offset) }
     followTerminal = { args ->
         args.operands(1)
-        val ref = parseStreamingTerminalRef(args.operand(0, "terminal-id"))
+        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         if (args.option("--limit") != null) {
             cliUsage("--limit cannot be used with --follow.")
         }
@@ -199,10 +200,6 @@ internal fun EnvironmentTerminalStore.asCliTerminalFollowBackend(): CliTerminalF
     override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> =
         followOutput(ref, offset)
 }
-
-private fun parseStreamingTerminalRef(raw: String): EnvironmentTerminalRef =
-    runCatching { EnvironmentTerminalRef(raw) }
-        .getOrElse { cliUsage("Invalid terminal-id '$raw': expected 128-bit base64url reference.") }
 
 private fun isUtf8Continuation(byte: Byte): Boolean = (byte.toInt() and 0xC0) == 0x80
 

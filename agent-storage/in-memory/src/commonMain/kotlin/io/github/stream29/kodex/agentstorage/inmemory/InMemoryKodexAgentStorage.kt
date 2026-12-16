@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -29,7 +28,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
@@ -45,10 +43,9 @@ import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchExcep
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnBarrierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.TurnBarrierSnapshot
+import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
+import io.github.stream29.kodex.agentstorage.contract.TurnStopSnapshot
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.TurnStopResult
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
@@ -99,23 +96,19 @@ private class InMemoryTimeline(
     val nonce = MutableStateFlow(1L)
     val tail = MutableStateFlow(groups.lastOrNull()?.index ?: -1)
     var turn = TurnClock(0L)
-    var stoppedThrough = TurnClock(0L)
-    var activeLeaseId: String? = null
+    var lastStopped = TurnClock(0L)
     var nextAwaitId = 1L
+    var askClock: Long = groups.asSequence()
+        .flatMap { it.records.asSequence() }
+        .mapNotNull { it.commit as? AskUserSnapshot }
+        .flatMap { it.entries.asSequence() }
+        .maxOfOrNull { it.askId.value } ?: 0L
     var mainIndex: MainTrackCommitIndex = lastMainIndex()
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
-    var frontierKind: ExecutionFrontierKind = ExecutionFrontierKind.Empty
-    var hasPendingAsk: Boolean = false
-    var lastErrorTurnClock: TurnClock? = null
-
-    init {
-        recomputeProjections()
-    }
 
     val headIndex: Int get() = groups.lastOrNull()?.index ?: -1
     fun head(): TimelineHead = TimelineHead(RevertClock(nonce.value), headIndex)
     fun frontier(): MainTrackFrontier = MainTrackFrontier(RevertClock(nonce.value), turn, mainIndex)
-    fun barrier(): TurnBarrierSnapshot = TurnBarrierSnapshot(turn, stoppedThrough, activeLeaseId)
 
     fun committedSourceEventIds(candidates: Set<String>): Set<String> {
         if (candidates.isEmpty()) return emptySet()
@@ -167,7 +160,6 @@ private class InMemoryTimeline(
             }
         }
         requireRevertClock(revertClock)
-        barrier().checkWriteLease(expectedLeaseId, turnClock)
         if (turnClock != turn || (mainTrackIndex != null && mainTrackIndex != mainIndex)) {
             throw MainTrackFrontierMismatchException(turnClock, mainTrackIndex, frontier())
         }
@@ -190,11 +182,6 @@ private class InMemoryTimeline(
     inline fun <reified T : AgentCommit> latestRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group -> group.records.lastOrNull { it.commit is T } }
 
-    fun latestStateRecord(): IndexedAgentCommit? =
-        groups.asReversed().firstNotNullOfOrNull { group ->
-            group.records.lastOrNull { it.commit.commitType in AgentCommitType.StateHistoryTypes }
-        }
-
     fun latestSettings(): KodexAgentSettings? = latestRecord<KodexAgentSettings>()?.commit as? KodexAgentSettings
 
     fun latestPending(): List<PendingRecord> =
@@ -202,20 +189,6 @@ private class InMemoryTimeline(
 
     private fun latestAskUsers(): List<AskUserEntry> =
         (latestRecord<AskUserSnapshot>()?.commit as? AskUserSnapshot)?.entries.orEmpty()
-
-    private fun recomputeProjections() {
-        val latestState = latestStateRecord()
-        val latestPendingCommit = latestRecord<UnstableSnapshot>()
-        val pending = (latestPendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
-        frontierKind = determineExecutionFrontierKind(
-            stateIndex = latestState?.index,
-            stateType = latestState?.commit?.commitType,
-            pendingIndex = latestPendingCommit?.index,
-            pending = pending,
-        )
-        hasPendingAsk = latestAskUsers().any { it.isPending }
-        lastErrorTurnClock = null
-    }
 
     private fun syncExecution(settings: KodexAgentSettings?) {
         if (settings != null) execution = settings.cwd to settings.runner.providerConfig
@@ -272,31 +245,15 @@ private class InMemoryTimeline(
     ): CommitGroup {
         check(headIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
         val resolvedSourceIds = resolveSourceEventIds(commits, explicitSourceEventIds)
-        val group = commitGroup(headIndex + 1, commits, timestamp, resolvedSourceIds)
+        val persisted = if (turnClockForError == null) commits else commits.map {
+            if (it is StableError) it.copy(turnClock = turnClockForError.value, revertClock = nonce.value) else it
+        }
+        val group = commitGroup(headIndex + 1, persisted, timestamp, resolvedSourceIds)
         groups.add(group)
         if (group.isMainTrack) mainIndex = group.index
         syncExecution(commits.filterIsInstance<KodexAgentSettings>().singleOrNull())
-        val batchLastState = commits.lastOrNull { it.commitType in AgentCommitType.StateHistoryTypes }
-        val batchPending = commits.filterIsInstance<UnstableSnapshot>().singleOrNull()
-        if (batchLastState != null || batchPending != null) {
-            val latestState = latestStateRecord()
-            val latestPendingCommit = latestRecord<UnstableSnapshot>()
-            val pending = (latestPendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
-            val nextFrontier = determineExecutionFrontierKind(
-                stateIndex = latestState?.index,
-                stateType = latestState?.commit?.commitType,
-                pendingIndex = latestPendingCommit?.index,
-                pending = pending,
-            )
-            frontierKind = nextFrontier
-            lastErrorTurnClock = when {
-                nextFrontier != ExecutionFrontierKind.Error -> null
-                batchLastState is StableError -> turnClockForError
-                else -> null
-            }
-        }
         commits.filterIsInstance<AskUserSnapshot>().singleOrNull()?.let { snapshot ->
-            hasPendingAsk = snapshot.entries.any { it.isPending }
+            askClock = maxOf(askClock, snapshot.entries.maxOfOrNull { it.askId.value } ?: 0L)
         }
         tail.value = group.index
         return group
@@ -330,7 +287,6 @@ private class InMemoryTimeline(
             }
             groups.add(commitGroup(headIndex + 1, listOf(AskUserSnapshot(updated)), timestamp))
         }
-        recomputeProjections()
         tail.value = headIndex
         return changed
     }
@@ -374,8 +330,11 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual override suspend fun currentHead(): TimelineHead = access { head() }
     public actual override suspend fun currentMainTrackFrontier(): MainTrackFrontier = access { frontier() }
-    public actual override suspend fun lastErrorTurnClock(): TurnClock? = access { lastErrorTurnClock }
-    public actual override suspend fun currentTurnBarrier(): TurnBarrierSnapshot = access { barrier() }
+    public actual override suspend fun lastErrorTurnClock(): TurnClock? = access {
+        val error = latestRecord<StableError>()?.commit as? StableError
+        error?.turnClock?.takeIf { error.revertClock == nonce.value }?.let(::TurnClock)
+    }
+    public actual override suspend fun currentTurnStop(): TurnStopSnapshot = access { TurnStopSnapshot(turn, lastStopped) }
     public actual override suspend fun findCommittedSourceEventIds(
         sourceEventIds: Set<String>,
         expectedRevertClock: RevertClock?,
@@ -390,52 +349,28 @@ public actual class InMemoryKodexAgentStorage private constructor(
         requireRevertClock(expectedRevertClock)
         hasStopError(stopCommandId)
     }
-    public actual suspend fun currentFrontierKind(): ExecutionFrontierKind = access { frontierKind }
-    public actual suspend fun hasPendingAsk(): Boolean = access { hasPendingAsk }
+    public actual suspend fun hasPendingAsk(): Boolean = access { askUsers().any { it.isPending } }
 
     public actual override suspend fun beginTurn(
-        leaseId: String?,
         expectedTurnClock: TurnClock?,
-        confirmedClosedLeaseId: String?,
+        verifyLease: (() -> Unit)?,
     ): Pair<TimelineHead, MainTrackFrontier> = access {
-        barrier().checkStartLease(leaseId, expectedTurnClock)
-        if (leaseId == null) {
-            check(turn.value < Long.MAX_VALUE) { "Agent storage turn clock is exhausted." }
-            stoppedThrough = turn
-            turn = TurnClock(turn.value + 1L)
-            activeLeaseId = "unmanaged:${turn.value}"
-            return@access head() to frontier()
-        }
-        if (activeLeaseId == leaseId && stoppedThrough.value < turn.value) {
-            return@access head() to frontier()
-        }
         if (expectedTurnClock != null && expectedTurnClock != turn) {
-            throw TurnBarrierMismatchException(expectedTurnClock, leaseId, barrier())
-        }
-        if (stoppedThrough.value < turn.value) {
-            if (confirmedClosedLeaseId != null && activeLeaseId == confirmedClosedLeaseId) {
-                stoppedThrough = turn
-                activeLeaseId = null
-            } else {
-                throw TurnBarrierMismatchException(expectedTurnClock, leaseId, barrier())
-            }
+            throw MainTrackFrontierMismatchException(expectedTurnClock, null, frontier())
         }
         check(turn.value < Long.MAX_VALUE) { "GENERATION_EXHAUSTED: Agent storage turn clock is exhausted." }
+        verifyLease?.invoke()
+        lastStopped = turn
         turn = TurnClock(turn.value + 1L)
-        activeLeaseId = leaseId
         head() to frontier()
     }
 
-    public actual override suspend fun stopTurn(
-        turnClock: TurnClock,
-        leaseId: String,
-    ): TurnStopResult = access {
-        if (turn == turnClock && activeLeaseId == leaseId && stoppedThrough.value < turn.value) {
-            stoppedThrough = turn
-            activeLeaseId = null
-            TurnStopResult(turnClock = turn, stoppedThrough = stoppedThrough, transitioned = true, matchedLease = true)
+    public actual override suspend fun stopTurn(turnClock: TurnClock): Boolean = access {
+        if (turn == turnClock && lastStopped != turn) {
+            lastStopped = turn
+            true
         } else {
-            TurnStopResult(turnClock = turn, stoppedThrough = stoppedThrough, transitioned = false, matchedLease = false)
+            false
         }
     }
 
@@ -546,6 +481,13 @@ public actual class InMemoryKodexAgentStorage private constructor(
         pendingDrafts: List<PendingToolDraft>?,
         sourceEventIds: Map<Int, String>,
     ): Int = access {
+        requireRevertClock(revertClock)
+        if (turnClock == turn && commits.filterIsInstance<StableError>().any { error ->
+                val last = latestRecord<StableError>()?.commit as? StableError
+                error.stopCommandId?.let(::hasStopError) == true ||
+                    (error.stopCommandId == null && last?.turnClock == turn.value && last.revertClock == nonce.value)
+            }
+        ) throw TurnErrorAlreadyCommittedException()
         requireFrontier(revertClock, turnClock, mainTrackIndex, replayThrough, expectedLeaseId)
         val effectiveCommits = if (pendingDrafts != null) {
             require(commits.none { it is UnstableSnapshot }) {
@@ -681,9 +623,8 @@ public actual class InMemoryKodexAgentStorage private constructor(
         if (latestSettings()?.requestUserInputMode != RequestUserInputMode.AskUser) {
             throw AskUserDisabledException(agentId)
         }
-        val lastId = entries.maxOfOrNull { it.askId.value } ?: 0
-        check(lastId < Int.MAX_VALUE) { "Agent storage AskId is exhausted." }
-        val entry = AskUserEntry(AskId(lastId + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
+        check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
+        val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
         append(listOf(AskUserSnapshot(entries + entry)), timestamp)
         AskUserCreation(entry, created = true)
     }

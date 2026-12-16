@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstorage.postgres.eventrouter
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
+import io.github.stream29.kodex.agentstorage.cleanmodels.encode
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
@@ -88,7 +91,7 @@ public data class DynamicEventRecordPayload(
                 childAgentId = b.childAgentId,
                 outcome = b.outcome,
                 errorMessage = b.reason,
-                completionEventId = eventId,
+                completionEventId = DynamicEventId.Completed(b.childAgentId).encode(),
             )
             is DynamicEventBody.ScheduleFired -> StableScheduleEvent(
                 scheduleId = b.scheduleId,
@@ -139,8 +142,7 @@ public sealed interface DynamicEventBody {
     @SerialName("subagent_completed")
     public data class SubagentCompleted(
         @SerialName("child_agent_id") public val childAgentId: AgentId,
-        @SerialName("parent_agent_id") public val parentAgentId: AgentId,
-        @SerialName("completion_epoch") public val completionEpoch: Long,
+        @SerialName("parent_agent_id") public val parentAgentId: AgentId?,
         public val outcome: AgentCompletionOutcome,
         public val reason: String? = null,
     ) : DynamicEventBody

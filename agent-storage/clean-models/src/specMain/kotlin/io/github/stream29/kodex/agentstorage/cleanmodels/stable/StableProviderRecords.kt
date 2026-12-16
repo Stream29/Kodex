@@ -84,6 +84,7 @@ public data class StableContextCompaction(
     @SerialName("retained_items")
     override val retainedItems: List<CompactionRetainedItem> = emptyList(),
     override val handoff: SwitchBoundary? = null,
+    override val resume: Boolean = true,
 ) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {

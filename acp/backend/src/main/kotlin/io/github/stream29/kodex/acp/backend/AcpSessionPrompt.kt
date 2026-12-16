@@ -24,7 +24,7 @@ internal fun renderAcpHistoryReadInstruction(
         SELECT c.commit_index, c.ordinal, c.type,
                octet_length(c.payload_json) AS payload_bytes, left(c.payload_json, 240) AS preview
         FROM agent_commits c JOIN agents a USING (agent_id)
-        WHERE c.agent_id = ${agentId.value} AND a.cache_nonce = ${expectedRevertClock.value}
+        WHERE c.agent_id = ${agentId.value} AND a.revert_clock = ${expectedRevertClock.value}
           AND c.commit_index <= $upperBoundIndex
           AND (c.commit_index, c.ordinal) > (-1, -1)
           AND c.type NOT IN ('reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
@@ -36,9 +36,9 @@ internal fun renderAcpHistoryReadInstruction(
 
         To read the next page, replace `(-1, -1)` with the last returned `(commit_index, ordinal)`
         and check `truncated` before treating a short page as the end. If a page is empty, recheck
-        `agents.cache_nonce = ${expectedRevertClock.value}` and stop if the generation changed.
+        `agents.revert_clock = ${expectedRevertClock.value}` and stop if the generation changed.
         For full details (such as a patch diff or long output), query `agent_commits` with the same
-        `agent_id`, `a.cache_nonce = ${expectedRevertClock.value}`, `c.commit_index <= $upperBoundIndex`,
+        `agent_id`, `a.revert_clock = ${expectedRevertClock.value}`, `c.commit_index <= $upperBoundIndex`,
         and the exact `(c.commit_index, c.ordinal)`: read `payload_json` directly for small values,
         or slice large values starting at offset 1 with `substr(payload_json, offset, len)` to avoid
         `VALUE_TOO_LARGE` and `maxResultBytes`. Use `kodex agent sql --schema` for the schema.
@@ -106,10 +106,12 @@ internal fun renderAcpRuntimeStateDelta(prefix: AgentContextPrefix): String = bu
     when (prefix.requestUserInputMode) {
         RequestUserInputMode.AskUser -> {
             appendLine(
-                "- User questions are enabled (`AskUser` mode): `kodex ask` uses `KODEX_AGENT_ID` when no `--agent` is given. " +
-                    "For a synchronous question use `kodex ask create --wait` with `--json JSON` or `--stdin`; " +
-                    "the answer returns directly to that call. `kodex ask wait` only observes an existing question. " +
-                    "Without `--wait`, `kodex ask create` sends the answer to your mailbox.",
+                "- User questions are enabled (`AskUser` mode). See `kodex ask create --help` for the JSON fields and examples. " +
+                    "Use `kodex ask create --wait` when the call needs the answer directly; `kodex ask wait` only observes an existing question. " +
+                    "Without `--wait`, `kodex ask create` delivers the answer through your mailbox. " +
+                    "If your host actually offers `ask_question`, you may use its own input format for an asynchronous question; the answer comes through the mailbox, not as a direct tool result. " +
+                    "If the outcome is unknown, inspect `kodex ask list` or `kodex ask get` before creating another question; switching tools can create a duplicate. " +
+                    "If asking is denied, do not retry through another tool.",
             )
         }
         RequestUserInputMode.NoQuestion -> {

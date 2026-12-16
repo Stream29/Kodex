@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
+
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
@@ -290,8 +293,7 @@ public class InMemoryKodexSessionRepository internal constructor(
                 val wasCompleted = node.identity.parentAgentId != null && node.identity.completed
                 var nextEventId: String? = null
                 if (wasCompleted) {
-                    val nextEpoch = node.identity.completionEpoch + 1L
-                    node.identity = node.identity.copy(completionStatus = null, completionEpoch = nextEpoch)
+                    node.identity = node.identity.copy(completionStatus = null)
                     nextEventId = node.identity.completionEventId
                 }
                 val wasArchived = node.identity.parentAgentId == null && node.archivedAt != null
@@ -391,7 +393,6 @@ public class InMemoryKodexSessionRepository internal constructor(
             if (node.identity.parentAgentId != null && node.identity.completed) {
                 node.identity = node.identity.copy(
                     completionStatus = null,
-                    completionEpoch = node.identity.completionEpoch + 1L,
                 )
             }
             if (node.identity.parentAgentId == null && node.archivedAt != null) {
@@ -458,8 +459,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         val parent = store.agents.getValue(parentId)
         val previous = node.identity.completionStatus
         val transitioned = previous == null
-        val completionEpoch = node.identity.completionEpoch
-        val completionEventId = DynamicEventId.Completed(agentId, completionEpoch).encode()
+        val completionEventId = DynamicEventId.Completed(agentId).encode()
         if (transitioned) {
             node.identity = node.identity.copy(completionStatus = outcome)
             val epoch = parent.storage.currentHead().revertClock
@@ -478,7 +478,6 @@ public class InMemoryKodexSessionRepository internal constructor(
         return AgentCompletionResult(
             outcome = previous ?: outcome,
             transitioned = transitioned,
-            completionEpoch = completionEpoch,
             completionEventId = completionEventId,
         ) to if (transitioned) parent.storage.getWorkspace() else null
     }
@@ -493,16 +492,13 @@ public class InMemoryKodexSessionRepository internal constructor(
             if (!node.identity.completed) {
                 return@locked AgentReopenResult(
                     transitioned = false,
-                    completionEpoch = node.identity.completionEpoch,
                     completionEventId = node.identity.completionEventId,
                 ) to null
             }
             node.pendingMutex.withLock {
-                val nextEpoch = node.identity.completionEpoch + 1L
-                node.identity = node.identity.copy(completionStatus = null, completionEpoch = nextEpoch)
+                node.identity = node.identity.copy(completionStatus = null)
                 AgentReopenResult(
                     transitioned = true,
-                    completionEpoch = nextEpoch,
                     completionEventId = node.identity.completionEventId,
                 ) to node.storage.getWorkspace()
             }
@@ -560,7 +556,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         } else null
         val updated = storage.getCommitAtOrBefore(latest)?.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
         val lifecycle = SessionLifecycle.fromFacts(archivedAt, store.hasSchedulesLocked(id))
-        val frontierError = storage.currentFrontierKind().isError
+        val frontierError = storage.durableState() is AgentState.Completed.Failure
         val hasLease = isRunning(id)
         return object : KodexSessionEntry {
             override val rootAgentId = id
@@ -679,6 +675,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         suspend fun SessionNode.summary(): StoredAgentSummary {
             val (cwd, provider) = storage.getExecutionBinding()
             val latest = storage.latestIndex()
+            val phase = storage.durableState()
             val name = if (identity.parentAgentId == null) sessionName
                 else if (latest >= 0) storage.getSettingsAtOrNull(latest)?.name else null
             return StoredAgentSummary(
@@ -688,7 +685,8 @@ public class InMemoryKodexSessionRepository internal constructor(
                 providerConfig = provider,
                 updatedAt = storage.getCommitAtOrBefore(latest)?.createdAt,
                 createdAt = if (latest >= 0) storage.getCommitExact(0).firstOrNull()?.createdAt else null,
-                frontierKind = storage.currentFrontierKind(),
+                hasError = phase is AgentState.Completed.Failure,
+                awaitingEvent = phase is AgentState.AwaitPending,
                 hasPendingAsk = storage.hasPendingAsk(),
             )
         }
@@ -734,10 +732,10 @@ public class InMemoryKodexSessionRepository internal constructor(
         store.roots.value.map { id ->
             val node = root(id)
             val entry = node.toEntry()
-            val frontier = node.storage.currentFrontierKind()
+            val frontier = node.storage.durableState()
             val ask = node.storage.hasPendingAsk()
-            val waiting = frontier.isAwaitPending
-            val hasError = frontier.isError
+            val waiting = frontier is AgentState.AwaitPending
+            val hasError = frontier is AgentState.Completed.Failure
             val lifecycle = SessionLifecycle.fromFacts(node.archivedAt, id in targets)
             val acp = entry.providerConfig as? AgentProviderConfig.Acp
             UnifiedSessionEntry(
@@ -762,15 +760,14 @@ public class InMemoryKodexSessionRepository internal constructor(
         }
 
         override suspend fun beginTurn(
-            leaseId: String?,
             expectedTurnClock: TurnClock?,
-            confirmedClosedLeaseId: String?,
+            verifyLease: (() -> Unit)?,
         ) = node.pendingMutex.withLock {
-            storage.beginTurn(leaseId, expectedTurnClock, confirmedClosedLeaseId)
+            storage.beginTurn(expectedTurnClock, verifyLease)
         }
 
-        override suspend fun stopTurn(turnClock: TurnClock, leaseId: String) =
-            node.pendingMutex.withLock { storage.stopTurn(turnClock, leaseId) }
+        override suspend fun stopTurn(turnClock: TurnClock) =
+            node.pendingMutex.withLock { storage.stopTurn(turnClock) }
 
         override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant) =
             mutation {
@@ -1035,6 +1032,11 @@ public class InMemoryKodexSessionRepository internal constructor(
             }
         }
     }
+}
+
+private suspend fun InMemoryKodexAgentStorage.durableState(): AgentState {
+    val head = currentHead()
+    return getStateAt(head.revertClock, head.headIndex)
 }
 
 /** Creates a repository with no per-Agent coroutine scopes or resident runtime table. */

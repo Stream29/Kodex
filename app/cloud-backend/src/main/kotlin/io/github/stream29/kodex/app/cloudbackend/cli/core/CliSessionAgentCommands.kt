@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.CliAskAddress
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
@@ -311,8 +312,7 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskGet) { args ->
         args.operands(1)
-        val target = agentOrDefaultTarget(args)
-        val askId = parseAskId(args.operand(0, "ask-id"))
+        val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
         val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
         cliJson(projectAskUserEntryJson(target, entry, epoch))
@@ -320,8 +320,7 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskAnswer) { args ->
         args.operands(1)
-        val target = agentOrDefaultTarget(args)
-        val askId = parseAskId(args.operand(0, "ask-id"))
+        val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
         val rawEpoch = args.option("--expected-epoch") ?: cliUsage("Missing required --expected-epoch.")
         val expectedEpochValue = rawEpoch.toLongOrNull()?.takeIf { it >= 0L }
             ?: cliUsage("--expected-epoch must be a non-negative integer.")
@@ -335,10 +334,10 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
             }
             buildJsonObject {
                 put("agent_id", target.value)
-                put("ask_id", answered.askId.value)
+                put("ask_id", CliAskAddress(target.value, answered.askId.value).toString())
                 put("expected_epoch", expectedEpoch.value)
                 if (resolvedEventId == null) put("resolved_event_id", JsonNull) else put("resolved_event_id", resolvedEventId)
-                put("entry", CliJson.encodeToJsonElement(AskUserEntry.serializer(), answered))
+                put("entry", projectAskUserEntryJson(target, answered, expectedEpoch))
             }
         }
     }
@@ -362,6 +361,7 @@ private fun projectAskUserEntryJson(
     }
     return buildJsonObject {
         for ((key, value) in base) put(key, value)
+        put("ask_id", CliAskAddress(agentId.value, entry.askId.value).toString())
         put("expected_epoch", currentRevertClock.value)
         if (resolvedEventId != null) put("resolved_event_id", resolvedEventId) else put("resolved_event_id", JsonNull)
     }
@@ -559,7 +559,7 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     put("parent_agent_id", reply.parentAgentId.value)
                     put("agent_id", reply.agentId.value)
                     put("submitted", true)
-                    put("completion_event_id", reply.completionEventId ?: DynamicEventId.Completed(reply.agentId, 0L).encode())
+                    put("completion_event_id", reply.completionEventId ?: DynamicEventId.Completed(reply.agentId).encode())
                 }
                 is SubagentSpawnResult.Rejected -> throw mapSubagentSpawnRejection(reply.reason)
                 is SubagentSpawnResult.Partial -> throw CliSubagentPartialException(reply)
@@ -1038,13 +1038,13 @@ internal fun CliContext.callerSourceOrNull(): SessionSpawnSource? = when (identi
     }
 }
 
-private fun parseTerminalRef(raw: String): EnvironmentTerminalRef =
+internal fun parseTerminalRef(raw: String): EnvironmentTerminalRef =
     runCatching { EnvironmentTerminalRef(raw) }
-        .getOrElse { cliUsage("Invalid terminal-id '$raw': expected 128-bit base64url reference.") }
+        .getOrElse { cliUsage("Invalid terminal-id '$raw': expected AGENT:LOCAL, cli:LOCAL, or an existing opaque reference.") }
 
-private fun parseAskId(raw: String): AskId {
-    val value = raw.toIntOrNull()?.takeIf { it > 0 } ?: cliUsage("ask-id must be a positive integer.")
-    return AskId(value)
+internal fun parseAskAddress(raw: String): Pair<AgentId, AskId> {
+    val address = CliAskAddress.parse(raw) ?: cliUsage("ASK-ID must have the form AGENT:LOCAL.")
+    return AgentId(address.agent) to AskId(address.local)
 }
 
 private fun parseScheduleTrigger(args: CliArguments, required: Boolean): ScheduleTriggerSpec? {

@@ -78,8 +78,11 @@ private class TurnWatchdogImpl(
             val cancelling = expiredTurn?.phase == TurnPhase.Cancelling
             val recovery: TurnControl? = if (expiredTurn == null) {
                 null
+            } else if (matchedTurnClock == null || matchedTurnClock != snapshot.frontier.turnClock) {
+                // An unissued or superseded lease cannot settle or recover a different turn.
+                null
             } else if (cancelling) {
-                val stopSettled = matchedTurnClock != null && snapshot.lastErrorTurnClock == matchedTurnClock
+                val stopSettled = snapshot.lastErrorTurnClock == matchedTurnClock
                 if (stopSettled) {
                     null
                 } else {

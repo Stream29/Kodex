@@ -56,6 +56,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -234,12 +235,12 @@ private fun SessionExecutionRuntimeField(
                 if (awaitingReply) {
                     SessionStatusBadge("Awaiting reply", colors.primaryContainer, colors.onPrimaryContainer)
                 }
-                when (agentState) {
-                    is AgentStateSnapshot.Error ->
+                when (agentState.value) {
+                    is AgentStateValue.Completed.Failure ->
                         SessionStatusBadge("Error", colors.errorContainer, colors.onErrorContainer)
-                    is AgentStateSnapshot.AwaitPending ->
+                    is AgentStateValue.AwaitPending ->
                         SessionStatusBadge("Awaiting event", colors.primaryContainer, colors.onPrimaryContainer)
-                    is AgentStateSnapshot.ToolPending ->
+                    is AgentStateValue.ToolPending ->
                         SessionStatusBadge("Pending tools", colors.secondaryContainer, colors.onSecondaryContainer)
                     else -> Unit
                 }

@@ -79,10 +79,11 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 private val runtimeHostLogger = KotlinLogging.logger {}
-private val inMemoryTerminalRefCounter = AtomicLong(0L)
+private val inMemoryTerminalRefClocks = ConcurrentHashMap<AgentId, AtomicLong>()
 private val inMemoryAwaitIdCounter = AtomicLong(0L)
 
 /** Source-compatible name for hosts using the original runtime assembly API. */
@@ -841,7 +842,9 @@ internal class RuntimeProviderHost(
                     commitIndex = null,
                 )
             } else {
-                val ref = EnvironmentTerminalRef.fromSequence(inMemoryTerminalRefCounter.incrementAndGet())
+                val sequence = inMemoryTerminalRefClocks.computeIfAbsent(agentId) { AtomicLong() }
+                    .updateAndGet { current -> Math.incrementExact(current) }
+                val ref = EnvironmentTerminalRef.forAgent(agentId.value, sequence)
                 val bound = pending.copy(terminalId = ref, dispatchTicket = dispatchTicket)
                 val idx = mutableStorage.replacePendingIfAt(
                     revertClock = current.revertClock,

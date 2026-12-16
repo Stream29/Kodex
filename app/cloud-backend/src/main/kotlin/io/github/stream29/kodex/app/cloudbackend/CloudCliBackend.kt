@@ -180,12 +180,12 @@ internal class CloudCliBackend(
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
-            settings = settings,
+            settings = settings.copy(name = services.sessionRepository.getAgentName(agentId).orEmpty()),
             running = status.active,
             tokenMeta = meta,
             completionStatus = completion,
             lifecycle = lifecycle,
-            hasError = state == AgentState.Error,
+            hasError = state is AgentState.Completed.Failure,
             revertClock = head.revertClock,
             active = status.active,
             turnClock = status.turnClock.value,

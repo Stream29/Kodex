@@ -111,7 +111,7 @@ internal class KodexToolRuntime(
         }
         val dispatchTicket = pending.dispatchTicket ?: Uuid.random().toString()
         val now = clock.now()
-        // Step 1 (§四.4): Durably allocate terminal_ref_seq UUIDv8 + preparing ticket BEFORE remote/local spawn.
+        // Durably bind the terminal address and preparing ticket before dispatch.
         val prepareDeadline = now + 60.seconds
         val bound = bindPendingSpawnTerminal(pending, dispatchTicket, environmentId, prepareDeadline)
         val boundPending = bound.updatedPending

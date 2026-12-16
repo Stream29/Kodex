@@ -142,6 +142,11 @@ public enum class AgentCommitType(
     @SerialName("turn_aborted")
     TurnAborted("turn_aborted", AgentCommitFamily.Index),
 
+    @SerialName("agent_completed")
+    AgentCompleted("agent_completed", AgentCommitFamily.Index),
+    @SerialName("agent_reopened")
+    AgentReopened("agent_reopened", AgentCommitFamily.Index),
+
     @SerialName("llm_request_meta_usage")
     LlmRequestMetaUsage("llm_request_meta_usage", AgentCommitFamily.LlmRequestMeta),
 
@@ -335,6 +340,8 @@ public sealed interface AgentCommit {
             is StableSummaryCompaction -> if (handoff != null) AgentCommitType.SwitchBoundary else AgentCommitType.SummaryCompaction
             is StableSwitchHandoff -> AgentCommitType.SwitchHandoff
             is StableTurnAborted -> AgentCommitType.TurnAborted
+            is StableAgentCompleted -> AgentCommitType.AgentCompleted
+            is StableAgentReopened -> AgentCommitType.AgentReopened
             is StableReasoning -> AgentCommitType.Reasoning
             is StableSpawnTerminal -> AgentCommitType.ToolSpawnTerminal
             is StableAwait -> AgentCommitType.ToolAwaitEvent
@@ -416,7 +423,11 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is StableError -> json.encodeToString(StableError.serializer(), this)
         is IndexCommit -> json.encodeToString(IndexCommit.serializer(), this)
         is WorkCommit -> json.encodeToString(WorkCommit.serializer(), this)
-        is KodexAgentSettings -> json.encodeToString(KodexAgentSettings.serializer(), this)
+        is KodexAgentSettings -> {
+            val fields = json.encodeToJsonElement(KodexAgentSettings.serializer(), this)
+                as kotlinx.serialization.json.JsonObject
+            kotlinx.serialization.json.JsonObject(fields - "name").toString()
+        }
         is StableSwitchHandoff -> json.encodeToString(StableSwitchHandoff.serializer(), this)
         is LlmRequestMeta -> json.encodeToString(LlmRequestMeta.serializer(), this)
         is UnstableSnapshot -> json.encodeToString(UnstableEventListSerializer, events)

@@ -138,11 +138,15 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     when (mode) {
         RequestUserInputMode.AskUser -> {
             appendLine(
-                "- Use `kodex ask create` (`--json` / `--stdin`) to ask asynchronously, then `await_event` for the mailbox answer. " +
-                    "Use `kodex ask list` or `kodex ask get` to inspect existing questions. " +
+                "- Use `kodex ask create` to ask asynchronously, then `await_event` for the mailbox answer. " +
+                    "See `kodex ask create --help` for the JSON fields and examples. " +
+                    "If the outcome is unknown, inspect existing questions with `kodex ask list` or `kodex ask get` before creating another. " +
                     "In scripts, `kodex ask create --wait` returns the answer directly; `kodex ask wait` only observes an existing question.",
             )
-            appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
+            appendLine(
+                "- Pass through a user-provided answer with `kodex ask answer ASK-ID --expected-epoch EPOCH --json JSON`; never invent one. " +
+                    "Use the full `ask_id` (`AGENT:LOCAL`) and `expected_epoch` from the same question. See `kodex ask answer --help` for the answer JSON.",
+            )
         }
         RequestUserInputMode.NoQuestion -> {
             appendLine("- User questions are disabled (`NoQuestion` mode): do NOT ask the user questions or invoke external question prompts; proceed autonomously within existing authorization.")

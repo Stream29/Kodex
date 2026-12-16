@@ -29,10 +29,12 @@ import io.github.stream29.kodex.agentstate.contract.SwitchPendingSettlementPrepa
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.canRequestLlm
+import io.github.stream29.kodex.agentstate.contract.canPark
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isLatestStateTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentReopened
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
@@ -113,6 +115,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -227,31 +231,20 @@ private class ComposedRuntime(
         var failure: Throwable? = null
         val worker = async(start = CoroutineStart.LAZY) {
             val initial = TurnState.Active(leaseId)
-            val barrier = storage.currentTurnBarrier()
-            val confirmedClosedLeaseId = if (barrier.isActive && barrier.activeLeaseId != null) {
-                val recovery = store.inspectTurnRecoveryState(agentId)
-                if ((recovery.retainedState == null || recovery.retainedState?.leaseId == leaseId) &&
-                    !recovery.hasActiveClaim &&
-                    (recovery.liveTurn == null || recovery.liveTurn?.leaseId == leaseId)
-                ) {
-                    barrier.activeLeaseId
-                } else {
-                    null
-                }
-            } else {
-                null
-            }
-            val (_, frontier) = storage.beginTurn(
-                leaseId = leaseId.value,
-                expectedTurnClock = barrier.turnClock,
-                confirmedClosedLeaseId = confirmedClosedLeaseId,
-            )
-            release.boundTurnClock = frontier.turnClock
-            if (!store.transitionTurnState(agentId, initial, initial.copy(turnClock = frontier.turnClock))) {
+            val previous = storage.currentMainTrackFrontier().turnClock
+            check(previous.value < Long.MAX_VALUE) { "Agent $agentId turn clock is exhausted." }
+            val proposed = TurnClock(previous.value + 1)
+            if (!store.transitionTurnState(agentId, initial, initial.copy(turnClock = proposed))) {
                 val live = store.getTurnState(agentId) as? TurnState.Active
                 if (live?.leaseId == leaseId && live.phase == TurnPhase.Cancelling) throw TurnStopRequested()
                 throw TurnOwnershipLost()
             }
+            val (_, frontier) = storage.beginTurn(expectedTurnClock = previous) {
+                // PG's short row-locked callback must not outlive the Redis request budget.
+                val live = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
+                if (live?.leaseId != leaseId || live.turnClock != proposed) throw TurnOwnershipLost()
+            }
+            release.boundTurnClock = frontier.turnClock
             onLeaseAcquired()
             controls.refresh()
             val host = RuntimeProviderHost(
@@ -558,12 +551,12 @@ private class ComposedRuntime(
     private suspend fun closePgTurnBestEffort(turnClock: TurnClock?, leaseId: TurnLeaseId) {
         if (turnClock == null) return
         try {
-            storage.stopTurn(turnClock, leaseId.value)
+            storage.stopTurn(turnClock)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             logger.warn(failure) {
-                "Failed to close PG turn barrier for agent $agentId turnClock=${turnClock.value} lease=$leaseId; deferred to scanner."
+                "Failed to settle stop for agent $agentId turnClock=${turnClock.value} lease=$leaseId; deferred to scanner."
             }
         }
     }
@@ -624,7 +617,7 @@ private class ComposedRuntime(
             if (preservedAcpContinuation != null) {
                 add(preservedAcpContinuation)
             }
-            add(StableError(message, stopCommandId = stopCommandId))
+            add(StableError(message, stopCommandId, frontier.turnClock.value, frontier.revertClock.value))
         }
         if (kind == "stop" || kind == "fail_turn") {
             AcpWaitLifecycle(storage, store, agentId, leaseId, dependencies.clock)
@@ -820,7 +813,7 @@ private class ComposedRuntime(
         }
 
         private suspend fun requireResumeReplay(phase: AgentState, frontier: MainTrackFrontier) {
-            if (phase == AgentState.Error &&
+            if (phase is AgentState.Completed.Failure &&
                 !storage.errorPredecessorAt(frontier.revertClock, frontier.mainTrackIndex).canResumeFromErrorPredecessor
             ) {
                 throw RejectedControl("PRECONDITION_FAILED", "Cannot resume after an error without a resumable predecessor state.")
@@ -828,7 +821,7 @@ private class ComposedRuntime(
         }
 
         private suspend fun requireCompactReplay(phase: AgentState, frontier: MainTrackFrontier) {
-            if (phase == AgentState.Error &&
+            if (phase is AgentState.Completed.Failure &&
                 !storage.errorPredecessorAt(frontier.revertClock, frontier.mainTrackIndex).canCompactFromErrorPredecessor
             ) {
                 throw RejectedControl("PRECONDITION_FAILED", "Cannot compact after an error without replayable history.")
@@ -836,7 +829,7 @@ private class ComposedRuntime(
         }
 
         private suspend fun clearStalePendingUnderError(phase: AgentState, frontier: MainTrackFrontier): MainTrackFrontier {
-            if (phase != AgentState.Error || frontier.mainTrackIndex < 0) return frontier
+            if (phase !is AgentState.Completed.Failure || frontier.mainTrackIndex < 0) return frontier
             if (pendingAt(frontier).isEmpty()) return frontier
             val commits = buildList<AgentCommit> {
                 add(UnstableSnapshot(emptyList()))
@@ -1081,6 +1074,33 @@ private class ComposedRuntime(
                         ) throw e
                         e
                     }
+                    val resumeRejection = if (command is TurnControl.Resume && validEpoch) {
+                        try {
+                            if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
+                            if (stillNeedsResume(command, frontier) &&
+                                (command.interruptedAtIndex == null || !phase.canPark) &&
+                                phase !is AgentState.AwaitPending
+                            ) {
+                                requireResumeReplay(phase, frontier)
+                                clearStalePendingUnderError(phase, frontier)
+                                if (phase is AgentState.ToolPending) host.clearInterruptedPending(provider(), includeAwaits = false)
+                                val ready = host.currentFrontier()
+                                val readyPhase = storage.getStateAt(ready.revertClock, ready.mainTrackIndex)
+                                if (readyPhase.canRequestLlm || readyPhase is AgentState.Completed) {
+                                    val alreadyRecorded = storage.getLastCommitsIn(
+                                        0..ready.mainTrackIndex, setOf(AgentCommitType.AgentReopened), limit = 1,
+                                        expectedRevertClock = ready.revertClock,
+                                    ).lastOrNull()?.commit as? StableAgentReopened
+                                    if (alreadyRecorded?.commandId != command.commandId) {
+                                        host.commit(ready, listOf(StableAgentReopened(command.commandId)))
+                                    }
+                                }
+                            }
+                            null
+                        } catch (rejection: RejectedControl) {
+                            rejection
+                        }
+                    } else null
                     try {
                         if (!controls.dequeue(snapshot, command, selection)) continue
                     } catch (e: CancellationException) {
@@ -1111,6 +1131,7 @@ private class ComposedRuntime(
                     var reverted = false
                     var reconfigured = false
                     try {
+                        if (resumeRejection != null) throw resumeRejection
                         if (unavailable != null) throw unavailable
                         when (command) {
                             is TurnControl.Steer -> {
@@ -1147,7 +1168,7 @@ private class ComposedRuntime(
                                     continue
                                 }
                                 var preWriteIndex = frontier.mainTrackIndex
-                                if (phase == AgentState.Error) {
+                                if (phase is AgentState.Completed.Failure) {
                                     preWriteIndex = clearStalePendingUnderError(phase, frontier).mainTrackIndex
                                 }
                                 val steerSourceIds = command.sourceEventId?.let { mapOf(0 to it) }.orEmpty()
@@ -1209,17 +1230,12 @@ private class ComposedRuntime(
                                 continue
                             }
                             is TurnControl.Resume -> {
-                                if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
-                                if (!stillNeedsResume(command, frontier)) continue
-                                requireResumeReplay(phase, frontier)
-                                clearStalePendingUnderError(phase, frontier)
                                 if (command.interruptedAtIndex != null) observation?.recovery()
-                                if (phase is AgentState.ToolPending) host.clearInterruptedPending(provider(), includeAwaits = false)
                                 val postFrontier = host.currentFrontier()
                                 val postPhase = storage.getStateAt(postFrontier.revertClock, postFrontier.mainTrackIndex)
                                 completedLlmFinish = false
                                 completionReminderPending = false
-                                if (postPhase.canRequestLlm) {
+                                if (postPhase == AgentState.Resuming) {
                                     continuation = true
                                     resumeReason = mergeResumeReason(resumeReason, command.reason)
                                     dispatchTools = false
@@ -1378,11 +1394,12 @@ private class ComposedRuntime(
                 }
 
                 val reminderEligiblePhase = phase != AgentState.Empty && phase !is AgentState.ToolPending &&
-                    phase !is AgentState.AwaitPending && phase != AgentState.Error
+                    phase !is AgentState.AwaitPending && phase !is AgentState.Completed.Failure
                 if (completionReminderPending && !reminderEligiblePhase) {
                     completionReminderPending = false
                 }
-                val runNormalSample = continuation && phase.canRequestLlm
+                val runNormalSample = phase.canRequestLlm &&
+                    (continuation || phase == AgentState.Resuming)
                 val runCompletionReminder = !runNormalSample && isSubagent && completionReminderPending && reminderEligiblePhase
                 if (runNormalSample || runCompletionReminder) {
                     if (storage.getSettingsAt(frontier.mainTrackIndex).runner is AgentRunnerSettings.Acp) host.acp.recover()
@@ -1474,7 +1491,7 @@ private class ComposedRuntime(
                                 beforeInputs = null
                                 dispatchTools = hasNewTools
                                 obligation = ContinuationObligation.None
-                                completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
+                                completedLlmFinish = next != AgentState.Empty && next !is AgentState.Completed.Failure &&
                                     !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
                             }
                             RequestFinish.Skipped -> {
@@ -1513,7 +1530,7 @@ private class ComposedRuntime(
                                 dispatchTools = hasNewTools
                                 obligation = ContinuationObligation.None
                                 if (isSubagent) {
-                                    completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
+                                    completedLlmFinish = next != AgentState.Empty && next !is AgentState.Completed.Failure &&
                                         !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
                                 }
                             }
@@ -1536,8 +1553,11 @@ private class ComposedRuntime(
                         continue
                     }
                 }
+                if (!phase.canPark && phase != AgentState.Empty && ranTurn) {
+                    error("Execution cannot park in phase $phase.")
+                }
                 if (finishIfIdle()) {
-                    release.parked = phase is AgentState.AwaitPending || phase == AgentState.Error
+                    release.parked = phase is AgentState.AwaitPending || phase is AgentState.Completed.Failure
                     return
                 }
                 controls.refresh()

@@ -200,6 +200,11 @@ public fun JdbcTransaction.collectExpiredEventsAndAwaitsInTx(
             FROM dynamic_events d
             WHERE d.occurred_at IS NOT NULL
               AND d.deadline <= ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM agents a
+                  WHERE a.agent_id::text = split_part(d.event_id, ':', 2)
+                    AND d.event_id = format('agent:%s:stopped:%s', a.agent_id, a.turn_clock)
+              )
               AND NOT EXISTS (SELECT 1 FROM event_interests i WHERE i.event_id = d.event_id)
               AND NOT EXISTS (SELECT 1 FROM pg_wakeup_outbox o WHERE o.event_id = d.event_id)
             ORDER BY d.deadline ASC, d.event_id COLLATE "C" ASC

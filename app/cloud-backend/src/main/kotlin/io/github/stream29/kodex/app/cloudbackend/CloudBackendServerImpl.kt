@@ -24,7 +24,7 @@ import java.sql.Connection
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
 import io.github.stream29.kodex.agentstorage.postgres.scanUnclosedTurnAgents
-import io.github.stream29.kodex.agentstorage.postgres.stopAgentTurnIfLeaseMatches
+import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
@@ -660,7 +660,7 @@ internal suspend fun reconcileUnclosedTurnsOnce(
         if (page.isEmpty()) break
         cursor = page.last().agentId
         for (row in page) {
-            if (reconcileUnclosedTurn(database, turnStore, row.agentId, row.activeLeaseId)) sealed++
+            if (reconcileUnclosedTurn(database, turnStore, row.agentId, row.turnClock)) sealed++
         }
     } while (page.size == batchLimit)
     return sealed
@@ -670,7 +670,7 @@ private suspend fun reconcileUnclosedTurn(
     database: PostgresDatabase,
     turnStore: TurnStore,
     agentId: AgentId,
-    activeLeaseId: String,
+    turnClock: io.github.stream29.kodex.agentstorage.contract.TurnClock,
 ): Boolean {
     currentCoroutineContext().ensureActive()
     return try {
@@ -679,13 +679,13 @@ private suspend fun reconcileUnclosedTurn(
         if (recovery.liveTurn != null || recovery.retainedState != null || recovery.hasActiveClaim) {
             false
         } else {
-            database.stopAgentTurnIfLeaseMatches(agentId, activeLeaseId)?.transitioned == true
+            database.settleAgentStop(agentId, turnClock)
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
         serverLogger.warn(failure) {
-            "Failed to reconcile unclosed turn agent=${agentId.value} lease=$activeLeaseId; will retry."
+            "Failed to reconcile unclosed turn agent=${agentId.value} turn=${turnClock.value}; will retry."
         }
         false
     }

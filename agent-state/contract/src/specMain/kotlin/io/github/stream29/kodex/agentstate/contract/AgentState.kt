@@ -1,10 +1,15 @@
 package io.github.stream29.kodex.agentstate.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentCompleted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stateFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -15,8 +20,10 @@ public sealed interface AgentState {
     public data object Empty : AgentState
     public data object UserMessage : AgentState
     public data object AssistantCommentary : AgentState
-    public data object AssistantFinal : AgentState
-    public data object Error : AgentState
+    public sealed interface Completed : AgentState {
+        public data object Success : Completed
+        public data class Failure(public val reason: String?, public val cancelled: Boolean) : Completed
+    }
 
     /** A mixed pending batch stays in this phase until the last ordinary record is settled. */
     public data class ToolPending(public val events: List<PendingRecord>) : AgentState {
@@ -32,35 +39,29 @@ public sealed interface AgentState {
     }
 
     public data object ToolCompleted : AgentState
-    public data object Compacted : AgentState
+    public data object Resuming : AgentState
 }
 
-public val AgentState.frontierKind: ExecutionFrontierKind
-    get() = when (this) {
-        AgentState.Empty -> ExecutionFrontierKind.Empty
-        AgentState.UserMessage -> ExecutionFrontierKind.UserMessage
-        AgentState.AssistantCommentary -> ExecutionFrontierKind.AssistantCommentary
-        AgentState.AssistantFinal -> ExecutionFrontierKind.AssistantFinal
-        AgentState.Error -> ExecutionFrontierKind.Error
-        is AgentState.ToolPending -> ExecutionFrontierKind.ToolPending
-        is AgentState.AwaitPending -> ExecutionFrontierKind.AwaitPending
-        AgentState.ToolCompleted -> ExecutionFrontierKind.ToolCompleted
-        AgentState.Compacted -> ExecutionFrontierKind.Compacted
-    }
-
 public val AgentState.canRequestLlm: Boolean
-    get() = frontierKind.canRequestLlm
+    get() = this == AgentState.UserMessage || this == AgentState.AssistantCommentary ||
+        this == AgentState.ToolCompleted || this == AgentState.Resuming
+
+public val AgentState.canPark: Boolean
+    get() = this is AgentState.Completed || this is AgentState.AwaitPending
 
 public val AgentState.canCompact: Boolean
-    get() = frontierKind.canCompact
+    get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
 
-/** Whether `Resume` is eligible when an [AgentState.Error] frontier follows this non-error predecessor state. */
+/** Whether `Resume` is eligible from the history immediately before a failed execution. */
 public val AgentState.canResumeFromErrorPredecessor: Boolean
-    get() = this != AgentState.Error && canRequestLlm
+    get() = this !is AgentState.Completed.Failure && canRequestLlm
 
-/** Whether `Compact` is eligible when an [AgentState.Error] frontier follows this non-error predecessor state. */
+/** Whether `Compact` can replay the history immediately before a failed execution. */
 public val AgentState.canCompactFromErrorPredecessor: Boolean
-    get() = this != AgentState.Error && canCompact
+    get() = this !is AgentState.Completed.Failure && canCompact
+
+public val AgentState.canResume: Boolean
+    get() = canRequestLlm || this is AgentState.ToolPending || this == AgentState.Completed.Success
 
 public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: RevertClock, commitIndex: Int): Boolean =
     getLastCommitsIn(0..commitIndex, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
@@ -90,52 +91,55 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
     val latestState = getLastCommitsIn(
         range, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()
-    val state = when (
-        determineExecutionFrontierKind(
-            stateIndex = latestState?.index,
-            stateType = latestState?.commit?.commitType,
-            pendingIndex = pendingCommit?.index,
-            pending = pending,
-        )
+    val state = if (pending.isNotEmpty() &&
+        (latestState == null || latestState.commit.commitType !in PendingSealingTypes ||
+            checkNotNull(pendingCommit).index > latestState.index)
     ) {
-        ExecutionFrontierKind.Empty -> AgentState.Empty
-        ExecutionFrontierKind.UserMessage -> AgentState.UserMessage
-        ExecutionFrontierKind.AssistantCommentary -> AgentState.AssistantCommentary
-        ExecutionFrontierKind.AssistantFinal -> AgentState.AssistantFinal
-        ExecutionFrontierKind.Error -> AgentState.Error
-        ExecutionFrontierKind.ToolPending -> AgentState.ToolPending(pending)
-        ExecutionFrontierKind.AwaitPending -> AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
-        ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
-        ExecutionFrontierKind.Compacted -> AgentState.Compacted
+        if (pending.any { it !is PendingAwaitRecord }) AgentState.ToolPending(pending)
+        else AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
+    } else {
+        stateFromCommit(latestState?.commit)
     }
     return AgentStateAndPending(state, pending)
+}
+
+private val PendingSealingTypes = setOf(
+    AgentCommitType.Error, AgentCommitType.TurnAborted, AgentCommitType.AgentCompleted,
+)
+
+private fun stateFromCommit(commit: AgentCommit?): AgentState = when (commit) {
+    null -> AgentState.Empty
+    is StableAgentCompleted -> when (commit.outcome) {
+        AgentCompletionOutcome.Success -> AgentState.Completed.Success
+        AgentCompletionOutcome.Failure -> AgentState.Completed.Failure(commit.reason, false)
+    }
+    is StableError -> AgentState.Completed.Failure(commit.message, commit.stopCommandId != null)
+    is StableTurnAborted -> AgentState.Completed.Failure(commit.message ?: commit.rawStopReason, commit.reason == TurnAbortReason.Cancelled)
+    is StableContextCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
+    is StableSummaryCompaction -> if (commit.resume) AgentState.Resuming else AgentState.Completed.Success
+    is AgentCommit.Steerable -> AgentState.UserMessage
+    else -> when (commit.commitType) {
+        AgentCommitType.AssistantMessageFinal -> AgentState.Completed.Success
+        AgentCommitType.AssistantMessageCommentary, AgentCommitType.DeveloperMessage, AgentCommitType.Reasoning ->
+            AgentState.AssistantCommentary
+        AgentCommitType.AgentReopened -> AgentState.Resuming
+        else -> AgentState.ToolCompleted
+    }
 }
 
 /**
  * Projects the latest non-[AgentCommitType.Error] phase-bearing history state at or before
  * [commitIndex] in O(1), bounded by [commitIndex] and validated against [revertClock] without
  * inspecting the live head. Used to derive `Resume` / `Compact` capabilities for
- * [AgentState.Error] at the requested history position (`Compacted + Error` returns
- * [AgentState.Compacted]).
+ * [AgentState.Completed.Failure] at the requested history position.
  */
 public suspend fun KodexAgentStorage.errorPredecessorAt(revertClock: RevertClock, commitIndex: Int): AgentState {
     require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
     val latestNonError = getLastCommitsIn(
         0..commitIndex,
-        AgentCommitType.StateHistoryTypes - AgentCommitType.Error,
-        limit = 1,
+        AgentCommitType.StateHistoryTypes - setOf(AgentCommitType.Error, AgentCommitType.TurnAborted),
+        limit = 2,
         expectedRevertClock = revertClock,
-    ).lastOrNull()
-    return when (stateFrontierKind(latestNonError?.commit?.commitType)) {
-        ExecutionFrontierKind.Empty -> AgentState.Empty
-        ExecutionFrontierKind.UserMessage -> AgentState.UserMessage
-        ExecutionFrontierKind.AssistantCommentary -> AgentState.AssistantCommentary
-        ExecutionFrontierKind.AssistantFinal -> AgentState.AssistantFinal
-        ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
-        ExecutionFrontierKind.Compacted -> AgentState.Compacted
-        ExecutionFrontierKind.Error,
-        ExecutionFrontierKind.ToolPending,
-        ExecutionFrontierKind.AwaitPending,
-        -> error("Unexpected non-Error predecessor frontier for ${latestNonError?.commit?.commitType}.")
-    }
+    ).lastOrNull { (stateFromCommit(it.commit) as? AgentState.Completed.Failure) == null }
+    return stateFromCommit(latestNonError?.commit)
 }

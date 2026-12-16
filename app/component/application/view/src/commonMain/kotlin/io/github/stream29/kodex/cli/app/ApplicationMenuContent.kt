@@ -20,7 +20,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleSt
 import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.datetime.TimeZone
@@ -189,10 +189,10 @@ public actual fun ApplicationTabMenuContent(
             running -> add("Running")
         }
         if (askState is RequestUserInputState.Pending) add("Awaiting reply")
-        when (agentState) {
-            is AgentStateSnapshot.AwaitPending -> add("Awaiting event")
-            is AgentStateSnapshot.ToolPending -> add("Pending tools")
-            is AgentStateSnapshot.Error -> add("Error")
+        when (agentState?.value) {
+            is AgentStateValue.AwaitPending -> add("Awaiting event")
+            is AgentStateValue.ToolPending -> add("Pending tools")
+            is AgentStateValue.Completed.Failure -> add("Error")
             else -> if (tabHasError) add("Error")
         }
     }

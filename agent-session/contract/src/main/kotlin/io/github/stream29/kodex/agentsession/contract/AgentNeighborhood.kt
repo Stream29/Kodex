@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentsession.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import kotlin.time.Instant
 
@@ -29,9 +28,8 @@ public data class StoredAgentSummary(
     public val providerConfig: AgentProviderConfig,
     public val updatedAt: Instant?,
     public val createdAt: Instant? = null,
-    public val frontierKind: ExecutionFrontierKind = ExecutionFrontierKind.Empty,
+    public val hasError: Boolean = false,
+    public val awaitingEvent: Boolean = false,
     public val hasPendingAsk: Boolean = false,
 ) {
-    public val hasError: Boolean get() = frontierKind.isError
-    public val awaitingEvent: Boolean get() = frontierKind.isAwaitPending
 }

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventBody
@@ -58,12 +57,8 @@ internal fun CliHandlers.registerCliAskWaitCommands(
         }
     }
     command(CliCommandId.AskWait) { args ->
-        val raw = args.option("--ask")?.also { args.operands(0) } ?: run {
-            args.operands(1)
-            args.operand(0, "ask-id")
-        }
-        val ask = AskId(raw.toIntOrNull()?.takeIf { it > 0 } ?: cliUsage("ask-id must be a positive integer."))
-        val target = agentOrDefaultTarget(args)
+        args.operands(1)
+        val (target, ask) = parseAskAddress(args.operand(0, "ask-id"))
         waitRequest {
             val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, ask)
                 ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)

@@ -55,8 +55,22 @@ history into a new independent Session. The JSON result contains the new
 Successful calls print `{"ok":true,"result":...}`. Execution failures return a
 nonzero exit code and one JSON error on stdout. If the result is `unknown`, check
 what happened before retrying. `session delete --session ID` is permanent and
-does not ask for confirmation. Run `kodex session --help`, `kodex agent --help`
-and `kodex ask answer --help` for the full argument list.
+does not ask for confirmation. Run `kodex session --help` and `kodex agent --help`
+for the full argument lists.
+
+### Structured questions
+
+See `kodex ask create --help` and `kodex ask answer --help` for JSON fields
+and matching examples. Use `--json` or `--stdin`, not both. By default,
+`ask create` returns a receipt and the answer is delivered to the Agent's
+mailbox. Use `ask create --wait` to receive the answer in the same call;
+`ask wait` only observes an existing question.
+
+For `ask get`, `ask answer`, and `ask wait`, pass the full `ask_id`
+(`AGENT:LOCAL`) without `--agent`. For `ask answer`, also pass
+`--expected-epoch` from the `expected_epoch` in the same receipt or query
+result. If creation's outcome is unknown, inspect `ask list` or `ask get`
+before creating another question.
 
 ### ACP prompts
 
@@ -109,29 +123,25 @@ zone. Create new schedules from the CLI.
 ### Wait for an event
 
 ```sh
-kodex event await --json '{"events":[{"type":"acp_session_stopped","acp_session_id":12},{"type":"timeout","duration_ms":300000}]}'
+kodex event await --event agent:12:stopped:7 --timeout 300
 ```
 
-The command waits for any listed condition. Supported targets are a terminal
-(`terminal_id`, the `ref` returned by `kodex terminal spawn`), an ACP turn
-(`acp_session_id`, optionally `expected_turn_id`), a built-in Agent (`agent_id`,
-optionally `expected_cache_nonce`), and a user answer (`agent_id` and `ask_id`).
-An `expected_cache_nonce` requires a newer cache epoch as well as a stopped Agent.
-Already-satisfied conditions return immediately. Use `--stdin` to pass the same
-JSON from a pipe. Without a `timeout` event the wait has no deadline.
+Replace the example ID with an event ID from command output. Agent status returns
+stop event IDs for individual turns; terminal commands return `exited_event_id`;
+and Ask receipts return `resolved_event_id`. Repeat `--event` to wait for any one
+of several events. Outside an Agent invocation, omit `--timeout` to wait indefinitely.
 
-Both a triggered event and a timeout exit with code `0`. Inspect `triggered` and
-`timed_out` in the JSON result. If the stream disconnects, the CLI can reconnect
-without resetting the deadline. Terminal commands continue to handle starting,
-inspecting, writing to and stopping processes; use `event await` to wait.
-Built-in Agents should call the model tool `await_event` instead, so they release
-their running turn while parked.
+Inspect the JSON result even on exit code `0`: a timeout or retired event is not
+a successful occurrence. Reconnecting does not reset the deadline. Managed ACP
+can wait for its own notifications with `--timeout` and no explicit target.
+Built-in Agents should use the `await_event` model tool to release their running
+turn while waiting.
 
 ### Read-only SQL
 
 ```sh
 kodex agent sql --schema
-printf '%s\n' 'SELECT root_agent_id, name, cwd FROM session_catalog_view LIMIT 20' | kodex agent sql --stdin
+printf '%s\n' 'SELECT root_agent_id, name, cwd_environment, cwd_path FROM session_catalog_view LIMIT 20' | kodex agent sql --stdin
 ```
 
 SQL uses the selected local backend and does not take an Agent ID. `--schema`

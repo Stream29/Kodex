@@ -235,14 +235,13 @@ public class EventAwaitAttachmentStore(
         )
         val ready = registrations.firstReadyOrThrow()
         waitConnection.prepareStatement(
-            "SELECT 1 FROM agents WHERE agent_id = ? AND cache_nonce = ? AND turn_clock = ? AND active_lease_id = ?",
+            "SELECT 1 FROM agents WHERE agent_id = ? AND revert_clock = ? AND turn_clock = ?",
         ).use {
             it.setInt(1, agentId.value)
             it.setLong(2, epoch.value)
             it.setLong(3, turnClock.value)
-            it.setString(4, leaseId)
             if (!it.executeQuery().use { rs -> rs.next() }) {
-                throw DynamicEventException(DynamicEventErrorCode.StaleGeneration, "ACP host no longer owns this turn.")
+                throw DynamicEventException(DynamicEventErrorCode.StaleGeneration, "ACP host turn or history no longer matches.")
             }
         }
         val row = insertAttached(EventWaitMode.Acp, principal, attachHandle, rawEventIds, events.keys, timeoutDuration,

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -138,7 +139,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     val sourceTitle = if (checkNotNull(get(sourceAgentId)).parentAgentId == null) {
         readRootName(sourceAgentId)?.trim() ?: "Session $sourceAgentId"
     } else {
-        settings.name.trim().ifEmpty { "Agent #$sourceAgentId" }
+        readAgentName(sourceAgentId)?.trim() ?: "Agent #$sourceAgentId"
     }
     val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig, sessionName = "[fork] $sourceTitle")
     val target = targetAgent.value
@@ -146,6 +147,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(checkpoint, last))
     copyForkRangeLocked(target, rangeFilter)
     if (checkpoint > 0) carryForkSnapshotsLocked(source, target, checkpoint)
+    seedForkAskClock(target)
     invalidateForkContinuationLocked(target, rangeFilter)
     recomputeAgentExecution(targetAgent, isRoot = true)
     return AgentForkTxOutcome(
@@ -153,6 +155,25 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         settings = settings,
         groupChanges = setOf(settings.cwd),
     )
+}
+
+private fun JdbcTransaction.seedForkAskClock(target: Int) {
+    val jdbc = connection.connection as java.sql.Connection
+    jdbc.prepareStatement(
+        """
+        UPDATE agents SET ask_clock = (
+            SELECT COALESCE(MAX((entry->>'ask_id')::bigint), 0)
+            FROM agent_commits c CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN c.type = 'ask_user_snapshot' THEN c.payload_json::jsonb ELSE '[]'::jsonb END
+            ) entry
+            WHERE c.agent_id = ? AND c.type = 'ask_user_snapshot'
+        ) WHERE agent_id = ?
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, target)
+        stmt.setInt(2, target)
+        check(stmt.executeUpdate() == 1)
+    }
 }
 
 private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<Boolean>) {

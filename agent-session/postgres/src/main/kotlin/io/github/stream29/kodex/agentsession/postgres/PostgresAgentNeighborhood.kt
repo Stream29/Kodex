@@ -1,17 +1,18 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentstorage.postgres.completionOutcomeSql
+
+import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
+import io.github.stream29.kodex.agentstorage.postgres.rootAgentIdSql
+
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -36,15 +37,11 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             WITH selected AS (
                 SELECT a.agent_id,
                        a.parent_agent_id,
-                       a.root_agent_id,
                        ?::integer AS head_index,
                        (a.parent_agent_id IS NULL) AS is_root,
-                       rs.archived_at AS root_archived_at,
-                       (a.parent_agent_id IS NULL AND EXISTS (
-                           SELECT 1 FROM schedules sc WHERE sc.root_agent_id = rs.root_agent_id
-                       )) AS root_has_schedule
+                       a.archived_at AS root_archived_at,
+                       a.session_type
                 FROM agents a
-                LEFT JOIN sessions rs ON rs.root_agent_id = a.agent_id AND a.parent_agent_id IS NULL
                 WHERE a.agent_id = ?
             ), args AS (
                 SELECT ?::integer[] AS running, ?::boolean AS include_completed,
@@ -52,13 +49,13 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             ), children AS (
                 SELECT a.agent_id,
                        (
-                           NOT a.has_pending_ask
+                           NOT ${pendingAskSql("a.agent_id")}
                            AND NOT (a.agent_id = ANY(args.running))
-                           AND a.frontier_kind NOT IN ('await_pending', 'error')
+                           AND agent_history_frontier(a.agent_id) NOT IN ('await_pending', 'error')
                        ) AS tail
                 FROM selected CROSS JOIN args JOIN agents a
-                    ON a.root_agent_id = selected.root_agent_id AND a.parent_agent_id = selected.agent_id
-                WHERE args.include_children AND (args.include_completed OR a.completion_status IS NULL)
+                    ON a.parent_agent_id = selected.agent_id
+                WHERE args.include_children AND (args.include_completed OR ${completionOutcomeSql("a.agent_id")} IS NULL)
             ), ordered_tail AS (
                 SELECT c.agent_id, activity.created_at AS updated_at
                 FROM children c
@@ -77,33 +74,24 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 UNION ALL SELECT selected.agent_id FROM selected CROSS JOIN args WHERE NOT args.include_children
             )
             SELECT a.agent_id,
-                   a.root_agent_id,
+                   ${rootAgentIdSql("a.agent_id")},
                    a.parent_agent_id,
-                   a.completion_status,
+                   ${completionOutcomeSql("a.agent_id", "CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END")},
                    a.cwd_environment,
                    a.cwd_path,
                    a.provider_config,
-                   s.name,
-                   settings.payload_json,
+                   a.name,
                    activity.created_at,
                    origin.created_at,
-                   a.frontier_kind,
-                   a.has_pending_ask,
+                   agent_history_frontier(a.agent_id, CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END),
+                   ${pendingAskSql("a.agent_id", "CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END")},
                    (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
                    selected.is_root,
                    selected.root_archived_at,
-                   selected.root_has_schedule,
-                   a.completion_epoch
+                   selected.session_type
             FROM selected
             LEFT JOIN chosen ON TRUE
             LEFT JOIN agents a ON a.agent_id = chosen.agent_id
-            LEFT JOIN sessions s ON s.root_agent_id = a.agent_id AND a.parent_agent_id IS NULL
-            LEFT JOIN LATERAL (
-                SELECT payload_json FROM agent_commits
-                WHERE agent_id = a.agent_id AND type = ?
-                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
-                ORDER BY commit_index DESC, ordinal DESC LIMIT 1
-            ) settings ON a.parent_agent_id IS NOT NULL
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
@@ -125,20 +113,18 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             statement.setBoolean(4, includeCompleted)
             statement.setBoolean(5, includeChildren)
             if (idleLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, idleLimit)
-            statement.setString(7, AgentCommitType.SettingsSnapshot.wireName)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()
                 var parent: StoredAgentSummary? = null
                 var selected: StoredAgentSummary? = null
-                val hidden = rows.getLong(14).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                val selectedIsRoot = rows.getBoolean(15)
-                val rootArchivedAt = rows.getObject(16, OffsetDateTime::class.java)?.toInstant()?.let {
+                val hidden = rows.getLong(13).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val selectedIsRoot = rows.getBoolean(14)
+                val rootArchivedAt = rows.getObject(15, OffsetDateTime::class.java)?.toInstant()?.let {
                     Instant.fromEpochSeconds(it.epochSecond, it.nano)
                 }
-                val rootHasSchedule = rows.getBoolean(17)
                 val selectedSessionLifecycle = if (selectedIsRoot) {
-                    SessionLifecycle.fromFacts(rootArchivedAt, rootHasSchedule)
+                    PostgresSessionType.fromWireName(rows.getString(16)).rootLifecycle(rootArchivedAt)
                 } else {
                     null
                 }
@@ -146,10 +132,10 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                     val id = rows.getInt(1)
                     if (rows.wasNull()) continue
                     val parentId = rows.getInt(3).let { if (rows.wasNull()) null else AgentId(it) }
-                    val updatedAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.let {
+                    val updatedAt = rows.getObject(9, OffsetDateTime::class.java)?.toInstant()?.let {
                         Instant.fromEpochSeconds(it.epochSecond, it.nano)
                     }
-                    val createdAt = rows.getObject(11, OffsetDateTime::class.java)?.toInstant()?.let {
+                    val createdAt = rows.getObject(10, OffsetDateTime::class.java)?.toInstant()?.let {
                         Instant.fromEpochSeconds(it.epochSecond, it.nano)
                     }
                     val summary = StoredAgentSummary(
@@ -158,21 +144,15 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                             AgentId(rows.getInt(2)),
                             parentId,
                             rows.getString(4)?.let(AgentCompletionOutcome::fromWireName),
-                            rows.getLong(18),
                         ),
-                        name = if (parentId == null) {
-                            rows.getString(8)?.takeIf(String::isNotBlank)
-                        } else {
-                            rows.getString(9)?.let {
-                                (AgentCommitType.SettingsSnapshot.decodePayloadJson(it) as KodexAgentSettings).name
-                            }
-                        },
+                        name = rows.getString(8)?.takeIf(String::isNotBlank),
                         cwd = AgentCwd(rows.getString(5), rows.getString(6)),
                         providerConfig = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), rows.getString(7)),
                         updatedAt = updatedAt,
                         createdAt = createdAt,
-                        frontierKind = ExecutionFrontierKind.fromWireName(rows.getString(12)),
-                        hasPendingAsk = rows.getBoolean(13),
+                        hasError = rows.getString(11) == "error",
+                        awaitingEvent = rows.getString(11) == "await_pending",
+                        hasPendingAsk = rows.getBoolean(12),
                     )
                     when {
                         id == agentId.value -> selected = summary

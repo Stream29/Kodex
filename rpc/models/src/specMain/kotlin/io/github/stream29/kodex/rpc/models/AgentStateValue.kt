@@ -1,16 +1,12 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/**
- * Transport projection of the original KodexAgentStateValue.
- *
- * Preserves its branches and tool values, replacing only active output SharedFlows with opaque
- * random Long markers. No storage index, Job or frontend presentation state is introduced.
- * Backend state conversion, marker generation and stream binding are not implemented here.
- */
+/** Execution state at one history position. The live Turn stream supplies active output markers. */
 @Serializable
 public sealed interface AgentStateValue {
     @Serializable
@@ -25,15 +21,34 @@ public sealed interface AgentStateValue {
     @SerialName("assistant_message")
     public data object AssistantMessage : AgentStateValue
 
+    @Serializable @SerialName("resuming")
+    public data object Resuming : AgentStateValue
+
+    @Serializable @SerialName("completed")
+    public sealed interface Completed : AgentStateValue {
+        @Serializable @SerialName("completed_success")
+        public data object Success : Completed
+
+        @Serializable @SerialName("completed_failure")
+        public data class Failure(public val reason: String?, public val cancelled: Boolean) : Completed
+    }
+
     @Serializable
     @SerialName("tool_pending")
     public data class ToolPending(
-        public val events: List<PendingToolCall>,
+        public val events: List<PendingRecord>,
     ) : AgentStateValue {
         init {
-            require(events.isNotEmpty()) {
-                "ToolPending requires at least one pending local tool event."
+            require(events.any { it !is PendingAwaitRecord }) {
+                "ToolPending requires at least one ordinary pending record."
             }
+        }
+    }
+
+    @Serializable @SerialName("await_pending")
+    public data class AwaitPending(public val events: List<PendingAwaitRecord>) : AgentStateValue {
+        init {
+            require(events.isNotEmpty())
         }
     }
 

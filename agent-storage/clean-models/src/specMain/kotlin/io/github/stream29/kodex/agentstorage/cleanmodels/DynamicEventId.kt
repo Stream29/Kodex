@@ -42,14 +42,7 @@ public sealed interface DynamicEventId {
         }
     }
 
-    public data class Completed(
-        public val agent: AgentId,
-        public val completionEpoch: Long,
-    ) : DynamicEventId {
-        init {
-            require(completionEpoch >= 0L) { "Completed event epoch must be non-negative: $completionEpoch" }
-        }
-    }
+    public data class Completed(public val agent: AgentId) : DynamicEventId
 
     public data class Stopped(
         public val agent: AgentId,

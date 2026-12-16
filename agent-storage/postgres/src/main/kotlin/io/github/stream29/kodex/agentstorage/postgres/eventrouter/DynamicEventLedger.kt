@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.postgres.mergeTreeLock
 import io.github.stream29.kodex.agentstorage.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.agentstorage.postgres.pgClockTimestamp
 import io.github.stream29.kodex.agentstorage.postgres.quotePostgresIdentifier
+import io.github.stream29.kodex.agentstorage.postgres.readEffectiveCompletion
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.scheduler.contract.Guard
@@ -156,10 +157,26 @@ public fun parseWaitRetryCommandIdOrNull(commandId: String): Pair<AwaitId, Long>
     return AwaitId(awaitVal) to rowId
 }
 
-/** Allocates a reversible UUIDv8 [EnvironmentTerminalRef] from `<schema>.terminal_ref_seq` (NO CYCLE). */
-public fun JdbcTransaction.allocateTerminalRef(schema: String): EnvironmentTerminalRef {
-    val seq = nextNonCyclicSequence(schema, "terminal_ref_seq")
-    return EnvironmentTerminalRef.fromSequence(seq)
+/** Allocates an address in the creator's namespace, independently of the recipient of exit notifications. */
+public fun JdbcTransaction.allocateTerminalRef(schema: String, creator: AgentId? = null): EnvironmentTerminalRef {
+    if (creator == null) return EnvironmentTerminalRef.forCli(nextNonCyclicSequence(schema, "terminal_ref_seq"))
+    val jdbc = connection.connection as Connection
+    val sequence = jdbc.prepareStatement(
+        """
+        UPDATE agents SET terminal_session_clock = terminal_session_clock + 1
+        WHERE agent_id = ? AND terminal_session_clock < 9223372036854775807
+        RETURNING terminal_session_clock
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setInt(1, creator.value)
+        stmt.executeQuery().use { rs ->
+            if (!rs.next()) throw DynamicEventException(
+                DynamicEventErrorCode.GenerationExhausted, "Agent $creator terminal sequence is exhausted.",
+            )
+            rs.getLong(1)
+        }
+    }
+    return EnvironmentTerminalRef.forAgent(creator.value, sequence)
 }
 
 /** Allocates a Home-monotonic positive [AwaitId] from `<schema>.event_await_id_seq` (NO CYCLE). */
@@ -448,7 +465,7 @@ public fun JdbcTransaction.emitDynamicEventInTx(
             epochlessOwnerSteer -> null
             ownerTargetEpochOverride != null -> ownerTargetEpochOverride
             matchingOwner.second != null -> matchingOwner.second
-            else -> jdbc.prepareStatement("SELECT cache_nonce FROM agents WHERE agent_id = ?").use { stmt ->
+            else -> jdbc.prepareStatement("SELECT revert_clock FROM agents WHERE agent_id = ?").use { stmt ->
                 stmt.setInt(1, matchingOwner.first.value)
                 stmt.executeQuery().use { rs ->
                     if (rs.next()) RevertClock(rs.getLong(1)) else null
@@ -665,11 +682,19 @@ public fun JdbcTransaction.resolveWaitInTx(
     var winner: EventOutcome? = null
     for ((position, eventId) in interests) {
         if (position <= 0) continue
-        val ev = lockedEvents[eventId] ?: continue
+        // Completion may have rebound the interest between target discovery and
+        // acquiring its stable-address lock. The newly visible occurrence is
+        // immutable and cannot be collected while this interest still references it.
+        val ev = lockedEvents[eventId] ?: if (eventId.startsWith("completion-commit:")) {
+            readDynamicEventsUnlocked(jdbc, listOf(eventId))[eventId]
+        } else null
+        if (ev == null) continue
         if (ev.isOccurred && ev.payloadJson != null && ev.occurredAt != null) {
             val decoded = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), ev.payloadJson)
             winner = EventOutcome.Occurred(
-                eventId = ev.eventId,
+                eventId = if (ev.eventId.startsWith("completion-commit:") && decoded.body is DynamicEventBody.SubagentCompleted) {
+                    DynamicEventId.Completed(decoded.body.childAgentId).encode()
+                } else ev.eventId,
                 occurredAt = ev.occurredAt,
                 payloadJson = ev.payloadJson,
                 ownerAgentId = decoded.ownerAgentId,
@@ -1054,6 +1079,15 @@ internal fun JdbcTransaction.lockWaitTargets(
     // Level 2: Agents ascending.
     val agentLocks = LinkedHashMap<AgentId, RowLockMode>(extraAgentLocks)
     for (agentId in referencedAgents) mergeRowLock(agentLocks, agentId, RowLockMode.KeyShare)
+    for ((_, id) in parsed) {
+        if (id is DynamicEventId.Completed || id is DynamicEventId.Stopped) {
+            val agentId = when (id) {
+                is DynamicEventId.Completed -> id.agent
+                is DynamicEventId.Stopped -> id.agent
+            }
+            mergeRowLock(agentLocks, agentId, RowLockMode.NoKeyUpdate)
+        }
+    }
     val lockedAgents = lockAgentsAscending(agentLocks)
     for ((agentId, meta) in lockedAgents) {
         if (meta.rootAgentId !in treeLocks) {
@@ -1154,7 +1188,7 @@ internal fun JdbcTransaction.validateWaitTargets(
                         )
                         entry
                             ?: throw DynamicEventException(
-                                if (id.ask.value > (entries.maxOfOrNull { it.askId.value } ?: 0)) {
+                                if (id.ask.value > (entries.maxOfOrNull { it.askId.value } ?: 0L)) {
                                     DynamicEventErrorCode.UnissuedGeneration
                                 } else {
                                     DynamicEventErrorCode.NotFound
@@ -1218,48 +1252,28 @@ internal fun JdbcTransaction.validateWaitTargets(
             }
             is DynamicEventId.Completed -> {
                 val agent = liveAgent ?: throw DynamicEventException(DynamicEventErrorCode.NotFound, "Agent ${id.agent} does not exist.")
-                val parentId = agent.parentAgentId
-                    ?: throw DynamicEventException(DynamicEventErrorCode.UnissuedGeneration, "Root session ${id.agent} never issues completion events.")
-                when {
-                    id.completionEpoch < agent.completionEpoch ->
-                        throw DynamicEventException(DynamicEventErrorCode.EventExpired, "Completion epoch ${id.completionEpoch} already expired for agent ${id.agent}.")
-                    id.completionEpoch > agent.completionEpoch ->
-                        throw DynamicEventException(DynamicEventErrorCode.UnissuedGeneration, "Completion epoch ${id.completionEpoch} not yet issued for agent ${id.agent}.")
-                    agent.completionStatus == null -> ValidatedEventRegistration.Pending(raw)
-                    else -> {
-                        val restored = DynamicEventRecordPayload(
+                val current = jdbc.readEffectiveCompletion(agent.agentId)
+                if (current == null) ValidatedEventRegistration.Pending(raw) else {
+                    val restored = DynamicEventRecordPayload(
+                        authScope = DynamicEventAuthScope(agent.rootAgentId, agent.agentId, agent.parentAgentId),
+                        body = DynamicEventBody.SubagentCompleted(agent.agentId, agent.parentAgentId, current.outcome, current.reason),
+                    )
+                    ValidatedEventRegistration.Ready(
+                        EventOutcome.Occurred(
+                            eventId = raw,
+                            occurredAt = current.createdAt,
+                            payloadJson = DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), restored),
                             ownerAgentId = null,
-                            authScope = DynamicEventAuthScope(
-                                rootAgentId = agent.rootAgentId,
-                                agentId = agent.agentId,
-                                parentAgentId = parentId,
-                            ),
-                            body = DynamicEventBody.SubagentCompleted(
-                                childAgentId = agent.agentId,
-                                parentAgentId = parentId,
-                                completionEpoch = id.completionEpoch,
-                                outcome = agent.completionStatus,
-                                reason = null,
-                            ),
-                        )
-                        ValidatedEventRegistration.Ready(
-                            EventOutcome.Occurred(
-                                eventId = raw,
-                                occurredAt = null,
-                                payloadJson = DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), restored),
-                                ownerAgentId = null,
-                            ),
-                        )
-                    }
+                        ),
+                    )
                 }
             }
             is DynamicEventId.Stopped -> {
                 val agent = liveAgent ?: throw DynamicEventException(DynamicEventErrorCode.NotFound, "Agent ${id.agent} does not exist.")
                 val i = id.turn.value
                 val t = agent.turnClock.value
-                val s = agent.stoppedThrough.value
                 when {
-                    i in 1L..s -> {
+                    i in 1L until t -> {
                         val restored = DynamicEventRecordPayload(
                             ownerAgentId = null,
                             authScope = DynamicEventAuthScope(rootAgentId = agent.rootAgentId, agentId = agent.agentId),
@@ -1274,16 +1288,10 @@ internal fun JdbcTransaction.validateWaitTargets(
                             ),
                         )
                     }
-                    s < t && i == t -> ValidatedEventRegistration.Pending(raw)
-                    s == t && i == t + 1L -> {
-                        if (t == Long.MAX_VALUE) {
-                            throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent ${id.agent} turn_clock is exhausted.")
-                        }
-                        ValidatedEventRegistration.Pending(raw)
-                    }
+                    i > 0L && (i == t || t < Long.MAX_VALUE && i == t + 1L) -> ValidatedEventRegistration.Pending(raw)
                     else -> throw DynamicEventException(
                         DynamicEventErrorCode.UnissuedGeneration,
-                        "Stopped generation $i is unissued for agent ${id.agent} (turn_clock=$t, stopped_through=$s).",
+                        "Stopped generation $i is unissued for agent ${id.agent} (turn_clock=$t).",
                     )
                 }
             }
@@ -1376,14 +1384,6 @@ public fun JdbcTransaction.retireEventsInStrictOrder(
         val meta = lockedAgents[agentId]
         if (meta != null && meta.rootAgentId !in treeLocks) {
             throw LockOrderDriftException("External recipient agent $agentId root ${meta.rootAgentId} not pre-locked.")
-        }
-    }
-
-    // Level 3: Deleting root's sessions row FOR UPDATE (strictly between Level 2 agents and Level 4 schedules).
-    if (deletingRootAgentId != null) {
-        jdbc.prepareStatement("SELECT 1 FROM sessions WHERE root_agent_id = ? FOR UPDATE").use { stmt ->
-            stmt.setInt(1, deletingRootAgentId.value)
-            stmt.executeQuery().close()
         }
     }
 
@@ -1543,7 +1543,7 @@ internal fun java.sql.ResultSet.readEventAwaitRecord(): EventAwaitRecord = Event
     hostBindingJson = getString(4),
     agentId = getInt(5).let { if (wasNull()) null else AgentId(it) },
     epoch = getLong(6).let { if (wasNull()) null else RevertClock(it) },
-    askId = getInt(7).let { if (wasNull()) null else AskId(it) },
+    askId = getLong(7).let { if (wasNull()) null else AskId(it) },
     turnClock = getLong(8).let { if (wasNull()) null else TurnClock(it) },
     leaseId = getString(9),
     promptSeq = getLong(10).let { if (wasNull()) null else it },

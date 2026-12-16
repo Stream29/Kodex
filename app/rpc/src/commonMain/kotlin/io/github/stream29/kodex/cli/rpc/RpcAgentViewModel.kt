@@ -680,13 +680,7 @@ internal class RpcAgentViewModel(
     }
 }
 
-private fun AgentStateSnapshot.canForceCompact(): Boolean = when (this) {
-    AgentStateSnapshot.Empty, AgentStateSnapshot.Compacted,
-    is AgentStateSnapshot.ToolPending, is AgentStateSnapshot.AwaitPending -> false
-    AgentStateSnapshot.AssistantFinal, AgentStateSnapshot.UserMessage,
-    AgentStateSnapshot.AssistantCommentary, AgentStateSnapshot.ToolCompleted -> true
-    is AgentStateSnapshot.Error -> canCompact
-}
+private fun AgentStateSnapshot.canForceCompact(): Boolean = canCompact
 
 private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>): List<AcpClientConfig> =
     clients.orEmpty().map { client ->

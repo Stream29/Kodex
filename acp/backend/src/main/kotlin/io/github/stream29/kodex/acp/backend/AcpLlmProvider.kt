@@ -15,6 +15,8 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
+import io.github.stream29.kodex.agentstate.contract.canRequestLlm
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
@@ -1497,7 +1499,8 @@ public class AcpLlmProvider internal constructor(
             val checkpoint = AcpSwitchCodec.summaryCheckpoint(
                 host.storage.activeMessageWindowAt(headIndex, frontier.revertClock),
                 host.storage.buildCompactionRetainedItems(headIndex, frontier.revertClock),
-            )
+            ).copy(resume = phase != CompactionPhase.StandaloneTurn ||
+                host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canRequestLlm)
             val nextSettings = settings.copy(
                 windowNumber = settings.windowNumber + 1,
                 previousWindowId = settings.windowId,

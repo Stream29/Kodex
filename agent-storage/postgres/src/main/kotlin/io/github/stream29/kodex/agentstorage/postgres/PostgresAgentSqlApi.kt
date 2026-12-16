@@ -92,7 +92,7 @@ public data class PostgresAgentSqlExample(
 /**
  * Discoverable relations and examples for the dedicated read-only role, not the full storage schema.
  * In v7, use `(commit_index, ordinal)` as the per-Agent cursor in `agent_commits`.
- * `agents.turn_clock` counts turns; `agents.cache_nonce` remains the history revert clock.
+ * `agents.turn_clock` counts turns; `agents.revert_clock` identifies the current history revision.
  */
 @Serializable
 public data class PostgresAgentSqlSchemaResult(

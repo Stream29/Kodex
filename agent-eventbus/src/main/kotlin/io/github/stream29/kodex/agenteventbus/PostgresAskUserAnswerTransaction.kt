@@ -11,7 +11,7 @@ private val logger = System.getLogger("io.github.stream29.kodex.agenteventbus.Po
 /**
  * Persists the first AskUser answer via [PostgresAgentStorage.answerAskUser], which atomically
  * validates `expectedRevertClock`, records `resolvedEpoch`, unarchives roots or soft-reopens
- * subagents (`completion_epoch + 1`), and emits `DynamicEventId.Resolved` to the unified event
+ * subagents (recording `agent_reopened`), and emits `DynamicEventId.Resolved` to the unified event
  * ledger (writing the Owner outbox iff `SteerTurn`).
  *
  * Publication via [onAfterCommit] is best-effort; the committed answer remains authoritative.

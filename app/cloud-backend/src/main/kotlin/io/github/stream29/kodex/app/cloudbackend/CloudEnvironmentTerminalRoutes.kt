@@ -69,6 +69,8 @@ import kotlin.time.Clock
 import kotlin.time.toJavaInstant
 import java.sql.Connection
 import java.time.ZoneOffset
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -96,6 +98,10 @@ internal class CloudTerminalOperations(
     private val database: PostgresDatabase? = null,
     private val dynamicEventWakeups: Flow<Unit>? = null,
 ) {
+    // Only used by the in-process/no-PG backend. Production allocation is transactional.
+    private val localAgentTerminalClocks = ConcurrentHashMap<AgentId, AtomicLong>()
+    private val localCliTerminalClock = AtomicLong()
+
     suspend fun spawn(host: AgentCliHostKey?, body: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult {
         if (body.command.isBlank() || body.timeoutSeconds < 0L || (body.ttlSeconds != null && body.ttlSeconds!! <= 0L)) {
             rejectBusiness(INVALID_REQUEST)
@@ -113,10 +119,10 @@ internal class CloudTerminalOperations(
             dispatchTicket = ticket
             val prepared = try {
                 database.suspendTransactionRetryingDrift {
-                    val lockedOwner = host?.agentId?.let { lockSingleAgentInTree(it, RowLockMode.KeyShare) }
+                    val lockedOwner = host?.agentId?.let { lockSingleAgentInTree(it, RowLockMode.NoKeyUpdate) }
                     val pgOwner = lockedOwner?.agentId?.takeIf { body.notifyOnExit }
                     val pgRoot = lockedOwner?.rootAgentId
-                    val allocatedRef = allocateTerminalRef(database.config.schema)
+                    val allocatedRef = allocateTerminalRef(database.config.schema, creator = lockedOwner?.agentId)
                     val prepareDeadline = pgClockTimestamp() + TerminalPrepareWindow
                     insertTerminalPreparingEventInTx(
                         ref = allocatedRef,
@@ -191,7 +197,17 @@ internal class CloudTerminalOperations(
             }
         } else {
             dispatchTicket = null
-            ref = EnvironmentTerminalRef.random()
+            val creator = host?.agentId
+            ref = try {
+                if (creator == null) {
+                    EnvironmentTerminalRef.forCli(localCliTerminalClock.updateAndGet { Math.incrementExact(it) })
+                } else {
+                    val clock = localAgentTerminalClocks.computeIfAbsent(creator) { AtomicLong() }
+                    EnvironmentTerminalRef.forAgent(creator.value, clock.updateAndGet { Math.incrementExact(it) })
+                }
+            } catch (exhausted: ArithmeticException) {
+                rejectBusiness(GENERATION_EXHAUSTED, "Terminal sequence is exhausted.", exhausted)
+            }
             initialSummary = terminalStore.createPendingRunning(
                 ref = ref,
                 environmentId = descriptor.environmentId,
