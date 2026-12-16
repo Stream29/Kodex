@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -59,6 +61,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnLease
@@ -108,6 +111,7 @@ import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.github.stream29.kodex.utils.coroutines.use
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.bearerAuth
@@ -907,6 +911,60 @@ private suspend fun DualCloudContext.awaitWakeupPendingCount(expected: Long) {
 val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
+
+    test("watchdog discards late Redis work after a committed delete without post-commit cleanup") {
+        withTimeout(15.seconds) {
+            withDualCloudBackend(
+                stackFixture(), adminPool = adminPool(), enableWakeupWorkerB = false,
+                turnLeaseTtlMs = 500, turnClaimTtlMs = 500,
+            ) { ctx ->
+                val root = createInitializedUnopenedRootAgent(ctx)
+                val storage = PostgresAgentStorage.open(ctx.database, root)
+                val settings = storage.getSettingsAt(0)
+                val lease = TurnLeaseId("delete-race")
+                val peer = ctx.nodeB.services.sessionRepository
+                val store = ctx.nodeB.turnStore
+                store.startTurn(root, lease)
+                val (_, frontier) = storage.beginTurn(lease.value)
+                val observed = CompletableDeferred<Unit>()
+                val enqueue = CompletableDeferred<Unit>()
+                val lateEntry = async {
+                    assertNotNull(peer.getAgentRecord(root))
+                    observed.complete(Unit)
+                    enqueue.await()
+                    store.enqueueControl(root, TurnControl.Compact("late-delete-control", frontier.revertClock))
+                }
+
+                // Exercise normal PG deletion but omit all post-commit Redis cleanup, as on process loss.
+                observed.await()
+                testKodexAgentDependencies(turnStore = ctx.nodeA.turnStore).use { dependencies ->
+                    PostgresKodexSessionRepository(ctx.database, dependencies).use { it.delete(root) }
+                }
+                enqueue.complete(Unit)
+                assertEquals(ControlAdmission.Accepted, lateEntry.await())
+                assertNull(peer.getAgentRecord(root))
+                assertNull(peer.newRuntime(root))
+                assertTrue(runCatching {
+                    peer.spawnSubagent(root, settings, StableUserMessage(listOf(ContentItem.InputText("late child"))))
+                }.isFailure)
+                assertTrue(runCatching {
+                    storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                        listOf(StableUserMessage(listOf(ContentItem.InputText("must not persist")))),
+                        expectedLeaseId = lease.value)
+                }.isFailure)
+                assertEquals(1, store.listControlsWithVersion(root).commands.size)
+                val watchdog = assertNotNull(ctx.nodeB.handle.turnWatchdog)
+                while (watchdog.reconcileExpired() == 0) delay(25)
+                assertTrue(store.listControlsWithVersion(root).commands.isEmpty())
+                with(store.inspectTurnRecoveryState(root)) {
+                    assertNull(liveTurn)
+                    assertNull(retainedState)
+                    assertFalse(hasActiveClaim)
+                }
+                assertNull(peer.getAgentRecord(root))
+            }
+        }
+    }
 
     test("completed children still receive background wakeups without reopening and soft-reopen on explicit resume and submit") {
         val inferences = AtomicInteger()
