@@ -130,9 +130,8 @@ internal class KodexCurlMultiApiHandler(
         ?: error("Could not initialize a Curl multi handle")
 
     init {
-        // Keep long-lived streams on separate connections and failure domains.
         try {
-            curl_multi_setopt(multiHandle, CURLMOPT_PIPELINING, CURLPIPE_NOTHING).verify()
+            curl_multi_setopt(multiHandle, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX).verify()
         } catch (primary: Throwable) {
             try {
                 curl_multi_cleanup(multiHandle).verify()
@@ -168,7 +167,7 @@ internal class KodexCurlMultiApiHandler(
             attempt {
                 finishRequest(
                     handle, holder, null, closeCause,
-                    forbidReuse = true, recorded = recorded, cleanupRoot = holderCleanup,
+                    recorded = recorded, cleanupRoot = holderCleanup,
                 )?.let { holderCleanup = it; throw it }
             }
         }
@@ -272,6 +271,11 @@ internal class KodexCurlMultiApiHandler(
                 option(CURLOPT_READDATA, requestWrapperPointer)
                 option(CURLOPT_READFUNCTION, staticCFunction(::onKodexCurlBodyChunkRequested))
                 option(CURLOPT_URL, request.url)
+                if (!request.isUpgradeRequest && request.protocol in HTTP_PROTOCOLS) {
+                    // Wait for a pending TLS handshake before opening another connection.
+                    option(CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS)
+                    option(CURLOPT_PIPEWAIT, 1L)
+                }
                 option(CURLOPT_HTTPHEADER, requestHeadersPointer)
                 option(CURLOPT_HEADERFUNCTION, staticCFunction(::onKodexCurlHeadersReceived))
                 option(CURLOPT_HEADERDATA, responseDataPointer)
@@ -497,7 +501,7 @@ internal class KodexCurlMultiApiHandler(
 
     private fun removeEasyHandle(easyHandle: EasyHandle, cause: Throwable) {
         val holder = activeHandles[easyHandle] ?: return
-        finishRequest(easyHandle, holder, null, cause, forbidReuse = true)
+        finishRequest(easyHandle, holder, null, cause)
     }
 
     private fun finishRequest(
@@ -505,7 +509,6 @@ internal class KodexCurlMultiApiHandler(
         holder: RequestHolder,
         result: KodexCurlResponseData?,
         cause: Throwable?,
-        forbidReuse: Boolean = false,
         recorded: MutableList<Pair<Throwable, Throwable>> = mutableListOf(),
         cleanupRoot: Throwable? = null,
     ): Throwable? {
@@ -534,7 +537,19 @@ internal class KodexCurlMultiApiHandler(
             }
         }
         val builder = holder.responseDataRef.get()
-        if (forbidReuse) attempt("forbidReuse") { easyHandle.option(CURLOPT_FORBID_REUSE, 1L) }
+        if (result == null && !closed.value) {
+            // An unanswered stream may already share an H2 connection. Only discard
+            // a known HTTP/1 transport; closing the multi releases the pool itself.
+            var discard = false
+            attempt("cancelGetInfo") {
+                memScoped {
+                    val version = alloc<LongVar>()
+                    easyHandle.getInfo(CURLINFO_HTTP_VERSION, version.ptr)
+                    discard = version.value == CURL_HTTP_VERSION_1_0 || version.value == CURL_HTTP_VERSION_1_1
+                }
+            }
+            if (discard) attempt("forbidReuse") { easyHandle.option(CURLOPT_FORBID_REUSE, 1L) }
+        }
         attempt("multiRemove") { curl_multi_remove_handle(multiHandle, easyHandle).verify() }
         attempt("easyCleanup") { curl_easy_cleanup(easyHandle) }
         attempt("responseHeaders") { builder.headersBytes.close() }
@@ -728,6 +743,7 @@ internal class KodexCurlMultiApiHandler(
     }
 
     private companion object {
+        private val HTTP_PROTOCOLS = setOf("http", "https")
         private const val DefaultPollTimeoutMs: Int = 100
         private val WebSocketSendTimeout = 15.seconds
         val pollTimeout: Int by lazy {

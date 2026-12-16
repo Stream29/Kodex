@@ -9,6 +9,8 @@ import io.ktor.client.request.url
 import kotlinx.cinterop.*
 import kotlinx.coroutines.*
 import kotlinx.io.IOException
+import libcurl.CURLINFO_HTTP_VERSION
+import libcurl.CURL_HTTP_VERSION_1_1
 import kotlin.test.*
 import kotlin.time.Duration.Companion.seconds
 
@@ -16,7 +18,7 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
     test("completed getInfo failure settles pending promise and suppresses every cleanup fault") {
         withNativeHttpFixture("ok".encodeToByteArray()) { fixture ->
             val primary = IOException("completed getInfo")
-            val cleanup = releaseFaults().filterKeys { it != "forbidReuse" }
+            val cleanup = releaseFaults()
             val hooks = KodexCurlNativeTestHooks().apply {
                 publishHeaders = false
                 afterOperation = { operation ->
@@ -35,7 +37,7 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
 
     test("post-header transport failure remains body primary through remove and dispose faults") {
         withNativeHttpFixture("partial".encodeToByteArray(), 100) { fixture ->
-            val cleanup = releaseFaults().filterKeys { it != "forbidReuse" }
+            val cleanup = releaseFaults()
             var released = false
             val hooks = KodexCurlNativeTestHooks().apply {
                 afterOperation = { operation ->
@@ -94,13 +96,23 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
     test("admitted cancellation settles promise and keeps caller cause through cleanup faults") {
         withNativeHttpFixture("partial".encodeToByteArray(), 100) { fixture ->
             val primary = CancellationException("caller cancellation")
-            val cleanup = releaseFaults()
+            val cleanup = releaseFaults() + ("forbidReuse" to IOException("release fault: forbidReuse"))
             val hooks = KodexCurlNativeTestHooks().apply {
                 publishHeaders = false
                 afterOperation = { cleanup[it]?.let { failure -> throw failure } }
             }
             withActualHandler(fixture, hooks) { api, response, _, handle ->
-                withTimeout(5.seconds) { fixture.sent.await() }
+                // Server write completion does not imply libcurl received the headers.
+                withTimeout(5.seconds) {
+                    memScoped {
+                        val version = alloc<LongVar>()
+                        do {
+                            delay(1)
+                            assertTrue(api.hasHandlers(), "transfer ended before cancellation")
+                            handle.easyHandle.getInfo(CURLINFO_HTTP_VERSION, version.ptr)
+                        } while (version.value != CURL_HTTP_VERSION_1_1)
+                    }
+                }
                 assertFalse(response.isCompleted)
                 api.cancelRequest(handle, primary)
                 val observed = assertFailsWith<CancellationException> { withTimeout(5.seconds) { response.await() } }
@@ -119,7 +131,7 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
                 afterOperation = { cleanup[it]?.let { failure -> throw failure } }
             }
             withActualHandler(fixture, hooks, drive = false) { api, response, _, _ ->
-                assertSame(cleanup["forbidReuse"], assertFailsWith<IOException> { api.close() })
+                assertSame(cleanup["multiRemove"], assertFailsWith<IOException> { api.close() })
                 val primary = assertFailsWith<CancellationException> { withTimeout(5.seconds) { response.await() } }
                 assertEquals("Kodex Curl client engine closed", primary.message)
                 assertSuppressed(primary, cleanup.values)
@@ -338,7 +350,7 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
 }
 
 private fun releaseFaults(): Map<String, IOException> = listOf(
-    "forbidReuse", "multiRemove", "easyCleanup", "responseHeaders",
+    "multiRemove", "easyCleanup", "responseHeaders",
     "cancellationHandler", "requestHeaders", "responseDataRef",
     "requestWrapper", "responseWrapper", "beforeBodyClose",
 ).associateWith { IOException("release fault: $it") }

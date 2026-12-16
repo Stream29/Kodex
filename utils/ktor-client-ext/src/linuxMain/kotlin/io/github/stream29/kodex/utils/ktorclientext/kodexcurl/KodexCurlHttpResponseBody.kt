@@ -32,6 +32,10 @@ internal class KodexCurlHttpResponseBody(
     @Volatile
     private var paused: Boolean = false
     internal val isPausedForBackpressure: Boolean get() = paused
+    // Filling the channel alone does not mean libcurl has seen a pause.
+    @Volatile
+    internal var receivePauseCount: Int = 0
+        private set
     private var lastNetworkActivity: TimeMark = TimeSource.Monotonic.markNow()
 
     @OptIn(ExperimentalForeignApi::class, InternalAPI::class)
@@ -39,7 +43,10 @@ internal class KodexCurlHttpResponseBody(
         if (bodyChannel.isClosedForWrite) {
             return if (bodyChannel.closedCause != null) KodexLibcurl.WRITEFUNC_ERROR else 0.convert()
         }
-        if (paused) return KodexLibcurl.WRITEFUNC_PAUSE
+        if (paused) {
+            receivePauseCount++
+            return KodexLibcurl.WRITEFUNC_PAUSE
+        }
 
         val chunkSize = (size * count).toLong()
         return try {
