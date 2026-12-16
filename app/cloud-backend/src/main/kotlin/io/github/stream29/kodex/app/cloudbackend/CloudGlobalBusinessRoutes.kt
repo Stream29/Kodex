@@ -57,13 +57,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         globalOutcome { global.listSubagents(p.agentId, query) }
     }
 
-    unary(G.listDeviceTokens) { _, _ -> access.listDeviceTokens() }
-    unary(G.createDeviceToken) { _, b -> globalOutcome { access.createDeviceToken(b) } }
-    unary(G.revokeDeviceToken) { _, b -> access.revokeDeviceToken(b.id) }
-    unary(G.listPasskeys) { _, _ -> access.listPasskeys() }
-    unary(G.deletePasskey) { _, b -> access.deletePasskey(b.id) }
-    unary(G.changeAccessPassword) { _, b -> access.changeAccessPassword(b) }
-    unary(G.logoutAllBrowserSessions) { _, _ -> access.logoutAllBrowserSessions() }
+    registerAccountAccessDomains()
 
     stream(G.getFrontendSettingsFlow) { _, _ -> global.getFrontendSettingsFlow() }
     unary(G.compareAndSetFrontendSettings) { _, b ->
@@ -135,7 +129,19 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
 }
 
-internal fun CloudBusinessCall.requireProjectionOperator() {
+internal fun CloudBusinessRoutes.registerAccountAccessDomains() {
+    unary(G.listDeviceTokens) { _, _ -> requireBusinessOperator(); access.listDeviceTokens() }
+    unary(G.createDeviceToken) { _, b -> requireBusinessOperator(); globalOutcome { access.createDeviceToken(b) } }
+    unary(G.revokeDeviceToken) { _, b -> requireBusinessOperator(); access.revokeDeviceToken(b.id) }
+    unary(G.listPasskeys) { _, _ -> requireBusinessOperator(); access.listPasskeys() }
+    unary(G.deletePasskey) { _, b -> requireBusinessOperator(); access.deletePasskey(b.id) }
+    unary(G.changeAccessPassword) { _, b -> requireBusinessOperator(); access.changeAccessPassword(b) }
+    unary(G.logoutAllBrowserSessions) { _, _ -> requireBusinessOperator(); access.logoutAllBrowserSessions() }
+}
+
+internal fun CloudBusinessCall.requireProjectionOperator() = requireBusinessOperator()
+
+private fun CloudBusinessCall.requireBusinessOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
         rejectBusiness(BusinessErrorCode.FORBIDDEN)
     }

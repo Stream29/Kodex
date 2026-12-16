@@ -6,9 +6,14 @@ import com.webauthn4j.data.attestation.statement.COSEAlgorithmIdentifier
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
+import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -21,8 +26,10 @@ import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -34,6 +41,7 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.util.Base64
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -169,17 +177,42 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
             val auth = CloudPasskeyAuth(admin, store, tokens, backendId)
             val registry = lease.agentCliRegistry("passkey")
             val agent = registry.issue(AgentCliHostKey(AgentId(1), "inv", EnvironmentId("node"), ConnectionGeneration(1)))
+            val config = lease.namespaces.serverConfig(publicBaseUrl = rp.origin)
+            val proxies = TrustedProxyAllowlist(emptyList())
+            val scoped = CloudBusinessAuthentication(TestBusinessProtocolVersion, config, proxies, db, tokens, registry) {
+                it == agent.hostKey
+            }
+            val subscriptions = CloudBusinessSubscriptions(CoroutineScope(currentCoroutineContext()), config)
+            val admission = CloudCommandAdmission(lease.redis, config.commandAdmissionNamespace)
+            val access = CloudAccessOperationsImpl(
+                tokens, store, admin, CloudPasswordAuth(admin, null, lease.redis, config.commandAdmissionNamespace),
+                "fixture", subscriptions::revokeDevice,
+                CloudEnvironmentConnectStore(lease.redis, tokens, config.commandAdmissionNamespace),
+            )
+            try {
             testApplication {
                 application {
                     installCloudJsonAndStatusPages()
                     routing {
                         installCloudPasskeyRoutes(
                             TestBusinessProtocolVersion,
-                            lease.namespaces.serverConfig(publicBaseUrl = rp.origin),
-                            TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, backendId, lease.redis,
+                            config, proxies, db, tokens, registry, auth, backendId, lease.redis,
                         )
+                        installCloudBusinessRoutes(scoped, subscriptions, admission, access = { access }) {
+                            registerAccountAccessDomains()
+                        }
                     }
                 }
+
+                suspend fun delete(id: String, token: String) =
+                    client.request(BusinessHttpPrefix + GlobalBusinessRoutes.deletePasskey.relativePath) {
+                        method = HttpMethod.Post
+                        testBusinessProtocol()
+                        header(HttpHeaders.Authorization, "Bearer $token")
+                        header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
+                        contentType(ContentType.Application.Json)
+                        setBody(BusinessJson.encode(BusinessRequests.AccessId.serializer(), BusinessRequests.AccessId(id)))
+                    }
 
                 suspend fun send(
                     path: String,
@@ -200,8 +233,13 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
                 for (path in listOf("login/options", "login/verify", "register/options", "register/verify")) {
                     assertEquals(HttpStatusCode.Forbidden, send("passkey/$path", token = agent.plaintextToken).status)
                 }
-                assertEquals(HttpStatusCode.Forbidden, send("passkeys", token = agent.plaintextToken, method = HttpMethod.Get).status)
-                assertEquals(HttpStatusCode.Forbidden, send("passkeys/id", token = agent.plaintextToken, method = HttpMethod.Delete).status)
+                val list = client.request(BusinessHttpPrefix + GlobalBusinessRoutes.listPasskeys.relativePath) {
+                    method = HttpMethod.Get
+                    testBusinessProtocol()
+                    header(HttpHeaders.Authorization, "Bearer ${agent.plaintextToken}")
+                }
+                assertEquals(HttpStatusCode.Forbidden, list.status)
+                assertEquals(HttpStatusCode.Forbidden, delete("id", agent.plaintextToken).status)
                 assertEquals(HttpStatusCode.Forbidden, send("passkey/login/options", httpOrigin = "https://unrelated.test").status)
 
                 val options = send("passkey/register/options", """{"label":"Virtual authenticator"}""", operator.plaintextToken)
@@ -236,11 +274,13 @@ val cloudPasskeyAuthTest by testSuite(compartment = { CloudStorageConcurrentComp
                 val next = authenticator.assert(challenge(), 9)
                 assertEquals(HttpStatusCode.OK, send("passkey/login/verify", WireJson.encodeToString(next)).status)
                 assertEquals(9L, store.get(authenticator.id)?.count)
-                assertEquals(
-                    HttpStatusCode.NoContent,
-                    send("passkeys/${authenticator.id}", token = operator.plaintextToken, method = HttpMethod.Delete).status,
-                )
+                val deleted = delete(authenticator.id, operator.plaintextToken)
+                assertEquals(HttpStatusCode.OK, deleted.status)
+                assertEquals("true", deleted.bodyAsText())
                 assertTrue(store.list().isEmpty())
+            }
+            } finally {
+                subscriptions.stop()
             }
             }
         }
