@@ -22,6 +22,88 @@ JVM alone cannot cover restart, rollback or the second probe. The schedules
 lock only fences claims. A successful process exit, an absent listener, a
 marker file or zero active leases is not proof of ingress closure.
 
+## Isolated rehearsal only
+
+`ingress-v11.conf` is a standalone macOS Apache 2.4 configuration, **not**
+an include for the system service. It uses the event MPM, TLS with ALPN,
+`mod_http2`, `mod_rewrite` and `mod_proxy_http` including WebSocket upgrades.
+The only listener is a temporary `127.0.0.1` high port; the fixture backend
+has only a private Unix socket. `GATE` is the private directory, `PORT` the
+listener port and `MARK` a per-instance random response marker, not a secret.
+Absent `GATE/open`, each request gets a local 503 with that marker and
+`Cache-Control: no-store`. No restart or reload is needed to change state.
+
+Run unprivileged from the checkout with Node 24, `/usr/sbin/httpd` and
+`/opt/homebrew/opt/openssl@3/bin/openssl`. Only the drill needs the project's
+`ws` dependency (`kotlin-js-store/yarn.lock`); for an existing Yarn v6 cache:
+
+```sh
+export NODE_PATH="$HOME/Library/Caches/Yarn/v6/npm-ws-8.21.0-012e413fc07429945121b0c153158c4343086951-integrity/node_modules"
+node scripts/maintenance/ingress-v11-drill.mjs
+```
+
+The drill creates a temporary self-signed leaf certificate, trusts it only
+in its own clients, starts a private backend and a foreground `httpd -X`
+with its own PID/log paths, and removes them on exit. It first verifies
+default denial, then opens its fixture once. A separate client holds an H2
+event stream, an HTTP/1.1 keep-alive connection and a WSS echo session across
+the two driver calls. It checks the same-session H2 and H1 denials, backend
+request counts, stream completion, WSS echo after close, normal WSS shutdown
+and a rejected new upgrade. It also tests closure across backend exit, proxy
+restart and backend restart; no listener, a generic upstream error, a missing
+receipt and a reopened gate must not pass `verify_closed`.
+
+### Site argv contract for the isolated fixture
+
+Use absolute paths to the Node executable, driver and the **same** private
+fixture directory (not the supervisor's working directory). The following
+is an argv shape, not a live site file. The drill constructs the paths itself.
+
+```json
+{
+  "close_ingress": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "close_ingress", "/tmp/kodex-ingress-EXAMPLE"],
+  "verify_closed": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "verify_closed", "/tmp/kodex-ingress-EXAMPLE"]
+}
+```
+
+The directory must be owner-only and contain `endpoint.json` (`port` and
+`mark`), `cert.pem`, `key.pem` and `backend.sock` as created by the drill.
+The watcher supplies `FREEZE_ID` (32 lowercase hex characters). Serialize
+these calls with one owner. `close_ingress` requires a working open baseline,
+removes `open`, then verifies reused connections plus fresh connections.
+Only success writes `closed`, bound to this freeze, marker and port.
+`verify_closed` independently connects over TLS and checks marked 503s for
+health, a POST probe and the agent path; neither the file nor a connection
+failure suffices. A 503 may close HTTP/1.1 **after** the denied request.
+
+For a verified closure, explicitly run the same argv with `reopen` and the
+same `FREEZE_ID` only after the backend is approved. The driver checks the
+private fixture's health, renames `closed` to `open`, then requires both
+protocols to succeed. A failed probe restores the fence. Never invoke reopen
+from a failure handler. On interruption, timeout (124), missing receipt or
+other nonzero exit, do not proceed or manufacture a receipt: inspect actual
+state outside the driver, discard the isolated fixture and repeat the drill.
+
+### What this does not qualify
+
+* The fixture is **not** the installed Jetty backend. Apache preserves Host,
+  strips forwarded headers and speaks HTTP/1.1 over a Unix socket upstream.
+  The actual deployment needs a supported private connector, correct trusted
+  proxy and HTTPS origin handling, cookie/CSRF, CLI, RPC, SSE, upload and
+  environment authentication checks. No direct-port, IPv6, alternate listener
+  or production supervision coverage is claimed.
+* An existing `/agent/v1/connect` tunnel can exchange completion frames;
+  Apache cannot classify messages inside it. The echo is not an authenticated
+  AgentHello, heartbeat, tool completion or proof that only completions are
+  possible. New connections, including reconnects, are denied.
+* The fixture denies **all** new HTTP requests, including agent GET/PUT
+  `/agent/v1/file-transfers/{transferId}` and POST
+  `/agent/v1/terminals/{ref}/report`. In-flight work may need these paths.
+  Before any live handoff, verify they cannot be needed or provide separately
+  validated authenticated completion-only admission for preexisting work.
+  Do not allowlist a path prefix as a substitute. The drill does not establish
+  PG/Redis quiescence or authorize writer shutdown.
+
 ## Minimum prerequisite for a later window
 
 In a separately authorized preparation window, put a persistent, independently
