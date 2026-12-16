@@ -242,7 +242,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                         assertEquals(secondClock.toString(), status.text("turn_clock"))
                         val eventId = status.text("current_stop_event_id")
                         assertEquals("agent:$target:stopped:$secondClock", eventId)
-                        f.cliStream("event", "await", "--event", eventId).use { stream ->
+                        f.openLiveCli("event", "await", "--event", eventId).use { stream ->
                             eventually("external wait registered for the active turn") {
                                 true.takeIf { f.sql("""
                                     SELECT count(*) FROM event_awaits w JOIN event_interests i USING (await_id)
@@ -1195,50 +1195,6 @@ private fun T21bBackendFixture.spawnChild(peer: ResponsesPeer, parent: Int, labe
     val child = sql("SELECT agent_id FROM agents WHERE parent_agent_id = $parent").toInt()
     finished(child, "$label-child-ready")
     return child
-}
-
-private fun T21bBackendFixture.cliStream(vararg args: String): T21bCliStream {
-    val response = client.send(cliRequest(*args).header("Accept", "text/event-stream").build(),
-        HttpResponse.BodyHandlers.ofInputStream())
-    if (response.statusCode() != 200) response.body().use {
-        error("CLI SSE HTTP ${response.statusCode()}: ${it.readAllBytes().decodeToString()}")
-    }
-    return T21bCliStream(response)
-}
-
-private class T21bCliStream(response: HttpResponse<java.io.InputStream>) : AutoCloseable {
-    private val body = response.body()
-    private val lines = body.bufferedReader()
-    private val reader = Executors.newSingleThreadExecutor()
-
-    fun result(): JsonObject = json(exit(expectedCode = 0))
-
-    fun exit(expectedCode: Int): String = reader.submit(Callable {
-        val text = StringBuilder()
-        var event = ""
-        for (line in lines.lineSequence()) {
-            when {
-                line.startsWith("event: ") -> event = line.removePrefix("event: ")
-                line.startsWith("data: ") -> {
-                    val data = json(line.removePrefix("data: "))
-                    when (event) {
-                        "stdout" -> text.append(data.text("text"))
-                        "stderr" -> if (expectedCode != 0) text.append(data.text("text"))
-                        "exit" -> {
-                            assertEquals(expectedCode, data.int("code"), text.toString())
-                            return@Callable text.toString()
-                        }
-                    }
-                }
-            }
-        }
-        error("CLI SSE ended without exit: $text")
-    }).get(35, TimeUnit.SECONDS)
-
-    override fun close() {
-        body.close()
-        reader.shutdownNow()
-    }
 }
 
 private fun awaitTool(call: String, seconds: Long, eventId: String? = null) =

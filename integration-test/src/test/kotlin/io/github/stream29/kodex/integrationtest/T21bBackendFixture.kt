@@ -63,13 +63,15 @@ internal class T21bBackendFixture : AutoCloseable {
     )
     private val supervisor = try {
         ProcessBuilder(listOf("bash", "-c", T21bSupervisor, "t21b-supervisor") + backendCommand(
-            "serve", "--host", "127.0.0.1", "--port", "$port", "--insecure-http",
+            "serve", "--host", "127.0.0.1", "--insecure-http",
+            "--public-base-url", baseUrl,
             "--redis-uri", "redis://127.0.0.1:56822/0", "--turn-key-prefix", turnKeyPrefix,
             "--turn-lease-ttl-ms", "12000",
             "--command-admission-namespace", id,
         )).directory(scratch.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
             environment().putAll(backendEnv + mapOf(
                 "T21B_PG" to pgContainer, "T21B_REDIS" to redisContainer, "T21B_ADMIN_PASSWORD" to adminPassword,
+                "T21B_PORT" to port.toString(),
             ))
         }.start()
     } catch (failure: Throwable) {
@@ -94,7 +96,7 @@ internal class T21bBackendFixture : AutoCloseable {
             ).ok()
             signal("start")
             ready()
-            assertEquals("10", sql("SELECT version FROM kodex.schema_version"))
+            assertEquals("11", sql("SELECT version FROM kodex.schema_version"))
             deviceToken = issueToken("frontend")
         } catch (failure: Throwable) {
             runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)
@@ -163,6 +165,19 @@ internal class T21bBackendFixture : AutoCloseable {
     fun startBackend() {
         signal("start")
         ready()
+    }
+
+    /** A separate JVM sharing this fixture's database, Redis and admission namespace. */
+    fun startReplica(): String {
+        val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        signal("replica:$port")
+        return "http://127.0.0.1:$port".also { ready(it) }
+    }
+
+    fun stopReplica(force: Boolean) {
+        Files.deleteIfExists(scratch.resolve("replica-stopped"))
+        signal(if (force) "kill-replica" else "drain-replica")
+        await("replica shutdown and reap") { scratch.resolve("replica-stopped").exists() }
     }
 
     /** Feed psql only via this fixture's UUID-owned container, never a configured host. */
@@ -250,9 +265,9 @@ internal class T21bBackendFixture : AutoCloseable {
         "--pg-user", "kodex_app", "--pg-ro-user", "kodex_sql_ro",
     )
 
-    private fun ready() = await("backend /readyz") {
+    private fun ready(url: String = baseUrl) = await("$url/readyz") {
         try {
-            client.send(requestBuilder("/readyz", null).timeout(Duration.ofSeconds(2)).GET().build(),
+            client.send(requestBuilder("/readyz", null).uri(URI.create("$url/readyz")).timeout(Duration.ofSeconds(2)).GET().build(),
                 HttpResponse.BodyHandlers.discarding()).statusCode() == 200
         } catch (_: IOException) {
             false
@@ -274,7 +289,7 @@ internal class T21bBackendFixture : AutoCloseable {
         supervisor.outputStream.flush()
     }
 
-    private fun diagnostics() = listOf(log, backendLog).filter { it.exists() }
+    private fun diagnostics() = listOf(log, backendLog, scratch.resolve("replica.log")).filter { it.exists() }
         .joinToString("\n") { "${it.fileName}:\n${it.readText().takeLast(10000)}" }
 
     override fun close() {
@@ -339,23 +354,25 @@ internal class T21bBackendFixture : AutoCloseable {
 private val T21bSupervisor = """
     set -euo pipefail
     backend=
+    replica=
     stop() {
-        if [ -n "${'$'}backend" ]; then
-            kill "-${'$'}1" "${'$'}backend" 2>/dev/null || true
+        local pid=${'$'}2
+        if [ -n "${'$'}pid" ]; then
+            kill "-${'$'}1" "${'$'}pid" 2>/dev/null || true
             for attempt in {1..60}; do
-                kill -0 "${'$'}backend" 2>/dev/null || break
+                kill -0 "${'$'}pid" 2>/dev/null || break
                 sleep 0.25
             done
-            kill -KILL "${'$'}backend" 2>/dev/null || true
-            wait "${'$'}backend" || true
-            backend=
+            kill -KILL "${'$'}pid" 2>/dev/null || true
+            wait "${'$'}pid" || true
         fi
     }
     cleanup() {
         status=${'$'}?
         trap - EXIT
         trap '' HUP INT TERM
-        stop TERM
+        stop TERM "${'$'}replica"
+        stop TERM "${'$'}backend"
         for container in "${'$'}T21B_REDIS" "${'$'}T21B_PG"; do
             if docker container inspect "${'$'}container" >/dev/null 2>&1; then
                 docker rm -fv "${'$'}container" || status=1
@@ -387,14 +404,29 @@ private val T21bSupervisor = """
     test -f services-ready
     while read -r action; do
         case "${'$'}action" in
-            start)
-                test -z "${'$'}backend"
+            start|replica:*)
+                if [ "${'$'}action" = start ]; then
+                    test -z "${'$'}backend"
+                    port=${'$'}T21B_PORT
+                    log=backend.log
+                else
+                    test -z "${'$'}replica"
+                    port=${'$'}{action#replica:}
+                    log=replica.log
+                fi
                 env -i HOME="${'$'}PWD" KODEX_PG_PASSWORD="${'$'}KODEX_PG_PASSWORD" \
                     KODEX_PG_RO_PASSWORD="${'$'}KODEX_PG_RO_PASSWORD" KODEX_REDIS_PASSWORD="${'$'}KODEX_REDIS_PASSWORD" \
-                    "${'$'}@" </dev/null >>backend.log 2>&1 &
-                backend=${'$'}!
+                    "${'$'}@" --port "${'$'}port" </dev/null >>"${'$'}log" 2>&1 &
+                if [ "${'$'}action" = start ]; then backend=${'$'}!; else replica=${'$'}!; fi
                 ;;
-            kill) stop KILL; touch backend-stopped ;;
+            kill) stop KILL "${'$'}backend"; backend=; touch backend-stopped ;;
+            kill-replica|drain-replica)
+                test -n "${'$'}replica"
+                if [ "${'$'}action" = kill-replica ]; then sig=KILL; else sig=TERM; fi
+                stop "${'$'}sig" "${'$'}replica"
+                replica=
+                touch replica-stopped
+                ;;
             *) exit 2 ;;
         esac
     done

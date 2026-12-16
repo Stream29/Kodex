@@ -16,22 +16,18 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
-import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
-import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
-import java.time.Duration
 import java.util.Base64
 import java.util.HexFormat
 import java.util.UUID
@@ -113,20 +109,27 @@ val PostCliControlAndStreamingE2eTest by testSuite {
                 f.withGroup3Daemon { cwd, _ ->
                     val provider = f.addGroup3Provider(peer)
                     val agent = f.spawnGroup3Root(cwd, provider)
-                    // OAuth has a five-minute production segment. Start it before the three shorter cases.
-                    val oauth = f.beginCliSegment(
+                    val replica = f.startReplica()
+                    T21bFailoverCli(
+                        f, replica,
                         "mcp", "add", "t21b-oauth", "--oauth", "--url", "${peer.url}/mcp",
                         "--client-id", "t21b-client", "--authorization-endpoint", "${peer.url}/authorize",
                         "--token-endpoint", "${peer.url}/oauth-token",
                         "--redirect-uri", "${f.baseUrl}/oauth/mcp/callback",
-                    )
-                    try {
-                        f.checkWaitAndTerminalReconnect(agent, cwd)
+                        quietSeconds = 300, beforeResume = { f.completeOAuthWhileDisconnected(peer, it) },
+                    ).use { oauth ->
+                        oauth.first()
+                        f.checkWaitAndTerminalReconnect(agent, cwd, replica)
                         f.checkImage(peer, provider)
                         f.checkMcpImage(peer)
-                        f.checkOAuthReconnect(peer, oauth)
-                    } finally {
-                        oauth.cancel(true)
+                        val result = oauth.result()
+                        assertEquals(oauth.first().stderr.trimEnd(), result.stderr)
+                        val server = result.ok().objectJson()
+                        assertEquals("t21b-oauth", server.field("name"))
+                        assertEquals("true", server.field("oauth_enabled"))
+                        assertEquals(1, peer.oauthChallenges.get(), "A reconnect must not prepare authorization again")
+                        assertEquals(1, peer.tokenExchanges.get(), "The original callback must exchange its code exactly once")
+                        assertEquals("1", f.sql("SELECT count(*) FROM cloud_oauth_attempts WHERE attempt_id NOT LIKE 'refresh:%'"))
                     }
                 }
             }
@@ -134,46 +137,49 @@ val PostCliControlAndStreamingE2eTest by testSuite {
     }
 
     test(
-        "ask client disconnect cancels; backend SIGTERM flushes reconnect for active event and ask streams",
+        "ask client disconnect cancels; native event and ask streams survive replica drain and crash",
         testConfig = TestConfig.testScope(isEnabled = true, timeout = 4.minutes),
     ) {
-        val f = T21bBackendFixture()
-        var event: CompletableFuture<List<Group3Frame>>? = null
-        var ask: CompletableFuture<List<Group3Frame>>? = null
-        var eventId = -1L
-        var creatorId = -1L
-        try {
+        T21bBackendFixture().use { f ->
             Group3Peer().use { peer ->
                 f.withGroup3Daemon { cwd, _ ->
                     val provider = f.addGroup3Provider(peer)
                     f.checkAskDisconnect(f.spawnGroup3Root(cwd, provider))
-                    val agent = f.spawnGroup3Root(cwd, provider)
-                    val next = f.nextStopEventId(agent)
-                    f.openLiveCli("event", "await", "--event", next, "--timeout", "120").also { stream ->
-                        event = CompletableFuture.supplyAsync { stream.use { it.readSegment() } }
+                    for (force in listOf(false, true)) {
+                        val replica = f.startReplica()
+                        val agent = f.spawnGroup3Root(cwd, provider)
+                        val next = f.nextStopEventId(agent)
+                        T21bFailoverCli(f, replica, "event", "await", "--event", next, "--timeout", "25", force = force).use { event ->
+                            T21bFailoverCli(f, replica, "ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question, force = force).use { ask ->
+                                val eventId = event.first().cursor
+                                ask.first()
+                                val question = f.group3Asks(agent).single()
+                                assertTrue(question.isPendingAsk())
+                                val target = question.resolvedEventId(agent)
+                                assertEquals(CliResumeCursor.EventAwait(f.attachedWaitId("external", next), 0), eventId)
+                                val owner = f.attachedWaitId("ask_creator", target)
+                                assertEquals(CliResumeCursor.EventAwait(owner, 0), ask.first().cursor)
+                                f.stopReplica(force)
+                                event.awaitResume()
+                                ask.awaitResume()
+                                assertEquals(owner, f.attachedWaitId("ask_creator", target, 2))
+                                assertEquals(question, f.group3Asks(agent).single())
+                                f.answerGroup3Ask(agent, question)
+                                assertEquals(Group3Answer.objectJson(), ask.result().ok().objectJson())
+                                val timeout = event.result().ok().objectJson()
+                                assertEquals("timed_out", timeout.field("type"))
+                                assertEquals("await:${assertIs<CliResumeCursor.EventAwait>(eventId).awaitId}:timeout", timeout.field("event_id"))
+                            }
+                        }
                     }
-                    f.openLiveCli("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question).also { stream ->
-                        ask = CompletableFuture.supplyAsync { stream.use { it.readSegment() } }
-                    }
-                    val question = f.group3Asks(agent).single()
-                    assertTrue(question.isPendingAsk())
-                    eventId = f.attachedWaitId("external", next)
-                    creatorId = f.attachedWaitId("ask_creator", question.resolvedEventId(agent))
                 }
             }
-        } finally {
-            // The fixture supervisor sends SIGTERM to its own JVM and reaps it before removing PG and Redis.
-            f.close()
         }
-        val eventCut = checkNotNull(event).get(10, TimeUnit.SECONDS)
-        assertEquals(CliResumeCursor.EventAwait(eventId, 1L), eventCut.resumeCursor())
-        assertTrue(eventCut.last().data.field("remaining_ms").toLong() in 45_000L until 120_000L, eventCut.toString())
-        assertEquals(CliResumeCursor.EventAwait(creatorId, 1L), checkNotNull(ask).get(10, TimeUnit.SECONDS).resumeCursor())
     }
 }
 
 private const val Group3Environment = "t21b-control"
-private const val Group3Model = "gpt-5.2"
+private const val Group3Model = "gpt-5.5"
 private const val Group3Question = """{"questions":[{"id":"group3","header":"Continue","question":"Continue the stream?"}]}"""
 private const val Group3Answer = """{"answers":{"group3":{"answers":["yes"]}}}"""
 private const val Group3LongWaitSeconds = 180
@@ -449,11 +455,11 @@ private fun T21bBackendFixture.nextStopEventId(agent: Int): String {
     return next
 }
 
-private fun T21bBackendFixture.attachedWaitId(mode: String, target: String): Long {
+private fun T21bBackendFixture.attachedWaitId(mode: String, target: String, seq: Int = 1): Long {
     val query = """
         SELECT w.await_id FROM event_awaits w JOIN event_interests i USING(await_id)
         WHERE w.mode='$mode' AND i.position=1 AND i.event_id='$target' AND w.result_json IS NULL
-          AND w.attach_version=0 AND w.attach_seq=1 AND w.attach_claimed AND w.attach_handle IS NOT NULL
+          AND w.attach_version=0 AND w.attach_seq=$seq AND w.attach_claimed AND w.attach_handle IS NOT NULL
           AND w.active_until > clock_timestamp() AND w.attached_until > w.active_until
     """.trimIndent()
     var id: Long? = null
@@ -464,7 +470,7 @@ private fun T21bBackendFixture.attachedWaitId(mode: String, target: String): Lon
     return checkNotNull(id)
 }
 
-private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: String) {
+private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: String, replica: String) {
     val spawn = postCliText(
         "terminal", "spawn", "--env", Group3Environment, "--cwd", cwd, "--no-tty", "--no-login",
         "--timeout", "1", "--ttl", "240", "printf 'pre-\\303\\251\\n'; read -r line; printf 'post-%s\\n' \"\$line\"",
@@ -473,97 +479,80 @@ private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: St
     val terminalEventId = spawn.field("exited_event_id")
     assertEquals("terminal:$terminal:exited", terminalEventId)
     val next = nextStopEventId(agent)
-    val timeoutMs = 108_000L
-    val started = System.nanoTime()
-    val event = beginCliSegment("event", "await", "--event", next, "--timeout", "108")
-    val terminalEvent = beginCliSegment("event", "await", "--event", terminalEventId)
-    val ask = beginCliSegment("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question)
-    val follow = beginCliSegment("terminal", "read", "--follow", terminal)
+    val streams = mutableListOf<T21bFailoverCli>()
+    fun open(vararg args: String, beforeResume: () -> Unit = {}) =
+        T21bFailoverCli(this, replica, *args, quietSeconds = 95, beforeResume = { beforeResume() }).also { streams.add(it) }
     try {
+        val started = System.nanoTime()
+        val event = open("event", "await", "--event", next, "--timeout", "125")
+        val ask = open("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question)
+        val follow = open("terminal", "read", "--follow", terminal)
+        val terminalEvent = open("event", "await", "--event", terminalEventId) {
+            // The level must survive a real exit while the event observer is disconnected.
+            follow.awaitResume()
+            postCliText("terminal", "write", terminal, "tail\n", "--eof")
+            eventuallyGroup3("terminal exit committed before event resume") {
+                sql("SELECT count(*) FROM dynamic_events WHERE event_id='$terminalEventId' AND occurred_at IS NOT NULL") == "1"
+            }
+        }
+        assertEquals(CliResumeCursor.TerminalFollow(terminal, 0uL), follow.first().cursor)
+        ask.first()
         val eventId = attachedWaitId("external", next)
         val terminalWaitId = attachedWaitId("external", terminalEventId)
-        eventuallyGroup3("the synchronous ask is pending") { group3Asks(agent).singleOrNull()?.isPendingAsk() == true }
+        assertEquals(CliResumeCursor.EventAwait(eventId, 0), event.first().cursor)
+        assertEquals(CliResumeCursor.EventAwait(terminalWaitId, 0), terminalEvent.first().cursor)
         val question = group3Asks(agent).single()
+        assertTrue(question.isPendingAsk())
         val creatorId = attachedWaitId("ask_creator", question.resolvedEventId(agent))
-        val eventCut = event.awaitSegment()
-        assertEquals(CliResumeCursor.EventAwait(eventId, 1L), eventCut.resumeCursor())
-        val remaining = eventCut.last().data.field("remaining_ms").toLong()
-        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-        assertTrue(remaining in 1L until timeoutMs, eventCut.toString())
-        assertTrue(kotlin.math.abs(elapsed + remaining - timeoutMs) < 10_000L, "elapsed=$elapsed remaining=$remaining")
-        // Recover a lost handoff twice. Neither read may claim the new ticket or extend its grace.
-        fun handoff() = sql(
-            "SELECT attached_until FROM event_awaits WHERE await_id=$eventId AND attach_version=1 AND attach_seq=1 " +
-                "AND NOT attach_claimed AND attach_handle IS NULL AND active_until IS NULL AND attached_until > clock_timestamp()",
-        )
-        val grace = handoff()
-        assertTrue(grace.isNotEmpty())
-        repeat(2) {
-            val prior = CliResumeCursor.EventAwait(eventId, 0L)
-            val recovered = openLiveInvocation(CliInvocation.Resume(prior)).use { it.readSegment(5) }
-            assertEquals(eventCut.resumeCursor(), recovered.resumeCursor())
-            assertTrue(recovered.last().data.field("remaining_ms").toLong() in 1L..remaining)
+        assertEquals(CliResumeCursor.EventAwait(creatorId, 0), ask.first().cursor)
+        T21bFailoverCli(this, replica, "event", "await", "--event", next, "--timeout", "60",
+            quietSeconds = 0, staleResume = true).use { stale ->
+            val rejected = stale.result()
+            assertNotEquals(0, rejected.exitCode)
+            assertEquals("", rejected.stdout)
+            assertContains(rejected.stderr, "outcome is unknown")
+            assertContains(rejected.stderr, "HTTP 426")
         }
-        assertEquals(grace, handoff())
-        val resumedAt = System.nanoTime()
-        val eventResume = beginCliInvocation(CliInvocation.Resume(eventCut.resumeCursor()))
-        val eventCompletionTime = eventResume.thenApply { System.nanoTime() }
-        try {
-            val askCut = ask.awaitSegment()
-            val askId = question.field("ask_id")
-            assertEquals(CliResumeCursor.EventAwait(creatorId, 1L), askCut.resumeCursor())
-            assertEquals(question, group3Asks(agent).single(), "A reconnect must leave the original ask pending")
-            answerGroup3Ask(agent, question)
-            val askEnd = openLiveInvocation(CliInvocation.Resume(askCut.resumeCursor())).use { it.readSegment(5) }
-            assertEquals(Group3Answer.objectJson(), askEnd.stdout().objectJson())
-            val answered = group3Asks(agent).single()
-            assertEquals(askId, answered.field("ask_id"))
-            assertEquals(question.resolvedEventId(agent), answered.field("resolved_event_id"))
-            assertEquals(Group3Answer.objectJson(), answered.getValue("answer").jsonObject.getValue("response"))
-            assertTrue(answered["cancelled"].isAbsent())
+        ask.awaitResume()
+        assertEquals(creatorId, attachedWaitId("ask_creator", question.resolvedEventId(agent), 2))
+        assertEquals(question, group3Asks(agent).single(), "A reconnect must leave the original ask pending")
+        answerGroup3Ask(agent, question)
+        assertEquals(Group3Answer.objectJson(), ask.result().ok().objectJson())
+        val answered = group3Asks(agent).single()
+        assertEquals(question.field("ask_id"), answered.field("ask_id"))
+        assertEquals(question.resolvedEventId(agent), answered.field("resolved_event_id"))
+        assertEquals(Group3Answer.objectJson(), answered.getValue("answer").jsonObject.getValue("response"))
+        assertTrue(answered["cancelled"].isAbsent())
 
-            val terminalCut = follow.awaitSegment()
-            val eventLevelCut = terminalEvent.awaitSegment()
-            assertEquals(CliResumeCursor.EventAwait(terminalWaitId, 1L), eventLevelCut.resumeCursor())
-            val prefix = "pre-é\n"
-            val cursor = prefix.toByteArray().size
-            assertEquals(prefix, terminalCut.terminalText(terminal))
-            assertEquals(CliResumeCursor.TerminalFollow(terminal, cursor.toULong()), terminalCut.resumeCursor())
-            postCliText("terminal", "write", terminal, "tail\n", "--eof")
-            val terminalEnd = openLiveInvocation(CliInvocation.Resume(terminalCut.resumeCursor())).use { it.readSegment(5) }.stdout()
-                .lineSequence().filter(String::isNotBlank).map(String::objectJson).toList()
-            assertEquals("post-tail\n", terminalEnd.joinToString("") { it["text"]?.jsonPrimitive?.content.orEmpty() })
-            assertEquals("$cursor", terminalEnd.first().field("offset"))
-            assertEquals(terminal, terminalEnd.last().field("ref"))
-            assertEquals("exited", terminalEnd.last().field("status"))
-            assertEquals("0", terminalEnd.last().field("exitCode"))
-            assertEquals(terminal, postCliJson("terminal", "list", "--env", Group3Environment).jsonArray.single().jsonObject.field("ref"))
+        val lines = follow.result().ok().lineSequence().map(String::objectJson).toList()
+        val prefix = "pre-é\n"
+        assertEquals(prefix + "post-tail\n", lines.joinToString("") { it.field("text") })
+        assertEquals(prefix.toByteArray().size.toString(), lines[1].field("offset"))
+        assertTrue(lines.all { it.field("ref") == terminal })
+        assertEquals("exited", lines.last().field("status"))
+        assertEquals("0", lines.last().field("exitCode"))
+        assertEquals(terminal, postCliJson("terminal", "list", "--env", Group3Environment).jsonArray.single().jsonObject.field("ref"))
 
-            // The terminal exited while neither event segment was connected.
-            val leveled = openLiveInvocation(CliInvocation.Resume(eventLevelCut.resumeCursor())).use { it.readSegment(5) }.stdout().objectJson()
-            assertEquals("occurred", leveled.field("type"))
-            assertEquals(terminalEventId, leveled.field("event_id"))
-            val trigger = leveled.getValue("payload").jsonObject.getValue("body").jsonObject
-            assertEquals("terminal_exited", trigger.field("type"))
-            assertEquals(terminal, trigger.field("terminal_id"))
-            assertEquals("exited", trigger.field("status"))
-            assertEquals("0", trigger.field("exit_code"))
+        val leveled = terminalEvent.result().ok().objectJson()
+        assertEquals("occurred", leveled.field("type"))
+        assertEquals(terminalEventId, leveled.field("event_id"))
+        val trigger = leveled.getValue("payload").jsonObject.getValue("body").jsonObject
+        assertEquals("terminal_exited", trigger.field("type"))
+        assertEquals(terminal, trigger.field("terminal_id"))
+        assertEquals("exited", trigger.field("status"))
+        assertEquals("0", trigger.field("exit_code"))
 
-            val eventReceipt = eventResume.awaitSegment(remaining / 1_000L + 10).stdout().objectJson()
-            assertEquals("timed_out", eventReceipt.field("type"))
-            assertEquals("await:$eventId:timeout", eventReceipt.field("event_id"))
-            assertEquals(eventReceipt, sql(
-                "SELECT result_json FROM event_awaits WHERE await_id=$eventId AND attach_version=1 AND attach_seq=2 " +
-                    "AND mode='external' AND consumed_at IS NULL AND retain_until > clock_timestamp()",
-            ).objectJson())
-            val resumedElapsed = TimeUnit.NANOSECONDS.toMillis(eventCompletionTime.get(5, TimeUnit.SECONDS) - resumedAt)
-            val expected = timeoutMs - TimeUnit.NANOSECONDS.toMillis(resumedAt - started)
-            assertTrue(resumedElapsed in (expected - 1_000L)..(expected + 10_000L), "elapsed=$resumedElapsed expected=$expected")
-        } finally {
-            eventResume.cancel(true)
-        }
+        val eventReceipt = event.result().ok().objectJson()
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(event.completedAt - started)
+        assertTrue(elapsed in 124_000L..135_000L, "elapsed=$elapsed")
+        assertEquals("timed_out", eventReceipt.field("type"))
+        assertEquals("await:$eventId:timeout", eventReceipt.field("event_id"))
+        assertEquals(eventReceipt, sql(
+            "SELECT result_json FROM event_awaits WHERE await_id=$eventId AND attach_version=0 AND attach_seq=2 " +
+                "AND mode='external' AND consumed_at IS NULL AND retain_until > clock_timestamp()",
+        ).objectJson())
     } finally {
-        listOf(event, terminalEvent, ask, follow).forEach { it.cancel(true) }
+        streams.forEach { it.close() }
         runCatching { postCliText("terminal", "kill", terminal) }
     }
 }
@@ -621,7 +610,9 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
     assertEquals("1", late.headers().firstValue("X-Kodex-Cli-Exit-Code").orElse(null), late.body())
     assertFalse(failure.getValue("ok").jsonPrimitive.boolean, late.body())
     assertEquals("already_cancelled", failure.getValue("error").jsonObject.field("code"))
-    assertCancelledAskExit(openLiveCli("ask", "wait", "--agent", "$agent", askId).use { it.readSegment(5) })
+    openLiveCli("ask", "wait", "--agent", "$agent", askId).use {
+        assertEquals("ASK_ALREADY_CANCELLED", it.receipt(1).stderr.trim())
+    }
     assertEquals(cancelled, group3Asks(agent).single())
 
     openLiveCli("ask", "create", "--wait", "--agent", "$agent", "--json", Group3Question).use { original ->
@@ -641,8 +632,8 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
             assertEquals(owner, attachedWaitId("ask_creator", target))
             assertEquals(pending, group3Asks(agent).single { it.isPendingAsk() })
             answerGroup3Ask(agent, pending)
-            assertEquals(Group3Answer.objectJson(), original.readSegment(5).stdout().objectJson())
-            assertEquals(Group3Answer.objectJson(), observer.readSegment(5).stdout().objectJson())
+            assertEquals(Group3Answer.objectJson(), original.result())
+            assertEquals(Group3Answer.objectJson(), observer.result())
             assertEquals("2", sql(
                 "SELECT count(*) FROM event_awaits WHERE await_id IN ($owner,$observing) AND consumed_at IS NULL " +
                     "AND result_json::jsonb->>'type'='occurred' AND result_json::jsonb->>'event_id'='$target'",
@@ -656,46 +647,30 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
     assertTrue(turnIdle(agent))
 }
 
-private fun assertCancelledAskExit(ended: List<Group3Frame>) {
-    assertEquals("exit", ended.last().event)
-    assertEquals("1", ended.last().data.field("code"))
-    assertEquals("ASK_ALREADY_CANCELLED", ended.single { it.event == "stderr" }.data.field("text").trim())
-}
-
-private fun T21bBackendFixture.checkOAuthReconnect(
+private fun T21bBackendFixture.completeOAuthWhileDisconnected(
     peer: Group3Peer,
-    initial: CompletableFuture<HttpResponse<String>>,
+    initial: CliStreamFrame.Cursor,
 ) {
-    val cut = initial.awaitSegment()
-    val cursor = assertIs<CliResumeCursor.OAuthAttempt>(cut.resumeCursor())
+    val cursor = assertIs<CliResumeCursor.OAuthAttempt>(initial.cursor)
     val attempt = cursor.attemptRef
     assertEquals(CliOAuthResumeTarget.McpAdd("t21b-oauth"), cursor.target)
-    val entries = redis("--scan", "--pattern", "kodex:oauth-attempt:v1:*:attempt:*").lines().filter(String::isNotBlank)
-    assertEquals(1, entries.size)
-    assertTrue(entries.single().endsWith(":$attempt"))
-    val challenge = cut.single { it.event == "stderr" }.data.field("text")
+    assertEquals(attempt, sql("SELECT attempt_id FROM cloud_oauth_attempts WHERE status='PENDING' AND attempt_id NOT LIKE 'refresh:%'"))
+    val challenge = initial.stderr
     val authorization = URI.create(challenge.substringAfter("Open ").substringBefore(" in your browser"))
     assertEquals("${peer.url}/authorize", authorization.toString().substringBefore('?'))
     val parameters = authorization.rawQuery.split('&').associate { param ->
         param.substringBefore('=') to URLDecoder.decode(param.substringAfter('='), StandardCharsets.UTF_8)
     }
+    assertEquals("$baseUrl/oauth/mcp/callback", parameters.getValue("redirect_uri"))
     assertEquals(200, request(
         "GET", "/oauth/mcp/callback?code=t21b-code&state=${URLEncoder.encode(parameters.getValue("state"), StandardCharsets.UTF_8)}",
         token = null,
     ).statusCode())
-    // Commit the callback while no observing connection exists; no wakeup can be replayed to the next segment.
     eventuallyGroup3("the original OAuth attempt is terminal before reconnect") {
-        redis("HGET", entries.single(), "terminal") == "1"
+        sql("SELECT status FROM cloud_oauth_attempts WHERE attempt_id='$attempt'") == "COMMITTED"
     }
     val wrongTarget = CliInvocation.Resume(cursor.copy(target = CliOAuthResumeTarget.McpAdd("different-server")))
     assertContains(request("POST", "/api/cli", CliWireProtocol.encodeRequest(wrongTarget).decodeToString()).expect(400), "INVALID_REQUEST")
-    val end = openLiveInvocation(CliInvocation.Resume(cursor)).use { it.readSegment(5) }
-    val result = end.stdout().objectJson()
-    assertEquals("t21b-oauth", result.field("name"))
-    assertEquals("true", result.field("oauth_enabled"))
-    assertEquals(1, peer.oauthChallenges.get(), "A reconnect must not prepare authorization again")
-    assertEquals(1, peer.tokenExchanges.get(), "The original callback must exchange its code exactly once")
-    assertEquals(entries, redis("--scan", "--pattern", "kodex:oauth-attempt:v1:*:attempt:*").lines().filter(String::isNotBlank))
 }
 
 private fun T21bBackendFixture.checkImage(peer: Group3Peer, provider: String) {
@@ -769,7 +744,8 @@ private fun shellArgument(value: String): String = "'" + value.replace("'", "'\\
 
 private fun T21bBackendFixture.addGroup3Provider(peer: Group3Peer): String = postCliText(
     "provider", "add-codex-api", "--label", "T21b fixture", "--base-url", "${peer.url}/v1",
-    "--api-key", "t21b-test-key", "--capability", "llm", "--capability", "image", "--extra-model", Group3Model,
+    "--api-key", "t21b-test-key", "--capability", "llm", "--capability", "image",
+    "--model-override", "$Group3Model:ctx=128000",
 ).field("id")
 
 private fun T21bBackendFixture.spawnGroup3Root(cwd: String, provider: String): Int = postCliText(
@@ -817,29 +793,6 @@ private fun T21bBackendFixture.postCliText(vararg args: String): JsonObject = po
 
 private fun commandInvocation(args: Array<out String>) = CliInvocation.Command(args.toList(), tty = false)
 
-private fun T21bBackendFixture.beginCliSegment(vararg args: String): CompletableFuture<HttpResponse<String>> =
-    beginCliInvocation(commandInvocation(args))
-
-private fun T21bBackendFixture.beginCliInvocation(invocation: CliInvocation): CompletableFuture<HttpResponse<String>> =
-    client.sendAsync(cliSegmentRequest(invocation), HttpResponse.BodyHandlers.ofString())
-
-private fun T21bBackendFixture.cliSegmentRequest(invocation: CliInvocation): HttpRequest =
-    requestBuilder("/api/cli").timeout(Duration.ofMinutes(6)).header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .POST(HttpRequest.BodyPublishers.ofByteArray(CliWireProtocol.encodeRequest(invocation))).build()
-
-private fun T21bBackendFixture.openLiveCli(vararg args: String): Group3LiveStream =
-    openLiveInvocation(commandInvocation(args))
-
-private fun T21bBackendFixture.openLiveInvocation(invocation: CliInvocation): Group3LiveStream {
-    val pending = client.sendAsync(cliSegmentRequest(invocation), HttpResponse.BodyHandlers.ofInputStream())
-    return try {
-        Group3LiveStream(pending.get(25, TimeUnit.SECONDS))
-    } finally {
-        pending.cancel(true)
-    }
-}
-
 private fun cliBody(args: Array<out String>) = CliWireProtocol.encodeRequest(commandInvocation(args)).decodeToString()
 
 private fun String.objectJson(): JsonObject = Json.parseToJsonElement(this).jsonObject
@@ -849,73 +802,6 @@ private fun JsonObject.receipt(): JsonObject {
     assertTrue(getValue("ok").jsonPrimitive.boolean, toString())
     return getValue("result").jsonObject
 }
-
-private data class Group3Frame(val event: String, val data: JsonObject)
-
-private class Group3LiveStream(private val response: HttpResponse<InputStream>) : AutoCloseable {
-    private val body = response.body()
-
-    init {
-        try {
-            assertSse(response, "live CLI response")
-        } catch (failure: Throwable) {
-            body.close()
-            throw failure
-        }
-    }
-
-    fun readSegment(): List<Group3Frame> = decodeSegment(body.readAllBytes().decodeToString())
-
-    fun readSegment(timeoutSeconds: Long): List<Group3Frame> =
-        CompletableFuture.supplyAsync { readSegment() }.get(timeoutSeconds, TimeUnit.SECONDS)
-
-    override fun close() = body.close()
-}
-
-private fun CompletableFuture<HttpResponse<String>>.awaitSegment(timeoutSeconds: Long = 360): List<Group3Frame> {
-    val response = get(timeoutSeconds, TimeUnit.SECONDS)
-    val body = response.expect(200)
-    assertSse(response, body)
-    return decodeSegment(body)
-}
-
-private fun assertSse(response: HttpResponse<*>, body: String) {
-    assertEquals(200, response.statusCode(), body)
-    assertTrue(response.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"), body)
-}
-
-private fun decodeSegment(body: String): List<Group3Frame> {
-    val frames = body.replace("\r\n", "\n").split("\n\n").mapNotNull { frame ->
-        val lines = frame.lines().filterNot { it.isBlank() || it.startsWith(':') }
-        if (lines.isEmpty()) return@mapNotNull null
-        Group3Frame(
-            lines.single { it.startsWith("event: ") }.removePrefix("event: "),
-            lines.single { it.startsWith("data: ") }.removePrefix("data: ").objectJson(),
-        )
-    }
-    assertTrue(frames.isNotEmpty(), "SSE closed without an authoritative terminal frame")
-    assertEquals(listOf(frames.last()), frames.filter { it.event == "reconnect" || it.event == "exit" }, body)
-    return frames
-}
-
-private fun List<Group3Frame>.resumeCursor(): CliResumeCursor {
-    val frame = last()
-    assertEquals("reconnect", frame.event, toString())
-    return assertIs<CliStreamFrame.Reconnect>(CliWireProtocol.decodeSseEvent(frame.event, frame.data.toString())).cursor
-}
-
-private fun List<Group3Frame>.stdout(): String {
-    assertEquals("exit", last().event, toString())
-    assertEquals(0, last().data.getValue("code").jsonPrimitive.int, toString())
-    return filter { it.event == "stdout" }.joinToString("") { it.data.field("text") }
-}
-
-private fun List<Group3Frame>.terminalText(ref: String): String = filter { it.event == "stdout" }
-    .joinToString("") {
-        val chunk = it.data.field("text").objectJson()
-        assertEquals(ref, chunk.field("ref"))
-        chunk["text"]?.jsonPrimitive?.content.orEmpty()
-    }
 
 private fun eventuallyGroup3(description: String, predicate: () -> Boolean) {
     val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(35)
