@@ -680,20 +680,22 @@ internal fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
 }""")
 
 internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
-    const mirror = input.cloneNode(false);
-    const width = input.getBoundingClientRect().width;
-    mirror.value = input.value;
+    // Textarea scrollHeight can include glyph ink beyond the last line box (e.g. 145px for six
+    // 24px lines with the browser font fallback). Size and cap the editor by line boxes instead.
+    const mirror = input.ownerDocument.createElement("div");
     mirror.style.cssText = input.style.cssText;
     mirror.style.setProperty("position", "fixed");
     mirror.style.setProperty("visibility", "hidden");
     mirror.style.setProperty("pointer-events", "none");
-    mirror.style.setProperty("width", width + "px");
-    mirror.style.setProperty("height", "0px");
+    mirror.style.setProperty("width", input.getBoundingClientRect().width + "px");
+    mirror.style.setProperty("height", "auto");
     mirror.style.setProperty("overflow", "hidden");
-    mirror.setAttribute("tabindex", "-1");
     mirror.setAttribute("aria-hidden", "true");
+    const text = input.value;
+    // Keep a final empty line without adding a break opportunity to a nonempty final line.
+    mirror.textContent = !text || text.endsWith("\n") ? text + "\u200b" : text;
     input.parentElement.appendChild(mirror);
-    const height = mirror.scrollHeight;
+    const height = mirror.getBoundingClientRect().height;
     mirror.remove();
     return height;
 }""")

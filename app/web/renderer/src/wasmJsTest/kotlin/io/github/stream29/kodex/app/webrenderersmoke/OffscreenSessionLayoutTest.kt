@@ -50,6 +50,7 @@ import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLTextAreaElement
 import kotlin.math.roundToInt
@@ -529,34 +530,42 @@ val offscreenSessionLayoutTest by testSuite {
                     }
                 }
             }
-            suspend fun await(condition: () -> Boolean) {
-                withTimeout(15_000) { while (!condition()) { assertTrue(failures.isEmpty(), failures.toString()); delay(20) } }
+            suspend fun await(stage: String, condition: () -> Boolean) {
+                val reached = withTimeoutOrNull(15_000) {
+                    while (!condition()) { assertTrue(failures.isEmpty(), failures.toString()); delay(20) }
+                    true
+                }
+                if (reached == null) fail("Waiting for $stage: " + (sessionLayoutInput(host)?.let {
+                    "value=${it.value.length} characters/${it.value.count { c -> c == '\n' } + 1} lines, " +
+                        "height=${it.getBoundingClientRect().height}, width=${it.clientWidth}, " +
+                        "overflow-y=${it.style.getPropertyValue("overflow-y")}"
+                } ?: "textarea not mounted"))
             }
-            await { sessionLayoutInput(host) != null }
+            await("initial editor mount") { sessionLayoutInput(host) != null }
             val input = assertNotNull(sessionLayoutInput(host))
             for (lines in listOf(1, 2, 5, 6, 7, 10, 6, 3, 1)) {
                 val text = List(lines) { "line" }.joinToString("\n")
                 draft.composer.update(text, text.length)
                 val height = minOf(lines, 6) * 24.0
-                await { input.value == text && kotlin.math.abs(input.getBoundingClientRect().height - height) < 1.0 &&
+                await("$lines lines at ${height}px") { input.value == text && kotlin.math.abs(input.getBoundingClientRect().height - height) < 1.0 &&
                     input.style.getPropertyValue("overflow-y") == if (lines > 6) "auto" else "hidden" }
                 assertTrue(input.scrollWidth <= input.clientWidth)
                 assertEquals("soft", input.wrap)
             }
             val token = "https://example.test/" + "x".repeat(300)
             draft.composer.update(token, token.length)
-            await { input.value == token && input.getBoundingClientRect().height > 24.0 }
+            await("long unbroken token wraps") { input.value == token && input.getBoundingClientRect().height > 24.0 }
             assertTrue(input.scrollWidth <= input.clientWidth)
             assertEquals(token, input.value)
             draft.composer.update("", 0)
-            await { input.value.isEmpty() && input.getBoundingClientRect().height == 24.0 }
+            await("empty editor returns to 24px") { input.value.isEmpty() && input.getBoundingClientRect().height == 24.0 }
             assertEquals("hidden", input.style.getPropertyValue("overflow-y"))
             draft.composer.update("retained draft", 14)
             inventory.value = listOf(daemon.copy(status = EnvironmentStatus.Revoked))
-            await { sessionLayoutInput(host) == null }
+            await("editor unmounts when daemon is revoked") { sessionLayoutInput(host) == null }
             assertEquals("retained draft", draft.composer.state.value.text)
             inventory.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
-            await { sessionLayoutInput(host)?.value == "retained draft" }
+            await("editor remounts with the retained draft") { sessionLayoutInput(host)?.value == "retained draft" }
             assertTrue(failures.isEmpty())
         } finally {
             mounted = false
