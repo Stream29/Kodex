@@ -50,11 +50,11 @@ private class LoopbackServe(private val origin: String) : ServeCommand() {
                     ).use { turns ->
                         RedisTurnWakeups(sharedClient = redis, streamKey = wakeups).use { source ->
                             val namespace = serverConfig.commandAdmissionNamespace
-                            val tokens = PostgresDeviceTokenStore(database, onRevoked = authRevocationPublisher(redis, namespace))
                             val bridge = CloudEnvironmentRuntimeBridge(
                                 dispatcher = database.ioDispatcher, sharedRedis = redis, database = database,
                             )
                             runBlocking {
+                                val tokens = PostgresDeviceTokenStore(database, onRevoked = authRevocationPublisher(redis, namespace))
                                 withBackendServicesWithPersistence(
                                     settingsPersistence = PostgresUnifiedSettingsPersistence(database, redis, namespace),
                                     providerRepository = PostgresProviderRepository(database),
