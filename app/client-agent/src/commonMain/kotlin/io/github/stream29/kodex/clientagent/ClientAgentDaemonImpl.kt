@@ -189,7 +189,20 @@ public actual class ClientAgentDaemon internal constructor(
             diagnoseCleanup("close executor") { executor.close() }
         }
         if (ownsHttpClient) {
-            diagnoseCleanup("close HTTP client") { httpClient.close() }
+            diagnoseCleanup("close HTTP client") {
+                // webSocketSession launches its request in the client scope. Closing the
+                // socket alone does not wait for that request or its native engine to exit.
+                httpClient.close()
+                val engine = httpClient.engine.coroutineContext[Job]
+                withTimeoutOrNull(SocketShutdownTimeoutMillis) {
+                    httpClient.coroutineContext[Job]?.join()
+                    engine?.join()
+                    Unit
+                } ?: run {
+                    DaemonLogger.warn { "Timed out closing HTTP client for ${config.environmentId}" }
+                    engine?.cancel()
+                }
+            }
         }
         mutableState.value = ClientAgentSessionState.Closed
         daemonScope.cancel()
@@ -616,13 +629,13 @@ public actual class ClientAgentDaemon internal constructor(
                         }
                         diagnoseCleanup("close draining WebSocket") {
                             socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
-                            // Native engines can queue both frames and return from flush() before
-                            // sending either. Keep the HTTP client alive through session shutdown.
-                            socket.coroutineContext[Job]?.join()
                         }
                     } else {
                         diagnoseCleanup("close WebSocket") { socket.close() }
                     }
+                    // Native engines can queue Close and return before it is sent.
+                    // Keep the client alive through socket shutdown even on a rejected welcome.
+                    socket.coroutineContext[Job]?.join()
                     Unit
                 } ?: run {
                     DaemonLogger.warn { "Timed out closing WebSocket for ${config.environmentId} after ${SocketShutdownTimeoutMillis}ms" }

@@ -200,7 +200,10 @@ private class PosixPtySession(
                 // Do not wait for a descendant to close the slave. Keep this
                 // same reader alive until it has drained the available tail.
                 terminal.finishReadsWithoutWaiting()
-                stdinWriter.abort(ProcessStdinClosedException())
+                // The child may exit after consuming input but before the reactor
+                // delivers the successful write. Closing the master below fails
+                // any still-pending write without cancelling a delivered result.
+                stdinWriter.markClosed()
                 outputReader.join()
                 markers?.finish()
                 terminal.close()

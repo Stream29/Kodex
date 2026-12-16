@@ -3,6 +3,7 @@ package io.github.stream29.kodex.utils.coroutines
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -31,7 +32,8 @@ val childScopeTest by testSuite {
         val owner = CoroutineScope(SupervisorJob())
         val parent = owner.childScope()
         val siblingCancelled = CompletableDeferred<Unit>()
-        val sibling = parent.launch {
+        // Install the finally block before the failing child can cancel this job.
+        val sibling = parent.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 kotlinx.coroutines.awaitCancellation()
             } finally {
