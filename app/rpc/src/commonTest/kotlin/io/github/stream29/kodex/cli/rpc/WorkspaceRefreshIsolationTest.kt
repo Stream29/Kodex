@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -569,7 +570,7 @@ private class WorkspaceFaultHttpClient(
     val turnStateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
     val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     val controlsFlow = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
-    val turnErrorsFlow = MutableSharedFlow<TurnError>(extraBufferCapacity = 32)
+    val turnErrorsFlow = MutableSharedFlow<AgentTurnError>(extraBufferCapacity = 16)
 
     private val routeCounts = MutableStateFlow<List<String>>(emptyList())
     val catalogChanges = MutableSharedFlow<Long>()
@@ -745,7 +746,10 @@ private class WorkspaceFaultHttpClient(
                             }
                             is ReconfigureAgentExecutionResult.Rejected -> {
                                 turnErrorsFlow.tryEmit(
-                                    TurnError(req.commandId, "switchLlm", outcome.reason.name, outcome.message ?: outcome.reason.name),
+                                    AgentTurnError(
+                                        (parameters as BusinessParameters.Agent).agentId,
+                                        TurnError(req.commandId, "switchLlm", outcome.reason.name, outcome.message ?: outcome.reason.name),
+                                    ),
                                 )
                             }
                         }
@@ -815,7 +819,7 @@ private class WorkspaceFaultHttpClient(
             }
             S.turnState -> turnStateFlow.collect { emit(it as R) }
             S.controlsSnapshot -> controlsFlow.collect { emit(it as R) }
-            S.turnErrors -> emitAll(turnErrorsFlow as Flow<R>)
+            G.turnErrors -> emitAll(turnErrorsFlow as Flow<R>)
             G.listEnvironmentTerminalsFlow -> {
                 emit(emptyList<Nothing>() as R)
                 awaitCancellation()

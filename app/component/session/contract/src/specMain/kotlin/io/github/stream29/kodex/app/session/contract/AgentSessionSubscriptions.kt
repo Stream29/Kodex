@@ -6,11 +6,9 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.flow.Flow
 
 /**
- * The five v0.15 kernel subscriptions for one Agent address.
- *
- * The transport adapter owns the binding and feeds one atomic Head, TurnState, and
- * ControlsSnapshot to the Agent's children. TurnErrors is live-only and must be
- * connected before admissions. Neither reconnect nor closing a subscription
+ * The transport adapter owns Head, TurnState and ControlsSnapshot for one Agent.
+ * The frontend's live error feed is independent of their readiness and recovery.
+ * Neither reconnect nor closing a subscription
  * replays a command, requires a resident session, or stops backend execution.
  * Session catalog and ACP options remain independent of this kernel.
  */

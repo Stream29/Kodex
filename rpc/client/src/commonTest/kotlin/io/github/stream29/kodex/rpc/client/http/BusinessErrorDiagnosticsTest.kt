@@ -16,9 +16,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
-import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
-import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -105,31 +102,28 @@ class BusinessErrorDiagnosticsTest {
     }
 
     @Test
-    fun malformedMuxOpeningRetainsPhysicalAndLogicalContextWithoutEchoingTheFrame() = runTest {
+    fun malformedSseFrameRetainsRequestContextWithoutEchoingTheFrame() = runTest {
         val stream = StatelessAgentRoutes.headChanges
-        lateinit var physicalRequestId: String
-        lateinit var subscriptionRequestId: String
-        val mux = transport { request ->
-            physicalRequestId = request.requestId
-            val open = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
-            subscriptionRequestId = open.subscriptions.single().requestId
+        lateinit var attempted: BusinessHttpRequest
+        val direct = transport { request ->
+            attempted = request
             reply(request, "event: snapshot\ndata: {\"$secret\":}\n\n", type = BusinessSseContentType)
         }
-        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, mux) { client ->
-            val failure = assertFailsWith<BusinessCallException> { client.snapshots(stream, agent, Unit).first() }
-            val message = failure.message.orEmpty()
-            assertIs<BusinessWireException>(failure.cause)
-            assertContains(message, "multiplexed opening SSE frame (HTTP 200)")
-            assertContains(message, "[${stream.id}]")
-            assertContains(message, GlobalBusinessRoutes.openSubscriptionStream.id)
-            assertContains(message, "requestId=$physicalRequestId")
-            assertContains(message, "requestId=$subscriptionRequestId")
-            assertFalse(secret in message)
+        val failure = assertFailsWith<BusinessCallException> {
+            businessHttpClient(TestBusinessProtocolVersion, direct).snapshots(stream, agent, Unit).first()
         }
+        val message = failure.message.orEmpty()
+        assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+        assertIs<BusinessWireException>(failure.cause)
+        assertContains(message, "SSE frame (HTTP 200)")
+        assertContains(message, "[${stream.id}]")
+        assertContains(message, "${attempted.method} ${attempted.target}")
+        assertContains(message, "requestId=${attempted.requestId}")
+        assertFalse(secret in message)
     }
 
     @Test
-    fun ordinaryAndMultiplexedSseSurfaceTheValidatedTerminalDetails() = runTest {
+    fun sseSurfacesTheValidatedTerminalDetails() = runTest {
         val stream = StatelessAgentRoutes.headChanges
         val plain = transport { request ->
             val error = BusinessError(BusinessErrorCode.INTERNAL, request.requestId, details = details)
@@ -141,22 +135,7 @@ class BusinessErrorDiagnosticsTest {
         assertEquals(details, ordinary.reportedError?.details)
         assertContains(ordinary.message.orEmpty(), "SSE terminal error (HTTP 200)")
 
-        fun frame(value: SubscriptionStreamFrame) =
-            BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), value)
-        val mux = transport { request ->
-            val open = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
-            val sub = open.subscriptions.single()
-            val error = BusinessError(BusinessErrorCode.INTERNAL, sub.requestId, details = details)
-            val frames = frame(SubscriptionStreamFrame.Opened(SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA"))) +
-                frame(SubscriptionStreamFrame.SubError(sub.subId, error))
-            reply(request, frames, type = BusinessSseContentType)
-        }
-        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, mux) { client ->
-            val multiplexed = assertFailsWith<BusinessCallException> { client.snapshots(stream, agent, Unit).first() }
-            assertEquals(details, multiplexed.reportedError?.details)
-            assertContains(multiplexed.message.orEmpty(), "Terminal error for multiplexed subscription")
-            assertContains(multiplexed.message.orEmpty(), "[${stream.id}]")
-        }
+        assertContains(ordinary.message.orEmpty(), "[${stream.id}]")
     }
 
     @Test

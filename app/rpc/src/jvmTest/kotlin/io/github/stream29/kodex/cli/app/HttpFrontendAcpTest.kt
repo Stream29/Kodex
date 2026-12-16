@@ -22,6 +22,8 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.AgentTurnError
+import kotlinx.coroutines.flow.map
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
@@ -467,14 +469,13 @@ val httpFrontendAcpTest by testSuite {
                 wire.firstRead.completeExceptionally(BusinessTransportUnavailable("A54 connection reset"))
                 runCurrent()
 
-                assertEquals(AgentCoreSyncState.Reconnecting, agent.coreSync.value)
+                assertEquals(AgentCoreSyncState.Ready, agent.coreSync.value)
                 assertSame(agent, tab.agent.value)
                 assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
                 assertEquals(revision, composer.state.value.revision)
                 assertEquals("draft before disconnect", composer.state.value.text)
                 assertEquals(6, composer.state.value.cursorOffset)
-                assertFalse(composer.state.value.submitEnabled)
-                composer.submit(revision)
+                assertTrue(composer.state.value.submitEnabled)
                 val editedRevision = composer.update("edited while disconnected", 5)
 
                 advanceTimeBy(1_000)
@@ -498,7 +499,7 @@ val httpFrontendAcpTest by testSuite {
         }
     }
 
-    test("A54 malformed SSE invalidates the composer instead of reconnecting") {
+    test("A54 malformed SSE stops the listener without invalidating the composer") {
         runTest {
             val wire = TurnErrorWire()
             withExecutionFixture(responsesRunner, wire::observe) { app, agent, _ ->
@@ -509,9 +510,9 @@ val httpFrontendAcpTest by testSuite {
                 wire.firstRead.complete("event: invalid\ndata: null\n\n".encodeToByteArray())
                 runCurrent()
 
-                assertIs<PersistedSessionLifecycleState.Failed>(tab.lifecycle.value)
-                assertNull(tab.agent.value)
-                assertEquals(ComposerLifecycle.Closed, composer.state.value.lifecycle)
+                assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+                assertSame(agent, tab.agent.value)
+                assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
                 advanceTimeBy(1_000)
                 runCurrent()
                 assertEquals(1, wire.opens)
@@ -528,11 +529,12 @@ val httpFrontendAcpTest by testSuite {
             )) {
                 val end = CompletableDeferred<Unit>()
                 var attempts = 0
-                withExecutionFixture(responsesRunner, observeTurnErrors = {
+                withExecutionFixture(responsesRunner, observeHead = {
                     flow {
                         attempts++
+                        emit(TimelineHead(RevertClock(1L), 1))
                         end.await()
-                        throw BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, "fixture")), Stateless.turnErrors.id)
+                        throw BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, "fixture")), Stateless.headChanges.id)
                     }
                 }) { app, agent, _ ->
                     val tab = app.viewModel.navigation.value.builtInTabs.single()
@@ -572,8 +574,7 @@ private class TurnErrorWire : BusinessHttpTransport {
     var opens = 0
         private set
 
-    fun observe(agentId: AgentId): Flow<TurnError> =
-        client.snapshots(Stateless.turnErrors, BusinessParameters.Agent(agentId), Unit)
+    fun observe(): Flow<AgentTurnError> = client.snapshots(Global.turnErrors, Unit, Unit)
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         val attempt = ++opens
@@ -630,7 +631,8 @@ private class ExecutionFixture {
 
 private suspend fun withExecutionFixture(
     runner: AgentRunnerSettings,
-    observeTurnErrors: ((AgentId) -> Flow<TurnError>)? = null,
+    observeTurnErrors: (() -> Flow<AgentTurnError>)? = null,
+    observeHead: (() -> Flow<TimelineHead>)? = null,
     run: suspend CoroutineScope.(KodexApplication, RpcAgentViewModel, ExecutionFixture) -> Unit,
 ) {
     val agentId = AgentId(42)
@@ -724,10 +726,10 @@ private suspend fun withExecutionFixture(
                 Global.getSettingsFlow -> emit(testBackendSettings() as R)
                 Global.getProvidersFlow, Global.getProviderCatalogsFlow,
                 Global.getMcpServersFlow, Global.getEnvironmentsFlow -> emit(emptyList<Nothing>() as R)
-                Stateless.headChanges -> emitAll(fixture.head as Flow<R>)
+                Stateless.headChanges -> emitAll((observeHead?.invoke() ?: fixture.head) as Flow<R>)
                 Stateless.turnState -> emitAll(fixture.turnState as Flow<R>)
                 Stateless.controlsSnapshot -> emitAll(fixture.controls as Flow<R>)
-                Stateless.turnErrors -> emitAll((observeTurnErrors?.invoke(agentId) ?: fixture.turnErrors) as Flow<R>)
+                Global.turnErrors -> emitAll((observeTurnErrors?.invoke() ?: fixture.turnErrors.map { AgentTurnError(agentId, it) }) as Flow<R>)
                 Agent.getAcpConfigOptionsFlow -> emit(emptyList<Nothing>() as R)
                 Global.listEnvironmentTerminalsFlow -> emit(emptyList<Nothing>() as R)
                 else -> {}

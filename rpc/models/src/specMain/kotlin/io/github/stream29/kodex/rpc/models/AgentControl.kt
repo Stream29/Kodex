@@ -15,6 +15,8 @@ import kotlinx.serialization.Serializable
 @Serializable
 public data class TurnControlAccepted(public val commandId: String)
 
+public typealias AgentTurnError = io.github.stream29.kodex.agentturn.contract.AgentTurnError
+
 /** Synchronous success: the addressed agent's completion has been committed. */
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)

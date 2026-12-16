@@ -42,6 +42,7 @@ import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -51,6 +52,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
@@ -265,14 +267,17 @@ val historyV015Test by testSuite {
                     streaming = HistoryStreamingSource(turn) { cursor ->
                         flow {
                             requests += cursor.offset
-                            emit(StreamingContentFrame.Snapshot(cursor, deltas.size.toULong()))
+                            emit(StreamingContentFrame.Snapshot(cursor))
                             if (cursor.offset == 0uL) {
-                                emit(StreamingContentFrame.Delta(cursor, deltas[0]))
-                                emit(StreamingContentFrame.Delta(cursor.copy(offset = 2uL), deltas[2]))
+                                emit(StreamingContentFrame.Deltas(cursor, deltas.take(1)))
+                                emit(StreamingContentFrame.Deltas(cursor.copy(offset = 2uL), deltas.drop(2)))
                             } else {
-                                for (offset in cursor.offset.toInt() until deltas.size) {
-                                    emit(StreamingContentFrame.Delta(cursor.copy(offset = offset.toULong()), deltas[offset]))
+                                for (stale in listOf(cursor.copy(flowId = "old"), cursor.copy(turnClock = TurnClock(0)),
+                                    cursor.copy(epoch = RevertClock(1)))) {
+                                    emit(StreamingContentFrame.Deltas(stale, deltas))
                                 }
+                                emit(StreamingContentFrame.Deltas(stream.streamingCursor(), deltas.take(1)))
+                                emit(StreamingContentFrame.Deltas(stream.streamingCursor(), deltas))
                                 hold.await()
                             }
                         }
@@ -280,8 +285,9 @@ val historyV015Test by testSuite {
                 ),
                 supervisorChildScope(), MutableStateFlow(false),
             )
+            val frames = checkNotNull(model.presentation)
+            val visible = launch { frames.collect() }
             try {
-                val frames = checkNotNull(model.presentation)
                 val ready = withTimeout(5_000) {
                     frames.first { frame ->
                         val last = (frame.streaming as? HistoryStreamingItem.Output)?.typed?.parts?.lastOrNull()
@@ -315,6 +321,7 @@ val historyV015Test by testSuite {
                 assertNull(handedOff.streaming)
                 assertTrue(handedOff.window.size == 5)
             } finally {
+                visible.cancel()
                 model.close()
             }
         }
@@ -415,7 +422,34 @@ val historyV015Test by testSuite {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    test("typed history streaming deduplicates identical consecutive failures and backs off exponentially") {
+    test("typed history rejects missing, duplicate or mismatched snapshots and gaps without progress") {
+        runTest {
+            val stream = TurnStream(RevertClock(5), TurnClock(9), "first", 7)
+            val cursor = stream.streamingCursor()
+            val snapshot = StreamingContentFrame.Snapshot(cursor)
+            val batch = StreamingContentFrame.Deltas(cursor, listOf(StreamingDelta.PartStarted(0u)))
+            for (frames in listOf(
+                listOf(batch), listOf(snapshot, snapshot),
+                listOf(snapshot.copy(cursor.copy(offset = 1uL))),
+                listOf(snapshot, batch.copy(cursor = cursor.copy(offset = 2uL))),
+            )) {
+                val failures = mutableListOf<Throwable>()
+                val source = HistoryStreamingSource(
+                    turnState = MutableStateFlow(TurnState.Active(TurnLeaseId("lease"), stream.turnClock, TurnPhase.RequestLlm(stream))),
+                    reportFailure = { failures += it },
+                ) { flow { frames.forEach { emit(it) } } }
+                val job = backgroundScope.launch {
+                    source.collectOutput({ false }, { error("Unexpected expiry") }) { error("Unexpected output") }
+                }
+                runCurrent()
+                assertEquals(1, failures.size)
+                job.cancel()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    test("typed history streaming retries silently with exponential backoff and reports only permanent errors") {
         runTest {
             val stream = TurnStream(RevertClock(0), TurnClock(1), "flow-backoff", 0)
             val turn = MutableStateFlow<TurnState>(
@@ -433,14 +467,11 @@ val historyV015Test by testSuite {
                         when (attempts) {
                             1, 2, 3 -> throw IllegalStateException("stream broken")
                             4 -> {
-                                emit(StreamingContentFrame.Snapshot(cursor, 2uL))
-                                emit(StreamingContentFrame.Delta(cursor, StreamingDelta.PartStarted(0u)))
-                                emit(
-                                    StreamingContentFrame.Delta(
-                                        cursor.copy(offset = 1uL),
-                                        StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, "hi"),
-                                    ),
-                                )
+                                emit(StreamingContentFrame.Snapshot(cursor))
+                                emit(StreamingContentFrame.Deltas(cursor, listOf(
+                                    StreamingDelta.PartStarted(0u),
+                                    StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, "hi"),
+                                )))
                                 throw IllegalStateException("stream broken")
                             }
                             else -> throw IllegalArgumentException("invalid stream")
@@ -449,40 +480,40 @@ val historyV015Test by testSuite {
                 },
             )
             val job = backgroundScope.launch {
-                source.collectOutput(isRetryableFailure = { it is IllegalStateException }) { published += it }
+                source.collectOutput({ it is IllegalStateException }, { error("Unexpected expiry") }) { published += it }
             }
             runCurrent()
             assertEquals(1, attempts)
-            assertEquals(listOf("stream broken"), reported)
+            assertTrue(reported.isEmpty())
 
             // Backoff 250ms -> attempt 2 (duplicate failure not re-reported)
             advanceTimeBy(249); runCurrent()
             assertEquals(1, attempts)
             advanceTimeBy(1); runCurrent()
             assertEquals(2, attempts)
-            assertEquals(listOf("stream broken"), reported)
+            assertTrue(reported.isEmpty())
 
             // Backoff 500ms -> attempt 3 (duplicate failure still not re-reported)
             advanceTimeBy(499); runCurrent()
             assertEquals(2, attempts)
             advanceTimeBy(1); runCurrent()
             assertEquals(3, attempts)
-            assertEquals(listOf("stream broken"), reported)
+            assertTrue(reported.isEmpty())
 
-            // Backoff 1000ms -> attempt 4 advances nextOffset (resets delay to 250ms & clears dedup signature)
+            // Backoff 1000ms -> attempt 4 advances nextOffset and resets delay to 250ms.
             advanceTimeBy(999); runCurrent()
             assertEquals(3, attempts)
             advanceTimeBy(1); runCurrent()
             assertEquals(4, attempts)
             assertEquals(1, published.size)
-            assertEquals(listOf("stream broken", "stream broken"), reported)
+            assertTrue(reported.isEmpty())
 
             // Delay reset to 250ms -> permanent rejection stops this stream.
             advanceTimeBy(249); runCurrent()
             assertEquals(4, attempts)
             advanceTimeBy(1); runCurrent()
             assertEquals(5, attempts)
-            assertEquals(listOf("stream broken", "stream broken", "invalid stream"), reported)
+            assertEquals(listOf("invalid stream"), reported)
             advanceTimeBy(60_000); runCurrent()
             assertEquals(5, attempts)
 

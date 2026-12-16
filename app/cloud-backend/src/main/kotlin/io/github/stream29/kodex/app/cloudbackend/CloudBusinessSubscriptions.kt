@@ -280,7 +280,6 @@ internal fun CloudBusinessRoutes.registerStatelessAgentSubscriptions(business: B
     statelessStream(StatelessAgentRoutes.turnState) { p, _ -> business.observeTurnState(p.agentId) }
     statelessStream(StatelessAgentRoutes.controlsSnapshot) { p, _ -> business.observeControlsSnapshot(p.agentId) }
     statelessStream(StatelessAgentRoutes.streamingContent) { p, cursor -> business.observeStreamingContent(p.agentId, cursor) }
-    statelessStream(StatelessAgentRoutes.turnErrors) { p, _ -> business.observeTurnErrors(p.agentId) }
 }
 
 private fun <P, B, R> CloudBusinessRoutes.statelessStream(

@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runCurrent
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -22,15 +23,15 @@ val settingsUpdateQueueTest by testSuite {
         val release = CompletableDeferred<Unit>()
         val writes = mutableListOf<Int>()
         try {
-            assertTrue(queue.submit { release.await(); throw CancellationException("command only") })
-            assertTrue(queue.submit { writes += 2 })
+            queue.enqueue({ errors += it }) { release.await(); throw CancellationException("command only") }
+            queue.enqueue({ errors += it }) { writes += 2 }
             testScope.runCurrent()
             release.complete(Unit)
             testScope.runCurrent()
             assertTrue(parent.isActive)
             assertTrue(errors.isEmpty(), "Do not report cancellation as business failure.")
-            assertFalse(queue.submit { writes += 3 })
-            assertEquals(1, errors.size, "Rejected admission has an ordinary owner failure.")
+            assertFailsWith<IllegalStateException> { queue.enqueue({ errors += it }) { writes += 3 } }
+            assertTrue(errors.isEmpty(), "Admission failures return to the caller.")
             assertTrue(writes.isEmpty())
             var cleanup = false
             queue.close { drained -> cleanup = true; assertFalse(drained) }
@@ -44,11 +45,11 @@ val settingsUpdateQueueTest by testSuite {
         val release = CompletableDeferred<Unit>()
         var written = false
         try {
-            assertTrue(queue.submit { release.await(); written = true })
+            queue.enqueue({ throw it }) { release.await(); written = true }
             testScope.runCurrent()
             parent.cancel()
             testScope.runCurrent()
-            assertFalse(queue.submit { written = true })
+            assertFailsWith<IllegalStateException> { queue.enqueue({ throw it }) { written = true } }
             var drained: Boolean? = null
             queue.close { drained = it }
             assertEquals(false, drained)
@@ -60,7 +61,7 @@ val settingsUpdateQueueTest by testSuite {
         var written = false
         var closed = false
         val queue = SettingsUpdateQueue(testScope.backgroundScope)
-        queue.submit { release.await(); written = true }
+        queue.enqueue({ throw it }) { release.await(); written = true }
         testScope.runCurrent()
         queue.close { drained -> assertTrue(drained); closed = true }
         assertFalse(closed)
@@ -73,8 +74,8 @@ val settingsUpdateQueueTest by testSuite {
         var written = false
         var reported = false
         val queue = SettingsUpdateQueue(testScope.backgroundScope)
-        queue.submit(reportError = { reported = true }) { error("write failed") }
-        queue.submit { written = true }
+        queue.enqueue(reportError = { reported = true }) { error("write failed") }
+        queue.enqueue({ throw it }) { written = true }
         testScope.runCurrent()
         assertTrue(reported)
         assertTrue(written)
@@ -84,11 +85,11 @@ val settingsUpdateQueueTest by testSuite {
         val release = CompletableDeferred<Unit>()
         val writes = mutableListOf<Int>()
         val queue = SettingsUpdateQueue(testScope.backgroundScope)
-        queue.submit { release.await(); writes += 1 }
-        queue.submit { writes += 2 }
+        queue.enqueue({ throw it }) { release.await(); writes += 1 }
+        queue.enqueue({ throw it }) { writes += 2 }
         testScope.runCurrent()
         queue.close()
-        queue.submit { writes += 3 }
+        assertFailsWith<IllegalStateException> { queue.enqueue({ throw it }) { writes += 3 } }
         release.complete(Unit)
         testScope.runCurrent()
         assertEquals(listOf(1, 2), writes)

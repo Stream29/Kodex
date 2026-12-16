@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -311,15 +312,26 @@ public object TurnStoreContractTests {
         val old = TurnError("old", "resume", "OLD", "published before subscription")
         val live = TurnError("live", "compact", "FAILED", "published during subscription")
         store.publishTurnError(agent, old)
-        val first = async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors(agent).first() }
+        val other = AgentId(112)
+        val otherError = live.copy(message = "Other agent, same command ID")
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            store.subscribeTurnErrors().first { event ->
+                if (event.agentId == other) {
+                    assertEquals(otherError, event.error)
+                } else {
+                    assertEquals(AgentTurnError(agent, live), event)
+                }
+                event.agentId == other
+            }
+        }
         withTimeout(5_000L) {
             // Remote collectors may need time to finish registering with their transport.
             while (!first.isCompleted) {
-                store.publishTurnError(AgentId(112), old)
                 store.publishTurnError(agent, live)
+                store.publishTurnError(other, otherError)
                 delay(10L)
             }
-            assertEquals(live, first.await())
+            assertEquals(AgentTurnError(other, otherError), first.await())
         }
         assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
     }

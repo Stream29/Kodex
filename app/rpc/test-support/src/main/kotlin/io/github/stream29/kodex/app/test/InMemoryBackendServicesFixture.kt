@@ -497,7 +497,8 @@ internal class TestInMemoryBackendPersistence(
         )
         val turnErrorSeen = kotlinx.coroutines.CompletableDeferred<Unit>()
         val errorCollector = persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            ownedTurnStore.subscribeTurnErrors(agentId).collect { turnError ->
+            ownedTurnStore.subscribeTurnErrors().collect { (sourceId, turnError) ->
+                if (sourceId != agentId) return@collect
                 turnErrorSeen.complete(Unit)
                 publishNotification(Notification.Stop.UnhandledError(record.rootAgentId, turnError.message, agentId))
             }

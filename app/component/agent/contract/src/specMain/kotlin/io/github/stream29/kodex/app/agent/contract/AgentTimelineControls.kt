@@ -9,7 +9,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Borrowed observations for one exact Agent. All three snapshots must be initialized before admission. */
@@ -17,8 +17,8 @@ public interface AgentTurnObservations {
     public val head: StateFlow<TimelineHead>
     public val turnState: StateFlow<TurnState>
     public val controls: StateFlow<ControlsSnapshot>
-    /** Hot, non-replaying errors. The adapter must establish the live transport before submitting. */
-    public val turnErrors: SharedFlow<TurnError>
+    /** Agent-filtered view of the shared live feed. An absent rejection never confirms success. */
+    public val turnErrors: Flow<TurnError>
 }
 
 public class AgentTimelineControlRejected(public val error: TurnError) :

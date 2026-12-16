@@ -51,7 +51,6 @@ import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -108,26 +107,27 @@ private suspend fun TurnStore.awaitQueueDrain(id: AgentId) {
     awaitSwitchIdle(id)
 }
 
-private suspend fun StatelessAgentBusiness.expectSwitchError(
-    turns: TurnStore, id: AgentId, request: TurnControlRequests.SwitchLlm,
+private suspend fun TestBusinessPorts.expectSwitchError(
+    store: TurnStore, id: AgentId, request: TurnControlRequests.SwitchLlm,
 ): TurnError = coroutineScope {
     val ready = CompletableDeferred<Unit>()
     val probe = TurnError("ready-${request.commandId}", "resume", "FIXTURE_READY", "Subscription readiness probe")
     val error = async {
-        observeTurnErrors(id).first {
-            if (it == probe) ready.complete(Unit)
-            it.commandId == request.commandId
-        }
+        global.turnErrors().first { (agentId, failure) ->
+            if (agentId != id) return@first false
+            if (failure == probe) ready.complete(Unit)
+            failure.commandId == request.commandId
+        }.error
     }
     val handshake = launch {
         while (!ready.isCompleted) {
-            turns.publishTurnError(id, probe)
+            store.publishTurnError(id, probe)
             delay(25)
         }
     }
     try {
         ready.await()
-        assertEquals(request.commandId, switchLlm(id, request).commandId)
+        assertEquals(request.commandId, turns.switchLlm(id, request).commandId)
         error.await()
     } finally {
         handshake.cancelAndJoin()
@@ -475,7 +475,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), head.revertClock,
                         switchTarget(onlineCwd, AgentProviderConfig.Acp("missing-acp-profile")),
                     )
-                    val targetFailure = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, missingProfile)
+                    val targetFailure = api.expectSwitchError(ctx.nodeA.turnStore, id, missingProfile)
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
                     assertEquals("AcpEnvironmentMismatch", targetFailure.code)
                     assertEquals(head, storage.currentHead())
@@ -486,7 +486,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), RevertClock(head.revertClock.value + 1),
                         switchTarget(onlineCwd, AgentProviderConfig.Acp("controlled-acp")),
                     )
-                    val epochFailure = api.turns.expectSwitchError(ctx.nodeA.turnStore, id, staleEpoch)
+                    val epochFailure = api.expectSwitchError(ctx.nodeA.turnStore, id, staleEpoch)
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
                     assertEquals("STALE_EPOCH", epochFailure.code)
                     assertEquals(head, storage.currentHead())
@@ -889,7 +889,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             UUID.randomUUID().toString(), before.revertClock,
                             ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "rejected-first"),
                         )
-                        val failure = api.turns.expectSwitchError(ctx.nodeB.turnStore, id, rejected)
+                        val failure = api.expectSwitchError(ctx.nodeB.turnStore, id, rejected)
                         ctx.nodeB.turnStore.awaitQueueDrain(id)
                         assertEquals("TargetUnavailable", failure.code)
                         assertContains(failure.message, "reconcile")

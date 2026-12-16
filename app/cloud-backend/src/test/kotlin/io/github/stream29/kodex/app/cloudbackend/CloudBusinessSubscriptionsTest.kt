@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -61,17 +62,17 @@ internal fun sseTestCredential(
 val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("SSE waits for the four stateless snapshots but not the A54 live tap") {
         assertEquals(
-            StatelessAgentRoutes.subscriptions.dropLast(1),
+            StatelessAgentRoutes.subscriptions,
             StatelessAgentRoutes.subscriptions.filter { it.awaitsFirstSnapshot() },
         )
-        assertFalse(StatelessAgentRoutes.turnErrors.awaitsFirstSnapshot())
+        assertFalse(GlobalBusinessRoutes.turnErrors.awaitsFirstSnapshot())
     }
 
     test("A53 requires a snapshot and validates within one cold collection") {
         val spec = StatelessAgentRoutes.streamingContent
         val cursor = StreamingCursor(RevertClock(3), TurnClock(4), "stream-test", 7uL)
-        val snapshot = StreamingContentFrame.Snapshot(cursor, 8uL)
-        val delta = StreamingContentFrame.Delta(cursor, StreamingDelta.PartStarted(0u))
+        val snapshot = StreamingContentFrame.Snapshot(cursor)
+        val delta = StreamingContentFrame.Deltas(cursor, listOf(StreamingDelta.PartStarted(0u)))
         var collections = 0
         val frames = spec.validateStream(flow {
             collections++

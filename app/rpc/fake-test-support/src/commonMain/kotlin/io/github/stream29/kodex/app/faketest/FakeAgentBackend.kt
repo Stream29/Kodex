@@ -74,6 +74,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -97,6 +98,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -140,7 +142,6 @@ internal class FakeAgent(
     val running = Running()
     inner class Running { val value: Boolean get() = turnState.value is TurnState.Active }
     val controls = MutableStateFlow(ControlsSnapshot(0, emptyList()))
-    val errors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
     val admissions = mutableMapOf<String, Any>()
     var turnJob: Job? = null
     var responseJob: Job? = null
@@ -163,6 +164,7 @@ internal class FakeAgentBackend(
     private val turnScope = CoroutineScope(scope.coroutineContext + jobs)
     internal val mutex = Mutex()
     internal val agents = linkedMapOf<AgentId, FakeAgent>()
+    internal val turnErrors = MutableSharedFlow<AgentTurnError>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     internal var nextAgentId = 1
     internal val groupsNonce = MutableStateFlow(1L)
     private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
@@ -258,7 +260,8 @@ internal class FakeAgentBackend(
         }
 
     internal suspend fun emitTurnError(agentId: AgentId, error: TurnError) {
-        requireAgent(agentId).errors.emit(error)
+        requireAgent(agentId)
+        turnErrors.emit(AgentTurnError(agentId, error))
     }
 
     internal suspend fun setAcpConfigOptions(agentId: AgentId, options: List<AcpConfigOption>) {
@@ -282,7 +285,6 @@ internal class FakeAgentBackend(
         stream(S.turnState) { p, _ -> observeAgent(p.agentId) { it.turnState } }
         stream(S.controlsSnapshot) { p, _ -> observeAgent(p.agentId) { it.controls } }
         stream(S.streamingContent) { p, cursor -> observeContent(p.agentId, cursor) }
-        stream(S.turnErrors) { p, _ -> observeAgent(p.agentId) { it.errors } }
         unary(S.submit) { p, b ->
             enqueue(
                 p.agentId,
@@ -368,21 +370,21 @@ internal class FakeAgentBackend(
 
     private fun observeContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
         val agent = requireAgent(agentId)
-        val (content, watermark) = agent.turnMutex.withLock {
+        val content = agent.turnMutex.withLock {
             val active = agent.content ?: rejectFakeRoute(STREAM_NOT_CURRENT)
             if (active.stream.streamingCursor(cursor.offset) != cursor) rejectFakeRoute(STREAM_NOT_CURRENT)
             val count = active.progress.value.count.toULong()
             if (cursor.offset > count) rejectFakeRoute(OFFSET_OUT_OF_RANGE)
-            active to count
+            active
         }
-        emit(StreamingContentFrame.Snapshot(cursor, watermark))
+        emit(StreamingContentFrame.Snapshot(cursor))
         var next = cursor.offset.toInt()
         while (true) {
             val progress = content.progress.first { it.count > next || it.closed }
             val batch = agent.turnMutex.withLock { content.deltas.subList(next, progress.count).toList() }
-            for (delta in batch) {
-                emit(StreamingContentFrame.Delta(cursor.copy(offset = next.toULong()), delta))
-                next++
+            if (batch.isNotEmpty()) {
+                emit(StreamingContentFrame.Deltas(cursor.copy(offset = next.toULong()), batch))
+                next = progress.count
             }
             if (progress.closed) break
         }
@@ -617,7 +619,7 @@ internal class FakeAgentBackend(
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    agent.errors.emit(TurnError("spawn-${agent.agentId.value}", "steer", "PROVIDER_FAILED", failure.message.orEmpty()))
+                    turnErrors.emit(AgentTurnError(agent.agentId, TurnError("spawn-${agent.agentId.value}", "steer", "PROVIDER_FAILED", failure.message.orEmpty())))
                 }
             }
             while (true) {
@@ -634,7 +636,7 @@ internal class FakeAgentBackend(
                     throw failure
                 } catch (failure: Exception) {
                     val code = (failure as? FakeControlFailure)?.code ?: "FAILED"
-                    agent.errors.emit(TurnError(command.commandId, command.kind(), code, failure.message ?: code))
+                    turnErrors.emit(AgentTurnError(agent.agentId, TurnError(command.commandId, command.kind(), code, failure.message ?: code)))
                 }
             }
         } finally {

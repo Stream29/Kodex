@@ -36,6 +36,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.readWorkspaceFile) { _, query -> daemon { global.readWorkspaceFile(query) } }
     unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
 
+    stream(G.turnErrors) { _, _ -> global.turnErrors() }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireCatalogOperator()
         global.unifiedSessionCatalogNonce()

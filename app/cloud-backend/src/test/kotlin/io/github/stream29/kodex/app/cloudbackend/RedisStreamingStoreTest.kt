@@ -39,8 +39,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -87,8 +85,8 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
             coroutineScope {
                 val a = CompletableDeferred<Unit>()
                 val b = CompletableDeferred<Unit>()
-                val first = async { collect(stream, frames.size + 1, a) }
-                val second = async { collect(stream, frames.size, b, offset = 1uL) }
+                val first = async { collect(stream, frames.size, a) }
+                val second = async { collect(stream, frames.size - 1, b, offset = 1uL) }
                 a.await()
                 b.await()
                 frames.drop(2).forEachIndexed { i, frame ->
@@ -98,17 +96,12 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                         store.append(agent, lease, cursor.copy(offset = offset), frame),
                     )
                 }
-                val expected = frames.mapIndexed { i, frame ->
-                    StreamingContentFrame.Delta(cursor.copy(offset = i.toULong()), frame)
-                }
-                assertEquals(listOf(StreamingContentFrame.Snapshot(cursor, 2uL)) + expected, first.await())
-                val restart = cursor.copy(offset = 1uL)
-                assertEquals(listOf(StreamingContentFrame.Snapshot(restart, 2uL)) + expected.drop(1), second.await())
+                assertEquals(frames, first.await())
+                assertEquals(frames.drop(1), second.await())
                 val reconnect = 5uL
                 assertEquals(
-                    listOf(StreamingContentFrame.Snapshot(cursor.copy(offset = reconnect), frames.size.toULong())) +
-                        expected.drop(reconnect.toInt()),
-                    collect(stream, frames.size - reconnect.toInt() + 1, offset = reconnect),
+                    frames.drop(reconnect.toInt()),
+                    collect(stream, frames.size - reconnect.toInt(), offset = reconnect),
                 )
             }
             assertEquals(
@@ -123,7 +116,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
             val (lease, stream) = activate()
             coroutineScope {
                 val ready = CompletableDeferred<Unit>()
-                val reader = async { collect(stream, 2, ready) }
+                val reader = async { collect(stream, 1, ready) }
                 ready.await()
                 val frame = StreamingDelta.PartStarted(0u)
                 redis.connectStrings().let { raw ->
@@ -131,16 +124,13 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                     raw.async().xadd(key(stream), io.lettuce.core.XAddArgs().id("1-1"),
                         mapOf("delta" to BusinessJson.encode(StreamingDelta.serializer(), frame))).awaitRedisCancellable()
                 }
-                assertEquals(
-                    StreamingContentFrame.Delta(stream.streamingCursor(), frame),
-                    reader.await().last(),
-                )
+                assertEquals(listOf(frame), reader.await())
                 val final = StreamingDelta.PartEnded(0u)
                 assertEquals(
                     RedisTurnStreamAppendResult.Appended(2uL),
                     store.append(agent, lease, stream.streamingCursor(1uL), final),
                 )
-                assertEquals(listOf(frame, final), collect(stream, 3).filterIsInstance<StreamingContentFrame.Delta>().map { it.delta })
+                assertEquals(listOf(frame, final), collect(stream, 2))
             }
         }
     }
@@ -156,7 +146,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                 store.follow(agent, stream.streamingCursor()).toList(seen)
             }
             assertEquals(BusinessErrorCode.STREAM_NOT_RETAINED, failure.code)
-            assertEquals(listOf<StreamingContentFrame>(StreamingContentFrame.Snapshot(stream.streamingCursor(), 2uL)), seen)
+            assertEquals(listOf<StreamingContentFrame>(StreamingContentFrame.Snapshot(stream.streamingCursor())), seen)
         }
     }
 
@@ -219,7 +209,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
 
                 coroutineScope {
                     val seen = CompletableDeferred<Unit>()
-                    val reader = async { collect(stream, 6, seen) }
+                    val reader = async { collect(stream, 5, seen) }
                     seen.await()
                     val ask = async {
                         pgAsk.createAskUser(
@@ -253,7 +243,7 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                         TurnStreamPublishResult.Appended(5uL),
                         sink.publish(agent, lease, stream, AgentStreamEvent.PartEnded),
                     )
-                    val deltas = reader.await().filterIsInstance<StreamingContentFrame.Delta>().map { it.delta }
+                    val deltas = reader.await()
                     assertEquals(
                         listOf(
                             StreamingDelta.PartStarted(0u),
@@ -310,14 +300,14 @@ val activeTextDomainTest by testSuite(compartment = { CloudStorageConcurrentComp
                     TurnStreamPublishResult.Appended(3uL),
                     sink.publish(agent, lease, stream, AgentStreamEvent.PartEnded),
                 )
-                val frames = collect(stream, 4)
+                val frames = collect(stream, 3)
                 assertEquals(
                     listOf(
                         StreamingDelta.PartStarted(0u),
                         StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, "64-bit-ok"),
                         StreamingDelta.PartEnded(0u),
                     ),
-                    frames.filterIsInstance<StreamingContentFrame.Delta>().map { it.delta },
+                    frames,
                 )
 
                 assertEquals(StopResult.Requested, turns.signalCancel(agent, lease))
@@ -390,10 +380,21 @@ private class StreamingRedisFixture(
         count: Int,
         ready: CompletableDeferred<Unit>? = null,
         offset: ULong = 0uL,
-    ): List<StreamingContentFrame> = withTimeout(7.seconds) {
-        store.follow(agent, stream.streamingCursor(offset))
-            .onEach { if (it is StreamingContentFrame.Snapshot) ready?.complete(Unit) }
-            .take(count).toList()
+    ): List<StreamingDelta> = withTimeout(7.seconds) {
+        val deltas = mutableListOf<StreamingDelta>()
+        var greeted = false
+        store.follow(agent, stream.streamingCursor(offset)).first { frame ->
+            assertEquals(stream.streamingCursor(offset + deltas.size.toULong()), frame.cursor)
+            if (!greeted) {
+                assertIs<StreamingContentFrame.Snapshot>(frame)
+                greeted = true
+                ready?.complete(Unit)
+            } else {
+                deltas.addAll(assertIs<StreamingContentFrame.Deltas>(frame).deltas)
+            }
+            deltas.size >= count
+        }
+        deltas
     }
 }
 

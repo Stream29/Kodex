@@ -280,14 +280,9 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
         .post(BusinessRequests.UpdateSchedule.serializer(), ScheduleRecord.serializer(), W)
 
-    public val openSubscriptionStream: BusinessHttpRoute<Unit, OpenSubscriptionStreamRequest, SubscriptionStreamFrame> =
-        BusinessOperation(BusinessFamily.Global, "G82", "openSubscriptionStream", "/subscriptions/streams", Global,
-            setOf(INVALID_REQUEST, BUSY), legacy = null)
-        .post(OpenSubscriptionStreamRequest.serializer(), SubscriptionStreamFrame.serializer(), S, response = BusinessHttpResponse.Snapshot)
-    public val updateSubscriptionStream: BusinessHttpRoute<BusinessParameters.SubscriptionStream, UpdateSubscriptionStreamRequest, Unit> =
-        BusinessOperation(BusinessFamily.Global, "G83", "updateSubscriptionStream", "/subscriptions/streams/{ref}/update", Global,
-            setOf(INVALID_REQUEST, SUBSCRIPTION_STREAM_NOT_FOUND, BUSY), legacy = null)
-        .command(subscriptionStreamUrl, UpdateSubscriptionStreamRequest.serializer(), Q)
+    public val turnErrors: BusinessHttpRoute<Unit, Unit, AgentTurnError> =
+        g("A54", GlobalBusiness::turnErrors, "/turn/errors", Global, legacy = null)
+        .watch(noUrl, AgentTurnError.serializer(), BusinessRecovery.FiniteStream)
 
     public val listSessionGroupHeads: BusinessHttpRoute<Unit, Unit, List<UnifiedSessionGroupSummary>> =
         g("G84", GlobalBusiness::listSessionGroupHeads, "/session-catalog/groups", Global, legacy = null)
@@ -387,7 +382,7 @@ public object GlobalBusinessRoutes {
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,
         followEnvironmentTerminalOutput, writeEnvironmentTerminal, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedulesFlow, updateSchedule,
-        openSubscriptionStream, updateSubscriptionStream,
+        turnErrors,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listWorkspaceEntries, readWorkspaceFile, openWorkspaceFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,

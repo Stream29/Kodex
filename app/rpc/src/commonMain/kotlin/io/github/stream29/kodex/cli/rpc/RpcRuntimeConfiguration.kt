@@ -27,7 +27,6 @@ internal fun createBoundRuntimeConfigurationViewModel(
                     clientConfigId = provider.clientConfigId,
                     clientName = client?.name,
                     configOverrides = provider.configOverrides,
-                    configOptions = target.acpConfigOptions.value,
                     lastKnownConfigOptions = (settings.runner as AgentRunnerSettings.Acp).lastKnownConfigOptions,
                     unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.AcpClientUnavailable,
                     online = client?.online ?: (target.acpClients.value == null),
@@ -36,8 +35,8 @@ internal fun createBoundRuntimeConfigurationViewModel(
         }
     }
     val runnerFlow = combine(
-        target.pendingWorkspace, target.settings, target.acpConfigOptions, target.executionUnavailable, target.onlineAcpClients,
-    ) { pending, _, _, _, _ -> project(pending?.environmentId) }
+        target.pendingWorkspace, target.settings, target.executionUnavailable, target.onlineAcpClients,
+    ) { pending, _, _, _ -> project(pending?.environmentId) }
         .stateIn(ownerScope, SharingStarted.Eagerly, project())
     val workspace = combine(target.pendingWorkspace, target.settings) { pending, settings ->
         (pending ?: settings.cwd).environmentId
@@ -47,6 +46,7 @@ internal fun createBoundRuntimeConfigurationViewModel(
     return createRuntimeConfigurationViewModel(
         object : RuntimeConfigurationDependencies {
             override val runner = runnerFlow
+            override val liveAcpConfigOptions = target.acpConfigOptions
             override val providerCatalog = target.providerCatalog
             override val effectiveEnvironmentId = workspace
             override val acpClients = target.onlineAcpClients

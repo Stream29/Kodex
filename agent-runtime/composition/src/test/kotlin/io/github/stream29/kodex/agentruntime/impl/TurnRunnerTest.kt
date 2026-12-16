@@ -405,7 +405,9 @@ val turnRunnerTest by testSuite {
         coroutineScope {
             fixture(ScriptedProvider()) { f ->
                 val before = f.storage.currentHead()
-                val error = async(start = CoroutineStart.UNDISPATCHED) { f.store.subscribeTurnErrors(testAgent).first() }
+                val error = async(start = CoroutineStart.UNDISPATCHED) {
+                    f.store.subscribeTurnErrors().first { it.agentId == testAgent }.error
+                }
                 val stale = TurnControl.Revert("stale", RevertClock(before.revertClock.value + 1), 0)
                 f.store.enqueueControl(testAgent, stale)
                 f.runtime.drainControls()

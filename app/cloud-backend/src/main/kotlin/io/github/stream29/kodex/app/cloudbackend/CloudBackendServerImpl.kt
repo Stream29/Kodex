@@ -175,7 +175,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
-    val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
     val environmentConnectStore = CloudEnvironmentConnectStore(
         redis = sharedRedis,
         tokenStore = tokenStore,
@@ -368,7 +367,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 registerAgentDomains(services)
                 registerOAuthDomains(oauthAttemptStore)
                 registerEnvironmentTerminalDomains(terminalOperations)
-                registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
             route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain) }
 
@@ -572,7 +570,6 @@ internal suspend fun <R> withCloudBackendServerInternal(
                         activeHub.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
-                        runCatching { subscriptionMultiplexer.close() }
                         runCatching { environmentTerminalStore.close() }
                     }
                 }

@@ -14,10 +14,8 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.Flow
@@ -27,36 +25,11 @@ import kotlinx.coroutines.flow.map
 public actual fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness =
     HttpAgentBusinessAdapter(client, preview)
 
-public actual fun builtInSessionObservations(runtime: AgentBusiness, onStreamHealthy: (String) -> Unit): AgentBusiness =
-    (runtime as? HttpAgentBusinessAdapter)?.sessionObservations(onStreamHealthy) ?: runtime
-
 private class HttpAgentBusinessAdapter(
     private val client: BusinessHttpClient,
     private val preview: HttpAgentPreview,
 ) : AgentBusiness {
     private val kernel = httpStatelessAgentBusiness(client)
-
-    fun sessionObservations(onStreamHealthy: (String) -> Unit): AgentBusiness {
-        val attempts = client as? SessionHttpAttempts ?: return this
-        fun <T> observe(route: BusinessHttpRoute<P.Agent, Unit, T>, id: AgentId) =
-            attempts.observeOnce(route, P.Agent(id), Unit) { onStreamHealthy(route.id) }
-        return object : AgentBusiness by this {
-            override suspend fun getCacheNonce(agentId: AgentId) =
-                attempts.unaryOnce(S.head, P.Agent(agentId), Unit).revertClock.value
-            override fun getCacheNonceFlow(agentId: AgentId) =
-                observe(S.headChanges, agentId).map { it.revertClock.value }.distinctUntilChanged()
-            override fun getLatestIndexFlow(agentId: AgentId) =
-                observe(S.headChanges, agentId).map { it.headIndex }.distinctUntilChanged()
-            override fun getAcpConfigOptionsFlow(agentId: AgentId) = observe(A.getAcpConfigOptionsFlow, agentId)
-            override suspend fun getLastCommitsIn(
-                agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
-                types: Set<AgentCommitType>, limit: Int,
-            ) = attempts.unaryOnce(A.getLastCommitsIn, P.Agent(agentId), B.HistoryPage(cacheNonce, fromInclusive, toInclusive, types, limit))
-            override suspend fun summarizeWorkIntervals(
-                agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
-            ) = attempts.unaryOnce(A.summarizeWorkIntervals, P.Agent(agentId), B.WorkIntervals(cacheNonce, ranges))
-        }
-    }
 
     override suspend fun cancelRunningTurn(agentId: AgentId) =
         client.unary(A.cancelRunningTurn, P.Agent(agentId), Unit)

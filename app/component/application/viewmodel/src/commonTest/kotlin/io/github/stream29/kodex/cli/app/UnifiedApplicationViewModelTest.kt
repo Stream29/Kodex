@@ -494,6 +494,7 @@ class UnifiedApplicationViewModelTest {
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
                 client.copy(cachedConfigOptions = listOf(probedOption)).also { probes += clientConfigId to cwd }
         }
+        val model = OpenAiModelId("gpt-6.2-astra")
         val providerEntry = ProviderCatalogEntry(
             provider = ProviderSummary(
                 id = "prov-1",
@@ -503,7 +504,7 @@ class UnifiedApplicationViewModelTest {
                 compactionStrategy = ProviderCompactionStrategy.Disabled,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            baseModels = listOf(ModelInfo(OpenAiModelId("gpt-5.4"), "GPT-5.4")),
+            baseModels = listOf(BuiltInModelCatalog.single { it.slug == model }),
             catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, 1),
         )
         val draft = FakeDraftPort(
@@ -531,8 +532,8 @@ class UnifiedApplicationViewModelTest {
             assertEquals(listOf(providerEntry), newSession.providerCatalog.value)
 
             val runtime = newSession.runtimeConfiguration
-            runtime.updateModelConfiguration("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast)
-            assertEquals(AgentProviderSelection.Responses("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast),
+            runtime.updateModelConfiguration("prov-1", model, ReasoningEffort.High, ServiceTier.Fast)
+            assertEquals(AgentProviderSelection.Responses("prov-1", model, ReasoningEffort.High, ServiceTier.Fast),
                 newSession.settings.value.providerConfig)
             assertNull((draft.defaults.providerConfig as AgentProviderSelection.Responses).providerId)
             newSession.updateWorkingDirectory("/repo")

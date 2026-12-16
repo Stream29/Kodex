@@ -526,7 +526,9 @@ val turnToolDispatchTest by testSuite {
                     val first = pendingPlan("one")
                     val second = pendingAwait("two")
                     f.storage.append(UnstableSnapshot(listOf(first, second)))
-                    val error = async(start = CoroutineStart.UNDISPATCHED) { f.store.subscribeTurnErrors(testAgent).first() }
+                    val error = async(start = CoroutineStart.UNDISPATCHED) {
+                        f.store.subscribeTurnErrors().first { it.agentId == testAgent }.error
+                    }
                     f.store.enqueueControl(testAgent, TurnControl.ClearPending("first-clear", null))
                     f.runtime.drainControls()
                     val diagnostic = withTimeout(5_000) { error.await() }

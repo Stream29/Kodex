@@ -12,11 +12,13 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -25,20 +27,20 @@ import kotlin.uuid.Uuid
 public actual suspend fun CoroutineScope.bindHttpAgentRuntime(
     agentId: AgentId,
     client: BusinessHttpClient,
-    turnErrors: TurnErrorSubscription,
+    liveErrors: SharedFlow<AgentTurnError>?,
     onOwnerInvalid: (Throwable) -> Unit,
-): HttpAgentRuntimeBinding = bindHttpRuntime(agentId, client, turnErrors, onOwnerInvalid)
+): HttpAgentRuntimeBinding = bindHttpRuntime(agentId, client, liveErrors, onOwnerInvalid)
 
 internal suspend fun CoroutineScope.bindHttpRuntime(
     agentId: AgentId,
     client: BusinessHttpClient,
-    turnErrors: TurnErrorSubscription,
+    liveErrors: SharedFlow<AgentTurnError>? = null,
     onOwnerInvalid: (Throwable) -> Unit,
     notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
 ): HttpBoundAgent {
     val job = SupervisorJob(coroutineContext.job)
     val owner = CoroutineScope(coroutineContext + job)
-    val core = BuiltInSessionCore(owner, agentId, client, turnErrors, {
+    val core = BuiltInSessionCore(owner, agentId, client, liveErrors, {
         job.cancel()
         onOwnerInvalid(it)
     }, notifications = notifications)

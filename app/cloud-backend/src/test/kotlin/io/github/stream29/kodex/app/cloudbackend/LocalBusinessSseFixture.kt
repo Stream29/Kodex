@@ -182,7 +182,6 @@ internal suspend fun <T> withLocalBusinessSse(
     timing: BusinessIoTiming = BusinessIoTiming(),
     verifyDelay: Duration = Duration.ZERO,
     frameBudget: Int = BusinessSseInFlightBytes,
-    multiplexer: CloudSubscriptionMultiplexer? = null,
     block: suspend (LocalBusinessSseFixture, HttpClient) -> T,
 ): T = coroutineScope {
     val temp = Files.createTempDirectory(Files.createDirectories(Path.of("build")), "isolated-sse-")
@@ -220,7 +219,6 @@ internal suspend fun <T> withLocalBusinessSse(
                     timing = timing, observe = { fixture.observations.add(it) },
                 ) {
                     fixture.register(this)
-                    if (multiplexer != null) registerSubscriptionMultiplexer(multiplexer)
                 }
             }
         }

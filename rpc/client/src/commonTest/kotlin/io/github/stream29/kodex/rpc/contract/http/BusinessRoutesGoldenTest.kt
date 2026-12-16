@@ -19,8 +19,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.rpc.client.http.isConflatableStream
-import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
@@ -60,9 +58,9 @@ class BusinessRoutesGoldenTest {
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..9) + (11..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
-            (56..57) + (61..68) + (70..74) + (82..100) + (102..119)).map {
+            (56..57) + (61..68) + (70..74) + (84..100) + (102..119)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44)).map {
+        } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44, 54)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -71,19 +69,19 @@ class BusinessRoutesGoldenTest {
         assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertFalse(routes.any { it.response == BusinessHttpResponse.Text })
         assertEquals(
-            setOf("G71", "G82"),
+            setOf("G71"),
             routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet(),
         )
-        assertEquals(
-            routes.filter { it.response.event != null }.map { it.id }.toSet() - setOf("G82"),
-            routes.filter { it.isMultiplexableStream() }.map { it.id }.toSet(),
-        )
-        assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
+        with(GlobalBusinessRoutes.turnErrors) {
+            assertEquals("A54", id)
+            assertEquals(BusinessHttpMethod.GET, method)
+            assertEquals("/api/turn/errors", pathTemplate)
+            assertEquals(BusinessRecovery.FiniteStream, recovery)
+            assertEquals(BusinessHttpResponse.Snapshot, response)
+        }
         with(GlobalBusinessRoutes.followEnvironmentTerminalOutput) {
             assertEquals("G67", id)
             assertEquals(BusinessRecovery.FiniteStream, recovery)
-            assertTrue(isMultiplexableStream())
-            assertFalse(isConflatableStream())
         }
         assertTrue(routes.none { it.id == "G39" })
         with(GlobalBusinessRoutes.listSubagents) {
@@ -166,7 +164,6 @@ class BusinessRoutesGoldenTest {
         assertEquals(listOf(BusinessHttpResponse.Json, BusinessHttpResponse.Snapshot, BusinessHttpResponse.NoContent), routes.map { it.response })
         assertTrue(routes.all { it.scope == BusinessScope.AcpConfig && BusinessErrorCode.ACP_CLIENT_NOT_FOUND in it.domainErrors })
         assertEquals(setOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.ACP_CLIENT_NOT_FOUND), routes.last().domainErrors)
-        assertTrue(getAcpClientAccountUsageFlow.isMultiplexableStream())
         val balances = listOf(AcpQuotaRemaining.Fraction(0.0), AcpQuotaRemaining.Count(42, 0.6), AcpQuotaRemaining.Unavailable)
         val snapshot = AcpAccountUsageSnapshot(
             Instant.fromEpochMilliseconds(0), groups = listOf(AcpQuotaGroup("Model family",

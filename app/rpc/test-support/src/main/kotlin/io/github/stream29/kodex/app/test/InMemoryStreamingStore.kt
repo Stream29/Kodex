@@ -130,7 +130,7 @@ public class InMemoryStreamingStore(
                             "Requested offset ${cursor.offset} exceeds high-water $highWater.",
                         )
                     }
-                    emit(StreamingContentFrame.Snapshot(cursor, highWater))
+                    emit(StreamingContentFrame.Snapshot(cursor))
                     var next = cursor.offset
                     while (true) {
                         requireCurrent(agentId, cursor)
@@ -142,10 +142,8 @@ public class InMemoryStreamingStore(
                         } ?: break
                         if (batch.isNotEmpty()) {
                             requireCurrent(agentId, cursor)
-                            for (delta in batch) {
-                                emit(StreamingContentFrame.Delta(cursor.copy(offset = next), delta))
-                                next++
-                            }
+                            emit(StreamingContentFrame.Deltas(cursor.copy(offset = next), batch))
+                            next += batch.size.toULong()
                         } else {
                             val signal = wakeup.receiveCatching()
                             if (signal.isClosed) break

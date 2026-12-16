@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
@@ -12,6 +13,7 @@ import io.github.stream29.kodex.app.settings.contract.availableReasoningEfforts
 import io.github.stream29.kodex.app.settings.contract.availableServiceTiers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +22,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
@@ -47,10 +52,22 @@ private class DefaultRuntimeConfigurationViewModel(
     private val waits = mutableSetOf<Job>()
     private val active: Boolean get() = owner.isActive && !mutableState.value.closed
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun observeRunner() = dependencies.liveAcpConfigOptions?.let { options ->
+        val live = combine(dependencies.runner, mutableControls.subscriptionCount) { runner, count ->
+            count > 0 && runner is RuntimeRunnerConfiguration.Acp
+        }.distinctUntilChanged().flatMapLatest { displayed ->
+            if (displayed) options else flowOf(emptyList<AcpConfigOption>())
+        }
+        combine(dependencies.runner, live) { runner, current ->
+            if (runner is RuntimeRunnerConfiguration.Acp) runner.copy(configOptions = current) else runner
+        }
+    } ?: dependencies.runner
+
     init {
         scope.launch {
             combine(
-                dependencies.runner,
+                observeRunner(),
                 dependencies.providerCatalog,
                 dependencies.effectiveEnvironmentId,
                 dependencies.acpClients,

@@ -21,7 +21,6 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControls
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
-import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.agent.contract.defaultAgentCoreSyncState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -36,6 +35,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -55,10 +55,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -77,14 +80,19 @@ internal interface SessionBindingActions {
     suspend fun renameSession(name: String)
 }
 
+internal data class TerminalSnapshot(
+    val sessions: Map<EnvironmentTerminalRef, EnvironmentTerminalSummary> = emptyMap(),
+    val status: AgentTerminalsLoadState = AgentTerminalsLoadState.Loading,
+)
+
 public actual class RpcSessionBinding private constructor(
     public actual val agentId: AgentId,
     public actual val storage: ObservableKodexAgentStorage,
     public actual val latestIndex: StateFlow<Int>,
     private val agent: HttpBoundAgent,
     public actual val running: StateFlow<Boolean>,
-    public actual val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>,
-    internal val environmentTerminalsLoadState: StateFlow<AgentTerminalsLoadState>,
+    internal val terminalSnapshot: StateFlow<TerminalSnapshot>,
+    internal val retryTerminals: (AgentTerminalsLoadState.Failed) -> Unit,
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val controls: StateFlow<ControlsSnapshot>,
@@ -102,7 +110,8 @@ public actual class RpcSessionBinding private constructor(
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserUpdates = core.askUserUpdates
     internal val askUserTrackUpdates = core.askUserTrackUpdates
-    internal val turnErrors = agent.subscriptions.turnErrors
+    public actual val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
+        terminalSnapshot.projectState { it.sessions }
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)
     internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
         command { agent.submitAskUserAnswer(askId, request) }
@@ -171,7 +180,7 @@ public actual class RpcSessionBinding private constructor(
             global: GlobalBusiness,
             runtime: AgentBusiness,
             client: BusinessHttpClient,
-            turnErrors: TurnErrorSubscription,
+            liveErrors: SharedFlow<AgentTurnError>? = null,
             scope: CoroutineScope,
             agentId: AgentId,
             invalidate: (Throwable) -> Unit,
@@ -183,7 +192,7 @@ public actual class RpcSessionBinding private constructor(
             val httpBinding = scope.bindHttpRuntime(
                 agentId,
                 client,
-                turnErrors,
+                liveErrors,
                 { reason ->
                     terminalOwner.cancel()
                     invalidate(reason)
@@ -193,35 +202,38 @@ public actual class RpcSessionBinding private constructor(
             val core = httpBinding.core
             val storage = httpBinding.storage
             val latest = storage.latestIndexFlow
-            val terminals = MutableStateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>(emptyMap())
-            val terminalsLoadState = MutableStateFlow<AgentTerminalsLoadState>(AgentTerminalsLoadState.Loading)
+            val terminals = MutableStateFlow(TerminalSnapshot())
             val terminalRefresh = MutableStateFlow(0L)
-            val terminalObservation = object : TerminalSessionsRetry, StateFlow<AgentTerminalsLoadState> by terminalsLoadState.asStateFlow() {
-                override fun retry(failure: AgentTerminalsLoadState.Failed) {
-                    if (owner.isActive && terminalsLoadState.value === failure) terminalRefresh.update { it + 1 }
-                }
-            }
             val terminalRoute = GlobalBusinessRoutes.listEnvironmentTerminalsFlow
             val terminalStream = "Terminal Sessions for Agent #${agentId.value}"
             fun publishFailure(failure: Throwable) {
-                terminalsLoadState.value = AgentTerminalsLoadState.Failed(
+                val status = AgentTerminalsLoadState.Failed(
                     failure.businessDetailOr("Could not load $terminalStream (${terminalRoute.id} ${terminalRoute.pathTemplate})."),
                 )
+                terminals.update { it.copy(status = status) }
             }
             CoroutineScope(scope.coroutineContext + terminalOwner).launch {
-                terminalRefresh.collectLatest {
-                    terminalsLoadState.value = AgentTerminalsLoadState.Loading
-                    resilientRpcFlow(
-                        terminalStream,
-                        { global.listEnvironmentTerminalsFlow(agentId = agentId) },
-                        reconnectNotifications,
-                        route = terminalRoute,
-                        retry = Throwable::isRetryableRpcRead,
-                        onInterrupted = { failure, retry -> if (!retry) publishFailure(failure) },
-                        onSustained = ::publishFailure,
-                    ).collect {
-                        terminals.value = it.associateBy(EnvironmentTerminalSummary::ref)
-                        terminalsLoadState.value = AgentTerminalsLoadState.Loaded
+                terminals.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
+                    if (!visible) return@collectLatest
+                    try {
+                        terminalRefresh.collectLatest {
+                            terminals.update { it.copy(status = AgentTerminalsLoadState.Loading) }
+                            resilientRpcFlow(
+                                terminalStream,
+                                { global.listEnvironmentTerminalsFlow(agentId = agentId) },
+                                reconnectNotifications,
+                                route = terminalRoute,
+                                onInterrupted = { failure, retry -> if (!retry) publishFailure(failure) },
+                                onSustained = ::publishFailure,
+                                onStopped = ::publishFailure,
+                            ).collect {
+                                terminals.value = TerminalSnapshot(
+                                    it.associateBy(EnvironmentTerminalSummary::ref), AgentTerminalsLoadState.Loaded,
+                                )
+                            }
+                        }
+                    } finally {
+                        terminals.value = TerminalSnapshot()
                     }
                 }
             }
@@ -251,8 +263,10 @@ public actual class RpcSessionBinding private constructor(
                 latestIndex = latest,
                 agent = httpBinding,
                 running = core.subscriptions.turnState.projectState { it is TurnState.Active },
-                environmentTerminals = terminals.asStateFlow(),
-                environmentTerminalsLoadState = terminalObservation,
+                terminalSnapshot = terminals.asStateFlow(),
+                retryTerminals = { failure ->
+                    if (terminalOwner.isActive && terminals.value.status === failure) terminalRefresh.update { it + 1 }
+                },
                 settings = core.settings.asSuspendMutableStateFlow { expect, update ->
                     runSessionCommand(owner, invalidate, core) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },

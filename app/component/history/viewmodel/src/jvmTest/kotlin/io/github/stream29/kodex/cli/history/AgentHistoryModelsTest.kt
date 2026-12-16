@@ -94,6 +94,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -976,7 +978,7 @@ val agentHistoryModelsTest by testSuite {
                     storage, storage.latestIndexFlow, head = storage.head,
                     streaming = HistoryStreamingSource(turn) { cursor ->
                         flow {
-                            emit(StreamingContentFrame.Snapshot(cursor, 5uL))
+                            emit(StreamingContentFrame.Snapshot(cursor))
                             val deltas = listOf(
                                 StreamingDelta.PartStarted(0u),
                                 StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, "owned"),
@@ -984,15 +986,15 @@ val agentHistoryModelsTest by testSuite {
                                 StreamingDelta.PartStarted(1u),
                                 StreamingDelta.MessageDelta(1u, MessagePhase.FinalAnswer, "independent"),
                             )
-                            for (offset in cursor.offset.toInt() until deltas.size) {
-                                if (offset >= 2) finish.await()
-                                emit(StreamingContentFrame.Delta(cursor.copy(offset = offset.toULong()), deltas[offset]))
-                            }
+                            emit(StreamingContentFrame.Deltas(cursor, deltas.take(2)))
+                            finish.await()
+                            emit(StreamingContentFrame.Deltas(cursor.copy(offset = 2uL), deltas.drop(2)))
                             awaitCancellation()
                         }
                     },
                 ), supervisorChildScope(), MutableStateFlow(false),
             )
+            val visible = launch { model.streamingItem.collect() }
             try {
                 val initial = model.awaitHistoryItems { it.size == 1 }
                 val item = assertIs<MessageCommitHistoryItemViewModel>(initial.peek(0))
@@ -1014,6 +1016,7 @@ val agentHistoryModelsTest by testSuite {
                 assertFalse(assertIs<MessageCommitHistoryItemState.Open>(reopened).expanded)
                 assertSame(item, model.historyItems.value.peek(0))
             } finally {
+                visible.cancel()
                 model.close()
             }
         }

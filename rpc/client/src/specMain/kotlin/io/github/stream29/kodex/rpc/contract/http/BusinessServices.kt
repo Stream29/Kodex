@@ -141,6 +141,8 @@ public interface GlobalBusiness {
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
     public suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    /** Best-effort errors from all agents, with no initial value or replay. */
+    public fun turnErrors(): Flow<AgentTurnError>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage

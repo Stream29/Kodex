@@ -25,7 +25,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
-    test("G115-G117 use credential-free RunOneShotCommand dispatch and multiplex usage state through G82/G83") {
+    test("G115-G117 use credential-free RunOneShotCommand dispatch and stream usage state through G116") {
         withTimeout(60_000L) {
             withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-fixture")
@@ -61,7 +61,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                         port.runExecutable(id.value, "   ", listOf("usage"), 5_000L),
                     )
 
-                    business(multiplexSubscriptions = true) { global ->
+                    business { global ->
                         clientId = global.upsertAcpClientConfig(
                             null, "AGY", id.value, "/opt/agy tools/agy", listOf("acp"), emptyMap(),
                         ).id
@@ -127,7 +127,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                         }
                     }
                 }
-                business(multiplexSubscriptions = true) { global ->
+                business { global ->
                     val state = assertIs<AcpAccountUsageState.Unavailable>(global.getAcpClientAccountUsage(clientId))
                     assertEquals(AcpAccountUsageUnavailableReason.EnvironmentOffline, state.reason)
                     val states = global.getAcpClientAccountUsageFlow(clientId).produceIn(this)
@@ -136,13 +136,12 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                     assertTrue(states.receiveCatching().isClosed)
                 }
                 assertEquals(beforeTerminals, cloud.environmentHub.terminalStore!!.list())
-                assertTrue(observations.any { it.operation == "G82" && it.sse })
-                assertTrue(observations.any { it.operation == "G83" })
+                assertTrue(observations.any { it.operation == "G116" && it.stage == BusinessStage.FirstSse })
             }
         }
     }
 
-    test("G115-G117 evict usage slot, end multiplexed flow on in-place launch key edit, and resolve live waiter cleanly") {
+    test("G115-G117 evict usage slot, end G116 on in-place launch key edit, and resolve live waiter cleanly") {
         withTimeout(60_000L) {
             withGlobalBusinessLiveFixture(adminPool = adminPool(), sharedRedis = sharedRedis(), enableReadOnlyPool = false) {
                 val id = EnvironmentId("agy-usage-edit")
@@ -155,7 +154,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                     probes.send(oneShot.executable to deferred)
                     deferred.await()
                 }) {
-                    business(multiplexSubscriptions = true) { global ->
+                    business { global ->
                         val clientId = global.upsertAcpClientConfig(
                             id = "agy-edit-client",
                             name = "AGY v1",

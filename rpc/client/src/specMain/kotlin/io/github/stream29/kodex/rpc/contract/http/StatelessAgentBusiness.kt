@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -50,9 +49,6 @@ public interface StatelessAgentBusiness {
      */
     public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame>
 
-    /** New errors only; reconnecting does not replay missed failures. */
-    public fun observeTurnErrors(agentId: AgentId): Flow<TurnError>
-
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
     public suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer,
@@ -73,7 +69,7 @@ public interface StatelessAgentBusiness {
     public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     public suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry
 
-    /** Independent A41 configuration snapshots; not part of the five session-kernel streams. */
+    /** Independent A41 configuration snapshots; not part of the session-kernel streams. */
     public fun observeAcpConfigOptions(agentId: AgentId): Flow<List<AcpConfigOption>>
 }
 

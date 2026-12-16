@@ -108,7 +108,6 @@ internal fun normalizeCloudBackendUrl(value: String): String {
 internal suspend fun <R> withCloudNativeBusinessClient(
     backendUrl: String,
     token: String,
-    multiplexSubscriptions: Boolean = false,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = withCliCredentialDiagnostics("Cloud backend session failed at $backendUrl.", token) {
     withBearerBusinessHttpClient(
@@ -116,7 +115,6 @@ internal suspend fun <R> withCloudNativeBusinessClient(
         validateBackendTokenValue(token),
         protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion),
         createClient = ::createPlatformHttpClient,
-        multiplexSubscriptions = multiplexSubscriptions,
         block = block,
     )
 }

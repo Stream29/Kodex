@@ -168,7 +168,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val added = original.copy(name = "admitted", command = "echo admitted")
             try {
                 store.update { it.copy(hooks = listOf(original)) }
-                queue.submit { entered.complete(Unit); proceed.await() }
+                queue.enqueue({ throw it }) { entered.complete(Unit); proceed.await() }
                 entered.await()
                 val stale = requireNotNull(dependencies.captureEditor(original.name))
                 val conflictingAdd = requireNotNull(dependencies.captureEditor(null))

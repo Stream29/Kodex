@@ -10,7 +10,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -91,10 +91,9 @@ public class AgentControlSubmission(
         emitAll(store.subscribeControls(agentId))
     }
 
-    /** No replay. Subscribe before submitting the corresponding control. */
-    public fun observeTurnErrors(agentId: AgentId): Flow<TurnError> = flow {
-        checkAgent(agentId)
-        emitAll(store.subscribeTurnErrors(agentId))
+    public fun observeTurnErrors(): Flow<AgentTurnError> = flow {
+        checkAdmission()
+        emitAll(store.subscribeTurnErrors())
     }
 
     public suspend fun stop(agentId: AgentId): StopResult {

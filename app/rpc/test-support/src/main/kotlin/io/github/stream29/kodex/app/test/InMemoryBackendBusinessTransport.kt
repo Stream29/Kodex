@@ -46,10 +46,7 @@ import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -62,7 +59,7 @@ import java.net.URLDecoder
 
 /**
  * Wires T16b's stateless [BackendServices] directly onto T14a's [InMemoryBusinessHttpTransport]
- * using the canonical v0.15 JSON/SSE wire protocol and 5 orthogonal Agent subscriptions.
+ * using the canonical JSON/SSE routes.
  */
 public fun inMemoryBackendBusinessTransport(backend: BackendServices): BusinessHttpTransport {
     val router = InMemoryBusinessRouter()
@@ -76,6 +73,7 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     backend: BackendServices,
 ) {
     val global = backend.global
+    stream(G.turnErrors) { _, _ -> global.turnErrors() }
     // Directories & Context Paths
     unary(G.validateDirectory) { _, body -> global.validateDirectory(body) }
     unary(G.listDirectories) { _, body -> global.listDirectories(body) }
@@ -189,12 +187,11 @@ private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: Backend
     unary(S.head) { p, _ -> agent.getHead(p.agentId) }
     unary(S.stateAt) { p, _ -> agent.getStateAt(p) }
 
-    // 5 orthogonal session-kernel streams
+    // Agent streams
     stream(S.headChanges) { p, _ -> agent.observeHead(p.agentId) }
     stream(S.turnState) { p, _ -> agent.observeTurnState(p.agentId) }
     stream(S.controlsSnapshot) { p, _ -> agent.observeControlsSnapshot(p.agentId) }
     stream(S.streamingContent) { p, cursor -> agent.observeStreamingContent(p.agentId, cursor) }
-    stream(S.turnErrors, eagerSubscribe = true) { p, _ -> agent.observeTurnErrors(p.agentId) }
 
     // 202 Accepted turn controls
     control(S.submit) { p, body -> agent.submit(p.agentId, body) }
@@ -283,7 +280,6 @@ private class InMemoryBusinessRouter {
 
     fun <P, B, R> stream(
         spec: BusinessHttpRoute<P, B, R>,
-        eagerSubscribe: Boolean = false,
         handler: suspend (P, B) -> Flow<R>,
     ) {
         val event = checkNotNull(spec.response.event) { "Stream route ${spec.id} must declare an SSE event." }
@@ -291,66 +287,24 @@ private class InMemoryBusinessRouter {
             val params = decodeOrReject { spec.url.decode(pathParams, queryParams) }
             val body = decodeBody(spec.requestSerializer, request.body)
             val source = handler(params, body)
-            val streamFlow = if (eagerSubscribe) {
-                val buffered = Channel<StreamItem<R>>(Channel.UNLIMITED)
-                val ownerScope = kotlinx.coroutines.CoroutineScope(currentCoroutineContext())
-                val collector = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        source.collect { buffered.trySend(StreamItem.Value(it)) }
-                        buffered.close()
-                    } catch (cancelled: CancellationException) {
-                        buffered.close()
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        buffered.trySend(StreamItem.Failure(failure))
-                        buffered.close()
+            val streamFlow = channelFlow {
+                val keepalive = launch {
+                    while (true) {
+                        delay(BusinessSseKeepaliveInterval)
+                        send(BusinessSseKeepalive.encodeToByteArray())
                     }
                 }
-                channelFlow {
-                    val keepalive = launch {
-                        while (true) {
-                            delay(BusinessSseKeepaliveInterval)
-                            send(BusinessSseKeepalive.encodeToByteArray())
-                        }
+                try {
+                    source.collect { value ->
+                        send(BusinessSse.frame(event, spec.responseSerializer, value).encodeToByteArray())
                     }
-                    try {
-                        for (item in buffered) {
-                            when (item) {
-                                is StreamItem.Value -> send(
-                                    BusinessSse.frame(event, spec.responseSerializer, item.value).encodeToByteArray(),
-                                )
-                                is StreamItem.Failure -> {
-                                    val error = classifyError(spec.domainErrors, request.requestId, item.error)
-                                    send(BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error).encodeToByteArray())
-                                    break
-                                }
-                            }
-                        }
-                    } finally {
-                        keepalive.cancel()
-                        collector.cancel()
-                    }
-                }
-            } else {
-                channelFlow {
-                    val keepalive = launch {
-                        while (true) {
-                            delay(BusinessSseKeepaliveInterval)
-                            send(BusinessSseKeepalive.encodeToByteArray())
-                        }
-                    }
-                    try {
-                        source.collect { value ->
-                            send(BusinessSse.frame(event, spec.responseSerializer, value).encodeToByteArray())
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        val error = classifyError(spec.domainErrors, request.requestId, failure)
-                        send(BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error).encodeToByteArray())
-                    } finally {
-                        keepalive.cancel()
-                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    val error = classifyError(spec.domainErrors, request.requestId, failure)
+                    send(BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error).encodeToByteArray())
+                } finally {
+                    keepalive.cancel()
                 }
             }
             InMemoryBusinessHttpTransport.Response(
@@ -360,11 +314,6 @@ private class InMemoryBusinessRouter {
                 body = streamFlow,
             )
         }
-    }
-
-    private sealed interface StreamItem<out R> {
-        data class Value<R>(val value: R) : StreamItem<R>
-        data class Failure(val error: Exception) : StreamItem<Nothing>
     }
 
     private fun add(

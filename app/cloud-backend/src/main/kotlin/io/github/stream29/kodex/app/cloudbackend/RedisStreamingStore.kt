@@ -167,7 +167,7 @@ internal class RedisStreamingStore(
             val highWater = sequence(tail.id)
             requireCurrent(agentId, cursor)
             if (cursor.offset > highWater) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
-            emit(StreamingContentFrame.Snapshot(cursor, highWater))
+            emit(StreamingContentFrame.Snapshot(cursor))
             var next = cursor.offset
             while (!closed.isCompleted) {
                 requireCurrent(agentId, cursor)
@@ -176,12 +176,13 @@ internal class RedisStreamingStore(
                 ).awaitRedisCancellable()
                 if (batch.isNotEmpty()) {
                     requireCurrent(agentId, cursor)
-                    for (row in batch) {
+                    val start = cursor.copy(offset = next)
+                    val deltas = batch.map { row ->
                         if (sequence(row.id) != next + 1uL) rejectBusiness(BusinessErrorCode.STREAM_NOT_RETAINED)
-                        val delta = BusinessJson.decode(StreamingDelta.serializer(), row.body.getValue("delta"))
-                        emit(StreamingContentFrame.Delta(cursor.copy(offset = next), delta))
                         next++
+                        BusinessJson.decode(StreamingDelta.serializer(), row.body.getValue("delta"))
                     }
+                    emit(StreamingContentFrame.Deltas(start, deltas))
                 } else {
                     if (next < highWater || async.exists(key).awaitRedisCancellable() == 0L) {
                         requireCurrent(agentId, cursor)

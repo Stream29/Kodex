@@ -652,11 +652,11 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val id = f.root
             val initial = f.agent.getHead(id)
             val cursor = StreamingCursor(initial.revertClock, TurnClock(3), "flow", 0uL)
-            assertEquals(StreamingContentFrame.Snapshot(cursor, 0uL), f.agent.observeStreamingContent(id, cursor).first())
+            assertEquals(StreamingContentFrame.Snapshot(cursor), f.agent.observeStreamingContent(id, cursor).first())
             assertEquals(TurnState.NotActive, f.agent.observeTurnState(id).first())
             assertEquals(AgentStateSnapshot.Empty, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, 0)))
             val observed = async { f.agent.observeHead(id).first { it != initial } }
-            val error = async { f.agent.observeTurnErrors(id).first() }
+            val error = async { f.bus.controlSubmission.observeTurnErrors().first() }
             runCurrent()
             val frontier = f.repository.storage(id).currentMainTrackFrontier()
             val newIndex = f.repository.storage(id).commitIfAt(
@@ -664,7 +664,8 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             val rejection = TurnError("control", "resume", "TURN_BUSY", "Busy")
             f.store.publishTurnError(id, rejection)
-            assertEquals(rejection, error.await())
+            assertEquals(id, error.await().agentId)
+            assertEquals(rejection, error.await().error)
             assertEquals(newIndex, observed.await().headIndex)
             assertEquals(AgentStateSnapshot.UserMessage, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, newIndex)))
             val history = BusinessRequests.HistoryPage(initial.revertClock.value, 0, newIndex, limit = 1)
@@ -990,13 +991,13 @@ private class AgentServicesFixture(
             if (it.deliveryMode == AskUserDeliveryMode.SteerTurn) continuations++
         }
     }
-    private val bus = AgentEventBus(repository, store, transaction)
+    val bus = AgentEventBus(repository, store, transaction)
     private val invocations = AgentInvocationVerifier { id, value -> value == "live" && id in repository.records }
     private val creation = AgentCreationResolver()
     val sessions = BackendSessionManagement(repository, invocations, creation, { emptyList() }, flowOf(0L), {})
     val agent = BackendAgentService(
         repository, store, bus.controlSubmission, transaction,
-        StreamingContentReader { _, cursor -> flowOf(StreamingContentFrame.Snapshot(cursor, cursor.offset)) },
+        StreamingContentReader { _, cursor -> flowOf(StreamingContentFrame.Snapshot(cursor)) },
         invocations, acp, BackendSubagentSpawner(repository, invocations, creation, { emptyList() }, {}),
         {}, { notifications += it }, clock = object : Clock {
             override fun now(): Instant = now

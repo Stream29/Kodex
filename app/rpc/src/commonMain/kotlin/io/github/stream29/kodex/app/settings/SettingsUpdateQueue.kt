@@ -53,20 +53,6 @@ internal class SettingsUpdateQueue(
         }
     }
 
-    fun submit(
-        reportError: ((Throwable) -> Unit)? = null,
-        block: suspend () -> Unit,
-    ): Boolean {
-        if (closed) return false
-        try {
-            enqueue(SettingsCommand(block, reportError))
-        } catch (failure: IllegalStateException) {
-            reportFailure(failure, reportError, "Failed to enqueue a Settings update.")
-            return false
-        }
-        return true
-    }
-
     /** Throw the real admission or persistence failure to the one caller that owns its presentation.
      * Cancelling the caller's wait does not cancel an already accepted write. */
     suspend fun write(block: suspend () -> Unit) {

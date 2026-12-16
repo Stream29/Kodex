@@ -751,6 +751,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 val view = views.open(AgentId(2693))
                 val registry = requireNotNull(view.rootAgent.value).terminals
+                assertEquals(0, snapshot.subscriptionCount.value)
+                val sidebar = launch(start = CoroutineStart.UNDISPATCHED) { registry.loadState.collect {} }
                 val first = registry.terminals.first { it.size == 3 }
                 assertEquals(setOf(initial.ref, exited.ref, killed.ref), first.keys)
                 assertEquals(TerminalLifecycle.Exited(17), first.getValue(exited.ref).lifecycle.value)
@@ -774,6 +776,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertSame(shell.lifecycle, renamed.lifecycle)
                 snapshot.value = emptyList()
                 registry.terminals.first { it.isEmpty() }
+                sidebar.cancelAndJoin()
+                snapshot.subscriptionCount.first { it == 0 }
                 views.release(view)
             } finally {
                 views.close()
@@ -820,6 +824,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 val view = views.open(AgentId(1))
                 val registry = requireNotNull(view.rootAgent.value).terminals
+                val overlay = launch(start = CoroutineStart.UNDISPATCHED) { registry.terminals.collect {} }
                 val old = registry.terminals.first { firstRef in it }.getValue(firstRef)
                 coroutineScope {
                     val read = async {
@@ -839,6 +844,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     secondReleased.await()
                     assertEquals(0, closeCalls)
                 }
+                overlay.cancelAndJoin()
+                snapshot.subscriptionCount.first { it == 0 }
                 views.release(view)
             } finally {
                 views.close()
@@ -1106,11 +1113,8 @@ private fun openHttpTerminalTestViews(
         httpGlobalBusiness(http, oauth),
         httpAgentBusiness(http, preview),
         http,
-        TurnErrorSubscription { _, onReady ->
-            flow { onReady(); awaitCancellation() }
-        },
-        MutableStateFlow(emptyList()),
-        { throw it },
-        environments,
+        models = MutableStateFlow(emptyList()),
+        reportUnhandledError = { throw it },
+        environments = environments,
     )
 }

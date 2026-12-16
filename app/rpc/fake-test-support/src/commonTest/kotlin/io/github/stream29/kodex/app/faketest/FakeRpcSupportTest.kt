@@ -42,6 +42,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -268,12 +269,14 @@ class FakeRpcSupportTest {
             assertEquals(TurnState.NotActive, agent.observeTurnState(id).first())
             assertTrue(agent.observeControlsSnapshot(id).first().commands.isEmpty())
 
-            val liveErrors = async { agent.observeTurnErrors(id).first() }
+            val liveErrors = async { backend.global.turnErrors().first() }
             runCurrent()
             val request = TurnControlRequests.AtEpoch(Uuid.random().toString(), RevertClock(head.revertClock.value + 1))
             val receipt = agent.resume(id, request)
             assertEquals(request.commandId, receipt.commandId)
-            assertEquals(request.commandId, liveErrors.await().commandId)
+            val rejection = liveErrors.await()
+            assertEquals(id, rejection.agentId)
+            assertEquals(request.commandId, rejection.error.commandId)
             assertEquals(receipt, agent.resume(id, request))
             val conflict = assertFailsWith<BusinessCallException> { agent.compact(id, request) }
             assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, conflict.reportedError?.code)
@@ -282,16 +285,16 @@ class FakeRpcSupportTest {
     }
 
     @Test
-    fun newTurnErrorSubscriptionDoesNotReplayMissedFailures() = runTest {
+    fun globalErrorFeedDoesNotReplayMissedFailures() = runTest {
         withFakeBackendServices(Path(".")) { backend ->
             val id = backend.seedHistory(Path("."), "Test", emptyMap())
             val missed = TurnError("missed", "resume", "failed", "not replayed")
             val live = missed.copy(commandId = "live")
             backend.emitTurnError(id, missed)
-            val errors = async { backend.agent.observeTurnErrors(id).first() }
+            val errors = async { backend.global.turnErrors().first() }
             runCurrent()
             backend.emitTurnError(id, live)
-            assertEquals(live, errors.await())
+            assertEquals(AgentTurnError(id, live), errors.await())
         }
     }
 
@@ -319,14 +322,17 @@ class FakeRpcSupportTest {
             }
             val stream = checkNotNull(assertIs<TurnPhase.RequestLlm>(active.phase).stream)
             firstDelta.await()
-            val frames = agent.observeStreamingContent(id, stream.streamingCursor()).take(3).toList()
+            val frames = agent.observeStreamingContent(id, stream.streamingCursor()).take(2).toList()
             assertEquals(stream.streamingCursor(), assertIs<StreamingContentFrame.Snapshot>(frames[0]).cursor)
-            assertIs<StreamingDelta.PartStarted>(assertIs<StreamingContentFrame.Delta>(frames[1]).delta)
-            val text = assertIs<StreamingContentFrame.Delta>(frames[2])
-            assertEquals("héllo", assertIs<StreamingDelta.MessageDelta>(text.delta).text)
-            val resumed = agent.observeStreamingContent(id, text.cursor).take(2).toList()
-            assertEquals(text.cursor, assertIs<StreamingContentFrame.Snapshot>(resumed[0]).cursor)
-            assertEquals(text, resumed[1])
+            val batch = assertIs<StreamingContentFrame.Deltas>(frames[1])
+            assertEquals(stream.streamingCursor(), batch.cursor)
+            assertIs<StreamingDelta.PartStarted>(batch.deltas.first())
+            val text = assertIs<StreamingDelta.MessageDelta>(batch.deltas[1])
+            assertEquals("héllo", text.text)
+            val cursor = stream.streamingCursor(1uL)
+            val resumed = agent.observeStreamingContent(id, cursor).take(2).toList()
+            assertEquals(cursor, assertIs<StreamingContentFrame.Snapshot>(resumed[0]).cursor)
+            assertEquals(StreamingContentFrame.Deltas(cursor, listOf(text)), resumed[1])
             finishResponse.complete(Unit)
             agent.observeTurnState(id).first { it == TurnState.NotActive }
             assertTrue(agent.getHead(id).headIndex > start.headIndex)

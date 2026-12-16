@@ -396,6 +396,7 @@ private suspend fun withRealAgentHttp(
                                 },
                             ) {
                                 registerAgentDomains(services)
+                                registerGlobalDomains(services)
                                 registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, checkNotNull(hub.terminalStore), lease.database))
                             }
                         }
@@ -460,7 +461,7 @@ private fun ControlsSnapshot.pendingMessages() =
     commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events }.filterIsInstance<StableUserMessage>()
 
 private suspend fun AgentHttpFixture.turnError(
-    api: StatelessAgentBusiness,
+    api: GlobalBusiness,
     id: AgentId,
     commandId: String,
     admit: suspend () -> Unit,
@@ -468,10 +469,11 @@ private suspend fun AgentHttpFixture.turnError(
     val ready = CompletableDeferred<Unit>()
     val probe = TurnError("ready-$commandId", "resume", "FIXTURE_READY", "Subscription readiness probe")
     val result = async {
-        api.observeTurnErrors(id).first { error ->
+        api.turnErrors().first { (agentId, error) ->
+            if (agentId != id) return@first false
             if (error == probe) ready.complete(Unit)
             error.commandId == commandId
-        }
+        }.error
     }
     val handshake = launch {
         // Errors are live only; wait for an actual frame before admitting the command.
@@ -839,7 +841,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                     turns.getStateAt(AgentStatePosition(id, epoch, afterSettings + 1))
                 }
                 val invalidRevert = TurnControlRequests.RevertTo("invalid-revert", epoch, afterSettings + 2)
-                assertEquals("INVALID_PAYLOAD", f.turnError(turns, id, invalidRevert.commandId) {
+                assertEquals("INVALID_PAYLOAD", f.turnError(ports.global, id, invalidRevert.commandId) {
                     assertEquals(invalidRevert.commandId, turns.revertTo(id, invalidRevert).commandId)
                 }.code)
                 val revert = TurnControlRequests.RevertTo("valid-revert", epoch, afterSettings)
@@ -847,7 +849,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val reverted = turns.observeHead(id).first { it.revertClock != epoch }
                 assertEquals(before, reverted.headIndex)
                 val staleRevert = revert.copy(commandId = "stale-revert")
-                assertEquals("STALE_EPOCH", f.turnError(turns, id, staleRevert.commandId) {
+                assertEquals("STALE_EPOCH", f.turnError(ports.global, id, staleRevert.commandId) {
                     assertEquals(staleRevert.commandId, turns.revertTo(id, staleRevert).commandId)
                 }.code)
                 rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) {
@@ -865,14 +867,14 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val invalidSwitch = switch.copy(
                     commandId = "switch-empty-cwd", intent = ExecutionConfigurationIntent.Patch.WorkingDirectory(" "),
                 )
-                assertEquals("InvalidWorkspace", f.turnError(turns, id, invalidSwitch.commandId) {
+                assertEquals("InvalidWorkspace", f.turnError(ports.global, id, invalidSwitch.commandId) {
                     assertEquals(invalidSwitch.commandId, turns.switchLlm(id, invalidSwitch).commandId)
                 }.code)
                 val unsupportedEffortSwitch = switch.copy(
                     commandId = "switch-unsupported-effort",
                     intent = ExecutionConfigurationIntent.Patch.ReasoningOptions(Reasoning(effort = ReasoningEffort.Custom("future-mode"))),
                 )
-                assertEquals("Unsupported", f.turnError(turns, id, unsupportedEffortSwitch.commandId) {
+                assertEquals("Unsupported", f.turnError(ports.global, id, unsupportedEffortSwitch.commandId) {
                     assertEquals(unsupportedEffortSwitch.commandId, turns.switchLlm(id, unsupportedEffortSwitch).commandId)
                 }.code)
                 assertEquals(currentSettings.cwd, a.getWorkspace(id))
@@ -1265,7 +1267,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 }
                 try {
                     val clear = TurnControlRequests.AtEpoch("clear-partially", epoch)
-                    assertEquals(PendingClearPartiallyCommittedCode, f.turnError(a, id, clear.commandId) {
+                    assertEquals(PendingClearPartiallyCommittedCode, f.turnError(ports.global, id, clear.commandId) {
                         assertEquals(clear.commandId, a.clearPending(id, clear).commandId)
                     }.code)
                     assertEquals(before + 1, a.getHead(id).headIndex)

@@ -32,6 +32,7 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -57,6 +58,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -99,7 +101,7 @@ internal fun openHttpSessionViews(
     global: GlobalBusiness,
     agent: AgentBusiness,
     client: BusinessHttpClient,
-    turnErrors: TurnErrorSubscription,
+    liveErrors: SharedFlow<AgentTurnError>? = null,
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -108,7 +110,7 @@ internal fun openHttpSessionViews(
     reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     catalogChanges: Flow<Long>? = null,
 ): RpcSessionViews = RpcSessionViews.createHttp(
-    scope, global, agent, client, turnErrors, models, reportUnhandledError, environments, providerCatalogs, acpClients,
+    scope, global, agent, client, liveErrors, models, reportUnhandledError, environments, providerCatalogs, acpClients,
     reconnectNotifications, catalogChanges,
 )
 
@@ -140,7 +142,7 @@ public actual class RpcSessionViews private constructor(
             global: GlobalBusiness,
             agent: AgentBusiness,
             client: BusinessHttpClient,
-            turnErrors: TurnErrorSubscription,
+            liveErrors: SharedFlow<AgentTurnError>? = null,
             models: StateFlow<List<ModelInfo>>,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -172,7 +174,7 @@ public actual class RpcSessionViews private constructor(
                     global = global,
                     runtime = agent,
                     client = client,
-                    turnErrors = turnErrors,
+                    liveErrors = liveErrors,
                     scope = scope,
                     agentId = agentId,
                     onSessionRenamed = onSessionRenamed,
@@ -216,7 +218,7 @@ public actual class RpcSessionViews private constructor(
     }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
-    private val sharedCatalogChanges = catalogChanges.shareIn(
+    private val sharedCatalogChanges = if (catalogChanges is SharedFlow<Long>) catalogChanges else catalogChanges.shareIn(
         localScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1,
     )
     private val mutex = Mutex()

@@ -61,7 +61,7 @@ private suspend fun runLocalCommand(
                 initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
             }
             retryTuiStartup { started ->
-                withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
+                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
                     withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
                         started()
                         releaseInterrupt()

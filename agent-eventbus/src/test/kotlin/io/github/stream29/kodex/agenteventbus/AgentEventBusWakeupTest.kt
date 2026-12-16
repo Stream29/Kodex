@@ -26,6 +26,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -39,6 +40,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
@@ -85,7 +88,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("turn errors are agent-scoped and only reach current subscribers") {
+    test("one live subscription identifies both agents without replaying errors") {
         runTest {
             val agentId = AgentId(1)
             val otherId = AgentId(2)
@@ -98,17 +101,15 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 val old = TurnError(command.commandId, "resume", "FAILED", "Before subscription")
                 store.publishTurnError(agentId, old)
 
-                val errors = submission.observeTurnErrors(agentId)
-                val next = async(start = CoroutineStart.UNDISPATCHED) { errors.first() }
-                store.publishTurnError(otherId, old.copy(message = "Another agent failed"))
-                runCurrent()
-                assertFalse(next.isCompleted, "Neither a past error nor another agent's error may be replayed")
-
+                val errors = submission.observeTurnErrors()
+                val next = async(start = CoroutineStart.UNDISPATCHED) { errors.take(2).toList() }
+                val other = old.copy(message = "Another agent failed")
+                store.publishTurnError(otherId, other)
                 val live = old.copy(message = "While subscribed")
                 store.publishTurnError(agentId, live)
                 runCurrent()
                 assertTrue(next.isCompleted, "The live error must be delivered")
-                assertEquals(live, next.await())
+                assertEquals(listOf(AgentTurnError(otherId, other), AgentTurnError(agentId, live)), next.await())
 
                 val reconnected = async(start = CoroutineStart.UNDISPATCHED) { errors.first() }
                 runCurrent()

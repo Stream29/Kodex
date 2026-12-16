@@ -322,8 +322,8 @@ public interface TurnStore : AutoCloseable {
 
     public suspend fun publishTurnError(agentId: AgentId, error: TurnError)
 
-    /** Live only, no initial or reconnect replay. Subscribe before submitting a control. */
-    public fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError>
+    /** Live errors across all agents in this store. No initial value or reconnect replay. */
+    public fun subscribeTurnErrors(): Flow<AgentTurnError>
 
     /**
      * Atomically merge and notify only a strictly newer Head, ordered by revert clock first and

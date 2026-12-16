@@ -30,7 +30,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessUrl
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
@@ -124,11 +123,6 @@ internal fun Route.installCloudBusinessRoutes(
     }
 }
 
-internal class RegisteredBusinessStream<P, B, R>(
-    val spec: BusinessHttpRoute<P, B, R>,
-    val open: suspend CloudBusinessCall.(P, B) -> Flow<R>,
-)
-
 internal class CloudBusinessRoutes(
     private val root: Route,
     private val authentication: BusinessAuthenticator,
@@ -139,7 +133,6 @@ internal class CloudBusinessRoutes(
     private val observe: (BusinessObservationEvent) -> Unit,
 ) {
     private val registered = mutableSetOf<String>()
-    private val streamHandlersById = mutableMapOf<String, RegisteredBusinessStream<*, *, *>>()
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
@@ -217,7 +210,6 @@ internal class CloudBusinessRoutes(
      */
     fun <P, B, R> stream(spec: BusinessHttpRoute<P, B, R>, open: suspend CloudBusinessCall.(P, B) -> Flow<R>) {
         require(spec.response.event != null)
-        streamHandlersById[spec.id] = RegisteredBusinessStream(spec, open)
         endpoint(spec) { observation ->
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
@@ -227,38 +219,6 @@ internal class CloudBusinessRoutes(
                     observation.measure(BusinessStage.Handler) { context.open(parameters, body) }
                 }
             }
-        }
-    }
-
-    fun registerSubscriptionMultiplexer(multiplexer: CloudSubscriptionMultiplexer) {
-        val openSpec = GlobalBusinessRoutes.openSubscriptionStream
-        endpoint(openSpec) { observation ->
-            val prepared = withTimeoutOrNull(observation.remaining(openSpec.wait)) { prepare(openSpec, observation) }
-                ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
-            val (context, _, body) = prepared
-            if (body.subscriptions.map { it.subId }.toSet().size != body.subscriptions.size) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Initial subscription IDs must be unique.")
-            }
-            subscriptions.registered(checkNotNull(context.identity.credential), observation.remaining(openSpec.wait)) { lease ->
-                multiplexer.serveStream(
-                    call = this,
-                    spec = openSpec,
-                    observation = observation,
-                    subscriptions = subscriptions,
-                    lease = lease,
-                    timing = timing,
-                    context = context,
-                    initialRequest = body,
-                    lookupStreamById = streamHandlersById::get,
-                )
-            }
-        }
-        unary(GlobalBusinessRoutes.updateSubscriptionStream) { params, body ->
-            val subIds = body.subscribe.map { it.subId }.toSet()
-            if (subIds.size != body.subscribe.size || body.unsubscribe.any { it in subIds }) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Subscription IDs must be unique and cannot be added and removed in the same request.")
-            }
-            multiplexer.updateStream(identity, params.ref, body)
         }
     }
 
@@ -359,7 +319,7 @@ internal class CloudBusinessRoutes(
     }
 }
 
-internal inline fun <T> decodeRequest(block: () -> T): T = try {
+private inline fun <T> decodeRequest(block: () -> T): T = try {
     block()
 } catch (failure: IllegalArgumentException) {
     rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Request validation failed.", failure)
@@ -744,19 +704,17 @@ internal class BusinessObservation(
 
 private val businessFailureLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
-internal fun logInternalBusinessFailure(
+private fun logInternalBusinessFailure(
     operation: String,
     route: String,
     requestId: String,
     status: Int?,
     error: BusinessError,
     failure: Throwable,
-    subId: Long? = null,
 ) {
     if (error.code != BusinessErrorCode.INTERNAL) return
-    val subSuffix = subId?.let { " subId=$it" }.orEmpty()
     businessFailureLogger.error(failure.forDiagnosticLog()) {
-        "business internal failure operation=$operation route=$route requestId=$requestId$subSuffix status=$status code=${error.code}"
+        "business internal failure operation=$operation route=$route requestId=$requestId status=$status code=${error.code}"
     }
 }
 

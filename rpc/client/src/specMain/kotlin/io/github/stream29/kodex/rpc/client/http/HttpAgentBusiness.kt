@@ -16,12 +16,3 @@ public interface HttpAgentPreview {
 /** Non-owning domain adapter. Tie waits/collections to the current view Job; non-replayable
  * commands never become reads or accept a replacement target when the receipt is lost. */
 public expect fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness
-
-/**
- * Use single attempts for selected legacy reads on the HTTP domain adapter.
- * The built-in Session page owns recovery of these calls; other adapters retain their own behavior.
- * [onStreamHealthy] reports the route ID when a validated frame proves continued observation.
- */
-public expect fun builtInSessionObservations(
-    runtime: AgentBusiness, onStreamHealthy: (String) -> Unit = {},
-): AgentBusiness

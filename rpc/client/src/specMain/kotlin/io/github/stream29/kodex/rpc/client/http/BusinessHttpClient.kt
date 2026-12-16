@@ -42,20 +42,6 @@ public interface BusinessHttpClient {
     )
 }
 
-/** Transport attempts for the built-in Session coordinator, which owns the retry budget. */
-internal interface SessionHttpAttempts : BusinessHttpClient {
-    suspend fun <P, B, R> unaryOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): R
-    fun <P, B, R> observeOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, healthy: () -> Unit): Flow<R>
-}
-
-/** A malformed or unexpected response, not evidence of a disconnected transport. */
-public class InvalidSessionHttpReply internal constructor(
-    public val routeId: String,
-    public val requestId: String,
-    detail: String?,
-    cause: Throwable?,
-) : Exception("Invalid backend response ($routeId, request $requestId)" + (detail?.let { ": $it" } ?: ""), cause)
-
 /** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */
 public interface BusinessHttpTransport {
     /** Opens headers only; canceling this wait must abort the request. [owner] outlives the body read. */
@@ -98,13 +84,3 @@ public expect fun businessHttpClient(protocolVersion: String, transport: Busines
 
 /** Observes validated call failures before a domain adapter can translate them. Never retries or changes the outcome. */
 public expect fun BusinessHttpClient.withFailureObserver(onFailure: (BusinessCallException) -> Unit): BusinessHttpClient
-
-/**
- * Multiplexes snapshot, OAuth, and active-text subscriptions onto a single shared SSE stream
- * scoped to [block] via canonical routes G82 and G83.
- */
-public expect suspend fun <R> withMultiplexedBusinessHttpClient(
-    protocolVersion: String,
-    transport: BusinessHttpTransport,
-    block: suspend CoroutineScope.(BusinessHttpClient) -> R,
-): R

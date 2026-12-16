@@ -310,7 +310,9 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val id = repo.createInitialized()
                 val storage = checkNotNull(repo.getAgentStorage(id))
                 val before = storage.currentHead()
-                val receipt = async(start = CoroutineStart.UNDISPATCHED) { repo.turnStore.subscribeTurnErrors(id).first() }
+                val receipt = async(start = CoroutineStart.UNDISPATCHED) {
+                    repo.turnStore.subscribeTurnErrors().first { it.agentId == id }.error
+                }
                 val command = TurnControl.Compact("compact-empty", before.revertClock)
                 repo.enqueue(id, command)
                 repo.drainControls(id)
@@ -321,7 +323,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 assertEquals(AgentState.Empty, storage.projectState())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
-                assertNull(withTimeoutOrNull(25) { repo.turnStore.subscribeTurnErrors(id).first() })
+                assertNull(withTimeoutOrNull(25) { repo.turnStore.subscribeTurnErrors().first { it.agentId == id } })
             }
         }
     }

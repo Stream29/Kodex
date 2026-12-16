@@ -23,7 +23,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -551,7 +550,6 @@ class CatalogFanoutCoalescingTest {
             page = coreScope,
             agentId = AgentId(7),
             client = stubNoopHttpClient(),
-            errorSubscription = TurnErrorSubscription { _, onReady -> flow<TurnError> { onReady(); awaitCancellation() } },
             invalidate = { throw it },
             jitter = { 1.0 },
             runtime = runtime,
@@ -624,7 +622,6 @@ class CatalogFanoutCoalescingTest {
         val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 4)
         val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
         val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
-        val errorsReady = CompletableDeferred<Unit>()
 
         val runtime = TestStatelessRuntime(
             headFlow = headFlow,
@@ -646,13 +643,6 @@ class CatalogFanoutCoalescingTest {
             page = CoroutineScope(backgroundScope.coroutineContext + owner),
             agentId = AgentId(8),
             client = stubNoopHttpClient(),
-            errorSubscription = TurnErrorSubscription { _, onReady ->
-                flow {
-                    errorsReady.await()
-                    onReady()
-                    awaitCancellation()
-                }
-            },
             invalidate = { throw it },
             jitter = { 1.0 },
             runtime = runtime,
@@ -669,10 +659,6 @@ class CatalogFanoutCoalescingTest {
             assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
 
             controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-            runCurrent()
-            assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
-
-            errorsReady.complete(Unit)
             runCurrent()
             assertEquals(AgentCoreSyncState.Ready, core.sync.value)
             assertEquals("barrier-ok", core.settings.value.name)
@@ -727,7 +713,6 @@ class CatalogFanoutCoalescingTest {
                 page = CoroutineScope(backgroundScope.coroutineContext + owner),
                 agentId = AgentId(10),
                 client = stubNoopHttpClient(),
-                errorSubscription = TurnErrorSubscription { _, onReady -> flow<TurnError> { onReady(); awaitCancellation() } },
                 invalidate = { throw it },
                 jitter = { 1.0 },
                 runtime = runtime,
@@ -800,7 +785,6 @@ class CatalogFanoutCoalescingTest {
                 page = CoroutineScope(backgroundScope.coroutineContext + owner),
                 agentId = AgentId(11),
                 client = stubNoopHttpClient(),
-                errorSubscription = TurnErrorSubscription { _, onReady -> flow<TurnError> { onReady(); awaitCancellation() } },
                 invalidate = { throw it },
                 jitter = { 1.0 },
                 runtime = runtime,
@@ -892,7 +876,6 @@ class CatalogFanoutCoalescingTest {
                 page = CoroutineScope(backgroundScope.coroutineContext + owner),
                 agentId = AgentId(12),
                 client = stubNoopHttpClient(),
-                errorSubscription = TurnErrorSubscription { _, onReady -> flow<TurnError> { onReady(); awaitCancellation() } },
                 invalidate = { throw it },
                 jitter = { 1.0 },
                 runtime = runtime,
@@ -1058,7 +1041,6 @@ private suspend fun createTestSessionBinding(
             io.github.stream29.kodex.rpc.client.http.httpAgentPreview(bindingClient),
         ),
         client = bindingClient,
-        turnErrors = TurnErrorSubscription { _, onReady -> flow<TurnError> { onReady(); awaitCancellation() } },
         scope = scope,
         agentId = agentId,
         invalidate = invalidate,
@@ -1079,7 +1061,6 @@ private class TestStatelessRuntime(
     override fun observeTurnState(agentId: AgentId): Flow<TurnState> = turnFlow
     override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = controlsFlow
     override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = emptyFlow()
-    override fun observeTurnErrors(agentId: AgentId): Flow<TurnError> = emptyFlow()
     override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted = error("Unused")
     override suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, request: BusinessRequests.SubmitAnswer): AskUserEntry = error("Unused")
     override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = error("Unused")

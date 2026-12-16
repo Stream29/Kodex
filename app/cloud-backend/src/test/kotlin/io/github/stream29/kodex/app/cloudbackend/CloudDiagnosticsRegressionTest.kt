@@ -21,19 +21,13 @@ import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
-import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
-import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
-import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
-import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -46,7 +40,6 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
-import io.ktor.utils.io.readLine
 import io.opentelemetry.api.trace.SpanContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -56,7 +49,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
@@ -68,7 +60,6 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
 
 class CloudDiagnosticsRegressionTest {
     @Test
@@ -101,14 +92,6 @@ class CloudDiagnosticsRegressionTest {
 
     @Test
     fun businessHttpAndStreamsKeepRootCauseAndRequestId() = runBlocking {
-        withIsolatedRedisNamespaces(prefix = "diagnostic-mux") { redis, ns ->
-            CloudSubscriptionMultiplexer(redis, ns.commandAdmissionNamespace).use { mux ->
-                verifyHttpAndStreamDiagnostics(mux)
-            }
-        }
-    }
-
-    private suspend fun verifyHttpAndStreamDiagnostics(mux: CloudSubscriptionMultiplexer) {
         val owner = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val subscriptions = CloudBusinessSubscriptions(owner, CloudBackendServerConfig())
         val identity = CloudBusinessIdentity(BusinessCaller.OperatorBearer,
@@ -118,7 +101,6 @@ class CloudDiagnosticsRegressionTest {
         val unaryConflict = GlobalBusinessRoutes.listAcpClientConfigs
         val unaryCancelled = GlobalBusinessRoutes.getEnvironments
         val stream = GlobalBusinessRoutes.getProvidersFlow
-        val open = GlobalBusinessRoutes.openSubscriptionStream
         fun failure() = IOException("upstream stream stopped", IOException("storage link reset; token=never-print-this"))
         val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)
             .getLogger("io.github.stream29.kodex.app.cloudbackend")
@@ -152,7 +134,6 @@ class CloudDiagnosticsRegressionTest {
                             throw failure()
                         }
                     }
-                    registerSubscriptionMultiplexer(mux)
                 }
             }
         }
@@ -200,31 +181,6 @@ class CloudDiagnosticsRegressionTest {
                 assertEquals(1, sseLogs.size, sseLogs.map { it.formattedMessage }.toString())
                 assertInternalLogEvent(sseLogs.single(), stream.relativePath, sseErr.requestId, expectedStatus = 200)
 
-                val item = BusinessSubscriptionItem(1L, "mux-request", BusinessSubscriptionTarget(stream.id))
-                client.preparePost(base + open.relativePath) {
-                    contentType(ContentType.Application.Json)
-                    setBody(BusinessJson.encode(OpenSubscriptionStreamRequest.serializer(), OpenSubscriptionStreamRequest(listOf(item))))
-                }.execute { response ->
-                    assertEquals(HttpStatusCode.OK, response.status)
-                    withTimeout(5.seconds) {
-                        val channel = response.bodyAsChannel()
-                        var reported: BusinessError? = null
-                        while (reported == null) {
-                            val line = assertNotNull(channel.readLine())
-                            if (!line.startsWith("data:")) continue
-                            val frame = BusinessJson.decode(SubscriptionStreamFrame.serializer(), line.substringAfter("data:").trim())
-                            if (frame is SubscriptionStreamFrame.SubError) reported = frame.error
-                        }
-                        assertEquals(item.requestId, reported.requestId)
-                        reported.assertDiagnostic()
-                        val muxLogs = capture.list.filter {
-                            it.level == Level.ERROR && "business internal failure" in it.formattedMessage && item.requestId in it.formattedMessage
-                        }
-                        assertEquals(1, muxLogs.size, muxLogs.map { it.formattedMessage }.toString())
-                        assertTrue("subId=1" in muxLogs.single().formattedMessage, muxLogs.single().formattedMessage)
-                        assertInternalLogEvent(muxLogs.single(), stream.relativePath, item.requestId, expectedStatus = 500)
-                    }
-                }
             }
         } finally {
             logger.detachAppender(capture)

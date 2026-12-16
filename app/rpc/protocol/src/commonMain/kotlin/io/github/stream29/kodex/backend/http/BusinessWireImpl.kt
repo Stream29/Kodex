@@ -32,23 +32,18 @@ private val valueJson = Json {
 }
 
 public actual object BusinessJson {
-    public actual fun <T> encode(serializer: SerializationStrategy<T>, value: T): String =
-        renderBusinessTree(encodeToElement(serializer, value))
-
-    public actual fun <T> encodeToElement(serializer: SerializationStrategy<T>, value: T): JsonElement {
+    public actual fun <T> encode(serializer: SerializationStrategy<T>, value: T): String {
         val tree = try {
             valueJson.encodeBusinessTree(serializer, value)
         } catch (failure: IllegalArgumentException) {
             if (failure is BusinessWireException) throw failure
             invalidBusinessWire("serialization", "Could not serialize the declared wire type", "$")
         }
-        return toWire(tree, serializer.descriptor, writing = true, field = "$")
+        return renderBusinessTree(toWire(tree, serializer.descriptor, writing = true, field = "$"))
     }
 
-    public actual fun <T> decode(deserializer: DeserializationStrategy<T>, text: String): T =
-        decodeFromElement(deserializer, readBusinessJson(text))
-
-    public actual fun <T> decodeFromElement(deserializer: DeserializationStrategy<T>, element: JsonElement): T {
+    public actual fun <T> decode(deserializer: DeserializationStrategy<T>, text: String): T {
+        val element = readBusinessJson(text)
         val shape = deserializer.descriptor
         val normalized = toWire(element, shape, writing = false, field = "$")
         return try {

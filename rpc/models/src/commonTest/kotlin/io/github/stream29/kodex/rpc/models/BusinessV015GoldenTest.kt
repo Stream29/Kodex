@@ -84,8 +84,8 @@ class BusinessV015GoldenTest {
         val cursor = StreamingCursor(RevertClock(7), TurnClock(6), "flow-1", 9_007_199_254_740_993uL)
         val cursorJson = """{"epoch":"7","turnClock":"6","flowId":"flow-1","offset":"9007199254740993"}"""
         golden(
-            ser, StreamingContentFrame.Snapshot(cursor, cursor.offset + 1uL),
-            """{"type":"snapshot","cursor":$cursorJson,"liveFromOffset":"9007199254740994"}""",
+            ser, StreamingContentFrame.Snapshot(cursor),
+            """{"type":"snapshot","cursor":$cursorJson}""",
         )
         for ((delta, payload) in listOf(
             StreamingDelta.PartStarted(2u) to """{"type":"part_started","partIndex":2}""",
@@ -98,14 +98,18 @@ class BusinessV015GoldenTest {
                 """{"type":"tool_call_delta","partIndex":2,"callId":"call-1","toolName":"run","argsDelta":"{"}""",
             StreamingDelta.PartEnded(2u) to """{"type":"part_ended","partIndex":2}""",
         )) {
-            val value = StreamingContentFrame.Delta(cursor, delta)
-            val body = """{"type":"delta","cursor":$cursorJson,"delta":$payload}"""
+            val value = StreamingContentFrame.Deltas(cursor, listOf(delta))
+            val body = """{"type":"deltas","cursor":$cursorJson,"deltas":[$payload]}"""
             golden(ser, value, body)
             val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, ser, value)
             assertEquals("event: snapshot\ndata: $body\n\n", frame)
             assertEquals(BusinessSseFrame.Value(value), BusinessSse.decodeFrame(frame.encodeToByteArray(), BusinessSseEvent.Snapshot, ser))
         }
-        assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Snapshot(cursor, cursor.offset - 1uL) }
+        assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Deltas(cursor, emptyList()) }
+        assertFailsWith<IllegalArgumentException> {
+            StreamingContentFrame.Deltas(cursor.copy(offset = ULong.MAX_VALUE - 1uL),
+                listOf(StreamingDelta.PartStarted(0u), StreamingDelta.PartEnded(0u)))
+        }
     }
 
     @Test

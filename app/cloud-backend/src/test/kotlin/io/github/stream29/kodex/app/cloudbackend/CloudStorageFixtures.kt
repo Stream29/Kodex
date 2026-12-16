@@ -49,7 +49,6 @@ import kotlin.coroutines.CoroutineContext
 
 internal const val CloudStorageSlotsProperty: String = "kodex.cloud.slots"
 internal const val MaxCloudStorageSlots: Int = 4
-internal const val SubscriptionMuxRedisRootForTest: String = "kodex:sse-mux:v1"
 internal const val EnvironmentConnectRedisRootForTest: String = "kodex:env-connect"
 
 internal fun resolveCloudStorageSlots(raw: String? = System.getProperty(CloudStorageSlotsProperty)): Int {
@@ -176,8 +175,8 @@ private fun validateSchemaIdentifier(schema: String) {
 
 /**
  * Dual-namespace Redis isolation lease covering both [turnKeyPrefix] (turns, controls, wakeups,
- * streaming, terminals) and [commandAdmissionNamespace] (admission, IP limits, subscription mux
- * and enrollment). AgentCli, environment routing, ACP and byte streams can use either lease root.
+ * streaming, terminals) and [commandAdmissionNamespace] (admission, IP limits and enrollment).
+ * AgentCli, environment routing, ACP and byte streams can use either lease root.
  */
 internal data class CloudRedisNamespaces(
     val leaseId: String,
@@ -221,7 +220,6 @@ internal data class CloudRedisNamespaces(
             "$turnRoot:*",
             "$commandAdmissionNamespace:*",
             "$CommandAdmissionRedisRoot:$commandAdmissionNamespace:*",
-            "$SubscriptionMuxRedisRootForTest:$commandAdmissionNamespace:*",
             "$EnvironmentConnectRedisRootForTest:$commandAdmissionNamespace:*",
         )
     }

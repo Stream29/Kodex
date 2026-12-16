@@ -567,7 +567,7 @@ val inMemoryTurnStoreTest by testSuite(
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnState(agent).toList() },
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeControls(agent).toList() },
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeHead(agent).toList() },
-                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors(agent).toList() },
+                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors().toList() },
             )
             store.close()
             store.close()
@@ -585,8 +585,9 @@ val inMemoryTurnStoreTest by testSuite(
                 val firstSeen = CompletableDeferred<Unit>()
                 val collector = async(start = CoroutineStart.UNDISPATCHED) {
                     val observed = mutableListOf<TurnError>()
-                    store.subscribeTurnErrors(agent).take(17).collect { error ->
-                        observed += error
+                    store.subscribeTurnErrors().take(17).collect { event ->
+                        assertEquals(agent, event.agentId)
+                        observed += event.error
                         if (observed.size == 1) {
                             firstSeen.complete(Unit)
                             releaseCollector.await()

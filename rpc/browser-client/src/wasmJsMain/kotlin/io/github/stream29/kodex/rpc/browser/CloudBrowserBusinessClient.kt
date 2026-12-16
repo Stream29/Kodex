@@ -10,11 +10,12 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
-import io.github.stream29.kodex.rpc.client.http.withMultiplexedBusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.await
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -23,7 +24,9 @@ import kotlin.js.Promise
 public actual suspend fun <R> withCloudBrowserBusinessClient(
     protocolVersion: String,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
-): R = withMultiplexedBusinessHttpClient(protocolVersion, BrowserBusinessTransport, block)
+): R = coroutineScope {
+    block(businessHttpClient(protocolVersion, BrowserBusinessTransport))
+}
 
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {

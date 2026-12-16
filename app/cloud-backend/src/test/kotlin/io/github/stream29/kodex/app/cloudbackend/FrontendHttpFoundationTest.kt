@@ -46,7 +46,6 @@ import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
-import io.ktor.client.engine.cio.endpoint
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
@@ -736,23 +735,23 @@ val frontendHttpFoundationTest by testSuite(
                     }.execute(read)
                 val nextOffset = requestContent(0uL) { stream ->
                     val source = stream.bodyAsChannel()
-                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor(), 4uL), source.nextContent())
-                    assertEquals(StreamingDelta.PartStarted(0u), assertIs<StreamingContentFrame.Delta>(source.nextContent()).delta)
-                    val value = assertIs<StreamingContentFrame.Delta>(source.nextContent())
-                    assertEquals(FixtureFirstText, assertIs<StreamingDelta.MessageDelta>(value.delta).text)
+                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor()), source.nextContent())
+                    assertEquals(listOf(StreamingDelta.PartStarted(0u)), assertIs<StreamingContentFrame.Deltas>(source.nextContent()).deltas)
+                    val value = assertIs<StreamingContentFrame.Deltas>(source.nextContent())
+                    assertEquals(FixtureFirstText, assertIs<StreamingDelta.MessageDelta>(value.deltas.single()).text)
                     assertEquals("event: snapshot", source.readLineStrict())
                     assertNull(source.readLineStrict()) // no data line or terminating blank line
-                    value.cursor.offset + 1uL
+                    value.cursor.offset + value.deltas.size.toULong()
                 }
                 assertEquals(1, f.contentTears.get())
                 assertEquals(2uL, nextOffset)
                 requestContent(nextOffset) { response ->
                     val source = response.bodyAsChannel()
-                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor(nextOffset), 4uL), source.nextContent())
-                    val frame = assertIs<StreamingContentFrame.Delta>(source.nextContent())
+                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor(nextOffset)), source.nextContent())
+                    val frame = assertIs<StreamingContentFrame.Deltas>(source.nextContent())
                     assertEquals(nextOffset, frame.cursor.offset)
-                    assertEquals(FixtureSecondText, assertIs<StreamingDelta.MessageDelta>(frame.delta).text)
-                    assertEquals(StreamingDelta.PartEnded(0u), assertIs<StreamingContentFrame.Delta>(source.nextContent()).delta)
+                    assertEquals(FixtureSecondText, assertIs<StreamingDelta.MessageDelta>(frame.deltas.single()).text)
+                    assertEquals(listOf(StreamingDelta.PartEnded(0u)), assertIs<StreamingContentFrame.Deltas>(source.nextContent()).deltas)
                     f.control("retire-content")
                     assertEquals(BusinessErrorCode.STREAM_NOT_CURRENT,
                         assertIs<BusinessSseFrame.Error>(source.nextFrame(BusinessSseEvent.Snapshot, contentSerializer)).error.code)
@@ -977,27 +976,15 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("multiplexed SSE serves 10+ concurrent streams and unary calls under 3-connection HTTP/1.1 cap and perCredential = 1") {
-        withFixture(perCredential = 1) { f ->
+    test("direct SSE accounts for each live stream and isolates errors while serving unary calls") {
+        withFixture { f ->
             val bearer = f.operator.plaintextToken
             withBearerBusinessHttpClient(
                 baseUrl = f.baseUrl,
                 token = bearer,
                 protocolVersion = TestBusinessProtocolVersion,
-                createClient = { cfg ->
-                    HttpClient(CIO) {
-                        engine {
-                            maxConnectionsCount = 3
-                            endpoint {
-                                maxConnectionsPerRoute = 3
-                            }
-                        }
-                        cfg()
-                    }
-                },
-                multiplexSubscriptions = true,
+                createClient = { HttpClient(CIO, it) },
             ) { http ->
-                // Open 10 concurrent long-lived subscriptions while capped at 3 total HTTP/1.1 connections and 1 SSE lease.
                 val ready = List(8) { CompletableDeferred<Long>() }
                 val stateReady = CompletableDeferred<TurnState>()
                 val modelsReady = CompletableDeferred<Int>()
@@ -1038,38 +1025,36 @@ val frontendHttpFoundationTest by testSuite(
                         assertEquals(f.activeState(), stateReady.await())
                         assertEquals(0, modelsReady.await())
 
-                        // Unary calls still succeed immediately without deadlocking on the 3-connection pool.
+                        eventually { f.subscriptions.snapshot().open == subJobs.size }
                         assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getProviderCatalogs, Unit, Unit))
                         assertIs<DirectoryValidationResult.Directory>(
                             http.unary(GlobalBusinessRoutes.validateDirectory, Unit, DirectoryQuery(".", ".", "fixture")),
                         )
 
-                        // SubError on a missing agent is isolated and does not tear down the multiplexed stream.
-                        val notFound = runCatching {
-                            var received: TurnState? = null
+                        val notFound = assertFailsWith<io.github.stream29.kodex.backend.http.BusinessCallException> {
                             http.snapshots(
                                 StatelessAgentRoutes.turnState,
                                 BusinessParameters.Agent(AgentId(999)),
                                 Unit,
-                            ).collect { received = it }
-                            received
-                        }.exceptionOrNull()
-                        assertIs<io.github.stream29.kodex.backend.http.BusinessCallException>(notFound)
+                            ).first()
+                        }
+                        assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, notFound.reportedError?.code)
+                        assertTrue(subJobs.all { it.isActive })
 
-                        // Ordered content frames share the same mux connection as the ten live snapshots.
                         val content = http.snapshots(
                             StatelessAgentRoutes.streamingContent, BusinessParameters.Agent(FixtureAgent), FixtureStream.streamingCursor(),
                         ).take(5).toList()
                         assertEquals(listOf(0uL, 1uL, 2uL, 3uL),
-                            content.filterIsInstance<StreamingContentFrame.Delta>().map { it.cursor.offset })
+                            content.filterIsInstance<StreamingContentFrame.Deltas>().map { it.cursor.offset })
                         assertEquals(FixtureFirstText + FixtureSecondText,
-                            content.filterIsInstance<StreamingContentFrame.Delta>().map { it.delta }
+                            content.filterIsInstance<StreamingContentFrame.Deltas>().flatMap { it.deltas }
                                 .filterIsInstance<StreamingDelta.MessageDelta>().joinToString("") { it.text })
                     }
                 } finally {
                     subJobs.forEach { it.cancel() }
                 }
             }
+            eventually { f.subscriptions.isIdle() }
         }
     }
 }

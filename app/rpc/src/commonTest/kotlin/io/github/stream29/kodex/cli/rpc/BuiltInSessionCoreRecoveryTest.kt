@@ -27,6 +27,8 @@ import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
+import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
@@ -38,7 +40,6 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -46,6 +47,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CompletableDeferred
@@ -57,7 +59,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -146,8 +149,9 @@ class BuiltInSessionCoreRecoveryTest {
             http.proxyPath = null
             advanceTimeBy(45_000)
             runCurrent()
-            assertEquals(AgentCoreSyncState.Ready, page.coreSync.value)
-            assertEquals(1L, page.recoveryEpoch.value)
+            assertEquals(AgentCoreSyncState.Ready, page.coreSync.value, "path=$path")
+            assertEquals(1L, page.recoveryEpoch.value, "path=$path")
+            assertEquals(3, http.active(1), "path=$path")
             assertEquals("keep this draft", composer.state.value.text)
             owner.cancelAndJoin()
         }
@@ -160,7 +164,7 @@ class BuiltInSessionCoreRecoveryTest {
         val agent = createRpcAgentViewModel(binding, backgroundScope, failures::add)
 
         http.onResume = { req ->
-            http.turnErrors.tryEmit(TurnError(req.commandId, "resume", "PRECONDITION_FAILED", "Refresh before resuming."))
+            http.liveErrors.tryEmit(AgentTurnError(AgentId(3), TurnError(req.commandId, "resume", "PRECONDITION_FAILED", "Refresh before resuming.")))
             TurnControlAccepted(req.commandId)
         }
         agent.resume()
@@ -277,7 +281,7 @@ private class CoreTransport : BusinessHttpTransport {
     var malformed = false
     var denial: BusinessErrorCode? = null
     var proxyPath: String? = null
-    val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
+    val liveErrors = MutableSharedFlow<AgentTurnError>(extraBufferCapacity = 16)
     var onResume: (TurnControlRequests.AtEpoch) -> TurnControlAccepted = { TurnControlAccepted(it.commandId) }
     var initialTurn: TurnState = TurnState.NotActive
     private val streams = mutableMapOf<String, Channel<String>>()
@@ -287,7 +291,7 @@ private class CoreTransport : BusinessHttpTransport {
             global = global,
             runtime = runtime,
             client = client,
-            turnErrors = TurnErrorSubscription { _, onReady -> turnErrors.onStart { onReady() } },
+            liveErrors = liveErrors,
             scope = scope,
             agentId = AgentId(id),
             invalidate = onInvalid,
@@ -304,6 +308,7 @@ private class CoreTransport : BusinessHttpTransport {
         check(streams.getValue("/api/agents/$id/turn/state/changes").trySend(frame).isSuccess)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         seen += request
         val path = request.target.substringBefore('?')
@@ -324,7 +329,13 @@ private class CoreTransport : BusinessHttpTransport {
             check(streams.put(path, frames) == null) { "Overlapping observation: $path" }
             val frame = if (id != null && malformed) "event: invalid\ndata: null\n\n"
                 else BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, value)
-            return raw(frame, BusinessSseContentType, nextFrame = { frames.receiveCatching().getOrNull() }, close = {
+            return raw(frame, BusinessSseContentType, nextFrame = {
+                // A derived read may still be retrying after these streams have opened.
+                select {
+                    frames.onReceiveCatching { it.getOrNull() }
+                    onTimeout(BusinessSseKeepaliveInterval) { BusinessSseKeepalive }
+                }
+            }, close = {
                 streams.remove(path)
                 frames.cancel()
             })

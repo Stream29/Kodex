@@ -87,6 +87,8 @@ public sealed interface RuntimeConfigurationResult {
  */
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
+    /** Bound sessions supply live options only while the configuration controls are displayed. */
+    public val liveAcpConfigOptions: StateFlow<List<AcpConfigOption>>? get() = null
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
     /** Pending workspace environment when present, otherwise the current workspace environment. */
     public val effectiveEnvironmentId: StateFlow<String>

@@ -11,20 +11,20 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 
 public actual fun BusinessHttpClient.withFailureObserver(onFailure: (BusinessCallException) -> Unit): BusinessHttpClient =
-    if (this is SessionHttpAttempts) ObservedSessionAttempts(this, onFailure) else ObservedCalls(this, onFailure)
+    ObservedCalls(this, onFailure)
 
-private open class ObservedCalls(
+private class ObservedCalls(
     private val delegate: BusinessHttpClient,
     private val onFailure: (BusinessCallException) -> Unit,
 ) : BusinessHttpClient {
-    protected inline fun <R> observe(call: () -> R): R = try {
+    private inline fun <R> observe(call: () -> R): R = try {
         call()
     } catch (failure: BusinessCallException) {
         onFailure(failure)
         throw failure
     }
 
-    protected fun <R> observeFlow(source: () -> Flow<R>): Flow<R> =
+    private fun <R> observeFlow(source: () -> Flow<R>): Flow<R> =
         flow { emitAll(source()) }.catch { failure ->
             if (failure is BusinessCallException) onFailure(failure)
             throw failure
@@ -42,16 +42,4 @@ private open class ObservedCalls(
 
     override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
         observe { delegate.followText(start, isCurrent, apply) }
-}
-
-private class ObservedSessionAttempts(
-    private val delegate: SessionHttpAttempts,
-    onFailure: (BusinessCallException) -> Unit,
-) : ObservedCalls(delegate, onFailure), SessionHttpAttempts {
-    override suspend fun <P, B, R> unaryOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): R =
-        observe { delegate.unaryOnce(route, parameters, body) }
-
-    override fun <P, B, R> observeOnce(
-        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, healthy: () -> Unit,
-    ): Flow<R> = observeFlow { delegate.observeOnce(route, parameters, body, healthy) }
 }

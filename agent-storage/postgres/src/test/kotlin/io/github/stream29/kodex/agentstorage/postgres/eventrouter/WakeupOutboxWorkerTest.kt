@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -147,7 +148,7 @@ internal class FakeRelayTurnStore(
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> = emptyFlow()
     override suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl> = emptyList()
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) = Unit
-    override fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError> = emptyFlow()
+    override fun subscribeTurnErrors(): Flow<AgentTurnError> = emptyFlow()
     override suspend fun publishHead(agentId: AgentId, head: TimelineHead) = Unit
     override fun subscribeHead(agentId: AgentId): Flow<TimelineHead> = emptyFlow()
     override suspend fun claimExpiredWatchdog(limit: Int): List<WatchdogEntry> = emptyList()

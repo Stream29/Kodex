@@ -22,7 +22,6 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
@@ -66,10 +65,9 @@ public actual fun httpFrontendServices(
         val oauth = httpOAuthAttemptBusiness(observedClient)
         val global = httpGlobalBusiness(observedClient, oauth)
         val agent = httpAgentBusiness(observedClient, httpAgentPreview(observedClient))
-        val stateless = httpStatelessAgentBusiness(observedClient)
-        val turnErrors = TurnErrorSubscription { agentId, onReady ->
-            stateless.observeTurnErrors(agentId).onStart { onReady() }
-        }
+        val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
+            .buffer(16, BufferOverflow.DROP_OLDEST)
+            .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
             startHttpOAuth(oauth, target, scope)
         }
@@ -78,7 +76,7 @@ public actual fun httpFrontendServices(
             global = global,
             agent = agent,
             client = observedClient,
-            turnErrors = turnErrors,
+            liveErrors = liveErrors,
             models = domains.settings.models,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
@@ -131,9 +129,7 @@ public actual fun httpFrontendServices(
             subagents = RpcSubagentsSidebar(
                 global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications(), catalog.environments,
             ),
-            turnErrors = { tab ->
-                tab.agent.flatMapLatest { (it as? RpcAgentViewModel)?.binding?.turnErrors ?: emptyFlow() }
-            },
+            turnErrors = { tab -> liveErrors.forAgent(tab.agentId) },
             workspaceFilesPort = workspaceFiles?.invoke(global),
         )
     }

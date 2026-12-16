@@ -19,6 +19,7 @@ import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -55,22 +56,28 @@ val inMemoryStreamingStoreTest by testSuite {
                 assertTrue(store.append(agentId, stream.streamingCursor(1uL), d1))
                 assertTrue(store.append(agentId, stream.streamingCursor(2uL), d2))
 
-                val subA = async { store.follow(agentId, stream.streamingCursor(0uL)).take(7).toList() }
-                val subB = async { store.follow(agentId, stream.streamingCursor(2uL)).take(5).toList() }
+                suspend fun read(offset: ULong): List<StreamingDelta> {
+                    val deltas = mutableListOf<StreamingDelta>()
+                    val cursor = stream.streamingCursor(offset)
+                    store.follow(agentId, cursor).first { frame ->
+                        assertEquals(cursor.copy(offset = offset + deltas.size.toULong()), frame.cursor)
+                        when (frame) {
+                            is StreamingContentFrame.Snapshot -> assertTrue(deltas.isEmpty())
+                            is StreamingContentFrame.Deltas -> deltas.addAll(frame.deltas)
+                        }
+                        offset + deltas.size.toULong() >= 6uL
+                    }
+                    return deltas
+                }
+                val subA = async { read(0uL) }
+                val subB = async { read(2uL) }
 
                 assertTrue(store.append(agentId, stream.streamingCursor(3uL), d3))
                 assertTrue(store.append(agentId, stream.streamingCursor(4uL), d4))
                 assertTrue(store.append(agentId, stream.streamingCursor(5uL), d5))
 
-                val framesA = subA.await()
-                val snapA = assertIs<StreamingContentFrame.Snapshot>(framesA.first())
-                assertEquals(stream.streamingCursor(0uL), snapA.cursor)
-                assertEquals(listOf(d0, d1, d2, d3, d4, d5), framesA.drop(1).map { (it as StreamingContentFrame.Delta).delta })
-
-                val framesB = subB.await()
-                val snapB = assertIs<StreamingContentFrame.Snapshot>(framesB.first())
-                assertEquals(stream.streamingCursor(2uL), snapB.cursor)
-                assertEquals(listOf(d2, d3, d4, d5), framesB.drop(1).map { (it as StreamingContentFrame.Delta).delta })
+                assertEquals(listOf(d0, d1, d2, d3, d4, d5), subA.await())
+                assertEquals(listOf(d2, d3, d4, d5), subB.await())
             }
         }
     }
@@ -101,7 +108,9 @@ val inMemoryStreamingStoreTest by testSuite {
                     assertFailsWith<AgentOperationRejected> {
                         store.follow(agentId, stream.streamingCursor(0uL)).collect {
                             observed += it
-                            if (observed.size >= 4) gotDeltas.complete(Unit)
+                            if (it is StreamingContentFrame.Deltas && it.cursor.offset + it.deltas.size.toULong() >= 3uL) {
+                                gotDeltas.complete(Unit)
+                            }
                         }
                     }
                 }
@@ -115,7 +124,7 @@ val inMemoryStreamingStoreTest by testSuite {
                 val retired = reader.await()
                 assertEquals(BusinessErrorCode.STREAM_NOT_CURRENT, retired.code)
                 assertIs<StreamingContentFrame.Snapshot>(observed.first())
-                val deltas = observed.drop(1).map { (it as StreamingContentFrame.Delta).delta }
+                val deltas = observed.drop(1).flatMap { (it as StreamingContentFrame.Deltas).deltas }
                 assertEquals(
                     listOf(
                         StreamingDelta.PartStarted(0u),

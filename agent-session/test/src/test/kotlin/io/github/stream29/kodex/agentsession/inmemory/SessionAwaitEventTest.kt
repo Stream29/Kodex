@@ -493,7 +493,7 @@ private suspend fun TestScope.sessionFixture(
             val id = repo.createInitialized(settings)
             val errors = mutableListOf<TurnError>()
             val observer = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                store.subscribeTurnErrors(id).collect { errors += it }
+                store.subscribeTurnErrors().collect { if (it.agentId == id) errors += it.error }
             }
             try {
                 SessionFixture(this, repo, id, assertNotNull(repo.storageOrNull(id)), clock, requests, errors).block()

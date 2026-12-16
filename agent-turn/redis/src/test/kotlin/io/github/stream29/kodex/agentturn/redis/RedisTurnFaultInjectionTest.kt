@@ -637,8 +637,9 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     val releaseConsumer = CompletableDeferred<Unit>()
                     val collected = async(start = CoroutineStart.UNDISPATCHED) {
                         val list = mutableListOf<TurnError>()
-                        store.subscribeTurnErrors(agent).take(17).collect { error ->
-                            list += error
+                        store.subscribeTurnErrors().take(17).collect { event ->
+                            assertEquals(agent, event.agentId)
+                            list += event.error
                             if (list.size == 1) {
                                 firstReceived.complete(Unit)
                                 releaseConsumer.await()
@@ -662,8 +663,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     val items = withTimeout(5.seconds) { collected.await() }
                     assertEquals(17, items.size)
                     assertEquals("probe", items.first().commandId)
-                    assertEquals("burst-64", items.last().commandId)
-                    assertTrue(items.drop(1).all { it.commandId.removePrefix("burst-").toInt() > 16 })
+                    assertEquals((49..64).map { "burst-$it" }, items.drop(1).map { it.commandId })
                 }
             }
         } finally {

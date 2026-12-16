@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
@@ -502,21 +503,21 @@ internal class RedisTurnStoreImpl(
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        commands().publish(keys.errorChannel(agentId), TurnControlJson.encodeToString(TurnError.serializer(), error))
-            .awaitRedisCancellable()
+        val payload = TurnControlJson.encodeToString(AgentTurnError.serializer(), AgentTurnError(agentId, error))
+        commands().publish(keys.errorChannel, payload).awaitRedisCancellable()
     }
 
-    override fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError> = flow {
+    override fun subscribeTurnErrors(): Flow<AgentTurnError> = flow {
         checkOpen()
         pubSubBus.withSubscription(
-            keys.errorChannel(agentId),
+            keys.errorChannel,
             TURN_ERROR_CHANNEL_CAPACITY,
             BufferOverflow.DROP_OLDEST,
             until = closed,
         ) { events ->
             for (event in events) {
                 if (event is RedisPubSubEvent.Message) {
-                    emit(TurnControlJson.decodeFromString(TurnError.serializer(), event.payload))
+                    emit(TurnControlJson.decodeFromString(AgentTurnError.serializer(), event.payload))
                 }
             }
         }

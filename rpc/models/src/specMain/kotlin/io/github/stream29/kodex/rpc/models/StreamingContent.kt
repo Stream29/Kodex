@@ -9,7 +9,7 @@ import kotlinx.serialization.Serializable
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
-/** Zero-based frame position in one flow. It is neither a byte offset nor an SSE event ID. */
+/** Zero-based delta position in one flow. It is neither a byte offset nor an SSE event ID. */
 @Serializable
 public data class StreamingCursor(
     public val epoch: RevertClock,
@@ -60,29 +60,18 @@ public sealed interface StreamingDelta {
 public sealed interface StreamingContentFrame {
     public val cursor: StreamingCursor
 
-    /**
-     * The first frame echoes the requested cursor. The producer subscribes to wakeups before
-     * reading this high-water mark. Replay `[cursor.offset, liveFromOffset)` in order, then
-     * continue from `liveFromOffset` without a reset. The mark carries no data by itself.
-     */
+    /** The first frame acknowledges the requested cursor before replay and live delivery. */
     @Serializable @SerialName("snapshot")
-    public data class Snapshot(
-        override val cursor: StreamingCursor,
-        public val liveFromOffset: ULong,
-    ) : StreamingContentFrame {
-        init {
-            require(liveFromOffset >= cursor.offset)
-        }
-    }
+    public data class Snapshot(override val cursor: StreamingCursor) : StreamingContentFrame
 
-    /** Applies at [cursor]; the immediately following offset is `cursor.offset + 1`. */
-    @Serializable @SerialName("delta")
-    public data class Delta(
+    /** One or more contiguous deltas starting at [cursor]. Batch boundaries may change on replay. */
+    @Serializable @SerialName("deltas")
+    public data class Deltas(
         override val cursor: StreamingCursor,
-        public val delta: StreamingDelta,
+        public val deltas: List<StreamingDelta>,
     ) : StreamingContentFrame {
         init {
-            require(cursor.offset < ULong.MAX_VALUE)
+            require(deltas.isNotEmpty() && cursor.offset <= ULong.MAX_VALUE - deltas.size.toULong())
         }
     }
 }

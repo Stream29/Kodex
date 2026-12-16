@@ -45,6 +45,7 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
@@ -97,6 +98,7 @@ public class BackendGlobalService internal constructor(
     private val account: BackendAccountState,
     private val effects: BackendFrontendEffects,
     private val sessions: BackendSessionManagement,
+    private val turnErrors: Flow<AgentTurnError>,
     private val persistence: BackendPersistence,
     private val client: OpenAiClient,
 ) : GlobalProviderTools {
@@ -461,6 +463,8 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
+
+    public fun turnErrors(): Flow<AgentTurnError> = turnErrors
 
     public fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
         ensureAdmission()

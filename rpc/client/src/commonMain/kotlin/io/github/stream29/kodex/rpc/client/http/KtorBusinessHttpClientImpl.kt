@@ -38,7 +38,6 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     token: String,
     protocolVersion: String,
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
-    multiplexSubscriptions: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
     val endpoint = parseNormalizedBackendEndpoint(baseUrl).httpBaseUrl
@@ -54,11 +53,7 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     val shared = newClient()
     try {
         val transport = KtorBusinessTransport(endpoint, token, shared, newClient)
-        if (multiplexSubscriptions) {
-            withMultiplexedBusinessHttpClient(protocolVersion, transport, block)
-        } else {
-            coroutineScope { block(businessHttpClient(protocolVersion, transport)) }
-        }
+        coroutineScope { block(businessHttpClient(protocolVersion, transport)) }
     } finally {
         closeAndJoinHttpClient(shared)
     }
@@ -84,8 +79,8 @@ private class KtorBusinessTransport(
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         val headers = CompletableDeferred<BusinessHttpReply>()
         val reader = owner.launch {
-            // Curl can retry a reused stale socket below Ktor's send pipeline. A command gets a
-            // fresh engine/session, with no previous connection and no authorization/redirect retry.
+            // Curl can retry a stale socket below Ktor's send pipeline. Only NeverReplay
+            // needs a fresh engine; turn controls are deduplicated by their command ID.
             val client = if (request.nonReplayable) newClient() else shared
             try {
                 client.prepareRequest(baseUrl + request.target) {

@@ -134,7 +134,6 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 val dropCreate = AtomicBoolean(false)
                 val eofCatalogChanges = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, namespace)
-                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, namespace)
                 val notice = launch { listenForAuthRevocations(redis.bus, namespace) { subscriptions.reverifyActive() } }
                 val jetty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
@@ -175,7 +174,6 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         }) {
                             registerGlobalDomains(services)
                             registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore, database))
-                            registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }
                 }
@@ -190,11 +188,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         detachEnvTokens()
                         notice.cancelAndJoin()
                         subscriptions.stop()
-                        try {
-                            jetty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
-                        } finally {
-                            subscriptionMultiplexer.close()
-                        }
+                        jetty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
                     }
                 }
             }
@@ -246,9 +240,8 @@ internal class GlobalLiveFixture(
 ) {
     suspend fun <R> business(
         token: String = operator,
-        multiplexSubscriptions: Boolean = false,
         block: suspend CoroutineScope.(GlobalBusiness) -> R,
-    ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }, multiplexSubscriptions) {
+    ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }) {
         block(httpGlobalBusiness(it, NoOpOAuthAttemptBusiness))
     }
 

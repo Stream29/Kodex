@@ -29,6 +29,7 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -209,7 +210,7 @@ class BusinessHttpClientTest {
         val routes = StatelessAgentRoutes
         val head = TimelineHead(RevertClock(9007199254740997L), 37)
         val controls = ControlsSnapshot(12L, emptyList())
-        val error = TurnError("command-1", "resume", "turn_busy", "Another turn is active")
+        val error = AgentTurnError(id.agentId, TurnError("command-1", "resume", "turn_busy", "Another turn is active"))
         val script = Script { n, request ->
             val (path, frame) = when (n) {
                 0 -> routes.headChanges.relativePath to
@@ -218,12 +219,14 @@ class BusinessHttpClientTest {
                     BusinessSse.frame(BusinessSseEvent.Snapshot, routes.turnState.responseSerializer, TurnState.NotActive)
                 2 -> routes.controlsSnapshot.relativePath to
                     BusinessSse.frame(BusinessSseEvent.Snapshot, routes.controlsSnapshot.responseSerializer, controls)
-                3 -> routes.turnErrors.relativePath to
-                    BusinessSse.frame(BusinessSseEvent.Snapshot, routes.turnErrors.responseSerializer, error)
-                4 -> routes.turnErrors.relativePath to ""
+                3 -> "/turn/errors" to
+                    BusinessSse.frame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.turnErrors.responseSerializer, error)
+                4 -> "/turn/errors" to ""
                 else -> error("Cold live error tap must not replay or automatically reconnect")
             }
             assertEquals(TestBusinessProtocolVersion, request.protocol)
+            assertEquals(BusinessHttpMethod.GET, request.method)
+            assertNull(request.body)
             assertEquals("$BusinessHttpPrefix${path.replace("{agentId}", "37")}", request.target)
             assertNull(request.commandNonce)
             reply(request, frame, contentType = BusinessSseContentType, split = 1)
@@ -232,44 +235,36 @@ class BusinessHttpClientTest {
         assertEquals(head, agent.observeHead(id.agentId).first())
         assertEquals(TurnState.NotActive, agent.observeTurnState(id.agentId).first())
         assertEquals(controls, agent.observeControlsSnapshot(id.agentId).first())
-        assertEquals(listOf(error), agent.observeTurnErrors(id.agentId).toList())
-        assertEquals(emptyList(), agent.observeTurnErrors(id.agentId).toList())
+        val errors = httpGlobalBusiness(script.http, httpOAuthAttemptBusiness(script.http)).turnErrors()
+        assertEquals(listOf(error), errors.toList())
+        assertEquals(emptyList(), errors.toList())
+        assertEquals(5, script.seen.size)
         assertTrue(script.replies.all { it.closed })
     }
 
-    @Test fun contentReconnectAndGapRereadResumeFromTheNextUnappliedFrameAndStopAtCleanEof() = runTest {
+    @Test fun contentDeliversBatchesFromOneObservationAndStopsAtCleanEof() = runTest {
         val route = StatelessAgentRoutes.streamingContent
         val start = StreamingCursor(RevertClock(13), TurnClock(42), "fixture-flow", 0uL)
-        fun frame(frame: StreamingContentFrame) = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, frame)
-        fun delta(at: ULong, value: StreamingDelta) = frame(StreamingContentFrame.Delta(start.copy(offset = at), value))
-        val partStart = delta(0uL, StreamingDelta.PartStarted(0u))
-        val first = delta(1uL, StreamingDelta.ReasoningDelta(0u, "中🙂"))
-        val second = delta(2uL, StreamingDelta.ReasoningDelta(0u, "文"))
-        val partEnd = delta(3uL, StreamingDelta.PartEnded(0u))
+        val frames = listOf(
+            StreamingContentFrame.Snapshot(start),
+            StreamingContentFrame.Deltas(start, listOf(StreamingDelta.PartStarted(0u), StreamingDelta.ReasoningDelta(0u, "中🙂"))),
+            StreamingContentFrame.Deltas(start.copy(offset = 2uL), listOf(StreamingDelta.ReasoningDelta(0u, "文"))),
+            StreamingContentFrame.Deltas(start.copy(offset = 3uL), listOf(StreamingDelta.PartEnded(0u))),
+        )
         val script = Script { n, req ->
-            val offset = when (n) {
-                0 -> 0uL
-                1 -> 2uL
-                2 -> 2uL
-                else -> error("Unexpected reconnect")
-            }
-            val cursor = start.copy(offset = offset)
+            assertEquals(0, n)
             assertEquals(TestBusinessProtocolVersion, req.protocol)
             assertEquals("/api/agents/37/streaming-content", req.target)
-            assertEquals(cursor, BusinessJson.decode(StreamingCursor.serializer(), checkNotNull(req.body)))
+            assertEquals(start, BusinessJson.decode(StreamingCursor.serializer(), checkNotNull(req.body)))
             assertNull(req.commandNonce)
-            val snapshot = frame(StreamingContentFrame.Snapshot(cursor, 4uL))
-            val wire = when (n) {
-                0 -> snapshot + partStart + first // disconnected between complete frames
-                1 -> snapshot + first + partEnd // duplicate, then a gap
-                else -> snapshot + second + partEnd
+            val wire = frames.joinToString("") {
+                BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, it)
             }
             reply(req, wire, contentType = BusinessSseContentType, split = 3)
         }
-        val received = httpStatelessAgentBusiness(script.http).followStreamingContent(id.agentId, start).toList()
-        assertEquals(listOf(0uL, 1uL, 2uL, 3uL), received.map { it.cursor.offset })
-        assertEquals("中🙂文", received.mapNotNull { (it.delta as? StreamingDelta.ReasoningDelta)?.text }.joinToString(""))
-        assertEquals(3, script.seen.size)
+        val received = httpStatelessAgentBusiness(script.http).observeStreamingContent(id.agentId, start).toList()
+        assertEquals(frames, received)
+        assertEquals(1, script.seen.size)
         assertTrue(script.replies.all { it.closed })
     }
 
@@ -280,7 +275,7 @@ class BusinessHttpClientTest {
             assertEquals(TestBusinessProtocolVersion, req.protocol)
             assertEquals("/api/agents/37/turn/resume", req.target)
             assertEquals(command, BusinessJson.decode(route.requestSerializer, checkNotNull(req.body)))
-            assertTrue(req.nonReplayable)
+            assertNull(req.commandNonce)
             when (n) {
                 0 -> reply(req, """{"commandId":"stable-command"}""", status = 202)
                 1 -> reply(req, """{"commandId":"stable-command"}""", status = 200)

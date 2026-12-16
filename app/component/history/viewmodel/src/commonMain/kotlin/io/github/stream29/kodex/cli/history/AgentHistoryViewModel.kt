@@ -69,11 +69,13 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -87,6 +89,8 @@ internal class AgentHistoryViewModelImpl(
     override val canRevertAndFork: StateFlow<Boolean>,
 ) : AgentHistoryViewModel {
     private val commands = Channel<HistoryCommand>(capacity = Channel.BUFFERED)
+    // Only complete, materialized previews can supersede each other, never wire deltas or structural commands.
+    private val previews = Channel<HistoryCommand.StreamOutput>(Channel.CONFLATED)
     private val olderDemandPending = MutableStateFlow(false)
     private val newerDemandPending = MutableStateFlow(false)
     private val accessedItem = MutableStateFlow<HistoryItemViewModel?>(null)
@@ -255,8 +259,19 @@ internal class AgentHistoryViewModelImpl(
                 typedSource.turnState.collect { sendCommand(HistoryCommand.TurnChanged) }
             }
             scope.launch {
-                typedSource.collectOutput(agentState.isRetryableFailure) { output ->
-                    sendCommand(HistoryCommand.StreamOutput(output))
+                combine(mutablePresentation.subscriptionCount, mutableStreamingItem.subscriptionCount) { frames, items ->
+                    frames > 0 || items > 0
+                }.distinctUntilChanged().collectLatest { visible ->
+                    if (visible) {
+                        typedSource.collectOutput(agentState.isRetryableFailure, onExpired = {
+                            previews.trySend(HistoryCommand.StreamOutput(null))
+                            sendCommand(HistoryCommand.RefreshAfterExpiry)
+                        }) { output ->
+                            previews.trySend(HistoryCommand.StreamOutput(output))
+                        }
+                    } else {
+                        previews.trySend(HistoryCommand.StreamOutput(null))
+                    }
                 }
             }
         }
@@ -496,6 +511,7 @@ internal class AgentHistoryViewModelImpl(
         accessedItem.value = null
         scope.cancel()
         commands.close()
+        previews.close()
         releaseAllCachedItems()
     }
 
@@ -1282,7 +1298,11 @@ internal class AgentHistoryViewModelImpl(
             }
         }
 
-        for (command in commands) {
+        while (!closed) {
+            val command = select<HistoryCommand?> {
+                commands.onReceiveCatching { it.getOrNull() }
+                previews.onReceiveCatching { it.getOrNull() }
+            } ?: break
             try {
                 if (command is HistoryCommand.TickActiveTurnDuration) {
                     publishActiveTurnDuration()
@@ -1381,6 +1401,18 @@ internal class AgentHistoryViewModelImpl(
                             }
                         }
                     }
+                    HistoryCommand.RefreshAfterExpiry -> {
+                        typedOutput = null
+                        val durable = readInCurrentEpoch { agentState.storage.currentHead() }
+                        if (durable.revertClock.value == activeGeneration) {
+                            if (mutableFollowsLatest.value && !hasNewer) {
+                                replaceWindow(maxOf(durable.headIndex, latestIndex), invalidate = false)
+                            } else {
+                                refresh(durable.headIndex)
+                            }
+                        }
+                        publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
+                    }
                     HistoryCommand.TurnChanged -> {
                         val phase = (agentState.streaming?.turnState?.value as? TurnState.Active)?.phase
                         val stream = (phase as? TurnPhase.RequestLlm)?.stream
@@ -1396,10 +1428,10 @@ internal class AgentHistoryViewModelImpl(
                         publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
                     }
                     is HistoryCommand.StreamOutput -> {
-                        val stream = command.output.stream
+                        val stream = command.output?.stream
                         val phase = (agentState.streaming?.turnState?.value as? TurnState.Active)?.phase
-                        if ((phase as? TurnPhase.RequestLlm)?.stream == stream &&
-                            stream.revertClock.value == activeGeneration && stream.mainTrackIndex >= lastInvalidatingIndex
+                        if (stream == null || ((phase as? TurnPhase.RequestLlm)?.stream == stream &&
+                            stream.revertClock.value == activeGeneration && stream.mainTrackIndex >= lastInvalidatingIndex)
                         ) {
                             typedOutput = command.output
                             publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
@@ -1619,7 +1651,8 @@ private sealed interface HistoryCommand {
     data object Navigate : HistoryCommand
     data object Retry : HistoryCommand
     data object TurnChanged : HistoryCommand
-    data class StreamOutput(val output: HistoryStreamingOutput) : HistoryCommand
+    data object RefreshAfterExpiry : HistoryCommand
+    data class StreamOutput(val output: HistoryStreamingOutput?) : HistoryCommand
     data class UpdateLatestTurn(val active: Boolean) : HistoryCommand
     data object TickActiveTurnDuration : HistoryCommand
     data class ExternalWriteFinished(

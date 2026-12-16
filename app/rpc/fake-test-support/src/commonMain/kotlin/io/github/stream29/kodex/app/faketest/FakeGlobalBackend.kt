@@ -356,6 +356,7 @@ internal class FakeGlobalBackend(
     }
 
     fun registerGlobalRoutes(routes: FakeBusinessRoutes, kernel: FakeAgentBackend) = with(routes) {
+        stream(G.turnErrors) { _, _ -> kernel.turnErrors }
         kernel.responsesCatalogs = { providerCatalogs(providersFlow.value) }
         kernel.defaultResponsesProviderId = {
             providersFlow.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentturn.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -137,6 +138,10 @@ public data class TurnError(
     public val code: String,
     public val message: String,
 )
+
+/** Command IDs are scoped to the agent that accepted the control. */
+@Serializable
+public data class AgentTurnError(public val agentId: AgentId, public val error: TurnError)
 
 /** ClearPending committed at least one interruption before a later interruption failed. */
 public const val PendingClearPartiallyCommittedCode: String = "PENDING_CLEAR_PARTIALLY_COMMITTED"

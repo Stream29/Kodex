@@ -8,7 +8,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.followStreamingContent
 import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpStatelessSessionBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -16,6 +15,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
@@ -23,7 +23,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -95,7 +94,7 @@ internal class FrontendFixtureSmoke(
         val accepted = status("accepted")
         val completed = status("completed")
         val httpAttempts = status("submitAttempts")
-        val nonces = status("submitDistinctNonces")
+        val missingNonces = status("submitMissingNonces")
         val requestIds = status("submitDistinctRequestIds")
         command("hold-work")
         try {
@@ -112,26 +111,26 @@ internal class FrontendFixtureSmoke(
         }
         eventually("completed") { it == completed + 1 }
         assertEquals(accepted + 1, status("accepted"))
-        assertEquals(httpAttempts + if (expectTransparentReplay) 2 else 1, status("submitAttempts"))
-        assertEquals(nonces + 1, status("submitDistinctNonces"))
+        val attempts = if (expectTransparentReplay) 2 else 1
+        assertEquals(httpAttempts + attempts, status("submitAttempts"))
+        assertEquals(missingNonces + attempts, status("submitMissingNonces"))
         assertEquals(requestIds + 1, status("submitDistinctRequestIds"))
-        assertEquals(if (expectTransparentReplay) 1 else 0, status("submitTailSamePair"))
-        assertEquals(0, status("submitMissingNonces"))
     }
 
     suspend fun explicitCommands() = withTimeout(20.seconds) {
         val accepted = status("accepted")
         val completed = status("completed")
         val httpAttempts = status("submitAttempts")
-        val nonces = status("submitDistinctNonces")
+        val missingNonces = status("submitMissingNonces")
+        val requestIds = status("submitDistinctRequestIds")
         repeat(2) {
             submit(listOf(ContentItem.InputText("explicit smoke")))
         }
         assertEquals(httpAttempts + 2, status("submitAttempts"))
-        assertEquals(nonces + 2, status("submitDistinctNonces"))
+        assertEquals(missingNonces + 2, status("submitMissingNonces"))
+        assertEquals(requestIds + 2, status("submitDistinctRequestIds"))
         assertEquals(accepted + 2, status("accepted"))
         eventually("completed") { it == completed + 2 }
-        assertEquals(0, status("submitMissingNonces"))
         assertEquals(0, status("nonCommandNonceHeaders"))
     }
 
@@ -144,15 +143,14 @@ internal class FrontendFixtureSmoke(
             val active = assertIs<TurnState.Active>(independent.await())
             command("eof-state")
             val samples = mutableListOf<TurnState>()
-            state.take(2).collect {
-                samples.add(it)
-                if (samples.size == 1) {
-                    command("retire-content")
-                    assertIs<DirectoryValidationResult.Directory>(http.unary(GlobalBusinessRoutes.validateDirectory, Unit, directory))
-                    assertTrue(otherState.isActive)
-                }
-            }
-            assertEquals(listOf(active, TurnState.NotActive), samples)
+            val failure = assertFailsWith<BusinessCallException> { state.toList(samples) }
+            assertEquals(BusinessCallFailure.Transient, failure.failure)
+            assertEquals(listOf(active), samples)
+            assertEquals(before + 2, status("stateOpened"))
+            command("retire-content")
+            assertIs<DirectoryValidationResult.Directory>(http.unary(GlobalBusinessRoutes.validateDirectory, Unit, directory))
+            assertTrue(otherState.isActive)
+            assertEquals(TurnState.NotActive, state.first())
             assertEquals(before + 3, status("stateOpened"))
             eventually("stateReaders") { it == 1 }
             otherState.cancelAndJoin()
@@ -169,12 +167,36 @@ internal class FrontendFixtureSmoke(
         val tears = status("contentTears")
         command("tear-content")
         try {
-            val frames = kernel.followStreamingContent(agent, cursor).take(4).toList()
-            assertEquals(listOf(0uL, 1uL, 2uL, 3uL), frames.map { it.cursor.offset })
+            val deltas = mutableListOf<StreamingDelta>()
+            val torn = assertFailsWith<BusinessCallException> {
+                kernel.observeStreamingContent(agent, cursor).collect { frame ->
+                    when (frame) {
+                        is StreamingContentFrame.Snapshot -> assertEquals(cursor, frame.cursor)
+                        is StreamingContentFrame.Deltas -> {
+                            assertEquals(cursor.copy(offset = deltas.size.toULong()), frame.cursor)
+                            deltas.addAll(frame.deltas)
+                        }
+                    }
+                }
+            }
+            assertEquals(BusinessCallFailure.Transient, torn.failure)
+            assertEquals(2, deltas.size)
+            val next = cursor.copy(offset = deltas.size.toULong())
+            kernel.observeStreamingContent(agent, next).first { frame ->
+                when (frame) {
+                    is StreamingContentFrame.Snapshot -> assertEquals(next, frame.cursor)
+                    is StreamingContentFrame.Deltas -> {
+                        assertEquals(cursor.copy(offset = deltas.size.toULong()), frame.cursor)
+                        deltas.addAll(frame.deltas)
+                    }
+                }
+                deltas.size >= 4
+            }
+            assertEquals(4, deltas.size)
             assertEquals(
-                listOf(1uL to "a中🙂", 2uL to "\r\n终"),
-                frames.mapNotNull { frame ->
-                    (frame.delta as? StreamingDelta.MessageDelta)?.let { frame.cursor.offset to it.text }
+                listOf(1 to "a中🙂", 2 to "\r\n终"),
+                deltas.mapIndexedNotNull { index, delta ->
+                    (delta as? StreamingDelta.MessageDelta)?.let { index to it.text }
                 },
             )
             assertEquals(tears + 1, status("contentTears"))

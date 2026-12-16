@@ -437,7 +437,6 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                         "${lease.commandAdmissionNamespace}:chunks:probe",
                         "$CommandAdmissionRedisRoot:${lease.commandAdmissionNamespace}:probe",
                         "$CommandAdmissionRedisRoot:${lease.commandAdmissionNamespace}:ip:password:probe",
-                        "$SubscriptionMuxRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                         "$EnvironmentConnectRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                     )
                     val commands = lease.redis.connectStrings().async()

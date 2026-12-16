@@ -32,7 +32,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -166,7 +165,6 @@ public class BackendAgentService internal constructor(
     override fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
     override fun observeTurnState(agentId: AgentId): Flow<TurnState> = streams.turnState(agentId)
     override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
-    override fun observeTurnErrors(agentId: AgentId): Flow<TurnError> = streams.errors(agentId)
     override fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         streams.content(agentId, cursor)
 

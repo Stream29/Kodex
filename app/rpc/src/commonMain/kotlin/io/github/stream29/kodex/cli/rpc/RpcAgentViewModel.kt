@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalRegistry
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
+import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -82,6 +83,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -196,10 +198,24 @@ internal class RpcAgentViewModel(
     private val mutableHistoryAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val historyAction: StateFlow<AgentHistoryActionState> = mutableHistoryAction.asStateFlow()
     private var nextHistoryRequest = 1L
-    private val mutableTerminals = MutableStateFlow<Map<EnvironmentTerminalRef, TerminalView>>(emptyMap())
+    private data class TerminalRegistryState(
+        val entries: Map<EnvironmentTerminalRef, TerminalView> = emptyMap(),
+        val status: AgentTerminalsLoadState = AgentTerminalsLoadState.Loading,
+    )
+
+    private val terminalRegistry = combine(binding.terminalSnapshot, environments, ::Pair)
+        .runningFold(TerminalRegistryState()) { previous, (snapshot, directory) ->
+            TerminalRegistryState(projectTerminals(previous.entries, snapshot.sessions, directory), snapshot.status)
+        }
+        .stateIn(local, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), TerminalRegistryState())
+
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
     override val terminals: AgentTerminalRegistry = object : AgentTerminalRegistry {
-        override val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>> = mutableTerminals.asStateFlow()
-        override val loadState: StateFlow<AgentTerminalsLoadState> = binding.environmentTerminalsLoadState
+        override val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>> = terminalRegistry.projectState { it.entries }
+        override val loadState: StateFlow<AgentTerminalsLoadState> = object : TerminalSessionsRetry,
+            StateFlow<AgentTerminalsLoadState> by terminalRegistry.projectState({ it.status }) {
+            override fun retry(failure: AgentTerminalsLoadState.Failed) = binding.retryTerminals(failure)
+        }
     }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
         AgentHistorySource(
@@ -217,6 +233,7 @@ internal class RpcAgentViewModel(
                 isRetiredStreamFailure = {
                     it.businessErrorCode == BusinessErrorCode.STREAM_NOT_CURRENT
                 },
+                isStreamNotRetained = { it.businessErrorCode == BusinessErrorCode.STREAM_NOT_RETAINED },
                 observe = binding::observeStreamingContent,
             ),
         ),
@@ -264,29 +281,23 @@ internal class RpcAgentViewModel(
             history.close()
             historyIndex.close(); requestUserInput.close()
         }
-        updateTerminals(binding.environmentTerminals.value, environments.value)
-        local.launch {
-            combine(binding.environmentTerminals, environments, ::Pair).collect { (snapshot, directory) ->
-                updateTerminals(snapshot, directory)
-            }
-        }
         local.launch {
             settings.collect { validPending() }
         }
     }
 
-    private fun updateTerminals(
+    private fun projectTerminals(
+        previous: Map<EnvironmentTerminalRef, TerminalView>,
         snapshot: Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>,
         directory: List<EnvironmentDescriptor>,
-    ) {
+    ): Map<EnvironmentTerminalRef, TerminalView> {
         val names = directory.associate { it.environmentId.value to it.displayName }
-        val previous = mutableTerminals.value
-        mutableTerminals.value = snapshot.mapValues { (id, summary) ->
+        return snapshot.mapValues { (id, summary) ->
             val displayName = names[summary.environmentId]?.takeIf(String::isNotBlank)
                 ?: summary.environmentName.ifBlank { summary.environmentId }
             val old = previous[id]
             val handle = old?.takeIf { it.environmentName == displayName }
-                ?: TerminalView(summary, displayName, old?.observedLifecycle ?: MutableStateFlow(summary.lifecycle))
+                ?: TerminalView(summary, displayName, old)
             handle.observedLifecycle.value = summary.lifecycle
             handle
         }
@@ -652,7 +663,7 @@ internal class RpcAgentViewModel(
     private inner class TerminalView(
         summary: EnvironmentTerminalSummary,
         override val environmentName: String,
-        val observedLifecycle: MutableStateFlow<TerminalLifecycle>,
+        previous: TerminalView?,
     ) : AgentTerminal {
         override val id = summary.ref
         override val environmentId = summary.environmentId
@@ -662,18 +673,23 @@ internal class RpcAgentViewModel(
         override val shell = summary.shell
         override val createdAt = summary.createdAt
         override val hardDeadlineAt = summary.hardDeadlineAt
-        override val lifecycle: StateFlow<TerminalLifecycle> = observedLifecycle.asStateFlow()
+        val observedLifecycle: MutableStateFlow<TerminalLifecycle> =
+            previous?.observedLifecycle ?: MutableStateFlow(summary.lifecycle)
+        override val lifecycle: StateFlow<TerminalLifecycle> = previous?.lifecycle ?: observedLifecycle.asStateFlow()
+
+        private fun current(): EnvironmentTerminalSummary? =
+            binding.environmentTerminals.value[id]?.takeIf { terminalRegistry.value.entries[id] === this }
 
         override fun followOutput(offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
             owner.ensureActive()
-            if (id !in binding.environmentTerminals.value) throw ShellSessionNotRegistered()
+            if (current() == null) throw ShellSessionNotRegistered()
             emitAll(binding.followEnvironmentTerminalOutput(id, offset))
         }
 
         override fun kill() {
-            if (binding.environmentTerminals.value[id]?.lifecycle != TerminalLifecycle.Running) return
+            if (current()?.lifecycle != TerminalLifecycle.Running) return
             operate(requiresCore = false) {
-                if (binding.environmentTerminals.value[id]?.lifecycle == TerminalLifecycle.Running) {
+                if (current()?.lifecycle == TerminalLifecycle.Running) {
                     try {
                         binding.killEnvironmentTerminal(id)
                     } catch (_: ShellSessionNotRegistered) {

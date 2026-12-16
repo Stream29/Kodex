@@ -24,8 +24,8 @@ private class SessionSettingsViewModelImpl(
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private var closed = false
     private val active get() = !closed && owner.isActive
-    private class Command(val cwd: String, val execute: suspend () -> Unit)
-    private val commands = Channel<Command>(Channel.UNLIMITED)
+    private class LimitUpdate(val snapshot: SessionSettingsSnapshot, val limit: Long?)
+    private val limitUpdates = Channel<LimitUpdate>(Channel.CONFLATED)
     private val mutableState = MutableStateFlow(source.state.value)
     private val mutableRename = MutableStateFlow<SessionSettingsRename?>(null)
     override val state = mutableState.asStateFlow()
@@ -35,15 +35,19 @@ private class SessionSettingsViewModelImpl(
         scope.launch { source.state.collect { if (active) mutableState.value = it } }
         scope.launch {
             try {
-                for (command in commands) {
+                for (update in limitUpdates) {
+                    val snapshot = update.snapshot
+                    if (snapshot.settings.autoCompactionTokenLimit == update.limit) continue
                     try {
-                        command.execute()
+                        check(source.tryUpdateSettings(snapshot.revision, snapshot.settings.copy(autoCompactionTokenLimit = update.limit))) {
+                            "The session settings changed before the auto-compaction limit could be saved. Review the current limit and try again."
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
                         ensureActive()
                         if (active) {
-                            dependencies.reportUnhandledError?.invoke(failure, command.cwd)
+                            dependencies.reportUnhandledError?.invoke(failure, snapshot.settings.cwd.path)
                                 ?: logger.error(failure) { "Failed to persist a Settings update." }
                         }
                     }
@@ -62,14 +66,8 @@ private class SessionSettingsViewModelImpl(
     override fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?) {
         if (limit != null && limit <= 0L) return
         val snapshot = currentExpected(expectedRevision) ?: return
-        if (!snapshot.editable || snapshot.settings.runner !is AgentRunnerSettings.Responses ||
-            snapshot.settings.autoCompactionTokenLimit == limit
-        ) return
-        commands.trySend(Command(snapshot.settings.cwd.path) {
-            check(source.tryUpdateSettings(expectedRevision, snapshot.settings.copy(autoCompactionTokenLimit = limit))) {
-                "The session settings changed before the auto-compaction limit could be saved. Review the current limit and try again."
-            }
-        })
+        if (!snapshot.editable || snapshot.settings.runner !is AgentRunnerSettings.Responses) return
+        limitUpdates.trySend(LimitUpdate(snapshot, limit))
     }
 
     override fun requestRename(expectedRevision: Long) {
@@ -104,7 +102,7 @@ private class SessionSettingsViewModelImpl(
         if (closed) return
         closed = true
         hidePage()
-        commands.cancel()
+        limitUpdates.cancel()
         owner.cancel()
         source.close()
         mutableState.value = SessionSettingsDataState.Unavailable

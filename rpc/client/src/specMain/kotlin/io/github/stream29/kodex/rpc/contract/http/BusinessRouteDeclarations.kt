@@ -40,10 +40,6 @@ internal val terminalFollowUrl = BusinessUrl(
     path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
     query = listOf(BusinessUrlField("offset", BusinessToken.ULong)),
 )
-internal val subscriptionStreamUrl = BusinessUrl(
-    BusinessParameters.SubscriptionStream.serializer(),
-    path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
-)
 internal val catalogUrl = BusinessUrl(
     BusinessParameters.Catalog.serializer(), query = listOf(BusinessUrlField("includeArchived", BusinessToken.Boolean)),
 )

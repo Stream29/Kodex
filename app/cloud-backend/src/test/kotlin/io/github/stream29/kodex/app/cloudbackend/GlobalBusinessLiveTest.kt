@@ -120,11 +120,11 @@ val globalBusinessLiveTest by testSuite(
         block = block,
     )
 
-    test("subagents G106 shares Tasks statuses and refreshes through multiplexed G87 without opening agents") {
+    test("subagents G106 shares Tasks statuses and refreshes through G87 without opening agents") {
         withTimeout(60.seconds) {
             withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
-                business(multiplexSubscriptions = true) { g ->
+                business { g ->
                     daemon(A, "subagents") {
                         val root = g.spawnTestSession(shared, A.value)
                         val rootSettings = checkNotNull(sessions.getAgentStorage(root)).getSettingsAt(0)
@@ -204,8 +204,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(child, g.listSubagents(grandchild).parent?.agentId)
                             assertEquals(listOf(child), g.listSubagents(root).children.map { it.agentId })
                             assertEquals(openBefore, sessions.openSessions.value)
-                            assertTrue(observations.any { it.operation == "G82" })
-                            assertTrue(observations.none { it.operation == "G87" })
+                            assertTrue(observations.any { it.operation == "G87" && it.stage == BusinessStage.FirstSse })
                         } finally {
                             nonces.cancel()
                         }
@@ -219,7 +218,7 @@ val globalBusinessLiveTest by testSuite(
         withTimeout(60.seconds) {
             withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
-                business(multiplexSubscriptions = true) { g ->
+                business { g ->
                     val query = UnifiedSessionGroupQuery(A.value, shared)
                     val nonces = g.unifiedSessionCatalogNonce().produceIn(this)
                     try {
@@ -252,7 +251,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(setOf(scheduled), g.listAllSchedules().map { it.rootAgentId }.toSet())
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
-                            business(restricted.plaintextToken, multiplexSubscriptions = true) { cli ->
+                            business(restricted.plaintextToken) { cli ->
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.listSessionGroupHeads() }
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.listUnifiedSessionsInGroup(query) }
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.listTaskSessions() }
@@ -326,9 +325,8 @@ val globalBusinessLiveTest by testSuite(
                         val entry = offline.getValue(askingRef)
                         assertFalse(entry.environmentOnline)
                         assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
-                        assertTrue(observations.any { it.operation == "G82" })
-                        assertTrue(observations.any { it.operation == "G83" })
-                        assertTrue(observations.none { it.operation == "G87" })
+                        assertEquals(2, observations.count { it.operation == "G87" && it.stage == BusinessStage.FirstSse })
+                        assertTrue(observations.any { it.operation == "G36" && it.stage == BusinessStage.FirstSse })
                     } finally {
                         nonces.cancel()
                     }

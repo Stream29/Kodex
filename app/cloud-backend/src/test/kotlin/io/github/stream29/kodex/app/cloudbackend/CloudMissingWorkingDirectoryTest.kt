@@ -97,7 +97,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                     val name = hub.listEnvironments().single { it.environmentId == TurnControlDaemonId }.displayName
                     val errors = CopyOnWriteArrayList<TurnError>()
                     val collecting = launch(start = CoroutineStart.UNDISPATCHED) {
-                        node.turnStore.subscribeTurnErrors(id).collect { errors += it }
+                        node.turnStore.subscribeTurnErrors().collect { if (it.agentId == id) errors += it.error }
                     }
                     val base = "http://127.0.0.1:${node.handle.boundPort}"
                     try {

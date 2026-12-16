@@ -28,6 +28,8 @@ public enum class BusinessRecovery {
     ExplicitReadOnly,
     /** A read-only reconciliation can inform UI, but must not stand in for replay of a command. */
     NeverReplay,
+    /** The caller owns recovery using the original command ID. The transport must not retry. */
+    TurnControl,
     RefreshSnapshot,
     /** A clean EOF completes this stream. Reconnecting could replay already-delivered values. */
     FiniteStream,

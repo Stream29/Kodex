@@ -432,7 +432,6 @@ internal fun ComposeBuiltInSessionHeader(
     if (sessionConfigExpanded) return
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
-    val acpOptions = if (agent != null) agent.acpConfigOptions.collectAsState().value else acpConfigOptions
     val unavailable = if (agent != null) agent.executionUnavailable.collectAsState().value else executionUnavailable
     val runtime = if (agent != null) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
     val cwd = inputs.settings.cwd
@@ -477,9 +476,9 @@ internal fun ComposeBuiltInSessionHeader(
                     }
                 }
             }
-            val modelSummary = remember(runner, acpOptions, runtime, inputs.providerSelectionRequired) {
+            val modelSummary = remember(runner, acpConfigOptions, runtime, inputs.providerSelectionRequired) {
                 if (inputs.providerSelectionRequired) "Select provider"
-                else sessionHeaderModelSummary(runner, acpOptions, runtime)
+                else sessionHeaderModelSummary(runner, acpConfigOptions, runtime)
             }
             if (warningDetail != null) {
                 val tooltip = rememberTooltipState(isPersistent = true)

@@ -170,7 +170,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         val streamJob = launch {
                             runCatching {
                                 stateless.observeStreamingContent(agentId, stream.streamingCursor(0uL)).collect { frame ->
-                                    if (frame is StreamingContentFrame.Delta) deltas += frame.delta
+                                    if (frame is StreamingContentFrame.Deltas) deltas += frame.deltas
                                 }
                             }
                         }

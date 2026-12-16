@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
@@ -183,6 +182,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
             catalog.setShowArchived(true)
             val key = SessionGroupKey(environmentId = "local", cwd = "/workspace")
             val observer = launch { catalog.observeGroups(MutableStateFlow(null)) { throw it } }
+            var terminalsObserver: kotlinx.coroutines.Job? = null
             try {
                 val entry = withTimeout(5.seconds) {
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
@@ -232,6 +232,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
 
                 // Core is ready while auxiliaries are still stalled: terminals stay Loading (never empty!), token is null.
+                assertEquals(0, http.count("G71"))
+                terminalsObserver = launch { agent.terminals.loadState.collect {} }
                 assertEquals(AgentTerminalsLoadState.Loading, agent.terminals.loadState.value)
                 assertNull(agent.tokenCount.value)
                 withTimeout(5.seconds) {
@@ -279,6 +281,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 }
                 assertSame(agent, tab.rootAgent.value)
             } finally {
+                terminalsObserver?.cancel()
                 observer.cancel()
             }
         }
@@ -821,7 +824,7 @@ private class GatedSessionHttp(
     @Suppress("UNCHECKED_CAST")
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
         val isAgentStream = route in setOf<BusinessHttpRoute<*, *, *>>(
-            S.headChanges, S.turnState, S.controlsSnapshot, S.turnErrors, G.listEnvironmentTerminalsFlow,
+            S.headChanges, S.turnState, S.controlsSnapshot, G.listEnvironmentTerminalsFlow,
         )
         if (isAgentStream) activeStreamsState.update { it + 1 }
         try {
@@ -864,7 +867,7 @@ private class GatedSessionHttp(
                 }
                 S.turnState -> emit(TurnState.NotActive as R)
                 S.controlsSnapshot -> emit(ControlsSnapshot(0L, emptyList()) as R)
-                S.turnErrors -> awaitCancellation()
+                G.turnErrors -> awaitCancellation()
                 G.listEnvironmentTerminalsFlow -> emit(listOf(terminalSummary) as R)
                 else -> Unit
             }

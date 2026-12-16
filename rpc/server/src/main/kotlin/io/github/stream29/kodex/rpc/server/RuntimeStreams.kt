@@ -45,7 +45,6 @@ internal class RuntimeStreams(
 
     fun turnState(agentId: AgentId) = observe(agentId) { turns.subscribeTurnState(agentId) }
     fun controls(agentId: AgentId) = observe(agentId) { turns.subscribeControls(agentId) }
-    fun errors(agentId: AgentId) = observe(agentId) { turns.subscribeTurnErrors(agentId) }
     fun content(agentId: AgentId, cursor: StreamingCursor) = observe(agentId) { streaming.follow(agentId, cursor) }
 
     private fun <T> observe(agentId: AgentId, source: () -> Flow<T>): Flow<T> = flow {

@@ -393,12 +393,12 @@ val environmentTerminalEndToEndTest by testSuite(
                         assertIs<TerminalHttpReportResult.Accepted>(store.acceptHttpReport(finished, env, 0uL, payload, 7))
 
                         // Cancel the first HTTP subscription after its first frame; the new connection starts at its cursor.
-                        val beforeCut = business(multiplexSubscriptions = true) { g ->
+                        val beforeCut = business { g ->
                             g.followEnvironmentTerminalOutput(finished, 0uL).take(1).toList().single()
                         }
                         assertEquals(TerminalLifecycle.Exited(7), beforeCut.lifecycle)
                         assertTrue(beforeCut.slice.nextOffset in 1uL..<payload.size.toULong())
-                        val afterCut = business(multiplexSubscriptions = true) { g ->
+                        val afterCut = business { g ->
                             g.followEnvironmentTerminalOutput(finished, beforeCut.slice.nextOffset).toList()
                         }
                         assertTrue(afterCut.isNotEmpty())
@@ -426,7 +426,7 @@ val environmentTerminalEndToEndTest by testSuite(
                         assertEquals((tailStart - headEnd).toULong(), omitted)
                         assertEquals(payload.size.toULong(), cursor)
 
-                        business(multiplexSubscriptions = true) { g ->
+                        business { g ->
                             val atEnd = g.followEnvironmentTerminalOutput(finished, cursor).toList().single()
                             assertEquals(TerminalLifecycle.Exited(7), atEnd.lifecycle)
                             assertEquals(cursor, atEnd.slice.nextOffset)

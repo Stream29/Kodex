@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -92,13 +91,8 @@ public object StatelessAgentRoutes {
             .post(agentUrl, StreamingCursor.serializer(), StreamingContentFrame.serializer(), BusinessBudget.S,
                 recovery = BusinessRecovery.FiniteStream, response = BusinessHttpResponse.Snapshot)
 
-    /** A live tap, with no initial value, read history or conflation. */
-    public val turnErrors: BusinessHttpRoute<BusinessParameters.Agent, Unit, TurnError> =
-        agent("A54", "observeTurnErrors", "/turn/errors", BusinessScope.CurrentTurn)
-            .watch(agentUrl, TurnError.serializer(), BusinessRecovery.FiniteStream)
-
     public val subscriptions: List<BusinessHttpRoute<*, *, *>> =
-        listOf(headChanges, turnState, controlsSnapshot, streamingContent, turnErrors)
+        listOf(headChanges, turnState, controlsSnapshot, streamingContent)
 
     public val submit: TurnControlRoute<BusinessParameters.Agent, TurnControlRequests.Submit> =
         agent("A57", "submit", "/messages", BusinessScope.AgentInvocation, CONTROL_PAYLOAD_CONFLICT)

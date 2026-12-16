@@ -49,7 +49,6 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as Agent
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -84,7 +83,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -192,7 +190,7 @@ private suspend fun exerciseHandoff(
             initialRight.send(2, suffix)
             val complete = listOf(reasoning, tool, message)
             right.awaitPreview(original, complete)
-            val resumedLeft = backend.nextOutput("left", original, 2, liveFrom = 11)
+            val resumedLeft = backend.nextOutput("left", original, 2)
             resumedLeft.send(1, listOf(start.last(), suffix.first(), suffix.first()) + suffix.drop(1),
                 offsets = listOf(1, 2, 2) + (3..11))
             left.awaitPreview(original, complete)
@@ -331,12 +329,10 @@ private class Consumer(private val side: String, val agent: RpcAgentViewModel, p
 private suspend fun CoroutineScope.openConsumer(side: String, client: BusinessHttpClient): Consumer {
     val owner = Job(coroutineContext.job)
     val scope = CoroutineScope(coroutineContext + owner)
-    val stateless = httpStatelessAgentBusiness(client)
     val binding = RpcSessionBinding.createFromHttp(
         global = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client)),
         runtime = httpAgentBusiness(client, httpAgentPreview(client)),
         client = client,
-        turnErrors = { id, ready -> stateless.observeTurnErrors(id).onStart { ready() } },
         scope = scope,
         agentId = agentId,
         invalidate = { failure -> scope.launch { throw AssertionError("Consumer invalidated", failure) } },
@@ -359,14 +355,16 @@ private fun TurnStream.active() =
 
 private fun TurnStream.cursor(offset: Int) = StreamingCursor(revertClock, turnClock, flowId, offset.toULong())
 
-private fun TurnStream.frame(offset: Int, delta: StreamingDelta) = StreamingContentFrame.Delta(cursor(offset), delta)
+private fun TurnStream.frame(offset: Int, delta: StreamingDelta) = StreamingContentFrame.Deltas(cursor(offset), listOf(delta))
 
 private class OutputAttempt(val cursor: StreamingCursor) {
     val frames = Channel<StreamingContentFrame>(Channel.UNLIMITED)
 
     suspend fun send(start: Int, deltas: List<StreamingDelta>, offsets: List<Int> = deltas.indices.map { start + it }) {
         assertEquals(deltas.size, offsets.size)
-        offsets.zip(deltas).forEach { (offset, delta) -> frames.send(StreamingContentFrame.Delta(cursor.copy(offset = offset.toULong()), delta)) }
+        offsets.zip(deltas).forEach { (offset, delta) ->
+            frames.send(StreamingContentFrame.Deltas(cursor.copy(offset = offset.toULong()), listOf(delta)))
+        }
     }
 }
 
@@ -395,10 +393,10 @@ private class HandoffBackend {
         timeline.value = before.copy(commits = before.commits + IndexedAgentCommit(before.head.headIndex + 1, event))
     }
 
-    suspend fun nextOutput(side: String, stream: TurnStream, offset: Int, liveFrom: Int = offset): OutputAttempt =
+    suspend fun nextOutput(side: String, stream: TurnStream, offset: Int): OutputAttempt =
         checkpoint("$side output subscription at ${stream.cursor(offset)}") { attempts.getValue(side).receive() }.also {
             assertEquals(stream.cursor(offset), it.cursor, "$side must resume at the next unapplied delta")
-            it.frames.send(StreamingContentFrame.Snapshot(it.cursor, liveFrom.toULong()))
+            it.frames.send(StreamingContentFrame.Snapshot(it.cursor))
         }
 
     fun memoryClient(side: String): BusinessHttpClient = businessHttpClient("9.8.7", InMemoryBusinessHttpTransport { request ->
@@ -424,7 +422,6 @@ private class HandoffBackend {
             Stateless.headChanges.path() -> sse(Stateless.headChanges, flow { timeline.collect { emit(it.head) } })
             Stateless.turnState.path() -> sse(Stateless.turnState, turn)
             Stateless.controlsSnapshot.path() -> sse(Stateless.controlsSnapshot, controls)
-            Stateless.turnErrors.path() -> sse(Stateless.turnErrors, flow { awaitCancellation() })
             Stateless.streamingContent.path() -> {
                 assertEquals("POST", method)
                 val attempt = OutputAttempt(Stateless.streamingContent.decode())

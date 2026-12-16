@@ -65,9 +65,15 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
                 }
             }
             app.viewModel.dismissPopup(popup)
-            app.viewModel.newSession.updateServiceTier(ServiceTier.Ultrafast)
-            app.viewModel.newSession.settings.first {
-                (it.providerConfig as? AgentProviderSelection.Responses)?.serviceTier == ServiceTier.Ultrafast
+            val draft = app.viewModel.newSession
+            val model = OpenAiModelId("test-model")
+            draft.providerCatalog.first { entries -> entries.any { entry -> entry.baseModels.any { it.slug == model } } }
+            draft.updateModel(model)
+            draft.settings.first { (it.providerConfig as? AgentProviderSelection.Responses)?.model == model }
+            draft.updateServiceTier(ServiceTier.Ultrafast)
+            draft.settings.first {
+                val selection = it.providerConfig as? AgentProviderSelection.Responses
+                selection?.model == model && selection.serviceTier == ServiceTier.Ultrafast
             }
             val session = app.viewModel.submitTestSession("before local errors")
             val agent = assertNotNull(session.rootAgent.value)

@@ -35,6 +35,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -52,10 +53,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
@@ -76,11 +78,14 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+internal fun SharedFlow<AgentTurnError>.forAgent(agentId: AgentId): Flow<TurnError> =
+    mapNotNull { if (it.agentId == agentId) it.error else null }
+
 internal class BuiltInSessionCore(
     private val page: CoroutineScope,
     private val agentId: AgentId,
     client: BusinessHttpClient,
-    private val errorSubscription: TurnErrorSubscription,
+    liveErrors: SharedFlow<AgentTurnError>? = null,
     private val invalidate: (Throwable) -> Unit,
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
@@ -106,7 +111,6 @@ internal class BuiltInSessionCore(
     /** Keep the last start even if the turn stops before admission returns or before a commit. */
     val lastActiveTurnClock = activeTurnClock.asStateFlow()
     private val queue = MutableStateFlow<ControlsSnapshot?>(null)
-    private val errors = MutableSharedFlow<TurnError>()
     private val derived = MutableStateFlow<Derived?>(null)
     private val available = MutableStateFlow<Round?>(null)
     private val initialized = CompletableDeferred<Unit>()
@@ -119,10 +123,9 @@ internal class BuiltInSessionCore(
         override val head = this@BuiltInSessionCore.head.projectState { checkNotNull(it) }
         override val turnState = turn.projectState { checkNotNull(it) }
         override val controls = queue.projectState { checkNotNull(it) }
-        override val turnErrors = errors.asSharedFlow()
-        override fun observeStreamingContent(cursor: StreamingCursor) = checkedOutputAttempt(cursor) {
-            runtime.observeStreamingContent(agentId, it)
-        }
+        override val turnErrors = liveErrors?.forAgent(agentId) ?: emptyFlow()
+        override fun observeStreamingContent(cursor: StreamingCursor) =
+            runtime.observeStreamingContent(agentId, cursor)
     }
 
     // The cache survives transport rounds. Only the durable RevertClock invalidates history.
@@ -136,7 +139,7 @@ internal class BuiltInSessionCore(
     }.distinctUntilChanged().transformLatest { clientKey ->
         emit(emptyList())
         if (clientKey != null) emitAll(resilientRpcFlow("ACP options", { runtime.observeAcpConfigOptions(agentId) }, notifications))
-    }.stateIn(page, SharingStarted.Eagerly, emptyList())
+    }.stateIn(page, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), emptyList())
     val state = derived.projectState { checkNotNull(it).state }
     val settings = derived.projectState { checkNotNull(it).settings }
     val askUserUpdates = derived.projectState { checkNotNull(it).ask }
@@ -168,10 +171,7 @@ internal class BuiltInSessionCore(
         return write()
     }
 
-    /**
-     * The local error collector starts before the request; the transport's registration
-     * and queue snapshot are already required by activeRound(). Never replay an admission.
-     */
+    /** Observe live rejections before admission, without waiting for a transport registration. */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun observeCommand(
         commandId: String,
@@ -184,7 +184,7 @@ internal class BuiltInSessionCore(
         val queueBefore = subscriptions.controls.value.version
         val rejection = CompletableDeferred<TurnError>()
         val tap = launch(start = CoroutineStart.UNDISPATCHED) {
-            errors.collect { if (it.commandId == commandId) rejection.complete(it) }
+            subscriptions.turnErrors.collect { if (it.commandId == commandId) rejection.complete(it) }
         }
         try {
             check(round === activeRound()) { "The Agent subscriptions changed before admission." }
@@ -282,7 +282,6 @@ internal class BuiltInSessionCore(
         val localHead = MutableStateFlow(HeadObservation())
         val haveTurn = CompletableDeferred<Unit>()
         val haveQueue = CompletableDeferred<Unit>()
-        val haveErrors = CompletableDeferred<Unit>()
         var lastLoadedKey: TimelineHead? = null
         var lastExhaustedMismatch: HeadObservation? = null
         lateinit var derivedScheduler: TrailingRefreshScheduler
@@ -319,7 +318,6 @@ internal class BuiltInSessionCore(
                         }
                         throw failure
                     }
-                    haveErrors.await()
                     haveQueue.await()
                     haveTurn.await()
                     if (round.failure.isCompleted) return@createTrailingRefreshScheduler
@@ -365,10 +363,6 @@ internal class BuiltInSessionCore(
             } catch (failure: Exception) {
                 round.failure.complete(RoundFailure(name, failure))
             }
-        }
-        observe(StatelessAgentRoutes.turnErrors, { errorSubscription.observe(agentId) { haveErrors.complete(Unit) } }) {
-            check(haveErrors.isCompleted) { "TurnErrors was delivered before subscription registration." }
-            errors.emit(it)
         }
         observe(StatelessAgentRoutes.controlsSnapshot, { runtime.observeControlsSnapshot(agentId) }) {
             queue.value = it

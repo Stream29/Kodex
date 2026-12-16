@@ -39,6 +39,8 @@ private class HttpGlobalBusiness(
     private suspend fun <B, R> call(route: BusinessHttpRoute<Unit, B, R>, body: B) = http.unary(route, Unit, body)
     private fun <R> watch(route: BusinessHttpRoute<Unit, Unit, R>) = http.snapshots(route, Unit, Unit)
 
+    override fun turnErrors(): Flow<AgentTurnError> = watch(G.turnErrors)
+
     override suspend fun listDeviceTokens() = call(G.listDeviceTokens)
     override suspend fun createDeviceToken(request: CreateAccessDeviceToken) = call(G.createDeviceToken, request)
     override suspend fun revokeDeviceToken(id: String) = call(G.revokeDeviceToken, B.AccessId(id))

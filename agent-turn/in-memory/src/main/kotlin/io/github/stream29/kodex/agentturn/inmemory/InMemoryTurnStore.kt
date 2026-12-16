@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
@@ -192,7 +193,6 @@ private class AgentSlot {
     val states = Topic<TurnState>()
     val queues = Topic<ControlsSnapshot>()
     val heads = Topic<TimelineHead>()
-    val errors = Topic<TurnError>(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST)
 
     fun validControls(): List<TurnControl> = controls.mapNotNull { it.control }
 
@@ -267,7 +267,6 @@ private class AgentSlot {
         states.close()
         queues.close()
         heads.close()
-        errors.close()
     }
 }
 
@@ -296,6 +295,7 @@ public class InMemoryTurnStore(
     private val lock = Any()
     private var closed = false
     private val agents = mutableMapOf<AgentId, AgentSlot>()
+    private val errors = Topic<AgentTurnError>(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST)
     private val watchdog = mutableMapOf<AgentId, Long>()
     private val admissions = mutableMapOf<AdmissionKey, Admission>()
     private val expirations = PriorityQueue(compareBy(Admission::expiresAt))
@@ -945,11 +945,10 @@ public class InMemoryTurnStore(
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        access { agents[agentId]?.errors?.publish(error) }
+        access { errors.publish(AgentTurnError(agentId, error)) }
     }
 
-    override fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError> =
-        subscribe(agentId, AgentSlot::errors) { null }
+    override fun subscribeTurnErrors(): Flow<AgentTurnError> = subscribe { errors to null }
 
     override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
         access {
@@ -969,11 +968,15 @@ public class InMemoryTurnStore(
         agentId: AgentId,
         topicOf: (AgentSlot) -> Topic<T>,
         initial: (AgentSlot) -> T?,
-    ): Flow<T> = flow {
+    ): Flow<T> = subscribe {
+        val slot = slotFor(agentId)
+        topicOf(slot) to initial(slot)
+    }
+
+    private fun <T : Any> subscribe(source: () -> Pair<Topic<T>, T?>): Flow<T> = flow {
         val (topic, channel) = access {
-            val slot = slotFor(agentId)
-            val topic = topicOf(slot)
-            topic to topic.subscribe(initial(slot))
+            val (topic, initial) = source()
+            topic to topic.subscribe(initial)
         }
         try {
             for (value in channel) emit(value)
@@ -1093,6 +1096,7 @@ public class InMemoryTurnStore(
         synchronized(lock) {
             if (closed) return
             closed = true
+            errors.close()
             agents.values.forEach(AgentSlot::close)
             agents.clear()
             watchdog.clear()

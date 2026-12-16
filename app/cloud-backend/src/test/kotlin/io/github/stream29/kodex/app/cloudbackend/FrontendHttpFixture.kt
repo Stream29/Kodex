@@ -124,14 +124,12 @@ internal class FrontendHttpFixture(
     val dropAdmissionReceipt = AtomicBoolean()
     val droppedAdmissionReceipts = AtomicInteger()
     val dropLogoutReceipt = AtomicBoolean()
-    val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, admissionNamespace)
 
     fun recordHttp(path: String, requestId: String?, nonce: List<String>?) {
         if (path == "/api/agents/${FixtureAgent.value}/messages") {
             submitAttempts.add(SubmitAttempt(requestId, nonce?.singleOrNull()?.let { commandAdmissionKey(admissionNamespace, it) }))
-        } else if (nonce != null && (path.startsWith(GlobalBusinessRoutes.openSubscriptionStream.pathTemplate) ||
-                path.startsWith("/api/v1/") || path.startsWith("/api/directories/") ||
-                path.endsWith("/state") || path.endsWith("/changes") || path.startsWith("/api/agents/${FixtureAgent.value}/outputs/"))) {
+        } else if (nonce != null && (path.startsWith("/api/v1/") || path.startsWith("/api/directories/") ||
+                path.endsWith("/state") || path.endsWith("/changes") || path.endsWith("/streaming-content"))) {
             nonCommandNonceHeaders.incrementAndGet()
         }
     }
@@ -290,12 +288,11 @@ internal class FrontendHttpFixture(
                 StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, FixtureSecondText),
                 StreamingDelta.PartEnded(0u),
             )
-            val watermark = deltas.size.toULong()
-            if (cursor.offset > watermark) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
+            if (cursor.offset > deltas.size.toULong()) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
             flow {
-                emit(StreamingContentFrame.Snapshot(cursor, watermark))
+                emit(StreamingContentFrame.Snapshot(cursor))
                 for (index in cursor.offset.toInt() until deltas.size) {
-                    emit(StreamingContentFrame.Delta(cursor.copy(offset = index.toULong()), deltas[index]))
+                    emit(StreamingContentFrame.Deltas(cursor.copy(offset = index.toULong()), listOf(deltas[index])))
                 }
                 state.first { it != activeState() }
                 rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
@@ -359,7 +356,6 @@ internal class FrontendHttpFixture(
                 throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
             }
         }
-        registerSubscriptionMultiplexer(subscriptionMultiplexer)
     }
 
     private suspend fun readManagedSchedules(): List<ManagedScheduleEntry> =
@@ -408,7 +404,7 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
             content.contentType?.withoutParameters() == ContentType.Text.EventStream &&
             fixture.tearContent.get()
         ) {
-            // Forward the watermark, part start and first delta, then split the next frame.
+            // Forward the snapshot, part start and first text, then split the next frame.
             proceedWith(object : OutgoingContent.WriteChannelContent() {
                 override val status = content.status
                 override val contentType = content.contentType
@@ -606,7 +602,6 @@ internal suspend fun <R> withFrontendHttpFixture(
                 } finally {
                     hub.closeAll()
                     serviceScope.coroutineContext[kotlinx.coroutines.Job]?.join()
-                    fixture.subscriptionMultiplexer.close()
                     // The fault-injection case closes its dedicated client; its lease scrubs the namespace.
                     if (!redis.isClosed) registry.revokeOwnedEphemeral(replicaId)
                 }

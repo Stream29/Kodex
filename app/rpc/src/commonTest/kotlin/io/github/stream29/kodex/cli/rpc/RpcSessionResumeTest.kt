@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -36,14 +35,11 @@ import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -64,7 +60,6 @@ class RpcSessionResumeTest {
             global = global,
             runtime = runtime,
             client = http,
-            turnErrors = http.turnErrors,
             scope = backgroundScope,
             agentId = id,
             invalidate = { throw it },
@@ -118,7 +113,6 @@ class RpcSessionResumeTest {
             global = global,
             runtime = runtime,
             client = http,
-            turnErrors = http.turnErrors,
             scope = backgroundScope,
             agentId = id,
             invalidate = { throw it },
@@ -177,16 +171,9 @@ private class ResumeHttpClient : BusinessHttpClient {
     val head = MutableStateFlow(TimelineHead(RevertClock(301L), 0))
     val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
-    val errors = Channel<TurnError>()
     var stateSnapshot: AgentStateSnapshot = AgentStateSnapshot.Empty
     val resumes = mutableListOf<TurnControlRequests.AtEpoch>()
     val compacts = mutableListOf<TurnControlRequests.AtEpoch>()
-    val turnErrors = TurnErrorSubscription { _, onReady ->
-        flow {
-            onReady()
-            emitAll(errors.receiveAsFlow())
-        }
-    }
     private val settings = IndexedAgentCommit(
         0,
         KodexAgentSettings(

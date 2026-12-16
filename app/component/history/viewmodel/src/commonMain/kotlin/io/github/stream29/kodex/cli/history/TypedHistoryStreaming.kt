@@ -30,6 +30,7 @@ internal fun typedStreamingKind(output: HistoryStreamingOutput): HistoryStreamin
 /** Resume the same flow at the first unapplied offset; never join payload from different flows. */
 internal suspend fun HistoryStreamingSource.collectOutput(
     isRetryableFailure: (Throwable) -> Boolean,
+    onExpired: suspend () -> Unit,
     publish: suspend (HistoryStreamingOutput) -> Unit,
 ) {
     turnState.map { ((it as? TurnState.Active)?.phase as? TurnPhase.RequestLlm)?.stream }
@@ -40,7 +41,6 @@ internal suspend fun HistoryStreamingSource.collectOutput(
             var nextPart = 0u
             var nextOffset = 0uL
             var retryDelayMillis = InitialStreamRetryDelayMillis
-            var lastReportedFailureSignature: String? = null
             val identity = stream.streamingCursor()
             while (true) {
                 val requested = identity.copy(offset = nextOffset)
@@ -54,71 +54,48 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                                 if (greeted || position != requested) throw InvalidHistoryStreamFrame()
                                 greeted = true
                             }
-                            is StreamingContentFrame.Delta -> {
-                                if (position.offset < nextOffset) return@collect
+                            is StreamingContentFrame.Deltas -> {
+                                if (!greeted) throw InvalidHistoryStreamFrame()
                                 // Resume a forward gap only after progress. A repeated gap at the requested cursor is invalid.
                                 if (position.offset > nextOffset && nextOffset > requested.offset) throw ReplayGap()
-                                if (!greeted || position.offset != nextOffset) throw InvalidHistoryStreamFrame()
-                                val delta = frame.delta
-                                val index = delta.partIndex
-                                val previous = parts[index]
-                                val part = when (delta) {
-                                    is StreamingDelta.PartStarted -> {
-                                        if (index != nextPart) throw InvalidHistoryStreamFrame()
-                                        nextPart++
-                                        openParts.add(index)
-                                        null
-                                    }
-                                    is StreamingDelta.PartEnded -> {
-                                        if (!openParts.remove(index)) throw InvalidHistoryStreamFrame()
-                                        null
-                                    }
-                                    is StreamingDelta.ReasoningDelta -> {
-                                        if (previous != null && previous !is HistoryStreamingPart.Reasoning) {
-                                            throw InvalidHistoryStreamFrame()
+                                if (position.offset > nextOffset) throw InvalidHistoryStreamFrame()
+                                val overlap = nextOffset - position.offset
+                                if (overlap >= frame.deltas.size.toULong()) return@collect
+                                var changed = false
+                                for (i in overlap.toInt() until frame.deltas.size) {
+                                    val delta = frame.deltas[i]
+                                    val index = delta.partIndex
+                                    when (delta) {
+                                        is StreamingDelta.PartStarted -> {
+                                            if (index != nextPart) throw InvalidHistoryStreamFrame()
+                                            nextPart++
+                                            openParts.add(index)
                                         }
-                                        HistoryStreamingPart.Reasoning(
-                                            index, previous?.text.orEmpty() + delta.text,
-                                        )
-                                    }
-                                    is StreamingDelta.MessageDelta -> {
-                                        val message = previous as? HistoryStreamingPart.Message
-                                        if (previous != null && message?.phase != delta.phase) throw InvalidHistoryStreamFrame()
-                                        HistoryStreamingPart.Message(index, delta.phase, message?.text.orEmpty() + delta.text)
-                                    }
-                                    is StreamingDelta.ToolCallDelta -> {
-                                        val tool = previous as? HistoryStreamingPart.ToolCall
-                                        if (previous != null && (tool?.callId != delta.callId || tool.toolName != delta.toolName)) {
-                                            throw InvalidHistoryStreamFrame()
+                                        is StreamingDelta.PartEnded -> if (!openParts.remove(index)) throw InvalidHistoryStreamFrame()
+                                        else -> {
+                                            if (index !in openParts) throw InvalidHistoryStreamFrame()
+                                            parts[index] = delta.appendTo(parts[index])
+                                            changed = true
                                         }
-                                        HistoryStreamingPart.ToolCall(
-                                            index, delta.callId, delta.toolName, tool?.args.orEmpty() + delta.argsDelta,
-                                        )
                                     }
+                                    nextOffset++
                                 }
-                                if (part != null && index !in openParts) throw InvalidHistoryStreamFrame()
-                                nextOffset++
                                 retryDelayMillis = InitialStreamRetryDelayMillis
-                                lastReportedFailureSignature = null
-                                if (part != null) {
-                                    parts[index] = part
-                                    publish(HistoryStreamingOutput(stream, parts.values.sortedBy { it.partIndex }))
-                                }
+                                if (changed) publish(HistoryStreamingOutput(stream, parts.values.sortedBy { it.partIndex }))
                             }
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    if (isStreamNotRetained(failure)) {
+                        onExpired()
+                        return@collectLatest
+                    }
                     if (isRetiredStreamFailure(failure)) return@collectLatest
                     if (failure !is ReplayGap && !isRetryableFailure(failure)) {
                         reportFailure(failure)
                         return@collectLatest
-                    }
-                    val signature = failure.streamFailureSignature()
-                    if (signature != lastReportedFailureSignature) {
-                        lastReportedFailureSignature = signature
-                        reportFailure(failure)
                     }
                 }
                 delay(retryDelayMillis)
@@ -130,8 +107,23 @@ internal suspend fun HistoryStreamingSource.collectOutput(
 private const val InitialStreamRetryDelayMillis: Long = 250L
 private const val MaxStreamRetryDelayMillis: Long = 15_000L
 
-private fun Throwable.streamFailureSignature(): String =
-    "${this::class.simpleName}:${message.orEmpty()}"
+private fun StreamingDelta.appendTo(previous: HistoryStreamingPart?): HistoryStreamingPart = when (this) {
+    is StreamingDelta.ReasoningDelta -> {
+        if (previous != null && previous !is HistoryStreamingPart.Reasoning) throw InvalidHistoryStreamFrame()
+        HistoryStreamingPart.Reasoning(partIndex, previous?.text.orEmpty() + text)
+    }
+    is StreamingDelta.MessageDelta -> {
+        val message = previous as? HistoryStreamingPart.Message
+        if (previous != null && message?.phase != phase) throw InvalidHistoryStreamFrame()
+        HistoryStreamingPart.Message(partIndex, phase, message?.text.orEmpty() + text)
+    }
+    is StreamingDelta.ToolCallDelta -> {
+        val tool = previous as? HistoryStreamingPart.ToolCall
+        if (previous != null && (tool?.callId != callId || tool.toolName != toolName)) throw InvalidHistoryStreamFrame()
+        HistoryStreamingPart.ToolCall(partIndex, callId, toolName, tool?.args.orEmpty() + argsDelta)
+    }
+    is StreamingDelta.PartStarted, is StreamingDelta.PartEnded -> throw InvalidHistoryStreamFrame()
+}
 
 private class ReplayGap : Exception("History stream skipped an offset during replay.")
 private class InvalidHistoryStreamFrame : Exception("History stream returned an invalid frame for the current output cursor.")

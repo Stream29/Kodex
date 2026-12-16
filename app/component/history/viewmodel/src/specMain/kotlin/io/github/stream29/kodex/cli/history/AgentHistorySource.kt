@@ -46,5 +46,7 @@ public data class HistoryStreamingSource(
     public val reportFailure: (Throwable) -> Unit = {},
     /** The observed stream has retired; only a new identity from [turnState] can be followed. */
     public val isRetiredStreamFailure: (Throwable) -> Boolean = { false },
+    /** The replay log expired; refresh persisted history instead of retrying this cursor. */
+    public val isStreamNotRetained: (Throwable) -> Boolean = { false },
     public val observe: (StreamingCursor) -> Flow<StreamingContentFrame>,
 )

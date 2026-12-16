@@ -84,7 +84,7 @@ class BusinessWireGoldenTest {
             """{"min":"-9223372036854775808","nonce":"9007199254740993","count":"18446744073709551615","limit":4294967295,"required":null,"optional":null,"bytes":"AP8=","opaque":{"nonce":9007199254740993,"q":[-0,1e1000]}}""",
             encoded,
         )
-        assertEquals(readBusinessJson(encoded), BusinessJson.encodeToElement(serializer, value))
+        assertEquals(value.opaque, BusinessJson.decode(serializer, encoded.encodeToByteArray()).opaque)
         assertEquals("\"9223372036854775807\"", BusinessJson.encode(Long.serializer(), Long.MAX_VALUE))
         assertEquals("9223372036854775807", Json.encodeToString(Long.serializer(), Long.MAX_VALUE))
         for (malformed in listOf(
@@ -173,10 +173,9 @@ class BusinessWireGoldenTest {
         val mapSer = MapSerializer(stringSer, stringSer)
         val elementSer = JsonElement.serializer()
 
-        // Unpaired surrogates rejected directly on encode and encodeToElement without production re-read.
+        // Unpaired surrogates are rejected on write, including in map keys and opaque values.
         for (bad in listOf("\uD800", "\uDC00", "\uD800a", "a\uD800", "a\uDC00", "\uDC00\uD800")) {
             assertFailsWith<BusinessWireException>(bad) { BusinessJson.encode(stringSer, bad) }
-            assertFailsWith<BusinessWireException>(bad) { BusinessJson.encodeToElement(stringSer, bad) }
             assertFailsWith<BusinessWireException>(bad) { BusinessJson.encode(mapSer, mapOf(bad to "ok")) }
             assertFailsWith<BusinessWireException>(bad) { BusinessJson.encode(elementSer, JsonObject(mapOf(bad to JsonPrimitive("ok")))) }
             assertFailsWith<BusinessWireException>(bad) { BusinessJson.encode(elementSer, JsonObject(mapOf("k" to JsonPrimitive(bad)))) }
@@ -195,7 +194,6 @@ class BusinessWireGoldenTest {
         for (badLiteral in listOf("NaN", "Infinity", "-Infinity", "+1", "01", "-01", "1.", ".5", "1e", "not_json", "")) {
             val badElement = JsonObject(mapOf("v" to JsonUnquotedLiteral(badLiteral)))
             assertFailsWith<BusinessWireException>(badLiteral) { BusinessJson.encode(elementSer, badElement) }
-            assertFailsWith<BusinessWireException>(badLiteral) { BusinessJson.encodeToElement(elementSer, badElement) }
         }
     }
 }

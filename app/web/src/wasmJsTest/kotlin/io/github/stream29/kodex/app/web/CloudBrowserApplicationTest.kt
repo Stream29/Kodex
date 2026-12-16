@@ -33,6 +33,9 @@ import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.backend.http.BusinessSseContentType
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
+import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -91,7 +94,7 @@ internal val cloudBrowserApplicationTest by testSuite {
     }
 
     test(
-        "shared SSE interruptions preserve the Web workspace and draft through quiet periods and automatic recovery",
+        "direct SSE interruptions preserve the Web workspace and draft through quiet periods and automatic recovery",
         testConfig = TestConfig.testScope(isEnabled = false),
     ) {
         val host = SubscriptionHost()
@@ -101,14 +104,20 @@ internal val cloudBrowserApplicationTest by testSuite {
                 awaitFixture("mount HTTP workspace") { host.app != null || host.failure != null }
                 host.failure?.let { throw it }
                 val app = assertNotNull(host.app)
+                val startup = listOf("G12", "G15", "G89", "G95", "G30", "G36")
+                for (route in startup) assertEquals(1, subscriptionFixtureCount(wire, route), route)
+                awaitFixture("subscribe to global turn errors before opening an agent") {
+                    subscriptionFixtureCount(wire, "A54") == 1
+                }
                 val tab = withTimeout(10_000) { app.viewModel.openSession(AgentId(37)) }
                 val agent = assertNotNull(tab.rootAgent.value)
                 val composer = agent.composer
-                val draft = "Unsent draft during a shared SSE outage"
+                val draft = "Unsent draft during a direct SSE outage"
                 val revision = composer.update(draft)
-                awaitFixture("render the opened session and register G12 and A54") {
-                    fixtureEditor(surface)?.value == draft && subscriptionFixtureCount(wire, "quiet") == 1 &&
-                        subscriptionFixtureCount(wire, "turnErrors") == 1
+                val observed = startup + listOf("A54", "G87", "A50", "A51", "A52")
+                awaitFixture("render the opened session with independent catalog and agent streams") {
+                    fixtureEditor(surface)?.value == draft && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                        observed.all { subscriptionFixtureCount(wire, it) == 1 }
                 }
 
                 fun assertWorkspaceMounted() {
@@ -124,21 +133,23 @@ internal val cloudBrowserApplicationTest by testSuite {
                     assertEquals(revision, composer.state.value.revision)
                 }
 
-                // Two real-clock windows exceed the old 45s per-subscription timeout.
-                // The fixture sends sibling catalog frames but no heartbeat or preferences frame.
+                // Each real-clock window exceeds the 45s idle deadline. Quiet streams get
+                // only transport keepalives while the catalog and timeline deliver snapshots.
+                val initialOpens = subscriptionFixtureCount(wire, "opens")
                 repeat(2) {
                     observeFixtureFor(46_000) {
                         assertWorkspaceMounted()
                         assertDraftPreserved()
+                        assertEquals(CliFixtureInitialKey, app.newLineKey.value)
                     }
-                    assertEquals(1, subscriptionFixtureCount(wire, "opens"))
-                    assertEquals(1, subscriptionFixtureCount(wire, "quiet"))
+                    assertEquals(initialOpens, subscriptionFixtureCount(wire, "opens"))
+                    for (route in observed) assertEquals(1, subscriptionFixtureCount(wire, route), route)
                 }
 
-                // Lose the established body, then reject four consecutive physical G82 opens.
-                // Agent and global observers can retry at different speeds after the tear.
+                // Lose every response body and reject at least four new requests. Agent
+                // and global observers retry independently after the network change.
                 disconnectSubscriptionFixture(wire)
-                awaitFixture("enter Reconnecting without showing a reconnect toast after the shared G82 tear", 25_000) {
+                awaitFixture("enter Reconnecting without showing a reconnect toast after disconnect", 25_000) {
                     assertWorkspaceMounted()
                     assertDraftPreserved()
                     agent.coreSync.value == AgentCoreSyncState.Reconnecting
@@ -150,7 +161,7 @@ internal val cloudBrowserApplicationTest by testSuite {
                     app.newLineKey.value != CliFixtureInitialKey &&
                         app.toasts.value.isEmpty() &&
                         agent.coreSync.value == AgentCoreSyncState.Ready &&
-                        subscriptionFixtureCount(wire, "turnErrors") > 1
+                        observed.all { subscriptionFixtureCount(wire, it) > 1 }
                 }
                 val recoveredKey = app.newLineKey.value
                 assertTrue(app.toasts.value.none { it.message == "Backend updates resumed." })
@@ -193,7 +204,8 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertTrue(scene.has("Copy agent ID") && scene.has("Agent #38") && scene.has("Status: Open"))
                 assertFalse(scene.has("Archive") || scene.has("Rename"))
                 assertEquals(0, subscriptionFixtureCount(wire, "reopens"))
-                assertEquals(0, subscriptionFixtureCount(wire, "legacyCatalogSubscriptions"))
+                assertEquals(1, subscriptionFixtureCount(wire, "G87"))
+                assertEquals(0, subscriptionFixtureCount(wire, "unexpected"), "No legacy catalog or other unexpected requests")
             }
         } finally {
             restoreSubscriptionFixture(wire)
@@ -863,13 +875,16 @@ private class SubscriptionHost : CloudBrowserHost {
     override suspend fun waitForSignIn(reason: String?): Unit = error("Unexpected login handoff: $reason")
 }
 
-@JsFun("""() => {
+private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
+    BusinessSseContentType, BusinessSseKeepalive, BusinessSseKeepaliveInterval.inWholeMilliseconds.toInt(),
+)
+
+@JsFun("""(contentType, keepalive, interval) => {
     const original = globalThis.fetch;
-    const path = '/api/subscriptions/streams';
-    const ref = 'AAAAAAAAAAAAAAAAAAAAAA';
+    const active = new Set();
     const state = {
-        opens: 0, quiet: 0, turnErrors: 0, rejected: 0, unexpected: 0, fault: false, faultUntil: 0,
-        generation: null, nonce: 1, reopens: 0, legacyCatalogSubscriptions: 0, childName: null
+        opens: 0, rejected: 0, unexpected: 0, faultUntil: 0,
+        nonce: 1, reopens: 0, childName: null, newLineKey: 'enter'
     };
     const bytes = new TextEncoder();
     const cwd = { environmentId: 'fixture', path: '/fixture' };
@@ -884,38 +899,23 @@ private class SubscriptionHost : CloudBrowserHost {
             runner: { type: 'responses', providerConfig: { providerId: 'fixture', model: 'fixture-model' } },
         },
     };
-    const preferences = () => ({ newLineKey: state.fault ? 'shift_enter' : 'enter' });
-    const snapshots = {
-        G12: preferences, G15: () => settings, G87: () => String(state.nonce),
-        G30: () => [], G36: () => environments, G39: () => '0', G71: () => [], G73: () => [], G89: () => [], G95: () => [],
-        A50: () => ({ revertClock: '0', headIndex: 0 }),
-        A51: () => ({ type: 'not_active' }), A52: () => ({ version: '0', commands: [] }),
+    const routes = {
+        'GET /api/settings/frontend/changes': ['G12', () => ({ newLineKey: state.newLineKey })],
+        'GET /api/settings/backend/changes': ['G15', () => settings],
+        'GET /api/providers/changes': ['G89', () => []],
+        'GET /api/providers/catalogs/changes': ['G95', () => []],
+        'GET /api/mcp/servers/changes': ['G30', () => []],
+        'GET /api/environments/changes': ['G36', () => environments],
+        'POST /api/environments/terminals/list/changes': ['G71', () => []],
+        'GET /api/schedules/changes': ['G73', () => []],
+        'GET /api/session-catalog/changes': ['G87', () => String(state.nonce)],
+        'GET /api/agents/37/history/head/changes': ['A50', () => ({ revertClock: '0', headIndex: 0 })],
+        'GET /api/agents/37/turn/state/changes': ['A51', () => ({ type: 'not_active' })],
+        'GET /api/agents/37/controls/changes': ['A52', () => ({ version: '0', commands: [] })],
+        'GET /api/turn/errors': ['A54'], // Global live tap, no initial snapshot.
     };
-    const packet = (g, value) => g.controller.enqueue(bytes.encode('event: snapshot\ndata: ' + JSON.stringify(value) + '\n\n'));
-    const emit = (g, subId, value) => packet(g, { type: 'snapshot', subId, value });
-    const register = (g, items) => {
-        for (const { subId, target } of items) {
-            const route = target.routeId;
-            g.subs.set(subId, route);
-            if (route === 'A54') {
-                state.turnErrors++;
-                continue; // Live error tap: deliberately no initial value.
-            }
-            if (route === 'G12') state.quiet++;
-            if (route === 'G39') state.legacyCatalogSubscriptions++;
-            if (!Object.hasOwn(snapshots, route)) {
-                state.unexpected++;
-                throw new Error('Unexpected subscription ' + route);
-            }
-            emit(g, subId, snapshots[route]());
-        }
-    };
-    const close = (g, error) => {
-        if (g.closed) return;
-        g.closed = true;
-        clearInterval(g.timer);
-        if (error) g.controller.error(error);
-        else g.controller.close();
+    const publish = route => {
+        for (const stream of active) if (stream.route === route) stream.snapshot();
     };
     const fetch = async (input, init) => {
         const url = new URL(input instanceof Request ? input.url : input, location.origin);
@@ -926,48 +926,51 @@ private class SubscriptionHost : CloudBrowserHost {
         const json = value => new Response(JSON.stringify(value), {
             headers: { ...headers, 'Content-Type': 'application/json' },
         });
-        const empty = () => new Response(null, { status: 204, headers });
-        if (target === path) {
+        const subscription = routes[init.method + ' ' + target];
+        if (subscription) {
+            const [route, value] = subscription;
             state.opens++;
-            if (state.fault && (state.rejected < 4 || Date.now() < state.faultUntil)) {
+            if (state.faultUntil && (state.rejected < 4 || Date.now() < state.faultUntil)) {
                 state.rejected++;
                 throw new TypeError('Failed to fetch (net::ERR_NETWORK_CHANGED)');
             }
-            const g = { subs: new Map(), closed: false };
-            state.generation = g;
-            const stream = new ReadableStream({
+            state[route] = (state[route] ?? 0) + 1;
+            const stream = { route };
+            const abort = () => stream.close();
+            const release = () => {
+                if (!active.delete(stream)) return false;
+                clearInterval(stream.timer);
+                init.signal.removeEventListener('abort', abort);
+                return true;
+            };
+            const body = new ReadableStream({
                 start(controller) {
-                    g.controller = controller;
-                    packet(g, { type: 'opened', streamRef: ref });
-                    register(g, JSON.parse(init.body).subscriptions);
+                    stream.close = error => {
+                        if (!release()) return;
+                        if (error) controller.error(error);
+                        else controller.close();
+                    };
+                    active.add(stream);
+                    init.signal.addEventListener('abort', abort, { once: true });
+                    const send = text => controller.enqueue(bytes.encode(text));
+                    stream.snapshot = () => send('event: snapshot\ndata: ' + JSON.stringify(value()) + '\n\n');
+                    if (value) stream.snapshot();
+                    if (route === 'G87' || route === 'A50') {
+                        stream.timer = setInterval(() => {
+                            if (route === 'G87') state.nonce++;
+                            stream.snapshot();
+                        }, 2000);
+                    } else {
+                        stream.timer = setInterval(() => send(keepalive), interval);
+                    }
                 },
+                cancel() { release(); },
             });
-            g.timer = setInterval(() => {
-                for (const [id, route] of g.subs) {
-                    if (route === 'G87') emit(g, id, String(++state.nonce));
-                    if (route === 'A50') emit(g, id, snapshots.A50());
-                }
-            }, 2000);
-            init.signal.addEventListener('abort', () => close(g), { once: true });
-            return new Response(stream, { headers: { ...headers, 'Content-Type': 'text/event-stream' } });
-        }
-        if (target === path + '/' + ref + '/update') {
-            const g = state.generation;
-            const { subscribe, unsubscribe } = JSON.parse(init.body);
-            if (!g.closed) {
-                for (const id of unsubscribe ?? []) g.subs.delete(id);
-                register(g, subscribe ?? []);
-            }
-            return empty();
+            return new Response(body, { headers: { ...headers, 'Content-Type': contentType } });
         }
         switch (target) {
-            case '/api/settings/backend': return json(settings);
-            case '/api/settings/frontend': return json({ newLineKey: 'enter' });
             case '/api/directories/validate': return json({ type: 'directory', path: '/fixture' });
-            case '/api/environments': return json(environments);
             case '/api/providers':
-            case '/api/providers/catalogs':
-            case '/api/mcp/servers':
             case '/api/acp/clients':
             case '/api/schedules':
             case '/api/session-catalog/groups':
@@ -1000,32 +1003,29 @@ private class SubscriptionHost : CloudBrowserHost {
     };
     globalThis.fetch = fetch;
     state.restore = () => {
-        if (state.generation) close(state.generation);
+        for (const stream of active) stream.close();
         if (globalThis.fetch !== fetch) throw new Error('Fetch ownership changed');
         globalThis.fetch = original;
     };
     state.disconnect = () => {
-        state.fault = true;
+        state.newLineKey = 'shift_enter';
         state.faultUntil = Date.now() + 6000;
-        close(state.generation, new TypeError('Failed to fetch (net::ERR_NETWORK_CHANGED)'));
+        for (const stream of active) stream.close(new TypeError('Failed to fetch (net::ERR_NETWORK_CHANGED)'));
     };
     state.publish = () => {
-        const g = state.generation;
-        for (const [id, route] of g.subs) if (route === 'G12') emit(g, id, { newLineKey: 'enter' });
+        state.newLineKey = 'enter';
+        publish('G12');
     };
     state.publishChild = name => {
         state.childName = name;
-        const g = state.generation;
-        if (g && !g.closed) {
-            const nonce = String(++state.nonce);
-            for (const [id, route] of g.subs) if (route === 'G87') emit(g, id, nonce);
-        }
+        state.nonce++;
+        publish('G87');
     };
     return state;
 }""")
-private external fun installSubscriptionFixture(): JsAny
+private external fun installSubscriptionFixture(contentType: String, keepalive: String, interval: Int): JsAny
 
-@JsFun("(state, counter) => state[counter]")
+@JsFun("(state, counter) => state[counter] ?? 0")
 private external fun subscriptionFixtureCount(state: JsAny, counter: String): Int
 
 @JsFun("(state) => state.disconnect()")

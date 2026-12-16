@@ -36,16 +36,15 @@ val historyReadingAnchorComparisonTest by testSuite {
             val turn = MutableStateFlow<TurnState>(
                 TurnState.Active(TurnLeaseId("reading-anchor"), stream.turnClock, TurnPhase.RequestLlm(stream)),
             )
-            val events = MutableSharedFlow<StreamingContentFrame.Delta>(replay = 3)
+            val events = MutableSharedFlow<StreamingContentFrame.Deltas>(replay = 3)
             val text = (0 until 80).joinToString("\n", postfix = "\n") { "READING_${it.toString().padStart(3, '0')}" }
             val model = createAgentHistoryViewModel(
                 storage.mosaicHistorySource().copy(streaming = HistoryStreamingSource(turn) { cursor ->
                     flow {
-                        emit(StreamingContentFrame.Snapshot(cursor, 2uL))
-                        emit(StreamingContentFrame.Delta(cursor.copy(offset = 0uL), StreamingDelta.PartStarted(0u)))
-                        emit(StreamingContentFrame.Delta(
-                            cursor.copy(offset = 1uL), StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, text),
-                        ))
+                        emit(StreamingContentFrame.Snapshot(cursor))
+                        emit(StreamingContentFrame.Deltas(cursor, listOf(
+                            StreamingDelta.PartStarted(0u), StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, text),
+                        )))
                         emitAll(events)
                     }
                 }),
@@ -74,9 +73,9 @@ val historyReadingAnchorComparisonTest by testSuite {
                     val anchorY = before.indices.first { it >= 2 && "READING_" in before[it] }
                     val marker = assertNotNull(Regex("READING_\\d+").find(before[anchorY])).value
                     val oldSize = state.listState.layoutInfo.visibleItemsInfo.single().size
-                    events.emit(StreamingContentFrame.Delta(
+                    events.emit(StreamingContentFrame.Deltas(
                         stream.streamingCursor(2uL),
-                        StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, tail),
+                        listOf(StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, tail)),
                     ))
                     withTimeout(5.seconds) {
                         // Pump the throttled shared streaming snapshot and its subsequent measure.

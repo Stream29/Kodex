@@ -300,6 +300,7 @@ internal suspend fun <R> withBackendServicesCore(
                     account = account,
                     effects = effects,
                     sessions = management,
+                    turnErrors = eventBus.controlSubmission.observeTurnErrors(),
                     persistence = activePersistence,
                     client = api,
                 )
