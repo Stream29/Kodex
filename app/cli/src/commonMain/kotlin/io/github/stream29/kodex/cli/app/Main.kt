@@ -3,6 +3,8 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -88,9 +90,19 @@ internal suspend fun <T> retryTuiStartup(
         try {
             return attempt { started = true }
         } catch (failure: Exception) {
-            if (started || failure is kotlinx.coroutines.CancellationException) throw failure
-            val temporary = generateSequence<Throwable>(failure) { it.cause?.takeUnless { cause -> cause === it } }
-                .any { it is TemporaryCloudPreflightFailure || it.isRetryableFrontendReadFailure() }
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            val causes = generateSequence<Throwable>(failure) { it.cause?.takeUnless { cause -> cause === it } }
+            val business = causes.filterIsInstance<BusinessCallException>().firstOrNull()
+            when (business?.reportedError?.code) {
+                BusinessErrorCode.UPGRADE_REQUIRED ->
+                    throw IllegalStateException("Upgrade Kodex, then restart `kodex tui`.", failure)
+                BusinessErrorCode.UNAUTHENTICATED ->
+                    throw IllegalStateException("Authentication expired. Run `kodex config login`, then restart `kodex tui`.", failure)
+                else -> Unit
+            }
+            if (started) throw failure
+            val temporary = business?.isRetryableFrontendReadFailure()
+                ?: causes.any { it is TemporaryCloudPreflightFailure || it.isRetryableFrontendReadFailure() }
             if (!temporary) throw failure
             output("${failure.cliDiagnostic()}\nRetrying in ${seconds}s (Ctrl-C to cancel).")
             delay(seconds * 1_000)
