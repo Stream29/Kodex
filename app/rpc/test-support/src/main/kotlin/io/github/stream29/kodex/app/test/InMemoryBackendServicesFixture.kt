@@ -2,14 +2,13 @@
 
 package io.github.stream29.kodex.app.test
 
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
@@ -264,7 +263,6 @@ internal class TestInMemoryBackendPersistence(
         turnStore = ownedTurnStore,
         remoteContextProvider = dependencies.remoteContextProvider,
         additionalToolSpecs = dependencies.additionalToolSpecs,
-        registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
         providerResolver = dependencies.providerResolver,
         modelResolver = dependencies.modelResolver,
         acpProviderFactory = dependencies.acpProviderFactory,
@@ -382,7 +380,7 @@ internal class TestInMemoryBackendPersistence(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun startScheduleRunner(eventBus: AgentEventBus) {
+    override fun startScheduleRunner(controls: AgentControlSubmission) {
         scheduleRunnerJob = persistenceScope.launch {
             while (!stopping) {
                 try {
@@ -409,8 +407,8 @@ internal class TestInMemoryBackendPersistence(
                             } else {
                                 val eventId = record.nextFireEventId
                                     ?: DynamicEventId.Fired(record.scheduleId, 1L).encode()
-                                val targetEpoch = eventBus.controlSubmission.targetEpoch(agentId)
-                                val admission = eventBus.controlSubmission.submitControl(
+                                val targetEpoch = controls.targetEpoch(agentId)
+                                val admission = controls.submitControl(
                                     agentId = agentId,
                                     command = TurnControl.Steer(
                                         commandId = "event:$eventId:${agentId.value}",
@@ -497,7 +495,6 @@ internal class TestInMemoryBackendPersistence(
         val beforeHead = storage.currentHead()
         val runtime = buildMasterAgentRuntime(
             storage = storage,
-            answerAskUser = { askId, response -> delegateSessions.answer(agentId, askId, response) },
             dependencies = effectiveDependencies,
             turnStore = ownedTurnStore,
             streamPublisher = streamingStore,
@@ -554,7 +551,6 @@ internal class TestInMemoryBackendPersistence(
         stopping = true
         scheduleRunnerJob?.cancel()
         scheduleRunnerJob?.join()
-        sessionRepository.closeAllSessions()
     }
 
     override suspend fun getEnvironments(): List<EnvironmentDescriptor> = daemons.value
@@ -651,7 +647,6 @@ internal class TestInMemoryBackendPersistence(
                 scheduleRunnerJob?.cancel()
                 scheduleRunnerJob?.join()
                 streamingStore.close()
-                sessionRepository.closeAllSessions()
                 persistenceScope.cancelAndJoin()
                 if (ownsTurnStore) ownedTurnStore.close()
             }.also { drainResult = it }
@@ -669,19 +664,12 @@ private class StatelessSessionRepositoryAdapter(
     override val turnStore: TurnStore,
 ) : KodexSessionRepository, SessionApplicationService by delegate {
     override val coroutineContext: CoroutineContext get() = delegate.coroutineContext
-    override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = MutableStateFlow(emptyMap())
 
     override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? =
         delegate.storageOrNull(agentId)?.let { PublishingStorage(agentId, it, turnStore) }
 
-    override suspend fun openAgent(agentId: AgentId): KodexAgentSession? =
-        throw UnsupportedOperationException("Stateless in-memory fixture has no resident sessions.")
-
-    override suspend fun open(rootAgentId: AgentId): KodexAgentSession =
-        throw UnsupportedOperationException("Stateless in-memory fixture has no resident sessions.")
-
-    override suspend fun closeSession(rootAgentId: AgentId) = Unit
-    override suspend fun closeAllSessions() = Unit
+    override suspend fun newRuntime(agentId: AgentId): io.github.stream29.kodex.agentruntime.contract.AgentRuntime? =
+        delegate.newRuntime(agentId)
 }
 
 private class PublishingStorage(
@@ -771,7 +759,17 @@ private class PublishingStorage(
         timestamp: Instant,
         deliveryMode: AskUserDeliveryMode,
         expectedRevertClock: RevertClock?,
-    ): AskUserEntry = delegate.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock).also { publish() }
+    ): AskUserEntry = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, null).entry
+
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource?,
+    ) = delegate.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source).also {
+        if (it.created) publish()
+    }
 
     override suspend fun answerAskUser(
         askId: AskId,

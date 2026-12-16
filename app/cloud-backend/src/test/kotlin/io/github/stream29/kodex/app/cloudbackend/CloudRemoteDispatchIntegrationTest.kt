@@ -801,8 +801,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             AgentProviderSelection.Responses(checkNotNull(services.providerStore.defaultLlmProviderId()), CloudTurnTestModel),
                         )),
                     ).rootAgentId
-                    val owner = services.sessionRepository.open(id)
-                    val storage = assertIs<PostgresAgentStorage>(owner.storage)
+                    val storage = assertIs<PostgresAgentStorage>(services.sessionRepository.getAgentStorage(id))
                     val turns = services.sessionRepository.turnStore
                     suspend fun set(cwd: String) = cli.run("agent", "config", "set", "--agent", id.value.toString(), "--cwd", cwd)
                     suspend fun assertRejected(cwd: String, code: String) {
@@ -830,7 +829,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         it.environmentId == b && it.status == EnvironmentStatus.Offline
                     } }
                     assertRejected("$envBName:/new", "TargetUnavailable")
-                    val exec = assertNotNull(owner.runtime.spawnTerminalClient)
+                    val exec = handle.environmentHub.fixtureTerminalClient(id, storage)
                     val started = exec.spawnTerminal(
                         SpawnTerminalArguments(
                             "printf ok", "Check daemon", timeout = 0, notifyOnExit = false,
@@ -905,8 +904,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             assertEquals(AgentCwd(a.value, sharedDir), initial)
 
                             // Start a live terminal on environment A; cross-env switch must retire it.
-                            val owner = services.sessionRepository.open(created)
-                            val execClient = assertIs<RemoteSpawnTerminalClient>(owner.runtime.spawnTerminalClient)
+                            val execClient = handle.environmentHub.fixtureTerminalClient(
+                                created, checkNotNull(services.sessionRepository.getAgentStorage(created)),
+                            )
                             val termA = execClient.spawnTerminal(
                                 SpawnTerminalArguments("cat", "ws-term-a", timeout = 0, notifyOnExit = false),
                                 EnvironmentTerminalRef.random(),
@@ -944,7 +944,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             )
 
                             // Spawn on A while the root is on B; the token must bind to A, not the root's host.
-                            val parentOwner = services.sessionRepository.open(created)
                             val registry = handle.environmentHub.agentCliRegistry
                             val turnStore = services.sessionRepository.turnStore
                             val parentLease = TurnLeaseId("workspace-spawn")
@@ -952,7 +951,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             turnStore.startTurn(created, parentLease)
                             val spawned = try {
                                 val parentHost = AgentCliHostKey(
-                                    created, parentOwner.runtime.invocationId, b,
+                                    created, fixtureInvocation(created), b,
                                     checkNotNull(handle.environmentHub.activeGeneration(b)),
                                 )
                                 registry.withTestCliToken(parentHost) { token ->
@@ -968,9 +967,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             val childInitial = ports.agent.currentSettings(childId).cwd
                             assertEquals(AgentCwd(a.value, sharedDir), childInitial)
                             ports.agent.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
-                            val childOwner = checkNotNull(services.sessionRepository.openAgent(childId))
                             suspend fun host(environment: EnvironmentId) = AgentCliHostKey(
-                                childId, childOwner.runtime.invocationId, environment,
+                                childId, fixtureInvocation(childId), environment,
                                 checkNotNull(handle.environmentHub.activeGeneration(environment)),
                             )
                             val childLease = TurnLeaseId("workspace-credential-check")
@@ -988,7 +986,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             } finally {
                                 withContext(NonCancellable) { turnStore.releaseAndWake(childId, childLease) }
                             }
-                            val childExec = assertIs<RemoteSpawnTerminalClient>(childOwner.runtime.spawnTerminalClient)
+                            val childExec = handle.environmentHub.fixtureTerminalClient(
+                                childId, checkNotNull(services.sessionRepository.getAgentStorage(childId)),
+                            )
                             setCwd(childId, b, childDir)
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.currentSettings(childId).cwd)
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.currentSettings(created).cwd)
@@ -1436,12 +1436,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 val settings = cloudResponsesSettings(envId.value, "/work",
                     providerId = checkNotNull(services.providerStore.defaultLlmProviderId()))
                 val liveAgentId = services.sessionRepository.create(settings.cwd, settings.runner.providerConfig)
-                val liveAgentOwner = checkNotNull(services.sessionRepository.openAgent(liveAgentId))
                 val gateway = RemoteEnvironmentExecutionGateway(
                     hub = handle.environmentHub,
                     environmentId = envId,
                     agentId = liveAgentId,
-                    invocationId = liveAgentOwner.runtime.invocationId,
+                    invocationId = fixtureInvocation(liveAgentId),
                 )
 
                 // 1. Offline dispatch fails immediately with FAILED_NOT_DISPATCHED (zero queueing!)

@@ -216,7 +216,7 @@ public class BackendProviderStore(
 
     public suspend fun resolveResponses(
         previous: AgentProviderConfig.Responses?,
-        patch: ExecutionConfigurationIntent.Patch.Responses,
+        patch: ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch,
     ): AgentProviderConfig.Responses? = writes.withLock {
         val old = previous?.toSelection()
             ?: settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses

@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstate.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
@@ -13,11 +14,6 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.openai.ReasoningContext
-import io.github.stream29.kodex.openai.ReasoningSummary
-import io.github.stream29.kodex.openai.ResponseInclude
-import io.github.stream29.kodex.openai.TextControls
-import io.github.stream29.kodex.openai.ToolChoice
 
 /** Fields supplied by this change, before filling omissions from the current binding. */
 public data class ResponsesExplicitFields(
@@ -25,17 +21,6 @@ public data class ResponsesExplicitFields(
     public val model: Boolean = true,
     public val reasoningEffort: Boolean = true,
     public val serviceTier: Boolean = true,
-)
-
-/** Caller-controlled Responses options not carried by [AgentProviderConfig.Responses]. */
-public data class ResponsesExecutionOptions(
-    public val reasoningSummary: ReasoningSummary,
-    public val reasoningContext: ReasoningContext,
-    public val toolChoice: ToolChoice,
-    public val parallelToolCalls: Boolean,
-    public val include: Set<ResponseInclude>,
-    public val text: TextControls,
-    public val promptCacheKey: String?,
 )
 
 /**
@@ -47,7 +32,7 @@ public data class SwitchLlmRequest(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
     public val expectedRevertClock: RevertClock? = null,
-    public val responsesOptions: ResponsesExecutionOptions? = null,
+    public val responsesOptions: AgentRunnerSettings.Responses? = null,
     public val explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
 ) {
     init {

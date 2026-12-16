@@ -215,14 +215,6 @@ private class AgentSlot {
         }
     }
 
-    fun claimHead(selection: ControlSelection): ControlClaim? {
-        val index = selectRawIndex(selection)
-        if (index < 0) return null
-        val item = controls[index]
-        val ctrl = item.control ?: throw IllegalStateException("Cannot decode InMemory turn control: ${item.decodeError}")
-        return ControlClaim(ctrl, version, selection, item.rawToken, index, item.sealedScope)
-    }
-
     fun peekHeadEntry(selection: ControlSelection): PeekedControlEntry? {
         val index = selectRawIndex(selection)
         if (index < 0) return null
@@ -868,12 +860,6 @@ public class InMemoryTurnStore(
             admissions.remove(expired.key, expired)
         }
     }
-
-    override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? =
-        access {
-            requireRunningLease(agentId, leaseId)
-            agents.getValue(agentId).claimHead(selection)
-        }
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = access {
         requireRunningLease(agentId, leaseId)

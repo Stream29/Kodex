@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -48,6 +49,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
@@ -1737,7 +1739,10 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
         deliveryMode: AskUserDeliveryMode,
         expectedRevertClock: RevertClock?,
-    ): AskUserEntry = createAskLocked(questions, timestamp, deliveryMode, expectedRevertClock) { entry, _, _ -> entry }
+        source: AskUserSource?,
+    ): AskUserCreation = createAskLocked(questions, timestamp, deliveryMode, expectedRevertClock, source) { entry, _, eventId ->
+        AskUserCreation(entry, created = eventId != null)
+    }
 
     internal suspend fun createAskWithAttachment(
         source: PostgresDatabase,
@@ -1746,7 +1751,9 @@ public class PostgresAgentStorage private constructor(
         attach: JdbcTransaction.(AskUserEntry, RevertClock, String) -> CreatedAskWithCreatorWait,
     ): CreatedAskWithCreatorWait {
         require(source === database)
-        return createAskLocked(questions, null, AskUserDeliveryMode.SynchronousCli, expectedRevertClock, attach)
+        return createAskLocked(questions, null, AskUserDeliveryMode.SynchronousCli, expectedRevertClock, source = null) { entry, epoch, eventId ->
+            attach(entry, epoch, checkNotNull(eventId))
+        }
     }
 
     private suspend fun <T> createAskLocked(
@@ -1754,20 +1761,25 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant?,
         deliveryMode: AskUserDeliveryMode,
         expectedRevertClock: RevertClock?,
-        attach: JdbcTransaction.(AskUserEntry, RevertClock, String) -> T,
+        source: AskUserSource?,
+        result: JdbcTransaction.(AskUserEntry, RevertClock, String?) -> T,
     ): T = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
+        val entries = latestAskUserEntries(sqlAgentId)
+        if (source != null) {
+            val existing = entries.firstOrNull { it.source == source }
+            if (existing != null) return@writeTimeline WriteOutcome(null, result(existing, locked.revertClock, null))
+        }
         val settings = latestSnapshot(sqlAgentId, AgentCommitType.SettingsSnapshot) as? KodexAgentSettings
         if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
             throw AskUserDisabledException(agentId)
         }
         val normalizedTimestamp = (timestamp ?: pgClockTimestamp()).normalizeToPostgresMicros()
-        val entries = latestAskUserEntries(sqlAgentId)
         val maxAskId = entries.maxOfOrNull { it.askId.value } ?: 0
         if (maxAskId == Int.MAX_VALUE) {
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId AskId is exhausted.")
         }
-        val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode)
+        val entry = AskUserEntry(AskId(maxAskId + 1), questions, createdAt = normalizedTimestamp, deliveryMode = deliveryMode, source = source)
         val outcome = appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
         // Register Resolved(agent, epoch, ask) Pending event + SteerTurn Owner interest in same tx (§二.3).
         val eventId = DynamicEventId.Resolved(agentId, locked.revertClock, entry.askId).encode()
@@ -1775,7 +1787,7 @@ public class PostgresAgentStorage private constructor(
         if (deliveryMode == AskUserDeliveryMode.SteerTurn) {
             registerOwnerInterestInTx(eventId, ownerAgentId = agentId, ownerEpoch = locked.revertClock)
         }
-        WriteOutcome(outcome.head, attach(entry, locked.revertClock, eventId), outcome.catalogChanged, outcome.changedTypes)
+        WriteOutcome(outcome.head, result(entry, locked.revertClock, eventId), outcome.catalogChanged, outcome.changedTypes)
     }
 
     public override suspend fun answerAskUser(

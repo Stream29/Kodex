@@ -142,7 +142,12 @@ internal class FakeRelayTurnStore(
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = emptySet()
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> = emptyFlow()
     override suspend fun signalCancel(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = StopResult.NoActiveLease
-    override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? = null
+    override suspend fun peekHeadEntry(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        selection: ControlSelection,
+        allowCancellingForFailTurn: Boolean,
+    ): io.github.stream29.kodex.agentturn.contract.PeekedControlEntry? = null
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = false
     override suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = false
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> = emptyFlow()

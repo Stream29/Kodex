@@ -7,9 +7,8 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.ReconcileResult
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
-import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -27,14 +26,14 @@ import kotlinx.coroutines.CancellationException
 internal class CloudExecutionTargetValidator(
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val findAcpClient: suspend (String) -> AcpClientConfig?,
-    val resolveResponses: suspend (AgentProviderConfig.Responses?, Patch.Responses) -> AgentProviderConfig.Responses?,
+    val resolveResponses: suspend (AgentProviderConfig.Responses?, ResponsesPatch) -> AgentProviderConfig.Responses?,
 ) {
     suspend fun validate(
         previous: KodexAgentSettings,
         cwd: AgentCwd,
         config: AgentProviderConfig,
         explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
-        responsesOptions: ResponsesExecutionOptions? = null,
+        responsesOptions: AgentRunnerSettings.Responses? = null,
     ): Validation {
         var normalizedOptions = responsesOptions
         val normalizedConfig = when (config) {
@@ -50,7 +49,7 @@ internal class CloudExecutionTargetValidator(
             }
             is AgentProviderConfig.Responses -> {
                 val old = previous.runner.providerConfig as? AgentProviderConfig.Responses
-                val patch = Patch.Responses(
+                val patch = ResponsesPatch(
                     providerId = config.providerId.takeIf { explicit.providerId || old == null },
                     model = config.model.takeIf { explicit.model },
                     reasoningEffort = config.reasoningEffort.takeIf { explicit.reasoningEffort },
@@ -61,13 +60,10 @@ internal class CloudExecutionTargetValidator(
                     "Provider '${config.providerId}' is unavailable or does not support the requested model, " +
                         "reasoning effort '${patch.reasoningEffort?.wireName ?: "default"}' or service tier.",
                 )
-                if (old == null || old.providerId != selected.providerId || old.model != selected.model) {
-                    val fresh = AgentRunnerSettings.Responses(selected)
-                    normalizedOptions = ResponsesExecutionOptions(
-                        fresh.reasoningSummary, fresh.reasoningContext, fresh.toolChoice, fresh.parallelToolCalls,
-                        fresh.include, fresh.text, fresh.promptCacheKey,
-                    )
-                }
+                normalizedOptions = if (normalizedOptions != null) normalizedOptions.copy(providerConfig = selected)
+                else if (old == null || old.providerId != selected.providerId || old.model != selected.model) {
+                    AgentRunnerSettings.Responses(selected)
+                } else null
                 selected
             }
         }
@@ -117,7 +113,7 @@ internal class CloudExecutionReconfigureHooks(
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val acpBridges: DefaultAcpBridgeRegistry,
 ) : ExecutionReconfigureHooks {
-    override suspend fun resolveResponsesEntry(patch: Patch.Responses): AgentProviderConfig.Responses? =
+    override suspend fun resolveResponsesEntry(patch: ResponsesPatch): AgentProviderConfig.Responses? =
         validator.resolveResponses(null, patch)
 
     override suspend fun validateAndNormalize(
@@ -127,7 +123,7 @@ internal class CloudExecutionReconfigureHooks(
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
         explicit: ResponsesExplicitFields,
-        responsesOptions: ResponsesExecutionOptions?,
+        responsesOptions: AgentRunnerSettings.Responses?,
     ): Validation = validator.validate(previous, targetCwd, targetConfig, explicit, responsesOptions)
 
     override suspend fun reconcileBeforeCommit(

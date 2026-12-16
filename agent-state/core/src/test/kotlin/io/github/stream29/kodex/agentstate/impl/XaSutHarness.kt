@@ -17,7 +17,6 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -27,7 +26,7 @@ internal enum class MutantKind { None, BrokenTurnClockFence, ATrackAdvancesMainT
 
 /**
  * SUT harness for the X_a reference state machine.
- * Directly exercises `MutableKodexAgentStorage`, `KodexAgentState`, `ResponsesSwitchCodec`, and
+ * Directly exercises `MutableKodexAgentStorage`, provider transitions, `ResponsesSwitchCodec`, and
  * `InMemoryTurnStore`. `applySafePointStep` drives `TurnStore` from harness code rather than a
  * production actor loop, so streaming, preemption, narrow-read spies, and real safe-point behavior
  * remain covered in dedicated suites.
@@ -35,15 +34,13 @@ internal enum class MutantKind { None, BrokenTurnClockFence, ATrackAdvancesMainT
 internal class XaSut(
     val storage: MutableKodexAgentStorage,
     val turnStore: TurnStore,
-    private val unownedState: KodexAgentState,
-    private val ownedState: KodexAgentState,
     val provider: ResponsesLlmProvider,
     private val host: TestProviderHost,
     private val client: OpenAiClient,
     private val budgetBox: MutableBudgetBox,
     private val mutant: MutantKind,
+    private val settlementPreparer: SwitchPendingSettlementPreparer,
 ) {
-    private val state: KodexAgentState get() = if (currentLeaseId != null) ownedState else unownedState
     private val acpCodec = acpSwitchCodec(allowReuse = true)
     private var leaseSeq = 0
     private var cmdSeq = 0
@@ -130,14 +127,20 @@ internal class XaSut(
             }
             is XaAction.CreateAskUser -> {
                 val count = if (storage.currentHead().headIndex >= 0) storage.getAskUsersAt(storage.currentHead().headIndex).size else 0
-                lastOutcome = runCatching { state.createAskUser(oracleAskQuestions(count + 1), action.deliveryMode) }.fold(
+                lastOutcome = runCatching {
+                    val epoch = if (currentLeaseId != null) {
+                        host.requireActiveTurn()
+                        host.currentFrontier().revertClock
+                    } else storage.currentHead().revertClock
+                    storage.createAskUser(oracleAskQuestions(count + 1), OracleTimestamp, action.deliveryMode, epoch)
+                }.fold(
                     onSuccess = { "ask_created:${it.askId.value}" },
                     onFailure = { err -> if (err is AskUserDisabledException) "ask_disabled" else throw err },
                 )
             }
             is XaAction.AnswerAskUser -> {
                 val targetId = AskId(action.slot + 1)
-                lastOutcome = runCatching { state.answerAskUser(targetId, oracleAskResponse(targetId.value)) }.fold(
+                lastOutcome = runCatching { storage.answerAskUser(targetId, oracleAskResponse(targetId.value), OracleTimestamp) }.fold(
                     onSuccess = { entry ->
                         if (entry.deliveryMode == AskUserDeliveryMode.SteerTurn) steerTurnWakeupCount++
                         "ask_answered:${entry.askId.value}:${entry.deliveryMode}"
@@ -163,7 +166,7 @@ internal class XaSut(
             }
             is XaAction.CompleteToolCall -> {
                 if (currentLeaseId == null) {
-                    assertFailsWith<IllegalStateException> { state.completeToolCall(oracleCompletedTool(oraclePendingReadMedia(999))) }
+                    assertFailsWith<IllegalStateException> { provider.completeToolCall(host, oracleCompletedTool(oraclePendingReadMedia(999))) }
                     lastOutcome = "complete_tool_no_owner"
                     return
                 }
@@ -171,10 +174,10 @@ internal class XaSut(
                 val candidates = (storage.getStateAt(head.revertClock, head.headIndex) as? AgentState.ToolPending)?.events.orEmpty().filterIsInstance<PendingReadMedia>()
                 val chosen = if (action.pickFromBack) candidates.lastOrNull() else candidates.firstOrNull()
                 if (chosen == null) {
-                    assertFailsWith<IllegalArgumentException> { state.completeToolCall(oracleCompletedTool(oraclePendingReadMedia(999))) }
+                    assertFailsWith<IllegalArgumentException> { provider.completeToolCall(host, oracleCompletedTool(oraclePendingReadMedia(999))) }
                     lastOutcome = "complete_tool_unmatched"
                 } else {
-                    state.completeToolCall(oracleCompletedTool(chosen))
+                    provider.completeToolCall(host, oracleCompletedTool(chosen))
                     lastOutcome = "complete_tool:${chosen.callId}"
                 }
             }
@@ -193,9 +196,9 @@ internal class XaSut(
                 lastOutcome = "fail_active_turn:${storage.commitIfAt(f.revertClock, f.turnClock, f.mainTrackIndex, commits, OracleTimestamp)}:cleared=${pending.size}"
             }
             is XaAction.ClearPending -> {
-                if (currentLeaseId == null) { assertFailsWith<IllegalStateException> { state.clearPending(action.includeAwaits) }; lastOutcome = "clear_pending_no_owner"; return }
+                if (currentLeaseId == null) { assertFailsWith<IllegalStateException> { host.clearInterruptedPending(provider, action.includeAwaits) }; lastOutcome = "clear_pending_no_owner"; return }
                 var callbacks = 0
-                state.clearPending(action.includeAwaits) { callbacks++ }
+                host.clearInterruptedPending(provider, action.includeAwaits) { callbacks++ }
                 lastOutcome = "clear_pending:$callbacks:${action.includeAwaits}"
             }
             is XaAction.SwitchLlm -> applySwitchLlm(action)
@@ -238,7 +241,13 @@ internal class XaSut(
             budgetBox.budget = budget
             lastBudgetCheck = Triple(action.budget, estimated, budget)
         } else budgetBox.budget = null
-        val result = state.switchLlm(request, if (request.providerConfig is AgentProviderConfig.Acp) acpCodec else provider.switchCodec)
+        if (currentLeaseId == null) {
+            assertFailsWith<IllegalStateException> { host.switchLlm(request, provider.switchCodec, settlementPreparer) }
+            lastOutcome = "switch_rejected:${SwitchLlmRejection.InvalidState.name}"
+            return
+        }
+        val codec = if (request.providerConfig is AgentProviderConfig.Acp) acpCodec else provider.switchCodec
+        val result = host.switchLlm(request, codec, settlementPreparer)
         lastOutcome = when (result) {
             is SwitchLlmResult.Applied -> {
                 assertFalse(result.compacted, "Explicit switchLlm must never implicitly compact")
@@ -264,14 +273,14 @@ internal class XaSut(
 
     private suspend fun applySafePointStep() {
         val leaseId = currentLeaseId ?: run {
-            assertFailsWith<TurnInvalidException> { turnStore.claimHead(OracleAgentId, TurnLeaseId("nonexistent"), ControlSelection.Head) }
+            assertFailsWith<TurnInvalidException> { turnStore.peekHeadEntry(OracleAgentId, TurnLeaseId("nonexistent"), ControlSelection.Head) }
             lastOutcome = "safepoint_no_lease"
             return
         }
         val stateNow = turnStore.getTurnState(OracleAgentId)
         if (stateNow is TurnState.Active && stateNow.phase == TurnPhase.Cancelling) {
-            assertFailsWith<TurnCancellingException> { turnStore.claimHead(OracleAgentId, leaseId, ControlSelection.Head) }
-            assertFailsWith<TurnCancellingException> { turnStore.claimHead(OracleAgentId, leaseId, ControlSelection.ResumeBehindSteers) }
+            assertFailsWith<TurnCancellingException> { turnStore.peekHeadEntry(OracleAgentId, leaseId, ControlSelection.Head) }
+            assertFailsWith<TurnCancellingException> { turnStore.peekHeadEntry(OracleAgentId, leaseId, ControlSelection.ResumeBehindSteers) }
             lastOutcome = "safepoint_cancelling_preempt"
             return
         }
@@ -281,7 +290,9 @@ internal class XaSut(
         val selection = if (phase is AgentState.ToolPending && (head is TurnControl.Steer || head is TurnControl.AwaitTimeout)) {
             ControlSelection.ResumeBehindSteers
         } else ControlSelection.Head
-        val claim = turnStore.claimHead(OracleAgentId, leaseId, selection) ?: run { lastOutcome = "safepoint_none"; return }
+        val peek = turnStore.peekHeadEntry(OracleAgentId, leaseId, selection) ?: run { lastOutcome = "safepoint_none"; return }
+        val entry = peek.entry as QueuedControlEntry.Valid
+        val claim = ControlClaim(entry.control, peek.version, peek.selection, entry.rawToken, entry.index, entry.sealedScope)
         assertTrue(turnStore.dequeueHead(OracleAgentId, leaseId, claim), "Uncontended safe-point dequeue must succeed for $claim")
         lastOutcome = "safepoint_dequeued:${claim.control.commandId}:${claim.control::class.simpleName}"
     }
@@ -335,13 +346,9 @@ internal class XaSut(
                     },
                     contextBudgetTokens = { _, _ -> budgetBox.budget }, clock = OracleClock,
                 )
-                val answerFn: suspend (AskId, RequestUserInputResponse) -> AskUserEntry = { id, response -> storage.answerAskUser(id, response, OracleTimestamp) }
                 val settlementPreparer = SwitchPendingSettlementPreparer { _, pending -> oracleSwitchSettlement(pending) }
                 return XaSut(
-                    storage, turnStore,
-                    KodexAgentState(storage, answerFn, execution = null, clock = OracleClock),
-                    KodexAgentState(storage, answerFn, execution = AgentStateExecution(provider, host, settlementPreparer), clock = OracleClock),
-                    provider, host, createdClient, budgetBox, mutant,
+                    storage, turnStore, provider, host, createdClient, budgetBox, mutant, settlementPreparer,
                 )
             } catch (error: Throwable) {
                 try { closeResources({ baseTurnStore.close() }, { client?.close() }) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
@@ -361,11 +368,16 @@ private class WrongQueueJumpTurnStoreMutant(private val delegate: TurnStore) : T
         ControlsSnapshot(it.version + extraVersion, it.commands.filterNot { cmd -> cmd.commandId in removedIds })
     }
 
-    override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? {
-        val claim = delegate.claimHead(agentId, leaseId, selection)
-        if (claim != null || selection != ControlSelection.ResumeBehindSteers) return claim
+    override suspend fun peekHeadEntry(
+        agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection, allowCancellingForFailTurn: Boolean,
+    ): PeekedControlEntry? {
+        val peek = delegate.peekHeadEntry(agentId, leaseId, selection, allowCancellingForFailTurn)
+        if (peek != null || selection != ControlSelection.ResumeBehindSteers) return peek
         val snap = listControlsWithVersion(agentId)
-        return snap.commands.drop(1).firstOrNull { it is TurnControl.Resume || it is TurnControl.ClearPending }?.let { ControlClaim(it, snap.version, selection) }
+        val index = snap.commands.indices.drop(1).firstOrNull {
+            snap.commands[it] is TurnControl.Resume || snap.commands[it] is TurnControl.ClearPending
+        } ?: return null
+        return PeekedControlEntry(QueuedControlEntry.Valid("", index, snap.commands[index]), snap.version, selection)
     }
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {

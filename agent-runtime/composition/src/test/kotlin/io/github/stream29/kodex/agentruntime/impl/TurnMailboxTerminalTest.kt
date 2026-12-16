@@ -27,7 +27,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -310,7 +310,7 @@ val turnMailboxTerminalTest by testSuite {
                 // Snapshot exception must NOT fake "not found" and must preserve parked await intact.
                 terminal.snapshotFailure = IllegalStateException("transient terminal store error")
                 val epoch = f.storage.currentHead().revertClock
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-fail", epoch, Patch.Model(OpenAiModelId("m-r1"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-fail", epoch, ResponsesPatch(model = OpenAiModelId("m-r1"))))
                 f.runtime.drainControls()
                 assertEquals(parkedIdx, f.storage.latestIndex())
                 assertIs<AgentState.AwaitPending>(f.storage.getStateAt(epoch, parkedIdx))
@@ -319,7 +319,7 @@ val turnMailboxTerminalTest by testSuite {
 
                 // Clear failure: fresh lease with X=empty immediately snapshots Running(timedOut=false) without advancing clock.
                 terminal.snapshotFailure = null
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-ok", epoch, Patch.Model(OpenAiModelId("m-r1"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r1-ok", epoch, ResponsesPatch(model = OpenAiModelId("m-r1"))))
                 f.runtime.drainControls()
 
                 assertEquals(1, terminal.starts)
@@ -348,7 +348,7 @@ val turnMailboxTerminalTest by testSuite {
                 fixture(provider, execClient = terminal, clock = testClock()) { f ->
                     f.startBatch()
                     val epoch = f.storage.currentHead().revertClock
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-first", epoch, Patch.Model(OpenAiModelId("m-r6-1"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-first", epoch, ResponsesPatch(model = OpenAiModelId("m-r6-1"))))
                     f.store.enqueueControl(testAgent, TurnControl.Steer("late-exit", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
                     f.runtime.drainControls()
                     assertEquals(2, samples.size)
@@ -368,7 +368,7 @@ val turnMailboxTerminalTest by testSuite {
                     f.startBatch()
                     val epoch = f.storage.currentHead().revertClock
                     f.store.enqueueControl(testAgent, TurnControl.Steer("exit-first", targetEpoch = null, events = listOf(terminalExit(terminal.id))))
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-second", epoch, Patch.Model(OpenAiModelId("m-r6-2"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-second", epoch, ResponsesPatch(model = OpenAiModelId("m-r6-2"))))
                     f.runtime.drainControls()
                     assertEquals(2, samples.size)
                     assertEquals(ResumeReason.ExecutionReconfigured, samples.last().resumeReason)
@@ -391,7 +391,7 @@ val turnMailboxTerminalTest by testSuite {
                 fixture(provider, execClient = terminal, clock = testClock()) { f ->
                     f.startBatch()
                     val epoch = f.storage.currentHead().revertClock
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-silent", epoch, Patch.Model(OpenAiModelId("m-silent"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-silent", epoch, ResponsesPatch(model = OpenAiModelId("m-silent"))))
                     f.runtime.drainControls()
                     assertEquals(2, samples.size)
                     assertEquals(listOf(terminal.id), terminal.disabledNotifications)
@@ -451,7 +451,7 @@ val turnMailboxTerminalTest by testSuite {
                 fixture(provider, execClient = terminal, clock = testClock()) { f ->
                     f.startBatch()
                     val epoch = f.storage.currentHead().revertClock
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-notify", epoch, Patch.Model(OpenAiModelId("m-notify"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-notify", epoch, ResponsesPatch(model = OpenAiModelId("m-notify"))))
                     f.runtime.drainControls()
                     assertEquals(2, samples.size)
                     assertTrue(terminal.disabledNotifications.isEmpty())
@@ -482,7 +482,7 @@ val turnMailboxTerminalTest by testSuite {
                 fixture(provider, execClient = terminal, clock = testClock()) { f ->
                     f.startBatch()
                     val epoch = f.storage.currentHead().revertClock
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-fail", epoch, Patch.Model(OpenAiModelId("m-fail"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("r-fail", epoch, ResponsesPatch(model = OpenAiModelId("m-fail"))))
                     f.runtime.drainControls()
                     assertIs<StableSpawnTerminalResult.Failure>(f.commandResult())
                     assertEquals(2, samples.size)

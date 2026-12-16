@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.tool.spawnterminal
 
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -11,20 +10,15 @@ import kotlin.time.Instant
 private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
 
 /**
- * Session-scoped client backing `spawn_terminal` and background terminal controls.
+ * Client backing the runtime's two-phase `spawn_terminal` execution.
  *
- * Closing the client cancels its owned process sessions. Commands use the
- * selected shell's login initialization; model calls cannot disable it. A
- * command without an explicit shell captures the current [ShellSettings.shell]
- * when its process starts. A still-running command remains registered in
- * [activeSessions] and returns its opaque terminal ID; completed background sessions
- * remain addressable in [activeSessions] for [SpawnTerminalCompletedSessionRetentionMillis]
- * after final process output and [SpawnTerminalProcessSession.exitCode] settle.
+ * The execution environment owns background terminals. Releasing the client
+ * does not end remotely managed sessions.
  */
 public interface SpawnTerminalClient : AutoCloseable {
     /**
-     * Managed terminal sessions keyed by their opaque terminal reference,
-     * including running sessions and completed sessions within their retention window.
+     * Sessions managed directly by this client, keyed by opaque terminal reference.
+     * Terminals managed by the environment are not exposed here.
      *
      * This is a read-only view of the registry that owns session membership,
      * not a count of processes still running; inspect whether each
@@ -33,21 +27,12 @@ public interface SpawnTerminalClient : AutoCloseable {
     public val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>
 
     /**
-     * `true` when this client has an in-flight process start or at least one alive managed
-     * terminal session that requires the owning Agent session to remain resident.
-     * Completed historical sessions in retention or unavailable disconnected sessions do NOT hold residency.
-     */
-    public val hasActiveResidencyClaim: Boolean
-        get() = activeSessions.value.values.any { it.isAlive }
-
-    /**
      * Starts and registers a terminal with caller-allocated [terminalId] and [dispatchTicket]
      * without waiting for the caller's timeout.
      * Returns an immediate result if already terminal or if [SpawnTerminalArguments.timeout] is zero;
      * otherwise the caller owns waiting and can use [snapshotTerminal] to settle the tool call.
      *
-     * @throws SpawnTerminalToolException if arguments are invalid, the client
-     * cannot register a session, or a local process operation fails.
+     * @throws SpawnTerminalToolException if arguments are invalid or dispatch cannot start.
      */
     public suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
@@ -96,7 +81,7 @@ public interface SpawnTerminalClient : AutoCloseable {
      */
     public suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {}
 
-    /** Requests termination of owned process sessions and releases the client. */
+    /** Releases the client; remotely managed terminals remain owned by the environment. */
     override fun close()
 }
 

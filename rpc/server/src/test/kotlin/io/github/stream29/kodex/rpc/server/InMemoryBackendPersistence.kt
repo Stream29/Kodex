@@ -30,7 +30,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -42,7 +42,6 @@ import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
@@ -326,7 +325,6 @@ internal class StatelessTestSessionRepository(
     private val clock: Clock = Clock.System,
 ) : KodexSessionRepository {
     override val coroutineContext: CoroutineContext = scope.coroutineContext
-    override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = MutableStateFlow(emptyMap())
 
     private val mutex = Mutex()
     private val records = LinkedHashMap<AgentId, StoredAgent>()
@@ -418,8 +416,16 @@ internal class StatelessTestSessionRepository(
             timestamp: Instant,
             deliveryMode: AskUserDeliveryMode,
             expectedRevertClock: RevertClock?,
-        ): AskUserEntry = raw.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock).also {
-            turnStore.publishHead(agentIdValue, raw.currentHead())
+        ): AskUserEntry = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, null).entry
+
+        override suspend fun createAskUser(
+            questions: RequestUserInputArgs,
+            timestamp: Instant,
+            deliveryMode: AskUserDeliveryMode,
+            expectedRevertClock: RevertClock?,
+            source: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource?,
+        ) = raw.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source).also {
+            if (it.created) turnStore.publishHead(agentIdValue, raw.currentHead())
         }
 
         override suspend fun answerAskUser(
@@ -849,14 +855,8 @@ internal class StatelessTestSessionRepository(
         )
     }
 
-    override suspend fun openAgent(agentId: AgentId): KodexAgentSession? =
-        error("StatelessTestSessionRepository does not open resident sessions.")
-
-    override suspend fun open(rootAgentId: AgentId): KodexAgentSession =
-        error("StatelessTestSessionRepository does not open resident sessions.")
-
-    override suspend fun closeSession(rootAgentId: AgentId) = Unit
-    override suspend fun closeAllSessions() = Unit
+    override suspend fun newRuntime(agentId: AgentId): io.github.stream29.kodex.agentruntime.contract.AgentRuntime? =
+        error("This fixture has no Turn runner.")
 }
 
 private data class SessionEntrySnapshot(
@@ -1141,7 +1141,7 @@ internal class InMemoryBackendPersistence(
         }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun startScheduleRunner(eventBus: AgentEventBus) {
+    override fun startScheduleRunner(controls: AgentControlSubmission) {
         scheduleRunnerJob = persistenceScope.launchBackendRunner("schedule", { stopping }, runnerFailure) {
             runBackendRunnerLoop({ stopping }, { error ->
                 BackendLogger.error(error) { "Schedule runner failed; will retry." }
@@ -1186,8 +1186,8 @@ internal class InMemoryBackendPersistence(
                             } else {
                                 val eventId = record.nextFireEventId
                                     ?: DynamicEventId.Fired(record.scheduleId, 1L).encode()
-                                val targetEpoch = eventBus.controlSubmission.targetEpoch(agentId)
-                                val admission = eventBus.controlSubmission.submitControl(
+                                val targetEpoch = controls.targetEpoch(agentId)
+                                val admission = controls.submitControl(
                                     agentId = agentId,
                                     command = TurnControl.Steer(
                                         commandId = "event:$eventId:${agentId.value}",
@@ -1267,7 +1267,6 @@ internal class InMemoryBackendPersistence(
         stopping = true
         scheduleRunnerJob?.cancel()
         scheduleRunnerJob?.join()
-        sessions.closeAllSessions()
     }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {
@@ -1278,7 +1277,6 @@ internal class InMemoryBackendPersistence(
                 closeBackendResources(
                     null,
                     { scheduleRunnerJob?.join() },
-                    { sessions.closeAllSessions() },
                     { sessions.turnStore.close() },
                     { persistenceScope.cancelAndJoin() },
                 )
@@ -1311,7 +1309,7 @@ internal suspend fun <R> withInMemoryBackendServices(
     checkAdmission = checkAdmission,
     clock = clock,
     turnStore = turnStore,
-    providerRepository = providerRepository,
+    providerRepository = providerRepository ?: InMemoryProviderRepository(),
     createPersistence = { owner, dependencies, admission ->
         InMemoryBackendPersistence(
             owner = owner,

@@ -567,7 +567,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 ).also { daemon2 = it }
                                 recoveryDaemon.start()
 
-                                withTestBearerBusiness(baseHttps, frontendToken.plaintextToken, certFile) { ports ->
+                                withTestBearerBusiness(
+                                    baseHttps, frontendToken.plaintextToken, certFile, tlsReadTimeoutSeconds = 50,
+                                ) { ports ->
                                     val globalRpc = ports.global
                                     val turns = ports.agent
 
@@ -632,7 +634,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     // 3. Spawn child subagent with remote subdirectory override; inherits environmentId
                                     val parentLease = TurnLeaseId(UUID.randomUUID().toString())
                                     val registry = handle.environmentHub.agentCliRegistry
-                                    val invocation = services.sessionRepository.open(rootAgentId).runtime.invocationId
+                                    val invocation = fixtureInvocation(rootAgentId)
                                     val remoteName = globalRpc.getEnvironmentsFlow().first().single { it.environmentId == remoteEnvId }.displayName
                                     turnStore.startTurn(rootAgentId, parentLease)
                                     val subSpawn = try {

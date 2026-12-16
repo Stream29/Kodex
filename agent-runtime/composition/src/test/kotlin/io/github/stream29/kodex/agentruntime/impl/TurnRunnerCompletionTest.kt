@@ -37,7 +37,8 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -663,7 +664,7 @@ internal suspend fun RuntimeFixture.assertCompletionQuiet() {
 }
 
 private fun reconfigureCompletionTest() =
-    TurnControl.ReconfigureExecution("reconfigure", null, Patch.WorkingDirectory("updated"))
+    TurnControl.ReconfigureExecution("reconfigure", null, Workspace(ExecutionWorkspace("updated")))
 
 private fun recordingBridge(onClose: suspend (AgentId) -> Unit): AcpBridgeRegistry = object : AcpBridgeRegistry {
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long) = false

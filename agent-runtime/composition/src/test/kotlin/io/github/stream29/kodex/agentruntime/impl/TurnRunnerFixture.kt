@@ -22,7 +22,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -112,7 +112,8 @@ internal fun runtimeForTest(
     timeSource: TimeSource = TimeSource.Monotonic,
     remoteContextProvider: (suspend (AgentId, AgentCwd, AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     availableShellsProvider: (suspend (String) -> List<String>)? = null,
-) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
+) = buildMasterAgentRuntime(
+    storage = storage,
     dependencies = KodexAgentDependencies(
         providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
         client = client,

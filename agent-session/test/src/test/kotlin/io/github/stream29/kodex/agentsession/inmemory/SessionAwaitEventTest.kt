@@ -37,7 +37,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -330,7 +331,7 @@ val sessionAwaitEventTest by testSuite {
                 assertFinished()
 
                 // Moving the workspace invalidates the cursor. The next request must replay history.
-                enqueue(TurnControl.ReconfigureExecution("move", epoch(), Patch.WorkingDirectory("/other")))
+                enqueue(TurnControl.ReconfigureExecution("move", epoch(), Workspace(ExecutionWorkspace("/other"))))
                 drain()
                 assertEquals(2, requests.size)
                 enqueue(TurnControl.Steer("next", epoch(), listOf(userMessage("Next turn"))))
@@ -362,7 +363,7 @@ val sessionAwaitEventTest by testSuite {
                 }) {
                     val worker = async { begin() }
                     started.await()
-                    if (reconfigure) enqueue(TurnControl.ReconfigureExecution("move", epoch(), Patch.WorkingDirectory("/new")))
+                    if (reconfigure) enqueue(TurnControl.ReconfigureExecution("move", epoch(), Workspace(ExecutionWorkspace("/new"))))
                     else enqueue(TurnControl.Steer("preempt", epoch(), listOf(userMessage("Updated input"))))
                     worker.await()
                     assertTrue(cancelled.isCompleted)
@@ -374,7 +375,7 @@ val sessionAwaitEventTest by testSuite {
                         assertEquals(userMessage("Updated input"), commits(AgentCommitType.UserMessage).last())
                         assertTrue(hook.reclaimed.isEmpty())
                     }
-                    enqueue(TurnControl.ReconfigureExecution("idle-move", epoch(), Patch.WorkingDirectory("/idle")))
+                    enqueue(TurnControl.ReconfigureExecution("idle-move", epoch(), Workspace(ExecutionWorkspace("/idle"))))
                     drain()
                     assertEquals("/idle/normalized", workspace().path)
                     assertEquals("/idle/normalized", hook.reclaimed.last())
@@ -407,11 +408,11 @@ val sessionAwaitEventTest by testSuite {
             ) {
                 val worker = async { begin() }
                 entered.await()
-                enqueue(TurnControl.ReconfigureExecution("active-move", epoch(), Patch.WorkingDirectory("/changed")))
+                enqueue(TurnControl.ReconfigureExecution("active-move", epoch(), Workspace(ExecutionWorkspace("/changed"))))
                 worker.await()
                 assertEquals(listOf(null, ResumeReason.ExecutionReconfigured), turns.map { it.resumeReason })
                 assertNull(turns.last().beforeInputsIndex)
-                enqueue(TurnControl.ReconfigureExecution("idle-move", epoch(), Patch.WorkingDirectory("/idle")))
+                enqueue(TurnControl.ReconfigureExecution("idle-move", epoch(), Workspace(ExecutionWorkspace("/idle"))))
                 drain()
                 assertEquals("/idle", workspace().path)
                 assertEquals(2, turns.size)
@@ -427,7 +428,7 @@ val sessionAwaitEventTest by testSuite {
             sessionFixture(spawnCall(timeout = 5, notifyOnExit = false), terminal) {
                 begin()
                 parked()
-                enqueue(TurnControl.ReconfigureExecution("reconf-parked", epoch(), Patch.WorkingDirectory("/switched")))
+                enqueue(TurnControl.ReconfigureExecution("reconf-parked", epoch(), Workspace(ExecutionWorkspace("/switched"))))
                 drain()
                 assertEquals("/switched", workspace().path)
                 val output = commandOutput()
@@ -603,7 +604,7 @@ private class NormalizingHooks : ExecutionReconfigureHooks {
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
         explicit: io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields,
-        responsesOptions: io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions?,
+        responsesOptions: AgentRunnerSettings.Responses?,
     ) = ExecutionReconfigureHooks.Validation.Accepted(
         targetCwd.copy(path = "${targetCwd.path}/normalized"), targetConfig, responsesOptions,
     )

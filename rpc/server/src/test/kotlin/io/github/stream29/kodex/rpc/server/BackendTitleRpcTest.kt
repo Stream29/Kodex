@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentturn.test.toDequeueCandidate
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -120,7 +122,7 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
                 val request = titleSubmit("same-cmd")
                 services.agent.submit(id, request)
                 withTimeout(5.seconds) { firstDone.await() }
-                val claimed = checkNotNull(store.claimHead(id, lease))
+                val claimed = checkNotNull(store.peekHeadEntry(id, lease)).toDequeueCandidate()
                 store.dequeueHead(id, lease, claimed)
                 // Re-submitting the exact same commandId returns AlreadyAccepted; title generator must not run again.
                 services.agent.submit(id, request)

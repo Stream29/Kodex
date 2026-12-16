@@ -3,7 +3,7 @@
 package io.github.stream29.kodex.cli.auth
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -189,12 +189,12 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertEquals(OpenAiResponsesProtocol.DeepSeekResponses, route.target.protocol)
                 assertEquals(selection(), route.selection)
                 val flash = selection().bind(deep.id)
-                assertEquals(flash, store.resolveResponses(null, Patch.Responses(providerId = deep.id)))
+                assertEquals(flash, store.resolveResponses(null, ResponsesPatch(providerId = deep.id)))
                 val pro = OpenAiModelId("deepseek-v4-pro")
                 assertEquals(flash.copy(model = pro), store.resolveResponses(
-                    flash.copy(reasoningEffort = ReasoningEffort.Low), Patch.Responses(model = pro),
+                    flash.copy(reasoningEffort = ReasoningEffort.Low), ResponsesPatch(model = pro),
                 ))
-                assertNull(store.resolveResponses(flash, Patch.Responses(reasoningEffort = ReasoningEffort.Custom("ultra"))))
+                assertNull(store.resolveResponses(flash, ResponsesPatch(reasoningEffort = ReasoningEffort.Custom("ultra"))))
                 val savedTitle = unified.backendStore.settings.value.sessionTitle
                 unified.backendStore.update { it.copy(sessionTitle = savedTitle.copy(model = OpenAiModelId("revoked"))) }
                 assertNull(store.resolveSessionTitleTarget())

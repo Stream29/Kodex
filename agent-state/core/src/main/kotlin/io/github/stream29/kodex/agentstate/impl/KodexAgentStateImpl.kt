@@ -1,12 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
@@ -29,20 +25,16 @@ import io.github.stream29.kodex.agentstorage.contract.ext.unclippedWindowAt
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -59,166 +51,114 @@ import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-private val EmptyAgentContextPrefixSource: AgentContextPrefixSource = AgentContextPrefixSource { settings, _ ->
-    AgentContextPrefix(
-        cwd = settings.cwd.path,
-        agentMd = AgentsMdInstructions(),
-        availableSkills = emptyList(),
-        sessionMeta = AgentSessionMeta(agentId = null, name = settings.name),
-        requestUserInputMode = settings.requestUserInputMode,
-    )
+/** Commits already claimed Steer events in queue order at an owned safe point. */
+@OptIn(ExperimentalUuidApi::class)
+public suspend fun ProviderHost.consumeSteer(events: List<AgentCommit.Steerable>): Int {
+    val frontier = ownedFrontier()
+    if (events.isEmpty()) return frontier.mainTrackIndex
+    val index = frontier.mainTrackIndex
+    check(index >= 0) { "Steering requires initialized settings." }
+    when (val state = storage.getStateAt(frontier.revertClock, index)) {
+        is AgentState.ToolPending, is AgentState.AwaitPending -> error("Cannot steer while $state.")
+        else -> Unit
+    }
+
+    // A batch has at most one settings snapshot. Only the final request-facing turn ID of
+    // this already-claimed batch is needed; the durable turn fence stays unchanged.
+    var startsNewTurn = storage.lastTypeAt(frontier, AgentCommitType.TurnStartBoundaryTypes) in
+        AgentCommitType.TurnTerminalTypes
+    var rotateTurnId = false
+    for (event in events) {
+        val type = event.commitType
+        when {
+            type in AgentCommitType.TurnTerminalTypes -> startsNewTurn = true
+            type in AgentCommitType.TurnStartBoundaryTypes &&
+                type != AgentCommitType.AssistantMessageCommentary -> {
+                rotateTurnId = rotateTurnId || startsNewTurn
+                startsNewTurn = false
+            }
+            type == AgentCommitType.AssistantMessageCommentary -> startsNewTurn = false
+        }
+    }
+    val commits = if (rotateTurnId) {
+        listOf(storage.settingsAt(frontier).copy(turnId = Uuid.generateV7().toString())) + events
+    } else {
+        events
+    }
+    return commit(frontier, commits)
 }
 
-/** The provider (when required) and fenced host selected by the runtime for this turn, not resident Agent state. */
-public class AgentStateExecution(
-    public val provider: AgentLlmProvider?,
-    public val host: ProviderHost,
-    public val prepareSwitchSettlement: SwitchPendingSettlementPreparer? = null,
-    public val switchCommitPreparation: SwitchCommitPreparation? = null,
-    public val prefixSource: AgentContextPrefixSource = EmptyAgentContextPrefixSource,
-)
+/** Resume interrupts only ordinary calls; ClearPending also interrupts waits. */
+public suspend fun ProviderHost.clearInterruptedPending(
+    provider: AgentLlmProvider,
+    includeAwaits: Boolean,
+    onCommitted: (Int) -> Unit = {},
+): Int {
+    requireActiveTurn()
+    return provider.clearPending(this, "tool execution interrupted before completion", includeAwaits, onCommitted)
+}
+
+public suspend fun ProviderHost.compactAtSafePoint(
+    provider: AgentLlmProvider,
+    prefixSource: AgentContextPrefixSource,
+    trigger: CompactionTrigger,
+    reason: CompactionReason,
+    phase: CompactionPhase,
+): Int {
+    val frontier = ownedFrontier()
+    check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
+        "Cannot compact empty history or history with pending tools."
+    }
+    return provider.compact(this, prefixSource, trigger, reason, phase)
+}
+
+/** Updates only non-execution settings; execution bindings are changed via [switchLlm]. */
+public suspend fun MutableKodexAgentStorage.compareAndSetSettings(
+    expect: KodexAgentSettings, update: KodexAgentSettings, clock: Clock,
+): Boolean {
+    try {
+        var matched = false
+        patchSettingsIfAt(currentHead().revertClock, timestamp = clock.now()) { current ->
+            if (current != expect) return@patchSettingsIfAt null
+            require(expect.cwd == update.cwd && expect.runner == update.runner) {
+                "Use switchLlm to change cwd or runner."
+            }
+            matched = true
+            update
+        }
+        return matched
+    } catch (_: RevertClockMismatchException) {
+        return false
+    }
+}
 
 /**
- * Creates domain operations over durable storage. Turn transitions require [execution]; this
- * factory does not open a turn, own provider resources, or observe or consume the runtime queue.
- *
- * [answerAskUser] is the composition's atomic answer transaction: persist the A-track answer and
- * publish its event, recording a durable wakeup only for SteerTurn delivery. The state machine
- * must not emulate this by writing storage and then enqueueing a separate control.
+ * Validates direct replay at an owned safe point. Commits settings and continuation invalidation
+ * together. A rejection makes no change and never implicitly compacts history.
  */
-public fun KodexAgentState(
-    storage: MutableKodexAgentStorage,
-    answerAskUser: suspend (AskId, RequestUserInputResponse) -> AskUserEntry,
-    execution: AgentStateExecution? = null,
-    clock: Clock = Clock.System,
-): KodexAgentState = KodexAgentStateImpl(storage, answerAskUser, execution, clock)
+public suspend fun ProviderHost.switchLlm(
+    request: SwitchLlmRequest,
+    targetCodec: SwitchCodec,
+    settlementPreparer: SwitchPendingSettlementPreparer? = null,
+    commitPreparation: SwitchCommitPreparation? = null,
+): SwitchLlmResult = try {
+    switchAt(ownedFrontier(), request, targetCodec, settlementPreparer, commitPreparation)
+} catch (failure: RevertClockMismatchException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
+} catch (failure: MainTrackFrontierMismatchException) {
+    if (failure.isProviderWriteOwnershipLost()) throw failure
+    SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
+} catch (failure: ProviderUnavailableException) {
+    SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
+}
 
-private class KodexAgentStateImpl(
-    private val mutableStorage: MutableKodexAgentStorage,
-    private val persistAnswer: suspend (AskId, RequestUserInputResponse) -> AskUserEntry,
-    private val execution: AgentStateExecution?,
-    private val clock: Clock,
-) : KodexAgentState {
-    override val storage: KodexAgentStorage get() = mutableStorage
-
-    @OptIn(ExperimentalUuidApi::class)
-    override suspend fun consumeSteer(events: List<AgentCommit.Steerable>): Int {
-        val host = requireExecution().host
-        val frontier = host.ownedFrontier()
-        if (events.isEmpty()) return frontier.mainTrackIndex
-        val index = frontier.mainTrackIndex
-        check(index >= 0) { "Steering requires initialized settings." }
-        when (val state = storage.getStateAt(frontier.revertClock, index)) {
-            is AgentState.ToolPending, is AgentState.AwaitPending -> error("Cannot steer while $state.")
-            else -> Unit
-        }
-
-        // A batch has at most one settings snapshot. Only the final request-facing turn ID of
-        // this already-claimed batch is needed; the durable turn fence stays unchanged.
-        var startsNewTurn = storage.lastTypeAt(frontier, AgentCommitType.TurnStartBoundaryTypes) in
-            AgentCommitType.TurnTerminalTypes
-        var rotateTurnId = false
-        for (event in events) {
-            val type = event.commitType
-            when {
-                type in AgentCommitType.TurnTerminalTypes -> startsNewTurn = true
-                type in AgentCommitType.TurnStartBoundaryTypes &&
-                    type != AgentCommitType.AssistantMessageCommentary -> {
-                    rotateTurnId = rotateTurnId || startsNewTurn
-                    startsNewTurn = false
-                }
-                type == AgentCommitType.AssistantMessageCommentary -> startsNewTurn = false
-            }
-        }
-        val commits = if (rotateTurnId) {
-            listOf(storage.settingsAt(frontier).copy(turnId = Uuid.generateV7().toString())) + events
-        } else {
-            events
-        }
-        return host.commit(frontier, commits)
-    }
-
-    override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int {
-        val active = requireExecution()
-        val provider = requireProvider(active)
-        active.host.requireActiveTurn()
-        return provider.completeToolCall(active.host, completed)
-    }
-
-    override suspend fun clearPending(includeAwaits: Boolean, onCommitted: (Int) -> Unit): Int {
-        val active = requireExecution()
-        val provider = requireProvider(active)
-        active.host.requireActiveTurn()
-        return provider.clearPending(
-            active.host, "tool execution interrupted before completion", includeAwaits, onCommitted,
-        )
-    }
-
-    override suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int {
-        val active = requireExecution()
-        val provider = requireProvider(active)
-        val frontier = active.host.ownedFrontier()
-        check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
-            "Cannot compact empty history or history with pending tools."
-        }
-        return provider.compact(active.host, active.prefixSource, trigger, reason, phase)
-    }
-
-    override suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent) {
-        mutableStorage.patchSettingsIfAt(
-            storage.currentHead().revertClock, trailingCommits = listOf(event), timestamp = clock.now(),
-        ) { null }
-    }
-
-    override suspend fun compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
-        try {
-            var matched = false
-            mutableStorage.patchSettingsIfAt(storage.currentHead().revertClock, timestamp = clock.now()) { current ->
-                if (current != expect) return@patchSettingsIfAt null
-                require(expect.cwd == update.cwd && expect.runner == update.runner) {
-                    "Use switchLlm to change cwd or runner."
-                }
-                matched = true
-                update
-            }
-            return matched
-        } catch (_: RevertClockMismatchException) {
-            return false
-        }
-    }
-
-    override suspend fun switchLlm(request: SwitchLlmRequest, targetCodec: SwitchCodec): SwitchLlmResult {
-        val activeExecution = execution ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
-        val host = activeExecution.host
-        return try {
-            switchAt(
-                host = host,
-                frontier = host.ownedFrontier(),
-                request = request,
-                targetCodec = targetCodec,
-                settlementPreparer = activeExecution.prepareSwitchSettlement,
-                commitPreparation = activeExecution.switchCommitPreparation,
-            )
-        } catch (failure: RevertClockMismatchException) {
-            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
-        } catch (failure: MainTrackFrontierMismatchException) {
-            if (failure.isProviderWriteOwnershipLost()) throw failure
-            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
-        } catch (failure: ProviderUnavailableException) {
-            SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
-        }
-    }
-
-    private suspend fun switchAt(
-        host: ProviderHost,
+    private suspend fun ProviderHost.switchAt(
         frontier: MainTrackFrontier,
         request: SwitchLlmRequest,
         targetCodec: SwitchCodec,
@@ -256,7 +196,7 @@ private class KodexAgentStateImpl(
         val canReuseWithoutDelta = activeContinuation != null &&
             targetCodec.canReuseContinuation(source, activeContinuation.cursor, request)
         if (target == source && (canReuseWithoutDelta || activeContinuation == null)) {
-            val actual = host.ownedFrontier()
+            val actual = ownedFrontier()
             return if (actual == frontier) {
                 SwitchLlmResult.Applied(index, compacted = false, continuationReused = canReuseWithoutDelta)
             } else {
@@ -313,7 +253,7 @@ private class KodexAgentStateImpl(
             null
         }
         val sourceHistory = SwitchReplaySource(storage, replayThrough, revertClock) {
-            val actual = host.ownedFrontier()
+            val actual = ownedFrontier()
             if (actual != frontier) throw MainTrackFrontierMismatchException(frontier.turnClock, index, actual)
         }
         val selected = when (val result = targetCodec.validateReplay(
@@ -358,9 +298,9 @@ private class KodexAgentStateImpl(
             }
             marker?.let { add(it) }
         }
-        host.resetTurnSession()
+        resetTurnSession()
         val commitIndex = try {
-            host.commit(frontier, commits, replayThrough = replayThrough)
+            commit(frontier, commits, replayThrough = replayThrough)
         } catch (failure: Throwable) {
             val outcomeUnknown = failure !is RevertClockMismatchException &&
                 failure !is MainTrackFrontierMismatchException
@@ -377,24 +317,6 @@ private class KodexAgentStateImpl(
         }
         return SwitchLlmResult.Applied(commitIndex, compacted = selected.checkpoint != null, continuationReused = selectedReuse)
     }
-
-    override suspend fun createAskUser(
-        questions: RequestUserInputArgs,
-        deliveryMode: AskUserDeliveryMode,
-    ): AskUserEntry {
-        val revertClock = execution?.host?.ownedFrontier()?.revertClock ?: storage.currentHead().revertClock
-        return mutableStorage.createAskUser(questions, clock.now(), deliveryMode, revertClock)
-    }
-
-    override suspend fun answerAskUser(askId: AskId, response: RequestUserInputResponse): AskUserEntry =
-        persistAnswer(askId, response)
-
-    private fun requireExecution(): AgentStateExecution =
-        checkNotNull(execution) { "This operation requires an owned turn." }
-
-    private fun requireProvider(active: AgentStateExecution): AgentLlmProvider =
-        checkNotNull(active.provider) { "This operation requires an active LLM provider." }
-}
 
 private data class ActiveContinuationRecord(
     val index: Int,
@@ -462,20 +384,11 @@ private fun KodexAgentSettings.switchRunner(request: SwitchLlmRequest): AgentRun
         is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(target)
         is AgentProviderConfig.Responses -> {
             val source = runner as? AgentRunnerSettings.Responses
-            val defaults = source ?: AgentRunnerSettings.Responses(target)
             val sameBinding = source?.takeIf {
                 cwd == request.cwd && it.providerConfig.providerId == target.providerId
             }
-            val options = request.responsesOptions
-            defaults.copy(
+            (request.responsesOptions ?: source ?: AgentRunnerSettings.Responses(target)).copy(
                 providerConfig = target,
-                reasoningSummary = options?.reasoningSummary ?: defaults.reasoningSummary,
-                reasoningContext = options?.reasoningContext ?: defaults.reasoningContext,
-                toolChoice = options?.toolChoice ?: defaults.toolChoice,
-                parallelToolCalls = options?.parallelToolCalls ?: defaults.parallelToolCalls,
-                include = options?.include ?: defaults.include,
-                text = options?.text ?: defaults.text,
-                promptCacheKey = if (options != null) options.promptCacheKey else defaults.promptCacheKey,
                 installationId = sameBinding?.installationId,
                 sessionId = sameBinding?.sessionId,
             )

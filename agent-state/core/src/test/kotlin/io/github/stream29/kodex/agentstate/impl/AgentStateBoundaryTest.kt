@@ -148,15 +148,13 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
 
     test("consumeSteer enforces ownership, works providerless, preserves batch order, and rotates turnId once after final") {
         val unownedStorage = testStateStorage()
-        val unowned = KodexAgentState(unownedStorage, { _, _ -> error("Unexpected answer") })
-        assertFalse(unowned is AgentLlmProvider)
+        val unowned = TestProviderHost(unownedStorage)
         assertFailsWith<IllegalStateException> { unowned.consumeSteer(listOf(testUserMessage("Unowned."))) }
 
         val provLessStorage = testStateStorage()
         val provLessHost = TestProviderHost(provLessStorage).also { it.acquire() }
-        val provLess = KodexAgentState(provLessStorage, { id, ans -> provLessStorage.answerAskUser(id, ans) }, AgentStateExecution(null, provLessHost))
         val provLessMsg = testUserMessage("providerless steer")
-        assertEquals(listOf(provLessMsg), provLessStorage.groupAt(provLess.consumeSteer(listOf(provLessMsg))))
+        assertEquals(listOf(provLessMsg), provLessStorage.groupAt(provLessHost.consumeSteer(listOf(provLessMsg))))
 
         val storage = testStateStorage()
         withTestExecution(storage) {
@@ -225,7 +223,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
                     val completed = testCompletedTool(call, "queued result")
                     try {
                         emitted.await()
-                        assertFailsWith<IllegalArgumentException> { state.completeToolCall(completed) }
+                        assertFailsWith<IllegalArgumentException> { provider.completeToolCall(host, completed) }
                         assertEquals(at, storage.currentHead().headIndex)
                         assertEquals(AgentState.UserMessage, storage.testState())
                     } finally {
@@ -233,9 +231,9 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
                     }
                     assertEquals(RequestFinish.Continue, response.await())
                     assertEquals(listOf(testPendingTool(call)), storage.getUnstableAtOrNull(at + 1))
-                    assertEquals(listOf(UnstableSnapshot(emptyList()), completed), storage.groupAt(state.completeToolCall(completed)))
+                    assertEquals(listOf(UnstableSnapshot(emptyList()), completed), storage.groupAt(provider.completeToolCall(host, completed)))
                     assertEquals(AgentState.ToolCompleted, storage.testState())
-                    assertEquals(storage.latestIndex(), state.clearPending(includeAwaits = true) { error("Already cleared") })
+                    assertEquals(storage.latestIndex(), host.clearInterruptedPending(provider, includeAwaits = true) { error("Already cleared") })
                 }
             }
         }
@@ -255,7 +253,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
             }) {
                 state.consumeSteer(listOf(question))
                 assertEquals(RequestFinish.Continue, request())
-                state.completeToolCall(completed)
+                provider.completeToolCall(host, completed)
                 assertEquals(RequestFinish.Finish, request())
             }
             val replay = requests[1]

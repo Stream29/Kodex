@@ -371,22 +371,6 @@ internal class RedisTurnStoreImpl(
         deduplicationScope = deduplicationScope,
     ) == 1L
 
-    override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? {
-        val result = runTurnScript<List<String>>(
-            agentId, LUA_CLAIM_HEAD, ScriptOutputType.MULTI, leaseId.value, selection.name,
-        )
-        checkOwnedResult(result.first())
-        val controlsKey = keys.controlsKey(agentId)
-        var last: QueuedControlEntry.Valid? = null
-        // A malformed leading Steer or non-selected blocker must not look like no eligible work.
-        for (i in 3 until result.size) {
-            last = decodeValidEntry(result[i], i - 3, agentId, controlsKey)
-        }
-        if (result[2] == "0") return null
-        val entry = checkNotNull(last)
-        return ControlClaim(entry.control, result[1].toLong(), selection, entry.rawToken, entry.index, entry.sealedScope)
-    }
-
     override suspend fun peekHeadEntry(
         agentId: AgentId,
         leaseId: TurnLeaseId,
@@ -590,6 +574,10 @@ internal class RedisTurnStoreImpl(
 
     override suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean =
         resolveWatchdog(entry, "discard")
+
+    override suspend fun clearDeletedAgentWork(agentId: AgentId) {
+        runTurnScript<Long>(agentId, LUA_CLEAR_DELETED_AGENT_WORK, ScriptOutputType.INTEGER)
+    }
 
     private suspend fun resolveWatchdog(entry: WatchdogEntry, mode: String): Boolean =
         runTurnScript<Long>(

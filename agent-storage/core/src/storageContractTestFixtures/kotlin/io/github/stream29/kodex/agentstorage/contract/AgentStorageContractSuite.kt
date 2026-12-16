@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -2359,6 +2360,46 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             )
             val second = storage.createAskUser(ContractQuestions, contractTs(8L))
             assertEquals(AskId(2), second.askId)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("sourced Ask creation is atomic across handles and preserves the answer on replay") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val epoch = storage.currentHead().revertClock
+            storage.commitInitial(epoch, listOf(contractSettings("ask-source")), contractTs(1L))
+            val other = fixture.openHandle()
+            val source = AskUserSource.AcpNative("session", "call\u0000raw")
+            val start = storage.currentHead()
+            val results = coroutineScope {
+                listOf(storage, other).map { writer ->
+                    async(Dispatchers.Default) {
+                        writer.createAskUser(ContractQuestions, contractTs(2L), AskUserDeliveryMode.SteerTurn, epoch, source)
+                    }
+                }.awaitAll()
+            }
+            assertEquals(1, results.count { it.created })
+            val entry = results.first().entry
+            assertEquals(listOf(entry, entry), results.map { it.entry })
+            assertEquals(source, entry.source)
+            assertEquals(start.headIndex + 1, storage.currentHead().headIndex)
+
+            val answered = storage.answerAskUser(entry.askId, RequestUserInputResponse(emptyMap()), contractTs(3L), epoch)
+            val beforeReplay = storage.currentHead()
+            val replay = other.createAskUser(ContractQuestions, contractTs(4L), AskUserDeliveryMode.SteerTurn, epoch, source)
+            assertEquals(AskUserCreation(answered, created = false), replay)
+            assertEquals(beforeReplay, storage.currentHead())
+
+            for ((index, distinctSource) in listOf(source.copy(toolCallId = "callraw"), source.copy(externalSessionId = "other")).withIndex()) {
+                val fresh = other.createAskUser(
+                    ContractQuestions, contractTs(5L + index), AskUserDeliveryMode.SteerTurn, epoch, distinctSource,
+                )
+                assertTrue(fresh.created)
+                assertEquals(AskId(2 + index), fresh.entry.askId)
+            }
         } finally {
             fixture.close()
         }

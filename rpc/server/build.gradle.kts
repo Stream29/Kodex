@@ -1,5 +1,6 @@
 plugins {
     id("kodex.jvm")
+    `java-test-fixtures`
     alias(libs.plugins.kotlin.serialization)
     id("kodex.jvm-tests")
 }
@@ -44,6 +45,8 @@ dependencies {
     testImplementation(project(":agent-storage-core"))
     testImplementation(project(":agent-storage-in-memory"))
     testImplementation(project(":agent-turn-in-memory"))
+    testImplementation(project(":agent-turn-test"))
+    testImplementation(testFixtures(project(":acp-backend")))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":utils-kotlinx-io-coroutines"))
     testImplementation(libs.kotlinx.coroutines.test)

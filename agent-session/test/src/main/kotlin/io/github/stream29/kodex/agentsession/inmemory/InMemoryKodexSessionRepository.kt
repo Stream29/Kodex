@@ -147,7 +147,6 @@ public class InMemoryKodexSessionRepository internal constructor(
         toolSetFactory = dependencies.toolSetFactory,
         remoteContextProvider = dependencies.remoteContextProvider,
         additionalToolSpecs = dependencies.additionalToolSpecs,
-        registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
         providerResolver = dependencies.providerResolver,
         modelResolver = dependencies.modelResolver,
         acpProviderFactory = dependencies.acpProviderFactory,
@@ -322,18 +321,17 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     /** Runs one wakeup through the production TurnRunner, without retaining an execution owner. */
     public suspend fun drainControls(agentId: AgentId, onLeaseAcquired: () -> Unit = {}) {
-        newRuntime(agentId).drainControls(onLeaseAcquired)
+        checkNotNull(newRuntime(agentId)).drainControls(onLeaseAcquired)
     }
 
     /** An uncached execution entry point, also used to exercise standalone operations such as compact. */
-    public suspend fun newRuntime(agentId: AgentId): AgentRuntime {
+    public suspend fun newRuntime(agentId: AgentId): AgentRuntime? {
         val (storage, isSubagent) = locked {
-            val node = checkNotNull(store.agents[agentId]) { "Missing Agent $agentId." }
+            val node = store.agents[agentId] ?: return@locked null
             node.handle() to (node.identity.parentAgentId != null)
-        }
+        } ?: return null
         return buildMasterAgentRuntime(
             storage = storage,
-            answerAskUser = { askId, response -> answer(agentId, askId, response) },
             dependencies = dependencies,
             turnStore = turnStore,
             executionReconfigureHooks = executionReconfigureHooks,
@@ -1015,9 +1013,15 @@ public class InMemoryKodexSessionRepository internal constructor(
         override suspend fun createAskUser(
             questions: RequestUserInputArgs, timestamp: Instant, deliveryMode: AskUserDeliveryMode,
             expectedRevertClock: RevertClock?,
+        ) = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, null).entry
+
+        override suspend fun createAskUser(
+            questions: RequestUserInputArgs, timestamp: Instant, deliveryMode: AskUserDeliveryMode,
+            expectedRevertClock: RevertClock?,
+            source: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource?,
         ) = mutation {
             locked {
-                storage.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock)
+                storage.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source)
             }
         }
 

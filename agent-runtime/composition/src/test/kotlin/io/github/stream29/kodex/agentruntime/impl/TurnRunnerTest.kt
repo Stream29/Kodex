@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
@@ -20,11 +19,8 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
-import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -46,7 +42,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -59,7 +54,10 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.AcpOptions
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
@@ -75,10 +73,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
@@ -389,7 +384,7 @@ val turnRunnerTest by testSuite {
             assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
 
             val model = OpenAiModelId("changed-while-parked")
-            f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("model", before.revertClock, Patch.Model(model)))
+            f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("model", before.revertClock, ResponsesPatch(model = model)))
             f.runtime.drainControls()
             val after = f.storage.currentHead()
             val runner = assertIs<AgentRunnerSettings.Responses>(f.storage.getSettingsAt(after.headIndex).runner)
@@ -424,8 +419,8 @@ val turnRunnerTest by testSuite {
         coroutineScope {
             fixture(ScriptedProvider { error("Configuration must not sample") }) { f ->
                 val epoch = f.storage.currentHead().revertClock
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("model", epoch, Patch.Model(OpenAiModelId("changed"))))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("tier", epoch, Patch.Tier(ServiceTier.Fast)))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("model", epoch, ResponsesPatch(model = OpenAiModelId("changed"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("tier", epoch, ResponsesPatch(serviceTier = ServiceTier.Fast)))
                 f.runtime.drainControls()
                 val next = assertIs<AgentRunnerSettings.Responses>(f.storage.getSettingsAt(f.storage.latestIndex()).runner)
                 assertEquals(OpenAiModelId("changed"), next.providerConfig.model)
@@ -455,7 +450,7 @@ val turnRunnerTest by testSuite {
                 f.store.enqueueControl(testAgent, steer("input"))
                 val work = async { f.runtime.drainControls() }
                 withTimeout(5_000) { entered.await() }
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Workspace(ExecutionWorkspace("new"))))
                 withTimeout(5_000) { work.await() }
                 assertEquals(2, requests)
                 assertTrue(f.errors.isEmpty())
@@ -475,7 +470,7 @@ val turnRunnerTest by testSuite {
                 val parked = pendingAwait("parked-reject")
                 f.storage.append(UnstableSnapshot(listOf(parked)))
                 val before = f.storage.currentHead()
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-reject", before.revertClock, Patch.WorkingDirectory("new")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-reject", before.revertClock, Workspace(ExecutionWorkspace("new"))))
                 f.runtime.drainControls()
                 assertEquals(before, f.storage.currentHead())
                 assertEquals(listOf(parked), f.storage.getUnstableAtOrNull(before.headIndex))
@@ -501,7 +496,7 @@ val turnRunnerTest by testSuite {
             ) { f ->
                 val parked = pendingAwait("parked-apply")
                 val parkedIndex = f.storage.append(UnstableSnapshot(listOf(parked)))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-apply", f.storage.currentHead().revertClock, Patch.WorkingDirectory("new")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-apply", f.storage.currentHead().revertClock, Workspace(ExecutionWorkspace("new"))))
                 f.runtime.drainControls()
                 val switchGroup = f.storage.getCommitExact(parkedIndex + 1).map { it.commit }
                 assertEquals(UnstableSnapshot(emptyList()), switchGroup[0])
@@ -572,7 +567,7 @@ val turnRunnerTest by testSuite {
                 }
             }
             fixture(ScriptedProvider { error("Idle configuration must not sample") }, storage = storage, reconfigureHooks = hooks) { f ->
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("requested")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Workspace(ExecutionWorkspace("requested"))))
                 f.runtime.drainControls()
                 assertEquals(listOf("validate", "commit", "release", "callback"), calls)
                 assertTrue(f.errors.isEmpty())
@@ -627,7 +622,7 @@ val turnRunnerTest by testSuite {
             }
             fixture(provider, reconfigureHooks = hooks) { f ->
                 val before = f.storage.currentHead()
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Workspace(ExecutionWorkspace("new"))))
                 val worker = async { f.runtime.drainControls() }
                 withTimeout(5_000) { entered.await() }
                 worker.cancel()
@@ -671,16 +666,16 @@ val turnRunnerTest by testSuite {
                 }
             }
             fixture(storage = storage, reconfigureHooks = hooks, acpFactory = AcpProviderFactory { _, _, _, _ -> provider }) { f ->
-                val crossEnvironment = Patch.Workspace(testSettings.cwd.copy(environmentId = "other"))
+                val crossEnvironment = Workspace(testSettings.cwd.copy(environmentId = "other"))
                 val before = f.storage.currentHead()
                 f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("workspace", null, crossEnvironment))
                 f.runtime.drainControls()
                 assertEquals(before, f.storage.currentHead())
                 assertEquals(SwitchLlmRejection.AcpEnvironmentMismatch.name, f.errors.single().code)
                 assertTrue(validated.isEmpty())
-                val multi = Patch.AcpOptions(mapOf("old" to null, "mode" to "fast", "added" to "yes"))
+                val multi = AcpOptions(mapOf("old" to null, "mode" to "fast", "added" to "yes"))
                 f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("multi", null, multi))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("single", null, Patch.AcpOption("mode", "safe")))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("single", null, AcpOptions(mapOf("mode" to "safe"))))
                 f.runtime.drainControls()
                 val expected = listOf(
                     config.copy(configOverrides = mapOf("mode" to "fast", "added" to "yes")),
@@ -727,7 +722,7 @@ val turnRunnerTest by testSuite {
             fixture(provider) { f ->
                 val epoch = f.storage.currentHead().revertClock
                 f.store.enqueueControl(testAgent, steer("msg-1"))
-                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, Patch.Model(OpenAiModelId("coalesced-model"))))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, ResponsesPatch(model = OpenAiModelId("coalesced-model"))))
                 f.store.enqueueControl(testAgent, steer("msg-2"))
                 f.store.enqueueControl(testAgent, steer("msg-3"))
                 f.runtime.drainControls()
@@ -964,7 +959,7 @@ val turnRunnerTest by testSuite {
                 }
                 fixture(ScriptedProvider { error("Idle reconfigure must not sample") }, reconfigureHooks = hooks) { f ->
                     val epoch = f.storage.currentHead().revertClock
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, Patch.Model(OpenAiModelId("applied-model"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, ResponsesPatch(model = OpenAiModelId("applied-model"))))
                     assertFailsWith<IllegalStateException> { f.runtime.drainControls() }
                     val persisted = (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model
                     assertEquals(OpenAiModelId("applied-model"), persisted)
@@ -974,29 +969,9 @@ val turnRunnerTest by testSuite {
                 }
             }
 
-            // R2 + R9: Direct switchLlm rejection leaves ToolPending intact; live publishTurnError failure on rejected
-            // ReconfigureExecution must NOT escalate into failActiveTurn or clear pending waits.
+            // R9: Live publishTurnError failure on a rejected ReconfigureExecution must not
+            // escalate into failActiveTurn or clear pending waits.
             run {
-                val pendingTool = PendingPlanUpdate("plan-keep", arguments = UpdatePlanArgs(plan = listOf(PlanItemArg("Keep", StepStatus.InProgress))))
-                val rejectingCodec = object : SwitchCodec {
-                    override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest) = false
-                    override suspend fun validateReplay(
-                        replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-                    ) = SwitchReplayRejection(SwitchReplayFailure.ContextBudgetExceeded, "over budget")
-                }
-                fixture(ScriptedProvider { error("Direct switch must not sample") }) { f ->
-                    val parkedIdx = f.storage.append(UnstableSnapshot(listOf(pendingTool)))
-                    val rejected = assertIs<SwitchLlmResult.Rejected>(
-                        f.runtime.switchLlm(
-                            SwitchLlmRequest(testSettings.cwd, (testSettings.runner as AgentRunnerSettings.Responses).providerConfig.copy(model = OpenAiModelId("other"))),
-                            rejectingCodec,
-                        ),
-                    )
-                    assertEquals(SwitchLlmRejection.MigrationFailed, rejected.reason)
-                    assertEquals(listOf(pendingTool), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
-                    assertEquals(parkedIdx, f.storage.latestIndex())
-                }
-
                 InMemoryTurnStore().use { rawStore ->
                     mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
                         ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
@@ -1019,7 +994,7 @@ val turnRunnerTest by testSuite {
                                 provider = ScriptedProvider { error("Rejected switch must not sample") },
                                 reconfigureHooks = rejectingHooks,
                             )
-                            rawStore.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-err", storage.currentHead().revertClock, Patch.WorkingDirectory("bad")))
+                            rawStore.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-err", storage.currentHead().revertClock, Workspace(ExecutionWorkspace("bad"))))
                             runtime.drainControls()
                             assertEquals(parkedIdx, storage.latestIndex())
                             assertEquals(listOf(awaitRecord), storage.getUnstableAtOrNull(parkedIdx))
@@ -1078,7 +1053,7 @@ val turnRunnerTest by testSuite {
                     }
                 }
                 fixture(provider, storage = failingStorage, reconfigureHooks = hooks) { f ->
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-drift", backing.currentHead().revertClock, Patch.Model(OpenAiModelId("m2"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-drift", backing.currentHead().revertClock, ResponsesPatch(model = OpenAiModelId("m2"))))
                     f.runtime.drainControls()
                     assertEquals(
                         listOf("validateAndNormalize", "validateReplay", "reconcileBeforeCommit", "commit-fail", "compensate:unknown=false", "releaseGuard"),
@@ -1098,7 +1073,7 @@ val turnRunnerTest by testSuite {
                 )) {
                     fixture(ScriptedProvider { error("Idle $idleCommit must not self-activate on reconfigure") }) { f ->
                         f.storage.append(idleCommit)
-                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-idle", f.storage.currentHead().revertClock, Patch.Model(OpenAiModelId("m-idle"))))
+                        f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-idle", f.storage.currentHead().revertClock, ResponsesPatch(model = OpenAiModelId("m-idle"))))
                         f.runtime.drainControls()
                         assertEquals(OpenAiModelId("m-idle"), (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model)
                         assertTrue(f.errors.isEmpty())
@@ -1117,7 +1092,7 @@ val turnRunnerTest by testSuite {
                 fixture(ScriptedProvider { error("No-op reconfigure must not sample") }, reconfigureHooks = hooks) { f ->
                     val parked = pendingAwait("noop-await")
                     val beforeIdx = f.storage.append(UnstableSnapshot(listOf(parked)))
-                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-noop", f.storage.currentHead().revertClock, Patch.Model(OpenAiModelId("test-model"))))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg-noop", f.storage.currentHead().revertClock, ResponsesPatch(model = OpenAiModelId("test-model"))))
                     f.runtime.drainControls()
                     assertEquals(beforeIdx, f.storage.latestIndex())
                     assertEquals(listOf(parked), f.storage.getUnstableAtOrNull(beforeIdx))
@@ -1135,6 +1110,6 @@ private fun testHooks(
     override suspend fun validateAndNormalize(
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
-        explicit: ResponsesExplicitFields, responsesOptions: ResponsesExecutionOptions?,
+        explicit: ResponsesExplicitFields, responsesOptions: AgentRunnerSettings.Responses?,
     ) = validate(previous, targetCwd, targetConfig, continuation)
 }

@@ -541,12 +541,14 @@ internal fun mapShellFailure(
     state: RemoteCallState,
     defaultError: BusinessErrorCode = UNAVAILABLE,
 ): BusinessRejected {
-    val code = when ((state as? RemoteCallState.FailedToolError)?.code) {
-        "SHELL_NOT_REGISTERED", "SESSION_NOT_FOUND" -> SHELL_NOT_REGISTERED
-        "SHELL_STDIN_CLOSED", "STDIN_CLOSED" -> SHELL_STDIN_CLOSED
-        "SHELL_STDIN_INTERRUPTED" -> UNAVAILABLE
-        "INVALID_DIRECTORY", "NOT_DIRECTORY", "INVALID_ENVIRONMENT_OR_DIRECTORY" -> INVALID_ENVIRONMENT_OR_DIRECTORY
-        else -> if (state is RemoteCallState.FailedToolError) defaultError else UNAVAILABLE
+    val code: BusinessErrorCode = when (state) {
+        is RemoteCallState.FailedToolError -> when (state.code) {
+            SHELL_NOT_REGISTERED.name -> SHELL_NOT_REGISTERED
+            SHELL_STDIN_CLOSED.name -> SHELL_STDIN_CLOSED
+            "SHELL_STDIN_INTERRUPTED" -> UNAVAILABLE
+            else -> defaultError
+        }
+        else -> UNAVAILABLE
     }
     val message = when (state) {
         is RemoteCallState.FailedToolError ->

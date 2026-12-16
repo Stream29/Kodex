@@ -116,15 +116,12 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 }
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 val terminals = CloudTerminalOperations(hub, customTerminalStore ?: envTerminalStore, database)
-                // This listener checks residency; CLI requests use the production listener's host liveness checks.
+                // This fixture listener checks the explicit test invocation; CLI requests use the production listener.
                 val authentication = CloudBusinessAuthentication(protocolVersion, config, proxies, database, tokens, registry) { host ->
-                    val owner = services.sessionRepository.openSessions.value[host.agentId]
-                    owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
+                    host.invocationId == fixtureInvocation(host.agentId) &&
                         (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration) &&
                         (host.terminalId == null || envTerminalStore.isTerminalRunning(host.terminalId, host.environmentId, host.agentId)) &&
-                        services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
-                        services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
-                        (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration)
+                        services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value
                 }
                 val connectStore = CloudEnvironmentConnectStore(redis, tokens, namespace)
                 val access = CloudAccessOperationsImpl(
@@ -267,7 +264,7 @@ internal class GlobalLiveFixture(
         cloud.environmentHub.agentCliRegistry.issue(
             AgentCliHostKey(
                 agent,
-                services.sessionRepository.open(agent).runtime.invocationId,
+                fixtureInvocation(agent),
                 environment,
                 checkNotNull(cloud.environmentHub.activeGeneration(environment)),
             ),

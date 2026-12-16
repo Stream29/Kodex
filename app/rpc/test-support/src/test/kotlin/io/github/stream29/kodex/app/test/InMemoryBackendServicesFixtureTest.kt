@@ -127,7 +127,6 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     createClient = { client },
                 ) { backend ->
                     // Stateless: zero resident sessions.
-                    assertTrue(backend.sessionRepository.openSessions.value.isEmpty())
                     val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
                     val global = httpGlobalBusiness(httpClient)
                     val agent = httpAgentBusiness(httpClient)
@@ -211,7 +210,6 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             while (notifications.none { it is Notification.Stop.AssistantMessage && it.agentId == agentId }) {
                                 kotlinx.coroutines.delay(10)
                             }
-                            assertTrue(backend.sessionRepository.openSessions.value.isEmpty())
                         } finally {
                             streamJob.cancelAndJoin()
                         }

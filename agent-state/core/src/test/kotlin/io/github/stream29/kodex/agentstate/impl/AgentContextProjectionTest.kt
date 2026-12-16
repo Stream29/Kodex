@@ -87,7 +87,7 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
         }) {
             val user = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("compact this")))
             val inputIndex = state.appendUserMessage(user.content)
-            val compactIndex = state.compact(CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.PreTurn)
+            val compactIndex = compact(CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.PreTurn)
             assertEquals(listOf(user, ResponseItem.CompactionTrigger), compactionRequests.single().input)
             assertEquals(visibleToolSpecs(), compactionRequests.single().tools)
             assertEquals(inputIndex + 1, compactIndex)

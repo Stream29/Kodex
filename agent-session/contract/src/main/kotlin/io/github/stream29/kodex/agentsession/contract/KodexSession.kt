@@ -10,32 +10,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.StateFlow
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
-
-/** Default idle residency TTL granted or renewed by [KodexSessionRepository.open]. */
-public val DefaultKodexSessionTtl: Duration = 60.seconds
-
-/** Default interval for automatic TTL renewal while the Agent holds a Turn lease. */
-public val DefaultKodexSessionRenewalInterval: Duration = 20.seconds
-
-/**
- * One exclusively owned Agent (root or child) in a Kodex session.
- *
- * The session exposes read-only history. The execution owner is responsible for durable mutations.
- */
-public interface KodexAgentSession : CoroutineScope {
-    public val rootAgentId: AgentId
-    public val storage: ObservableKodexAgentStorage
-
-    /** The AgentRuntime owned by this open session. */
-    public val runtime: AgentRuntime
-}
 
 /** Persisted metadata and commands for one root Session entry. */
 public interface KodexSessionEntry {
@@ -113,27 +90,13 @@ public sealed class AgentForkRejected(message: String) : IllegalArgumentExceptio
     public class Boundary : AgentForkRejected("Invalid fork boundary.")
 }
 
-/**
- * One collection of root Session entries owning in-memory [KodexAgentSession] residency and TTL.
- */
+/** Durable Session access; runtime ownership starts when a runner acquires its Turn lease. */
 public interface KodexSessionRepository : CoroutineScope, SessionApplicationService {
     /** Authoritative [TurnStore] shared by sessions managed by this repository. */
     public val turnStore: TurnStore
 
-    /** Snapshot of current runtime owners keyed by AgentId (root or child). */
-    public val openSessions: StateFlow<Map<AgentId, KodexAgentSession>>
-
-    /** Opens or renews an exact Agent; returns null if it does not exist. */
-    public suspend fun openAgent(agentId: AgentId): KodexAgentSession?
-
-    /** Opens (or reuses) one root Session entry and grants/renews its residency TTL. */
-    public suspend fun open(rootAgentId: AgentId): KodexAgentSession
-
-    /** Closes the in-memory [KodexAgentSession] for [rootAgentId] if currently open. */
-    public suspend fun closeSession(rootAgentId: AgentId)
-
-    /** Closes all currently open in-memory [KodexAgentSession]s without deleting persisted data. */
-    public suspend fun closeAllSessions()
+    /** Constructs an uncached runner, or returns null if the Agent has been deleted. */
+    public suspend fun newRuntime(agentId: AgentId): AgentRuntime?
 }
 
 /** Explicit deletion did not start because a child of the Session is running. */

@@ -40,6 +40,9 @@ public sealed interface RedisTurnStreamAppendResult {
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore {
+    /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
+    public suspend fun clearDeletedAgentWork(agentId: AgentId)
+
     /**
      * Drains retired v8 completion-cleanup `ClearPending` entries (`type == "clear_pending"` and JSON
      * boolean `from_completion == true`) from `<prefix>:{*}:controls` lists during v8 -> v9 cutover.

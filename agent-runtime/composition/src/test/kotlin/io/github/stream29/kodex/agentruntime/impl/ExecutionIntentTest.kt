@@ -7,7 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.AcpOptions
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlin.test.assertEquals
@@ -21,7 +25,7 @@ private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.Acp(acp
 
 val executionIntentTest by testSuite {
     test("combined changes retain explicit fields and entering from ACP requires a real selection") {
-        val patch = Patch.Responses(cwd = testSettings.cwd.copy(path = "child"), reasoningEffort = ReasoningEffort.High)
+        val patch = Target(testSettings.cwd.copy(path = "child"), ResponsesPatch(reasoningEffort = ReasoningEffort.High))
         val request = assertNotNull(testSettings.resolveIntent(patch, epoch, null))
         assertEquals("/test/child", request.cwd.path)
         assertEquals(ResponsesExplicitFields(false, false, true, false), request.explicit)
@@ -29,27 +33,27 @@ val executionIntentTest by testSuite {
         val entry = AgentProviderConfig.Responses("catalog", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
         assertEquals(entry, acpSettings.resolveIntent(patch, epoch, null, entry)?.providerConfig)
         assertEquals(ResponsesExplicitFields(true, false, false, false),
-            testSettings.resolveIntent(Patch.Provider("gateway"), epoch, null)?.explicit)
+            testSettings.resolveIntent(ResponsesPatch(providerId = "gateway"), epoch, null)?.explicit)
     }
 
     test("working directory patches resolve relative paths and preserve the runner for both protocols") {
         for (settings in listOf(testSettings, acpSettings)) {
             for ((input, expected) in listOf("child" to "/test/child", "/absolute" to "/absolute", "~/home" to "~/home")) {
-                val request = assertNotNull(settings.resolveIntent(Patch.WorkingDirectory(input), epoch, null))
+                val request = assertNotNull(settings.resolveIntent(Workspace(ExecutionWorkspace(input)), epoch, null))
                 assertEquals(settings.cwd.copy(path = expected), request.cwd)
                 assertEquals(settings.runner.providerConfig, request.providerConfig)
             }
         }
         val windows = testSettings.copy(cwd = AgentCwd("windows", "C:\\repo"))
-        assertEquals("C:\\repo\\child", windows.resolveIntent(Patch.WorkingDirectory("child"), epoch, null)?.cwd?.path)
+        assertEquals("C:\\repo\\child", windows.resolveIntent(Workspace(ExecutionWorkspace("child")), epoch, null)?.cwd?.path)
     }
 
     test("workspace changes keep the runner; cross-environment ACP and relative cross-environment paths are rejected") {
-        val sameEnvironment = Patch.Workspace(acpSettings.cwd.copy(path = "sibling"))
+        val sameEnvironment = Workspace(acpSettings.cwd.copy(path = "sibling"))
         assertEquals(AgentCwd("test-env", "/test/sibling"), acpSettings.resolveIntent(sameEnvironment, epoch, null)?.cwd)
         for (path in listOf("/dest", "~", "relative")) {
             val target = AgentCwd("other-env", path)
-            val intent = Patch.Workspace(target)
+            val intent = Workspace(target)
             assertEquals(SwitchLlmRejection.AcpEnvironmentMismatch.name, assertFailsWith<RejectedControl> {
                 acpSettings.resolveIntent(intent, epoch, null)
             }.code)
@@ -65,14 +69,14 @@ val executionIntentTest by testSuite {
         }
     }
 
-    test("ACP options update multiple keys atomically; the single-key patch has the same semantics") {
-        val intent = Patch.AcpOptions(mapOf("change" to "new", "remove" to null, "add" to "z"))
+    test("ACP option patches preserve unlisted keys and remove keys set to null") {
+        val intent = AcpOptions(mapOf("change" to "new", "remove" to null, "add" to "z"))
         val config = acpSettings.resolveIntent(intent, epoch, null)?.providerConfig
         assertEquals(acp.copy(configOverrides = mapOf("keep" to "x", "change" to "new", "add" to "z")), config)
         assertNull(testSettings.resolveIntent(intent, epoch, null))
         assertEquals(
-            acpSettings.resolveIntent(Patch.AcpOptions(mapOf("remove" to null)), epoch, null),
-            acpSettings.resolveIntent(Patch.AcpOption("remove", null), epoch, null),
+            acp.copy(configOverrides = acp.configOverrides - "remove"),
+            acpSettings.resolveIntent(AcpOptions(mapOf("remove" to null)), epoch, null)?.providerConfig,
         )
     }
 }

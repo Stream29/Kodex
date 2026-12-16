@@ -74,7 +74,6 @@ public class ResponsesLlmProvider(
     private val client: OpenAiClient,
     private val toolSpecs: List<ToolSpec> = emptyList(),
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
-    @Suppress("UNUSED_PARAMETER") environmentNames: () -> Map<String, String> = { emptyMap() },
     private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
     private val prefixSource: AgentContextPrefixSource? = null,
     private val clock: Clock = Clock.System,

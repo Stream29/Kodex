@@ -29,24 +29,11 @@ kotlin {
                 api(project(":tool-spawn-terminal-contract"))
                 api(project(":openai-models"))
                 api(libs.kotlinx.schema.json)
-                api(project(":utils-shell-client"))
-                api(libs.kotlinx.coroutines.core)
-                api(libs.kotlinx.io.core)
             }
         }
-        commonMain.dependencies {
-            implementation(libs.kotlin.logging)
-        }
-        nativeMain.dependencies {
-            implementation(project(":utils-shell-client-system"))
-        }
-        jvmMain.dependencies {
-            implementation(project(":utils-shell-client-system"))
-            implementation("org.slf4j:slf4j-api:${libs.versions.slf4j.get()}")
-        }
         commonTest.dependencies {
+            implementation(project(":utils-shell-client-system"))
             implementation(libs.kotlinx.coroutines.core)
-            implementation(libs.kotlinx.coroutines.test)
             implementation(libs.kotlinx.serialization.json)
         }
     }

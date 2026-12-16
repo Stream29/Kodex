@@ -1,7 +1,6 @@
 @file:OptIn(
     ExperimentalCoroutinesApi::class,
     kotlin.time.ExperimentalTime::class,
-    kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
 )
 
 package io.github.stream29.kodex.app.cloudbackend
@@ -12,7 +11,6 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
@@ -27,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
@@ -103,9 +102,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.decrementAndFetch
-import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -245,10 +241,10 @@ public class CloudEnvironmentRuntimeBridge(
         availableShellsProvider = base.availableShellsProvider ?: shellRepository?.let { repository ->
             { environmentId -> readAvailableShellNames(repository, environmentId) }
         },
-        additionalToolSpecs = base.additionalToolSpecs,
-        toolSetFactory = { state, dependencies, invocationId ->
-            base.toolSetFactory?.invoke(state, dependencies, invocationId)
-                ?: createRemoteToolSet(state, invocationId, dependencies.clock)
+        additionalToolSpecs = (base.additionalToolSpecs + SpawnTerminalTools.spec).distinct(),
+        toolSetFactory = { storage, dependencies, invocationId ->
+            base.toolSetFactory?.invoke(storage, dependencies, invocationId)
+                ?: createRemoteToolSet(storage, invocationId, dependencies.clock)
         },
         acpProviderFactory = { agentId, cwd, config, dependencies ->
             base.acpProviderFactory?.create(agentId, cwd, config, dependencies)
@@ -261,24 +257,21 @@ public class CloudEnvironmentRuntimeBridge(
             base.remoteContextProvider?.invoke(agentId, cwd, sources)
                 ?: provideRemoteContext(agentId, cwd, sources)
         },
-        registeredEnvironmentNames = {
-            currentHub()?.environments?.value.orEmpty().associate { it.environmentId.value to it.displayName }
-        },
         providerResolver = base.providerResolver,
         resolveResponses = base.resolveResponses,
         modelResolver = base.modelResolver,
     )
 
     internal fun createRemoteToolSet(
-        state: KodexAgentState,
+        storage: KodexAgentStorage,
         invocationId: String,
         clock: Clock,
     ): Pair<List<Tool>, SpawnTerminalClient> {
-        val agentId = checkNotNull(state.storage.agentId) { "Remote execution requires a stored agent." }
-        val workspaceStorage = state.storage as? PostgresAgentStorage
+        val agentId = checkNotNull(storage.agentId) { "Remote execution requires a stored agent." }
+        val workspaceStorage = storage as? PostgresAgentStorage
         val targetProvider: suspend () -> RemoteWorkspaceTarget = {
             val workspace = workspaceStorage?.getWorkspace()
-                ?: state.storage.getSettingsAt(state.storage.latestIndex()).cwd
+                ?: storage.getSettingsAt(storage.latestIndex()).cwd
             val environmentId = EnvironmentId(workspace.environmentId)
             val gateway = currentHub()?.let { hub ->
                 RemoteEnvironmentExecutionGateway(
@@ -299,12 +292,6 @@ public class CloudEnvironmentRuntimeBridge(
         val tools = listOf(
             RemoteApplyPatchTool(targetProvider),
             createRemoteReadMediaTool(targetProvider),
-            object : Tool {
-                override val spec = SpawnTerminalTools.spec
-                override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool =
-                    error("spawn_terminal is handled in two phases by the runtime.")
-                override fun close() = spawnTerminalClient.close()
-            },
         )
         return tools to spawnTerminalClient
     }
@@ -527,14 +514,10 @@ internal class RemoteSpawnTerminalClient(
     private val clock: Clock = Clock.System,
     private val databaseProvider: () -> PostgresDatabase? = { null },
 ) : SpawnTerminalClient {
-    private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val emptySessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> =
         MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap()).asStateFlow()
 
     override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = emptySessions
-
-    override val hasActiveResidencyClaim: Boolean
-        get() = inFlightStarts.load() > 0
 
     private fun terminalStore(): EnvironmentTerminalStore =
         terminalStoreProvider() ?: throw SpawnTerminalToolException("Terminal storage is unavailable.")
@@ -551,8 +534,7 @@ internal class RemoteSpawnTerminalClient(
         dispatchTicket: String,
         prepareDeadline: Instant?,
     ): SpawnTerminalStart {
-        inFlightStarts.incrementAndFetch()
-        try {
+        return run {
             val store = terminalStore()
             val db = databaseProvider()
             val deadlineMs = prepareDeadline?.toEpochMilliseconds() ?: when (val state = db?.readDynamicTerminalState(terminalId)) {
@@ -681,9 +663,7 @@ internal class RemoteSpawnTerminalClient(
             } else {
                 null
             }
-            return SpawnTerminalStart(terminalId, immediate)
-        } finally {
-            inFlightStarts.decrementAndFetch()
+            SpawnTerminalStart(terminalId, immediate)
         }
     }
 

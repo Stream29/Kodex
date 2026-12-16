@@ -26,7 +26,7 @@ import kotlin.test.assertTrue
 
 val turnModelsSerializationTest by testSuite {
     test("queued sparse Responses choices retain omission and raw effort identity") {
-        val patch = ExecutionConfigurationIntent.Patch.Responses(
+        val patch = ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch(
             providerId = "gateway", reasoningEffort = ReasoningEffort.Custom("ultra"),
         )
         val command = TurnControl.ReconfigureExecution("select", RevertClock(2), patch)
@@ -160,7 +160,7 @@ val turnModelsSerializationTest by testSuite {
     }
 
     test("Workspace round-trips as an execution configuration intent") {
-        val patch = ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("env-2", "/repo"))
+        val patch = ExecutionConfigurationIntent.Workspace(AgentCwd("env-2", "/repo"))
         val serializer = ExecutionConfigurationIntent.serializer()
         val encoded = TurnControlJson.encodeToString(serializer, patch)
         val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
@@ -173,7 +173,7 @@ val turnModelsSerializationTest by testSuite {
     }
 
     test("AcpOptions round-trips set and unset overrides in one patch") {
-        val patch = ExecutionConfigurationIntent.Patch.AcpOptions(
+        val patch = ExecutionConfigurationIntent.RunnerPatch.AcpOptions(
             mapOf("model" to "new-model", "old-override" to null),
         )
         val serializer = ExecutionConfigurationIntent.serializer()

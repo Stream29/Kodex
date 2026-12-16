@@ -496,6 +496,7 @@ val frontendHttpFoundationTest by testSuite(
                 ).use { turns ->
                     lateinit var persistence: BackendPersistence
                     withBackendServicesWithPersistence(
+                        providerRepository = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository(),
                         settingsPersistence = PostgresUnifiedSettingsPersistence(f.database, f.redis, f.admissionNamespace),
                         clock = Clock.System,
                         turnStore = turns,

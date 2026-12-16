@@ -44,7 +44,6 @@ import kotlin.time.Duration
 private val AcpHandleLogger = KotlinLogging.logger {}
 private const val CancelWriteTimeoutMs = 3_000L
 private const val CancelTotalBudgetMs = 8_000L
-private const val MaxNormalizedAskCalls = 256
 private val FastCancelBackoffMs = longArrayOf(0L, 100L, 600L, 1_800L)
 private val SteadyCancelBackoffMs = longArrayOf(0L, 1_200L, 3_500L)
 
@@ -185,12 +184,11 @@ internal class AcpPromptAttempt(val host: ProviderHost, val epoch: io.github.str
 /** A single reusable ACP binding; the registry owns its lifetime independently of Agent residency. */
 public class AcpBridgeHandle(
     private val scope: CoroutineScope,
-    private val agentId: AgentId?,
+    private val agentId: AgentId,
     private val configService: AcpClientConfigService,
     private val envProvider: AcpEnvironmentBridgeProvider,
     private val injectKodexSystemPrompt: Boolean = true,
-    private val loadAgentPath: suspend () -> List<Int> = { listOfNotNull(agentId?.value) },
-    private val registryManaged: Boolean = false,
+    private val loadAgentPath: suspend () -> List<Int> = { listOf(agentId.value) },
     private val expectedGeneration: Long? = null,
     private val monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
@@ -204,7 +202,7 @@ public class AcpBridgeHandle(
     private class Process(
         val environmentId: String,
         var generation: Long?,
-        val invocationId: String?,
+        val invocationId: String,
         var attachJob: Job?,
     ) {
         var transport: AcpTransport? = null
@@ -219,10 +217,9 @@ public class AcpBridgeHandle(
     private var process: Process? = null
     private var retired = false
     private var retiredInterruption: RecoverableTurnInterruptionException? = null
-    private val normalizedAskCalls = LinkedHashSet<Pair<String, String>>()
 
     private class LiveAttachment(
-        val invocationId: String?,
+        val invocationId: String,
         val attachmentGeneration: Long,
         val client: AcpClientConfig,
         val generation: Long,
@@ -241,8 +238,8 @@ public class AcpBridgeHandle(
     }
 
     private class ActiveUpdateHandler(
-        val attachmentIdentity: Any?,
-        val gate: AcpV1Bridge.PromptRpcGate?,
+        val attachmentIdentity: Any,
+        val gate: AcpV1Bridge.PromptRpcGate,
         val handler: suspend (AcpV1SessionUpdate) -> Unit,
     )
 
@@ -255,26 +252,6 @@ public class AcpBridgeHandle(
 
     private val mutableSessionConfig = MutableStateFlow<AcpSessionConfigSnapshot?>(null)
     public val sessionConfig: StateFlow<AcpSessionConfigSnapshot?> = mutableSessionConfig.asStateFlow()
-
-    internal fun hasNormalizedAskCall(externalSessionId: String, callId: String): Boolean =
-        synchronized(attachmentStateLock) { (externalSessionId to callId) in normalizedAskCalls }
-
-    internal fun markNormalizedAskCall(externalSessionId: String, callId: String) {
-        synchronized(attachmentStateLock) {
-            normalizedAskCalls.add(externalSessionId to callId)
-            if (normalizedAskCalls.size > MaxNormalizedAskCalls) normalizedAskCalls.remove(normalizedAskCalls.first())
-        }
-    }
-
-    public fun setUpdateHandler(handler: (suspend (AcpV1SessionUpdate) -> Unit)?) {
-        synchronized(attachmentStateLock) {
-            if (handler == null) {
-                if (activeUpdateHandler?.gate == null) activeUpdateHandler = null
-            } else {
-                activeUpdateHandler = ActiveUpdateHandler(attachmentIdentity = null, gate = null, handler = handler)
-            }
-        }
-    }
 
     private fun registerPromptUpdateHandler(
         identity: Any,
@@ -603,7 +580,7 @@ public class AcpBridgeHandle(
         val attempt = Process(
             environmentId = clientConfig.environmentId,
             generation = env.generation,
-            invocationId = if (registryManaged && agentId != null) UUID.randomUUID().toString() else null,
+            invocationId = UUID.randomUUID().toString(),
             attachJob = currentCoroutineContext()[Job],
         )
         synchronized(attachmentStateLock) {
@@ -671,12 +648,9 @@ public class AcpBridgeHandle(
         suspend fun executeColdAttachWork(): ColdAttachWorkResult {
             // Never mutate this.attachment, never call publishConfig, and never set delivered = true
             // inside the timed cold-attach work block.
-            val invocationId = attempt.invocationId
-            val (generation, transport) = if (agentId != null && invocationId != null) {
-                envProvider.openTransport(clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId, invocationId)
-            } else {
-                envProvider.openTransport(clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId)
-            }
+            val (generation, transport) = envProvider.openTransport(
+                clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId, attempt.invocationId,
+            )
             openedTransport = transport
             val accepted = synchronized(attachmentStateLock) {
                 if (retired || process !== attempt || generation in attempt.disconnectedDuringOpen ||
@@ -710,8 +684,7 @@ public class AcpBridgeHandle(
                         val matchesAttachment = active != null && active.identity === identity &&
                             active.externalSessionId == update.externalSessionId
                         val matchesRegistration = registered != null &&
-                            (registered.attachmentIdentity == null || registered.attachmentIdentity === identity) &&
-                            (registered.gate == null || !registered.gate.isSealed())
+                            registered.attachmentIdentity === identity && !registered.gate.isSealed()
                         if (matchesAttachment && matchesRegistration) registered.handler else null
                     }
                     if (handler != null) {
@@ -964,10 +937,10 @@ public class AcpBridgeHandle(
                 pendingFallbackParts = initialPendingFallbackParts,
                 lastDeliveredRuntimeState = null,
             )
-            if (envProvider is AcpBridgeDirectory && active.invocationId != null) {
+            if (envProvider is AcpBridgeDirectory) {
                 envProvider.publishAttachment(
                     LiveAcpAttachment(
-                        checkNotNull(agentId), active.invocationId, clientConfig.environmentId,
+                        agentId, active.invocationId, clientConfig.environmentId,
                         ready.generation, active.attachmentGeneration,
                     ),
                 )
@@ -1218,7 +1191,7 @@ public class AcpBridgeHandle(
                 if (attempt != null) {
                     withContext(NonCancellable) {
                         attempt.opened = attempt.host.openAcpPromptScope(
-                            checkNotNull(invocation), active.attachmentGeneration, attempt.epoch,
+                            invocation, active.attachmentGeneration, attempt.epoch,
                         )
                     }
                     if (attempt.opened == null) return@promptFenced false
@@ -1981,7 +1954,7 @@ public class AcpBridgeHandle(
             if (retired || process?.invocationId != invocationId || current.invocationId != invocationId ||
                 current.client.environmentId != envId || current.generation != generation || !isAttachmentCurrent(current)
             ) return@synchronized null
-            LiveAcpAttachment(checkNotNull(agentId), invocationId, envId, generation, current.attachmentGeneration)
+            LiveAcpAttachment(agentId, invocationId, envId, generation, current.attachmentGeneration)
         }
 
     internal fun hasLiveProcess(invocationId: String, environmentId: String, generation: Long): Boolean =

@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -55,6 +56,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationW
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.computeAcpColdStartPlan
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -789,6 +791,7 @@ public class AcpLlmProvider internal constructor(
         @Volatile private var cursorQuarantined = false
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
+        private var persistedAskCallIds: Set<String>? = null
         private val text = StringBuilder()
         private var part: Part? = null
         private var pendingAlert: PendingAlert? = null
@@ -1349,11 +1352,19 @@ public class AcpLlmProvider internal constructor(
         }
 
         private suspend fun applyToolUpdate(callId: String, obj: JsonObject) {
-            if (handle.hasNormalizedAskCall(cursor.externalSessionId, callId)) {
+            if (callId in settledToolCalls) return
+            // Late tool_call_update frames may carry only the ID, even after reconnecting.
+            val persistedAsks = persistedAskCallIds ?: host.storage.getAskUsersAt(Int.MAX_VALUE)
+                .mapNotNullTo(HashSet()) { entry ->
+                    (entry.source as? AskUserSource.AcpNative)
+                        ?.takeIf { it.externalSessionId == cursor.externalSessionId }
+                        ?.toolCallId
+                }.also { persistedAskCallIds = it }
+            if (callId in persistedAsks) {
                 hasNativeAsk = true
+                settledToolCalls.add(callId)
                 return
             }
-            if (callId in settledToolCalls) return
             flush(finalMessage = false)
             val call = toolCalls[callId]
             val merged = JsonObject(call?.payload.orEmpty() + obj)
@@ -1367,8 +1378,9 @@ public class AcpLlmProvider internal constructor(
                         toolCalls[callId] = ToolCall(merged, previous)
                     } else {
                         host.requireActiveTurn()
-                        host.createAskUser(args, AskUserDeliveryMode.SteerTurn)
-                        handle.markNormalizedAskCall(cursor.externalSessionId, callId)
+                        host.createAskUser(
+                            args, AskUserDeliveryMode.SteerTurn, AskUserSource.AcpNative(cursor.externalSessionId, callId),
+                        )
                         hasNativeAsk = true
                         finishToolCall(callId, previous, null)
                     }

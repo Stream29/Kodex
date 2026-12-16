@@ -136,7 +136,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 assertEquals(StopResult.LeaseChanged, submission.stop(agentId, TurnLeaseId("old")))
                 assertEquals(StopResult.Requested, submission.stop(agentId, leaseId))
                 assertEquals(queued, store.listControlsWithVersion(agentId))
-                assertFailsWith<TurnCancellingException> { store.claimHead(agentId, leaseId) }
+                assertFailsWith<TurnCancellingException> { store.peekHeadEntry(agentId, leaseId) }
 
                 val second = TurnControl.Steer("second", events = listOf(userMessage("second queued input")))
                 submission.submitControl(agentId, second)
@@ -348,19 +348,16 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val agents = WakeupTestAgents(rootAgent(agentId)) { id -> storage.takeIf { id == agentId } }
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 1_000L }, onWakeup = { wakeups += it }).use { store ->
-                val bus = AgentEventBus(agents, store, answerTransaction = { _, _, _, _ ->
-                    error("These events must not use the ask-answer transaction")
-                })
+                val controls = AgentControlSubmission(agents, store)
                 val content = listOf(ContentItem.InputText("queued"))
-                bus.submitUserMessage(missingId, emptyList())
-                assertFailsWith<IllegalArgumentException> { bus.submitUserMessage(missingId, content) }
-                bus.submitUserMessage(agentId, content)
+                assertFailsWith<IllegalArgumentException> { controls.submitSteer(missingId, StableUserMessage(content)) }
+                controls.submitSteer(agentId, StableUserMessage(content))
                 val schedule = ownerControl(agentId, DynamicEventId.Fired(7L, 1L), head.revertClock, StableScheduleEvent(7L, "nightly"))
                 val completion = completionControl(agentId, childId, head.revertClock)
                 for (control in listOf(schedule, completion)) {
                     assertEquals(
                         ControlAdmission.Accepted,
-                        bus.controlSubmission.submitControl(agentId, control, ControlDeduplicationScope.System),
+                        controls.submitControl(agentId, control, ControlDeduplicationScope.System),
                     )
                 }
 

@@ -24,6 +24,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -409,7 +410,7 @@ val httpFrontendAcpTest by testSuite {
             fixture.controls.first { it.commands.isNotEmpty() }
             assertFalse(runtimeChange.isCompleted)
             val request = fixture.switches.single()
-            assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "new-model"), request.intent)
+            assertEquals(RunnerPatch.AcpOptions(mapOf("model" to "new-model")), request.intent)
             assertEquals(RevertClock(1L), request.targetEpoch)
             fixture.rejectLatest()
             val rejected = assertIs<RuntimeConfigurationResult.Rejected>(runtimeChange.await())
@@ -435,8 +436,8 @@ val httpFrontendAcpTest by testSuite {
             runtime.updateModelConfiguration(provider.providerId, provider.model, provider.reasoningEffort, ServiceTier.Fast)
             assertEquals(
                 listOf(
-                    ExecutionConfigurationIntent.Patch.ReasoningOptions(runner.reasoning.copy(effort = ReasoningEffort.XHigh)),
-                    ExecutionConfigurationIntent.Patch.Tier(ServiceTier.Fast),
+                    RunnerPatch.ResponsesPatch(reasoningEffort = ReasoningEffort.XHigh),
+                    RunnerPatch.ResponsesPatch(serviceTier = ServiceTier.Fast),
                 ),
                 fixture.switches.map { it.intent },
             )

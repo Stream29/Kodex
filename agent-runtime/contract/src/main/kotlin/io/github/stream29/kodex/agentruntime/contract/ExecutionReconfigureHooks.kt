@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentruntime.contract
 
-import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 public interface ExecutionReconfigureHooks {
     /** Resolve a sparse entry from ACP when there is no Responses binding to inherit. */
     public suspend fun resolveResponsesEntry(
-        patch: ExecutionConfigurationIntent.Patch.Responses,
+        patch: ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch,
     ): AgentProviderConfig.Responses? = null
 
     /**
@@ -34,7 +34,7 @@ public interface ExecutionReconfigureHooks {
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
         explicit: ResponsesExplicitFields,
-        responsesOptions: ResponsesExecutionOptions?,
+        responsesOptions: AgentRunnerSettings.Responses?,
     ): Validation
 
     /**
@@ -67,7 +67,7 @@ public interface ExecutionReconfigureHooks {
         public data class Accepted(
             public val normalizedCwd: AgentCwd,
             public val normalizedConfig: AgentProviderConfig,
-            public val normalizedResponsesOptions: ResponsesExecutionOptions? = null,
+            public val normalizedResponsesOptions: AgentRunnerSettings.Responses? = null,
             /**
              * Releases the host admission guard. If non-null, the caller must invoke this exactly
              * once in `finally` after the commit attempt or on any earlier exit. Must not throw.
@@ -101,7 +101,7 @@ public interface ExecutionReconfigureHooks {
             targetConfig: AgentProviderConfig,
             continuation: ContinuationCursor?,
             explicit: ResponsesExplicitFields,
-            responsesOptions: ResponsesExecutionOptions?,
+            responsesOptions: AgentRunnerSettings.Responses?,
         ): Validation = Validation.Accepted(targetCwd, targetConfig, responsesOptions)
     }
 }

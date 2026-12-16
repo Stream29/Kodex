@@ -64,7 +64,6 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
         turnStore = turnStore,
         remoteContextProvider = remoteContextProvider,
         additionalToolSpecs = additionalToolSpecs,
-        registeredEnvironmentNames = registeredEnvironmentNames,
         providerResolver = providerResolver,
         modelResolver = modelResolver,
         acpProviderFactory = acpProviderFactory,

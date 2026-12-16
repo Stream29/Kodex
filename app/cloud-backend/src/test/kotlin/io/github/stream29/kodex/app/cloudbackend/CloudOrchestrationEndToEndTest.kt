@@ -632,14 +632,12 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(listOf("after reconnect"), prompt.businessTexts)
 
                         ctx.services.shutdownSessions()
-                        assertTrue(ctx.services.sessionRepository.openSessions.value.isEmpty())
                         // The registry owns the active bridge independently of session residency.
                         ctx.acpBridges.close()
                         assertEquals(opened.bridgeId, replacement.bridgeCloses.receive().bridgeId)
                     }
                 }
             }
-            assertTrue(cloud.services.sessionRepository.openSessions.value.isEmpty())
             assertNull(cloud.handle.environmentHub.activeGeneration(environmentId))
         }
     }
@@ -1237,13 +1235,11 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                             assertEquals(envAlphaId.value, fe1.agent.currentSettings(it).cwd.environmentId)
                         }
                     }
-                    val sessionOwner = ctx.services.sessionRepository.open(sessionId)
-
                     val gatewayAlpha = RemoteEnvironmentExecutionGateway(
                         hub = ctx.handle.environmentHub,
                         environmentId = envAlphaId,
                         agentId = sessionId,
-                        invocationId = sessionOwner.runtime.invocationId,
+                        invocationId = fixtureInvocation(sessionId),
                     )
                     val gatewayBeta = RemoteEnvironmentExecutionGateway(
                         hub = ctx.handle.environmentHub,

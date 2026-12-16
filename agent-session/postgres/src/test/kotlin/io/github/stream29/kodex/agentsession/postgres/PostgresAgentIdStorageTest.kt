@@ -112,48 +112,41 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         val rootId = repository.create(TestCwd, TestProvider)
                         assertTrue(repository.isRootAgent(rootId))
-                        val root = repository.open(rootId)
-                        assertEquals(rootId, root.runtime.agentId)
+                        checkNotNull(repository.newRuntime(rootId))
                         val childId = repository.createChild(rootId, TestCwd, TestProvider).agentId
                         assertFalse(repository.isRootAgent(childId))
                         assertFalse(repository.isRootAgent(AgentId(9999)))
 
-                        val owners = coroutineScope { List(4) { async { repository.openAgent(childId) } }.awaitAll() }
-                        val child = checkNotNull(owners.first())
-                        owners.forEach { assertSame(child, it) }
-                        assertEquals(rootId, child.rootAgentId)
-                        assertSame(root, repository.openAgent(rootId))
+                        val runners = coroutineScope { List(4) { async { checkNotNull(repository.newRuntime(childId)) } }.awaitAll() }
+                        assertEquals(4, runners.toSet().size)
+                        assertEquals(rootId, repository.getAgentRecord(childId)?.rootAgentId)
+                        val child = checkNotNull(repository.openAgentStorage(childId) {})
 
                         assertFailsWith<IllegalArgumentException> { repository.getEntry(childId) }
-                        assertFailsWith<IllegalArgumentException> { repository.open(childId) }
                         assertFailsWith<IllegalArgumentException> { repository.delete(childId) }
-                        assertFailsWith<IllegalArgumentException> { repository.closeSession(childId) }
 
-                        (child.storage as PostgresAgentStorage).initialize(settings("child"))
+                        child.initialize(settings("child"))
                         val turnStore = repository.turnStore
                         val steer = TurnControl.Steer(
                             commandId = "keep-child-running",
-                            targetEpoch = child.storage.currentHead().revertClock,
+                            targetEpoch = child.currentHead().revertClock,
                             events = listOf(StableUserMessage(listOf(ContentItem.InputText("Keep this child running")))),
                         )
                         check(turnStore.enqueueControl(childId, steer) == ControlAdmission.Accepted)
                         coroutineScope {
-                            val turn = launch { child.runtime.drainControls() }
+                            val turn = launch { runners.first().drainControls() }
                             withTimeout(5.seconds) { running.await() }
                             val lease = checkNotNull(turnStore.getTurnState(childId) as? TurnState.Active)
                             assertFalse(repository.getEntry(rootId).running)
                             assertFalse(repository.listEntries().single().running)
                             assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(rootId) }
                             assertEquals(childId, repository.getAgentRecord(childId)?.agentId)
-                            repository.closeSession(rootId)
-                            assertSame(child, repository.openSessions.value[childId])
                             assertTrue(turn.isActive)
                             check(turnStore.signalCancel(childId, lease.leaseId) == StopResult.Requested)
                             withTimeout(5.seconds) { turn.join() }
                         }
                         repository.delete(rootId)
-                        assertNull(repository.openAgent(childId))
-                        assertTrue(repository.openSessions.value.isEmpty())
+                        assertNull(repository.newRuntime(childId))
                     }
                 }
             } finally {
@@ -183,13 +176,10 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         assertEquals(StoredAgent(AgentId(90), AgentId(90), null, false), repository.getAgentRecord(AgentId(90)))
                         assertEquals(StoredAgent(AgentId(12), AgentId(12), null, false), repository.getAgentRecord(AgentId(12)))
-                        assertTrue(repository.openSessions.value.isEmpty())
                         assertNull(repository.getAgentRecord(AgentId(91)))
-                        val root = repository.open(AgentId(90))
-                        assertEquals(AgentId(90), root.runtime.agentId)
-                        val rootStorage = root.storage as PostgresAgentStorage
+                        val rootStorage = checkNotNull(repository.openAgentStorage(AgentId(90)) {})
                         rootStorage.initialize(settings("real root"))
-                        (repository.open(AgentId(12)).storage as PostgresAgentStorage).initialize(settings("unrelated root"))
+                        checkNotNull(repository.openAgentStorage(AgentId(12)) {}).initialize(settings("unrelated root"))
                         repository.renameSession(AgentId(90), "real root")
                         repository.renameSession(AgentId(12), "unrelated root")
                         val child = repository.createChild(AgentId(90), TestCwd, TestProvider)
@@ -219,21 +209,21 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         val forkId = checkNotNull(
                             repository.createAgentFork(AgentId(90), untilExclusive = null),
                         ).rootAgentId
-                        val fork = repository.open(forkId)
+                        val fork = checkNotNull(repository.openAgentStorage(forkId) {})
                         assertEquals(AgentId(94), forkId)
-                        assertEquals(AgentId(94), fork.runtime.agentId)
-                        assertEquals("real root", fork.storage.getSettingsAt(0).name)
+                        assertEquals(AgentId(94), fork.agentId)
+                        assertEquals("real root", fork.getSettingsAt(0).name)
                         assertEquals("[fork] real root", repository.getSessionName(forkId))
-                        assertTrue(fork.storage.getCommitExact(before, AgentCommitType.IndexTypes).isEmpty())
-                        assertTrue(fork.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes).isEmpty())
-                        assertEquals(creation, root.storage.getCommitExact(spawnAt, AgentCommitType.IndexTypes).single().commit)
+                        assertTrue(fork.getCommitExact(before, AgentCommitType.IndexTypes).isEmpty())
+                        assertTrue(fork.getCommitExact(spawnAt, AgentCommitType.IndexTypes).isEmpty())
+                        assertEquals(creation, rootStorage.getCommitExact(spawnAt, AgentCommitType.IndexTypes).single().commit)
                         val allTypes = AgentCommitType.IndexTypes + AgentCommitType.WorkTypes
                         for (retained in listOf(packedAt, completedAt, after)) {
-                            val source = root.storage.getCommitExact(retained, allTypes).map { it.commit }
+                            val source = rootStorage.getCommitExact(retained, allTypes).map { it.commit }
                             assertTrue(source.isNotEmpty())
-                            assertEquals(source, fork.storage.getCommitExact(retained, allTypes).map { it.commit })
+                            assertEquals(source, fork.getCommitExact(retained, allTypes).map { it.commit })
                         }
-                        assertEquals(compaction, fork.storage.getCommitExact(packedAt, AgentCommitType.IndexTypes).single().commit)
+                        assertEquals(compaction, fork.getCommitExact(packedAt, AgentCommitType.IndexTypes).single().commit)
                         assertEquals(listOf(AgentId(12), AgentId(90), AgentId(94)), repository.listEntries().map { it.rootAgentId })
                         repository.getEntry(AgentId(90)).archive()
                         assertTrue(repository.getEntry(AgentId(90)).lifecycle.isArchived)
@@ -273,11 +263,10 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 withTestDependencies { dependencies ->
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         val agentId = repository.create(TestCwd, TestProvider)
-                        val source = repository.open(agentId).storage as PostgresAgentStorage
+                        val source = checkNotNull(repository.openAgentStorage(agentId) {})
                         source.initialize(settings("initial settings"))
                         val beyond = source.append(source.getSettingsAt(0).copy(name = "beyond the boundary"))
                         val frontier = source.currentMainTrackFrontier()
-                        repository.closeSession(agentId)
                         db.transaction {
                             AgentCommitsTable.update({
                                 (AgentCommitsTable.agentId eq agentId.value) and (AgentCommitsTable.commitIndex eq beyond)
@@ -285,7 +274,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                                 it[commitIndex] = 5
                             }
                         }
-                        val reopened = repository.open(agentId).storage as PostgresAgentStorage
+                        val reopened = checkNotNull(repository.openAgentStorage(agentId) {})
                         // Advance the revert clock without deleting the sparse history.
                         val current = reopened.revertTo(frontier.revertClock, frontier.turnClock, commitIndex = 5)
                         assertFailsWith<RevertClockMismatchException> {
@@ -296,7 +285,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                             repository.createAgentFork(agentId, untilExclusive = 4, expectedRevertClock = current.revertClock),
                         )
                         assertEquals("initial settings", fork.boundarySettings.name)
-                        val target = repository.open(fork.rootAgentId).storage
+                        val target = checkNotNull(repository.openAgentStorage(fork.rootAgentId) {})
                         assertEquals(0, target.latestIndex())
                         assertEquals("initial settings", target.getSettingsAt(0).name)
                         assertEquals("beyond the boundary", reopened.getSettingsAt(5).name)

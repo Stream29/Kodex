@@ -621,10 +621,6 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
         val change = CliAgentConfigChange(parsed.cwd, parsed.providerId, parsed.model, parsed.reasoningEffort,
             parsed.serviceTier, parsed.acpClientConfigId, overrides)
-        if (change.hasAcpOptions && change.hasResponsesOptions) cliUsage("Responses and ACP options are mutually exclusive.")
-        if (change.cwd == null && !change.hasAcpOptions && !change.hasResponsesOptions) {
-            cliUsage("Provide at least one execution configuration change.")
-        }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "preflight", successStatus = HttpStatusCode.Accepted) {
             val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change)
             buildJsonObject {

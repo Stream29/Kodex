@@ -216,18 +216,6 @@ public interface TurnStore : AutoCloseable {
     ): Boolean = false
 
     /**
-     * Takes a candidate observation under the exact active lease. This does not reserve or remove
-     * the command. Null means no eligible candidate; lease loss or cancellation are distinct.
-     * @throws TurnInvalidException if the lease no longer owns the slot.
-     * @throws TurnCancellingException if the lease is cancelling.
-     */
-    public suspend fun claimHead(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        selection: ControlSelection = ControlSelection.Head,
-    ): ControlClaim?
-
-    /**
      * Under the exact live, non-cancelling lease, atomically checks the FIFO version and the
      * selected command ID, removes that command, increments the version, and notifies observers.
      * A changed version or candidate returns `false`; reload the snapshot before retrying.
@@ -251,13 +239,7 @@ public interface TurnStore : AutoCloseable {
         leaseId: TurnLeaseId,
         selection: ControlSelection = ControlSelection.Head,
         allowCancellingForFailTurn: Boolean = false,
-    ): PeekedControlEntry? = claimHead(agentId, leaseId, selection)?.let { claim ->
-        PeekedControlEntry(
-            entry = QueuedControlEntry.Valid(claim.rawToken, claim.index, claim.control, claim.sealedScope),
-            version = claim.version,
-            selection = claim.selection,
-        )
-    }
+    ): PeekedControlEntry?
 
     /**
      * Atomically removes one exact queued element identified by [rawToken] while [leaseId] still

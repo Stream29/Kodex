@@ -144,6 +144,7 @@ private suspend fun withRevocationPeer(
         val bridge = CloudEnvironmentRuntimeBridge(dispatcher = lease.database.ioDispatcher, sharedRedis = redis)
         RedisTurnStore(redis, keyPrefix = lease.turnKeyPrefix, wakeupStreamKey = lease.wakeupStreamKey).use { turns ->
             withBackendServicesWithPersistence(
+                providerRepository = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository(),
                 settingsPersistence = PostgresUnifiedSettingsPersistence(lease.database, redis, lease.commandAdmissionNamespace),
                 createLoginClient = { StubOpenAiLoginClient },
                 createClient = {

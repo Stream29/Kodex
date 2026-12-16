@@ -23,7 +23,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentConfigChange
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationRejected
 import io.github.stream29.kodex.app.cloudbackend.cli.core.canBeUnqualifiedCwd
@@ -204,20 +206,24 @@ internal class CloudCliBackend(
         val head = storage.currentHead()
         val previous = storage.getSettingsAt(head.headIndex)
         val old = previous.runner.providerConfig
-        val cwd = change.cwd?.let { raw ->
+        val workspace = change.cwd?.let { raw ->
+            if (canBeUnqualifiedCwd(raw)) return@let ExecutionWorkspace(raw)
             val named = parseQualifiedCwd(raw)
-            if (named == null) previous.cwd.copy(path = raw)
-            else when (val match = environmentBridge.getEnvironments().filterNot(::isTombstoneEnvironment)
+                ?: throw CliOperationRejected("InvalidWorkspace", "Expected <env_name>:<path> or a nonblank path.")
+            when (val match = environmentBridge.getEnvironments().filterNot(::isTombstoneEnvironment)
                 .matchCwdEnvironment(named.environmentName) { it.displayName }) {
-                is CwdEnvironmentMatch.Unique -> AgentCwd(match.environment.environmentId.value, named.path)
-                CwdEnvironmentMatch.Unknown -> if (canBeUnqualifiedCwd(raw)) previous.cwd.copy(path = raw)
-                    else throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
+                is CwdEnvironmentMatch.Unique -> ExecutionWorkspace(named.path, match.environment.environmentId.value)
+                CwdEnvironmentMatch.Unknown ->
+                    throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
                 CwdEnvironmentMatch.Ambiguous ->
                     throw CliOperationRejected("InvalidWorkspace", "Ambiguous environment '${named.environmentName}'.")
             }
+        }
+        val preflightCwd = workspace?.let {
+            if (it.path.isBlank()) throw CliOperationRejected("InvalidWorkspace", "Working directory is blank.")
+            AgentCwd(it.environmentId ?: previous.cwd.environmentId, it.path)
         } ?: previous.cwd
-        val responsesPatch = if (change.hasResponsesOptions) ExecutionConfigurationIntent.Patch.Responses(
-            cwd = cwd.takeIf { change.cwd != null },
+        val responsesPatch = if (change.hasResponsesOptions) RunnerPatch.ResponsesPatch(
             providerId = change.providerId,
             model = change.model,
             reasoningEffort = change.reasoningEffort,
@@ -243,23 +249,24 @@ internal class CloudCliBackend(
             findAcpClient = { id -> global.listAcpClientConfigs().firstOrNull { it.id == id } },
             resolveResponses = services.providerStore::resolveResponses,
         )
-        val validated = when (val result = validator.validate(previous, cwd, config)) {
+        val validated = when (val result = validator.validate(previous, preflightCwd, config)) {
             is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
             is Validation.Accepted -> result
         }
         // Preflight never owns the Turn; the worker validates again under its own guard.
         val intent = try {
-            // Keep the caller's path in the intent. The worker owns authoritative normalization,
-            // including resolution against the current workspace for relative same-host paths.
-            val targetCwd = cwd
+            // The preflight snapshot supplies neither the queued workspace base nor sparse defaults.
             when {
-                responsesPatch != null -> responsesPatch
-                !change.hasAcpOptions -> ExecutionConfigurationIntent.Patch.Workspace(targetCwd)
-                change.cwd == null && change.acpClientId == null && change.hasAcpOptions ->
-                    ExecutionConfigurationIntent.Patch.AcpOptions(change.acpOverrides)
+                responsesPatch != null -> workspace?.let { ExecutionConfigurationIntent.Target(it, responsesPatch) }
+                    ?: responsesPatch
+                !change.hasAcpOptions -> ExecutionConfigurationIntent.Workspace(requireNotNull(workspace))
+                change.acpClientId == null -> {
+                    val patch = RunnerPatch.AcpOptions(change.acpOverrides)
+                    workspace?.let { ExecutionConfigurationIntent.Target(it, patch) } ?: patch
+                }
                 else -> {
-                    val target = validated.normalizedConfig as AgentProviderConfig.Acp
-                    ExecutionConfigurationIntent.Target(targetCwd, ExecutionRunnerTarget.Acp(target.clientConfigId, target.configOverrides))
+                    val target = config as AgentProviderConfig.Acp
+                    ExecutionConfigurationIntent.Target(workspace, ExecutionRunnerTarget.Acp(target.clientConfigId, target.configOverrides))
                 }
             }
         } finally {

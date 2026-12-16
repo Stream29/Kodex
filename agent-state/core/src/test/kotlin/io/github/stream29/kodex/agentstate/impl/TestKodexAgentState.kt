@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
@@ -85,13 +84,7 @@ internal suspend fun testResponsesExecution(
     val effectivePrefix = prefixSource ?: EmptyTestPrefixSource
     val host = TestProviderHost(storage, clock).also { it.acquire() }
     val provider = testResponsesProvider(client, toolSpecs, providerResolver, contextBudgetTokens, prefixSource, clock, storeResponses, retryDelay)
-    val state = KodexAgentState(
-        storage,
-        { id, answer -> storage.answerAskUser(id, answer, clock.now()) },
-        AgentStateExecution(provider, host, prefixSource = effectivePrefix),
-        clock,
-    )
-    return TestResponsesExecution(state, provider, host, effectivePrefix)
+    return TestResponsesExecution(provider, host, effectivePrefix)
 }
 
 internal suspend fun <T> withTestExecution(
@@ -110,11 +103,16 @@ internal suspend fun <T> withTestExecution(
 }
 
 internal class TestResponsesExecution(
-    val state: KodexAgentStateContract,
     val provider: ResponsesLlmProvider,
     val host: TestProviderHost,
     private val defaultPrefix: AgentContextPrefixSource = EmptyTestPrefixSource,
 ) {
+    // Existing tests call state operations on their explicitly acquired host.
+    val state: TestProviderHost get() = host
+
+    suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int =
+        host.compactAtSafePoint(provider, defaultPrefix, trigger, reason, phase)
+
     suspend fun request(
         turn: ProviderTurn? = null,
         prefix: AgentContextPrefixSource = defaultPrefix,
@@ -123,7 +121,7 @@ internal class TestResponsesExecution(
 
 internal class TestProviderHost(
     override val storage: MutableKodexAgentStorage,
-    private val clock: Clock = Clock.System,
+    val clock: Clock = Clock.System,
     private val onStreamEvent: (AgentStreamEvent) -> Unit = {},
 ) : ProviderHost {
     private var owner: MainTrackFrontier? = null
@@ -205,8 +203,12 @@ internal class TestProviderHost(
         return storage.replacePendingIfAt(bound.revertClock, bound.turnClock, oldPending, newPending, clock.now())
     }
 
-    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
-        storage.createAskUser(questions, clock.now(), deliveryMode, owner?.revertClock)
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode, source: AskUserSource?,
+    ): AskUserEntry = storage.createAskUser(questions, clock.now(), deliveryMode, owner?.revertClock, source).entry
+
+    suspend fun createAskUser(questions: RequestUserInputArgs): AskUserEntry =
+        createAskUser(questions, AskUserDeliveryMode.SteerTurn)
 
     override suspend fun rollbackAcpContinuationIfPresent(
         externalSessionId: String, created: Boolean, expectedNextWatermark: Int, previousWatermark: Int?,
@@ -307,11 +309,21 @@ internal val KodexAgentSettings.responsesRunner: AgentRunnerSettings.Responses g
 internal suspend fun MutableKodexAgentStorage.appendTestCommits(vararg commits: AgentCommit): Int =
     currentMainTrackFrontier().let { commitIfAt(it.revertClock, it.turnClock, it.mainTrackIndex, commits.toList()) }
 
+internal suspend fun MutableKodexAgentStorage.appendTestSubagentEvent(
+    event: StableSubagentCreatedEvent,
+    clock: Clock = Clock.System,
+) {
+    patchSettingsIfAt(currentHead().revertClock, trailingCommits = listOf(event), timestamp = clock.now()) { null }
+}
+
 internal suspend fun KodexAgentStorage.testState(): AgentState =
     currentMainTrackFrontier().let { getStateAt(it.revertClock, it.mainTrackIndex) }
 
-internal suspend fun KodexAgentStateContract.appendUserMessage(content: List<ContentItem>): Int =
+internal suspend fun TestProviderHost.appendUserMessage(content: List<ContentItem>): Int =
     consumeSteer(listOf(StableUserMessage(content)))
+
+internal suspend fun TestProviderHost.compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
+    storage.compareAndSetSettings(expect, update, clock)
 
 internal fun testStateStorage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(testResponsesSettings())
 internal fun testUserMessage(text: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText(text)))
@@ -339,7 +351,7 @@ internal fun testPendingTool(call: ResponseItem.FunctionCall): PendingReadMedia 
 internal fun testSearchCall() = ResponseItem.ServerToolSearchCall(arguments = buildJsonObject { put("query", "tools") })
 internal fun testSearchOutput() = ResponseItem.ServerToolSearchOutput(id = ResponseItemId("search_output"), status = "completed", tools = emptyList())
 internal suspend fun TestResponsesExecution.manualCompact(): Int =
-    state.compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+    compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
 internal suspend fun KodexAgentStorage.groupAt(index: Int): List<AgentCommit> = getCommitExact(index).map { it.commit }
 internal suspend fun KodexAgentStorage.recordsOf(vararg types: AgentCommitType): List<AgentCommit> =
     getCommitsIn(0..currentHead().headIndex, types.toSet()).map { it.commit }

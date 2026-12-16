@@ -79,7 +79,6 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                 assertFalse(running)
                 assertEquals(TaskSessionStatus.Idle, status)
             }
-            assertTrue(persistence.sessions.openSessions.value.isEmpty())
         }
     }
 

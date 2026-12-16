@@ -478,8 +478,6 @@ internal suspend fun createInitializedUnopenedRootAgent(
     continuation?.invoke(workspace)?.let { cursor ->
         storage.seedCommits(StableContinuation(cursor, storage.cacheNonce()))
     }
-    assertNull(repoA.openSessions.value[agentId], "Node A must not retain a local openSession")
-    assertNull(ctx.nodeB.services.sessionRepository.openSessions.value[agentId], "Node B must not retain a local openSession")
     return agentId
 }
 
@@ -1032,7 +1030,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val inferencesBeforeResume = inferences.get()
             assertTrue(inferencesBeforeResume >= 1)
             assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
-            assertNull(repo.openSessions.value[parent])
 
             // Seed a resumable user prompt and verify explicit interactive resume soft-reopens the child.
             parentStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("unfinished child task"))))
@@ -1062,8 +1059,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(parent, assertNotNull(repo.getAgentRecord(grandchild)).parentAgentId)
             assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
             assertEquals(TurnState.NotActive, turns.getTurnState(parent))
-            assertNull(repo.openSessions.value[parent])
-            assertNull(ctx.nodeB.services.sessionRepository.openSessions.value[parent])
         }
     }
 
@@ -1269,7 +1264,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
                 // Instance A submits with ZERO local openSession.
                 ctx.nodeA.submit(agentId, "hello from A")
-                assertNull(ctx.nodeA.services.sessionRepository.openSessions.value[agentId])
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
 
                 // The Redis wakeup stream wakes Instance B.
@@ -1277,7 +1271,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(1, llmCallsB.get())
 
                 // Instance A observes runningTurn, runningGroups, entry.running, and drained pendingSteer via Redis without local openSession.
-                assertNull(ctx.nodeA.services.sessionRepository.openSessions.value[agentId])
                 assertIs<TurnState.Active>(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertIs<TurnState.Active>(ctx.nodeA.services.agent.observeTurnState(agentId).first())
                 assertTrue(ctx.nodeA.services.sessionRepository.getEntry(agentId).running)
@@ -1493,7 +1486,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(listOf(barrier, queued), ctx.nodeA.turnStore.listControlsWithVersion(agentId).commands)
 
                 // Node A signals the observed Node B lease without opening a local session.
-                assertNull(ctx.nodeA.services.sessionRepository.openSessions.value[agentId])
                 assertEquals(StopResult.Requested, ctx.nodeA.services.agent.stop(agentId, AgentControlStopRequest(original)))
                 cancelledOnB.await()
                 ctx.nodeA.turnStore.awaitIdle(agentId)
@@ -1553,8 +1545,6 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 val preSnap = assertNotNull(inspectPostgresAgentSnapshot(ctx.database, agentId))
                 assertIs<AgentState.ToolPending>(directStorage.getStateAt(preSnap.frontier.revertClock, preSnap.frontier.mainTrackIndex))
                 assertEquals(WatchdogAgentPhase.ToolPending, preSnap.phase)
-                assertNull(ctx.nodeA.services.sessionRepository.openSessions.value[agentId])
-                assertNull(ctx.nodeB.services.sessionRepository.openSessions.value[agentId])
 
                 // Submit/Steer must NOT auto-re-execute stale tool and MUST keep steer visible in Redis.
                 ctx.nodeA.submit(agentId, "steer while crashed")

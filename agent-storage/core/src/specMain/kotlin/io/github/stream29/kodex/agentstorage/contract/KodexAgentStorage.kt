@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -357,7 +358,19 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         timestamp: Instant = Clock.System.now(),
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
         expectedRevertClock: RevertClock? = null,
-    ): AskUserEntry
+    ): AskUserEntry = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source = null).entry
+
+    /**
+     * Atomically creates an ask or returns the current snapshot entry with the same non-null [source].
+     * Replays do not allocate an AskId or recreate answer-delivery state. A null source always requests a new ask.
+     */
+    public suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource?,
+    ): AskUserCreation
 
     /**
      * Records a first answer in the parallel AskUser track, without moving the main track.
@@ -398,6 +411,9 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 }
 
 /** Thrown when answering a question absent from the current AskUser snapshot. */
+/** The stored entry and whether this call performed its original creation. */
+public data class AskUserCreation(public val entry: AskUserEntry, public val created: Boolean)
+
 public class AskUserEntryNotFound(askId: AskId) : IllegalArgumentException("Unknown ask_user askId: $askId")
 
 /** Thrown when answering a question that already has an answer. */

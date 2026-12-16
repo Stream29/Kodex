@@ -11,7 +11,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -175,10 +175,9 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                     schedules.create(agentId, ScheduleTriggerSpec.At(due), "retry fixture")
                     observeAttempts.value = true
                     backend.startScheduleRunner(
-                        AgentEventBus(
+                        AgentControlSubmission(
                             agents = backend.sessionRepository,
-                            turnStore = backend.sessionRepository.turnStore,
-                            answerTransaction = backend.answerTransaction,
+                            store = backend.sessionRepository.turnStore,
                             checkAdmission = backend::ensureAdmission,
                         ),
                     )

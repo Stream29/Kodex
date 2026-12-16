@@ -528,9 +528,8 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             val host = TestProviderHost(storage).also { it.acquire() }
             host.appendCommits(switchUser, UnstableSnapshot(listOf(pendingTerm)))
             val before = storage.currentHead()
-            val state = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(null, host))
             assertFailsWith<IllegalStateException> {
-                state.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, before.revertClock), acpSwitchCodec(allowReuse = false))
+                host.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, before.revertClock), acpSwitchCodec(allowReuse = false))
             }
             assertEquals(before, storage.currentHead())
             assertEquals(listOf(pendingTerm), storage.getUnstableAtOrNull(before.headIndex))
@@ -588,18 +587,13 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                     contextBudgetTokens = { _, _ -> budgetLimit },
                     storeResponses = false,
                 )
-                val state = KodexAgentState(
-                    storage,
-                    { id, ans -> storage.answerAskUser(id, ans) },
-                    AgentStateExecution(provider, host, preparer),
-                )
                 val beforeReject = storage.currentMainTrackFrontier()
                 val effortTarget = SwitchLlmRequest(
                     sourceSettings.cwd,
                     sourceConfig.copy(reasoningEffort = ReasoningEffort.XHigh),
                     beforeReject.revertClock,
                 )
-                val rejected = assertIs<SwitchLlmResult.Rejected>(state.switchLlm(effortTarget, provider.switchCodec))
+                val rejected = assertIs<SwitchLlmResult.Rejected>(host.switchLlm(effortTarget, provider.switchCodec, preparer))
                 assertEquals(SwitchLlmRejection.MigrationFailed, rejected.reason)
                 assertEquals(SwitchReplayFailure.ContextBudgetExceeded, rejected.replayFailure)
                 assertEquals(beforeReject, storage.currentMainTrackFrontier())
@@ -612,7 +606,7 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                     sourceConfig.copy(model = OpenAiModelId("other-model")),
                     beforeReject.revertClock,
                 )
-                val applied = assertIs<SwitchLlmResult.Applied>(state.switchLlm(altModelReq, provider.switchCodec))
+                val applied = assertIs<SwitchLlmResult.Applied>(host.switchLlm(altModelReq, provider.switchCodec, preparer))
                 assertFalse(applied.continuationReused)
                 val group = storage.groupAt(applied.commitIndex)
                 assertEquals(UnstableSnapshot(emptyList()), group[0])
@@ -651,15 +645,13 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 val storedProvider = testResponsesProvider(client = client, contextBudgetTokens = { _, _ -> tinyBudget }, storeResponses = true)
                 val nonStoredProvider = testResponsesProvider(client = client, contextBudgetTokens = { _, _ -> tinyBudget }, storeResponses = false)
                 val req = SwitchLlmRequest(sourceSettings.cwd, sourceConfig.copy(reasoningEffort = ReasoningEffort.XHigh), storage.currentHead().revertClock)
-                val stateNonStored = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(nonStoredProvider, host))
                 assertEquals(
                     SwitchReplayFailure.ContextBudgetExceeded,
-                    assertIs<SwitchLlmResult.Rejected>(stateNonStored.switchLlm(req, nonStoredProvider.switchCodec)).replayFailure,
+                    assertIs<SwitchLlmResult.Rejected>(host.switchLlm(req, nonStoredProvider.switchCodec)).replayFailure,
                 )
-                val stateStored = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(storedProvider, host))
                 assertEquals(
                     SwitchReplayFailure.ContextBudgetExceeded,
-                    assertIs<SwitchLlmResult.Rejected>(stateStored.switchLlm(req, storedProvider.switchCodec)).replayFailure,
+                    assertIs<SwitchLlmResult.Rejected>(host.switchLlm(req, storedProvider.switchCodec)).replayFailure,
                 )
             }
         }
@@ -669,19 +661,18 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
             val storage = InMemoryKodexAgentStorage(sourceSettings)
             val host = TestProviderHost(storage).also { it.acquire() }
             host.appendCommits(switchUser)
-            val state = KodexAgentState(storage, { id, ans -> storage.answerAskUser(id, ans) }, AgentStateExecution(null, host))
             val beforeSubagent = storage.currentHead()
             val driftingCodec = object : SwitchCodec {
                 override suspend fun canReuseContinuation(source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest) = false
                 override suspend fun validateReplay(
                     replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
                 ): SwitchReplaySelection {
-                    state.recordSubagentCreation(StableSubagentCreatedEvent(AgentId(77), "Concurrent"))
+                    storage.appendTestSubagentEvent(StableSubagentCreatedEvent(AgentId(77), "Concurrent"))
                     return SwitchReplaySelection(false)
                 }
             }
             val rejected = assertIs<SwitchLlmResult.Rejected>(
-                state.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, beforeSubagent.revertClock), driftingCodec),
+                host.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, beforeSubagent.revertClock), driftingCodec),
             )
             assertEquals(SwitchLlmRejection.FrontierChanged, rejected.reason)
             assertEquals(sourceSettings.runner, storage.getSettingsAt(storage.latestIndex()).runner)
@@ -691,13 +682,13 @@ val switchLlmTest by testSuite(compartment = { TestCompartment.Concurrent }) {
                 override suspend fun validateReplay(
                     replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
                 ): SwitchReplaySelection {
-                    state.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Q", "Ok?"))))
+                    host.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Q", "Ok?"))))
                     storage.appendMessageCommit("unrelated note")
                     return SwitchReplaySelection(false)
                 }
             }
             val appliedAfterAsk = assertIs<SwitchLlmResult.Applied>(
-                state.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, storage.currentHead().revertClock), askCodec),
+                host.switchLlm(SwitchLlmRequest(sourceSettings.cwd, acpConfig, storage.currentHead().revertClock), askCodec),
             )
             assertEquals(acpConfig, storage.getSettingsAt(appliedAfterAsk.commitIndex).runner.providerConfig)
         }
@@ -711,7 +702,6 @@ private suspend fun InMemoryKodexAgentStorage.seedContinuation(): Int {
 }
 
 private class SwitchFixture(
-    val state: KodexAgentState,
     val storage: InMemoryKodexAgentStorage,
     val host: TestProviderHost,
     val provider: ResponsesLlmProvider,
@@ -721,6 +711,7 @@ private class SwitchFixture(
     private val originalWindow: List<AgentCommit>,
     private val initialIndex: Int,
 ) {
+    val state: TestProviderHost get() = host
     private val acpCodec = acpSwitchCodec(allowReuse = true)
     private var beforeSwitchIndex = initialIndex
 
@@ -817,11 +808,6 @@ private suspend fun withSwitchFixture(
             storeResponses = storeResponses,
         )
         val effectivePrefix = prefixSource ?: EmptyTestPrefixSource
-        val state = KodexAgentState(
-            storage,
-            { id, ans -> storage.answerAskUser(id, ans) },
-            AgentStateExecution(provider, host, prefixSource = effectivePrefix),
-        )
-        SwitchFixture(state, storage, host, provider, requests, effectivePrefix, seeded, storage.activeMessageWindowAt(originalIndex), originalIndex).block()
+        SwitchFixture(storage, host, provider, requests, effectivePrefix, seeded, storage.activeMessageWindowAt(originalIndex), originalIndex).block()
     }
 }

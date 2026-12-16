@@ -11,11 +11,10 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -65,7 +64,15 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.readmedia.ReadMediaToolClient
+import io.github.stream29.kodex.tool.contract.typedTool
+import io.github.stream29.kodex.tool.readmedia.MediaDetail
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.utils.images.PromptImageMode
+import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
+import io.github.stream29.kodex.utils.images.codec.readPromptImage
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -187,18 +194,24 @@ private fun integrationRuntime(
     modelCatalog: OpenAiModelCatalogStore,
     enableMedia: Boolean = false,
 ): AgentRuntime =
-    KodexAgentState(storage, { _, _ -> error("Unexpected AskUser answer in conversation probe") }).buildMasterAgentRuntime(
+    buildMasterAgentRuntime(
+        storage = storage,
         dependencies = KodexAgentDependencies(
             providerResolver = { id -> ProviderExecutionTarget(id, kodexTarget(), ResponsesCompactionMode.RemoteV2) },
             client = client,
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
-            toolSetFactory = { state, _, _ ->
-                val tools = if (!enableMedia) emptyList() else listOf(ReadMediaTools.createTool(ReadMediaToolClient(
-                    workingDirectoryProvider = {
-                        Path(state.storage.getSettingsAt(state.storage.latestIndex()).cwd.path)
-                    },
-                )))
+            toolSetFactory = { agentStorage, _, _ ->
+                val tools = if (!enableMedia) emptyList() else listOf(typedTool(ReadMediaTools.spec, { it as? PendingReadMedia }) { pending ->
+                    val root = agentStorage.getSettingsAt(agentStorage.latestIndex()).cwd.path
+                    val image = SystemCoroutineFileSystem.readPromptImage(
+                        Path(root, pending.arguments.path), PromptImageMode.ResizeToFit, HostPromptImageTransformer,
+                    )
+                    StableReadMedia(
+                        pending.callId, pending.itemId, pending.arguments,
+                        StableReadMediaResult.Success(ReadMediaToolOutput(image.toDataUrl(), MediaDetail.High)),
+                    )
+                })
                 tools to IntegrationFixtureExecClient
             },
         ),
@@ -282,8 +295,10 @@ private fun ResponseItem.typeName(): String =
 
 internal fun testOpenAiModel(): OpenAiModelId = ResponsesTestModel
 
+private val conversationAgentId = AgentId(1)
+
 private suspend fun AgentRuntime.runControl(store: InMemoryTurnStore, control: TurnControl) {
-    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agentId, control))
+    assertEquals(ControlAdmission.Accepted, store.enqueueControl(conversationAgentId, control))
     withContext(Dispatchers.Default) { drainControls() }
 }
 
@@ -394,7 +409,7 @@ val openAiStoryContinuationProbeTest by testSuite {
                     cwd = conversationCwd,
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
                 ),
-                AgentId(1),
+                conversationAgentId,
             )
             withConversationRuntime(storage, client) { runtime, store ->
                 runtime.submit(store, "请用中文讲一个两句以内的微型故事，只讲故事本身。")
@@ -454,7 +469,7 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
                     cwd = conversationCwd.copy(path = imageRoot.toString()),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
                 ),
-                AgentId(1),
+                conversationAgentId,
             )
             withConversationRuntime(storage, openAiClient, enableMedia = true) { runtime, store ->
                 runtime.submit(store,
@@ -513,7 +528,7 @@ val openAiForcedCompactProbeTest by testSuite {
                     ),
                     instructions = "Summarize the conversation into a compact continuation context.",
                 ),
-                AgentId(1),
+                conversationAgentId,
             )
             storage.append(LlmRequestMeta.Initialization(0L))
             storage.append(

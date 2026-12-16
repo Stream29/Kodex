@@ -53,7 +53,9 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
+import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
+import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -745,7 +747,8 @@ internal class FakeAgentBackend(
                 val current = requireSettings(agent)
                 val next = current.applyIntent(command.intent)
                     ?: controlFailure("Unsupported", "The execution configuration is not supported.")
-                if (command.intent is Patch.Workspace && current.runner is AgentRunnerSettings.Acp &&
+                if (command.intent.runnerChangeOrNull() !is ExecutionRunnerTarget.Acp &&
+                    next.runner is AgentRunnerSettings.Acp &&
                     next.cwd.environmentId != current.cwd.environmentId
                 ) {
                     controlFailure("AcpEnvironmentMismatch", "A workspace patch cannot move an ACP client to another environment.")
@@ -753,9 +756,7 @@ internal class FakeAgentBackend(
                 if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
                     controlFailure("AcpEnvironmentMismatch", "The ACP client is configured for a different environment.")
                 }
-                val workspacePatch = command.intent is Patch.WorkingDirectory || command.intent is Patch.Workspace ||
-                    (command.intent as? Patch.Responses)?.cwd != null
-                if (workspacePatch && next.cwd != current.cwd) {
+                if (command.intent.workspaceOrNull() != null && next.cwd != current.cwd) {
                     val normalized = normalizeWorkspace(current.cwd, next.cwd)
                     writeSettings(agent, current, next.copy(cwd = normalized))
                 } else if (environmentsFlow.value.none {
@@ -864,56 +865,24 @@ internal class FakeAgentBackend(
         val fallback = responses?.providerConfig?.providerId
             ?: (backendSettings.value.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
             ?: defaultResponsesProviderId()
-        val nextRunner = when (intent) {
-            is ExecutionConfigurationIntent.Target -> intent.runner.bind(fallback)
-            is Patch.Runner -> intent.value.bind(fallback)
-            is Patch.Responses -> {
-                val id = intent.providerId ?: fallback ?: return null
+        val nextRunner = when (val change = intent.runnerChangeOrNull()) {
+            is ExecutionRunnerTarget -> change.bind(fallback)
+            is RunnerPatch.ResponsesPatch -> {
+                val id = change.providerId ?: fallback ?: return null
                 val entry = responsesCatalogs().firstOrNull { it.provider.id == id } ?: return null
                 val old = responses?.providerConfig
                 val selected = entry.chooseResponses(
-                    old?.toSelection(), intent.model, intent.reasoningEffort, intent.serviceTier,
+                    old?.toSelection(), change.model, change.reasoningEffort, change.serviceTier,
                 )?.bind(id) ?: return null
-                if (responses != null && old?.providerId == id && old.model == selected.model) {
-                    responses.copy(providerConfig = selected)
-                } else AgentRunnerSettings.Responses(selected)
+                change.applyTo(responses ?: AgentRunnerSettings.Responses(selected)).copy(providerConfig = selected)
             }
-            is Patch.Model -> responses?.copy(providerConfig = responses.providerConfig.copy(model = intent.value))
-            is Patch.Provider -> responses?.let {
-                val id = intent.value ?: it.providerConfig.providerId
-                if (id.isBlank()) null else it.copy(providerConfig = it.providerConfig.copy(providerId = id))
-            }
-            is Patch.ReasoningOptions -> responses?.copy(
-                providerConfig = responses.providerConfig.copy(reasoningEffort = intent.value.effort),
-                reasoningSummary = intent.value.summary, reasoningContext = intent.value.context,
-            )
-            is Patch.Tier -> responses?.copy(providerConfig = responses.providerConfig.copy(serviceTier = intent.value))
-            is Patch.Tools -> responses?.copy(toolChoice = intent.value)
-            is Patch.ParallelToolCalls -> responses?.copy(parallelToolCalls = intent.value)
-            is Patch.Includes -> responses?.copy(include = intent.value)
-            is Patch.Text -> responses?.copy(text = intent.value)
-            is Patch.PromptCacheKey -> responses?.copy(promptCacheKey = intent.value)
-            is Patch.AcpOption, is Patch.AcpOptions -> acp?.let {
-                val config = it.providerConfig
-                val changes = when (intent) {
-                    is Patch.AcpOption -> mapOf(intent.id to intent.value)
-                    is Patch.AcpOptions -> intent.overrides
-                }
-                val overrides = config.configOverrides.toMutableMap()
-                changes.forEach { (id, value) ->
-                    if (value == null) overrides.remove(id) else overrides[id] = value
-                }
-                it.copy(providerConfig = config.copy(configOverrides = overrides))
-            }
-            is Patch.Workspace, is Patch.WorkingDirectory -> runner
+            is RunnerPatch.AcpOptions -> acp?.let(change::applyTo)
+            null -> runner
         } ?: return null
-        val nextCwd = when (intent) {
-            is ExecutionConfigurationIntent.Target -> intent.cwd
-            is Patch.Responses -> intent.cwd ?: cwd
-            is Patch.Workspace -> intent.cwd
-            is Patch.WorkingDirectory -> cwd.copy(path = intent.value)
-            else -> cwd
-        }
+        val nextCwd = intent.workspaceOrNull()?.let {
+            if (it.path.isBlank()) controlFailure("InvalidWorkspace", "Working directory is blank.")
+            AgentCwd(it.environmentId ?: cwd.environmentId, it.path)
+        } ?: cwd
         return copy(cwd = nextCwd, runner = nextRunner)
     }
 }

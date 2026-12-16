@@ -364,7 +364,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                     val snapshotIndex = state.consumeSteer(listOf(StableUserMessage(content)))
                     val initial = storage.getSettingsAt(snapshotIndex)
                     coroutineScope {
-                        val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { state.compact(trigger, reason, phase) } }
+                            val running = async(start = CoroutineStart.UNDISPATCHED) { runCatching { compact(trigger, reason, phase) } }
                         try {
                             entered.await()
                             val renamed = initial.copy(name = "automatic title")
@@ -385,7 +385,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                             assertEquals(acceptedIndex, storage.latestIndex())
                             assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
 
-                            val checkpoint = state.compact(trigger, reason, phase)
+                            val checkpoint = compact(trigger, reason, phase)
                             assertEquals(acceptedIndex + 1, checkpoint)
                             val committed = storage.getSettingsAt(checkpoint)
                             assertNotEquals(initial.windowId, committed.windowId)
@@ -455,7 +455,7 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
 
 private fun casStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
 private fun settingsAgent(storage: MutableKodexAgentStorage, clock: Clock = Clock.System) =
-    KodexAgentState(storage = storage, answerAskUser = { _, _ -> error("Unexpected answer") }, clock = clock)
+    TestProviderHost(storage, clock)
 
 private class GatedSettingsStorage(
     private val backing: MutableKodexAgentStorage,

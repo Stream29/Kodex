@@ -425,7 +425,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
 
                                     // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
                                     val rootId = global.spawnTestSession(lease.tempDir.absolutePath, redeemed.environmentId.value)
-                                    val rootInv = services.sessionRepository.open(rootId).runtime.invocationId
+                                    val rootInv = fixtureInvocation(rootId)
                                     val connectLease = TurnLeaseId("connect-test-${rootId.value}")
                                     assertNotNull(turnStore.startTurn(rootId, connectLease))
                                     try {

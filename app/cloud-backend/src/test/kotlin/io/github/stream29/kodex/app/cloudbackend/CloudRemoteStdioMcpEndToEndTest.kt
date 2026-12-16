@@ -440,9 +440,9 @@ private suspend fun withMcpFixture(
                 )
                 val caller = cloudResponsesSettings(EnvironmentA.value, aHome.absolutePath)
                 val callerAgentId = services.sessionRepository.create(caller.cwd, caller.runner.providerConfig)
-                val callerOwner = checkNotNull(services.sessionRepository.openAgent(callerAgentId))
+                val invocation = fixtureInvocation(callerAgentId)
                 val registry = checkNotNull(handle.agentCliRegistry)
-                val key = AgentCliHostKey(callerAgentId, callerOwner.runtime.invocationId, EnvironmentA, connected.generation)
+                val key = AgentCliHostKey(callerAgentId, invocation, EnvironmentA, connected.generation)
                 val bearer = registry.issue(key)
                 val turns = services.sessionRepository.turnStore
                 val lease = TurnLeaseId("mcp-fixture-host")
@@ -459,7 +459,7 @@ private suspend fun withMcpFixture(
                             hub = handle.environmentHub,
                             environmentId = EnvironmentA,
                             agentId = callerAgentId,
-                            invocationId = callerOwner.runtime.invocationId,
+                            invocationId = invocation,
                         )
                         val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken, TestBusinessProtocolVersion)
                         block(McpFixture(

@@ -28,6 +28,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -394,8 +395,15 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
         ownedFrontier().let { storage.replacePendingIfAt(it.revertClock, it.turnClock, oldPending, newPending, Clock.System.now()) }
 
-    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource?,
+    ): AskUserEntry = if (source == null) {
         storage.createAskUser(questions, deliveryMode = deliveryMode)
+    } else {
+        storage.createAskUser(questions, Clock.System.now(), deliveryMode, ownedFrontier().revertClock, source).entry
+    }
 
     override suspend fun cancelPendingAskUsers(reason: AskUserCancellationReason) {
         currentCoroutineContext().ensureActive()

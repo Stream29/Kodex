@@ -80,7 +80,6 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val entered = CompletableDeferred<Unit>()
             val finish = CompletableDeferred<Unit>()
             val created = StableSubagentCreatedEvent(AgentId(42), "worker")
-            val state = KodexAgentState(host.storage, { _, _ -> error("unexpected ask") })
             mockOpenAiClient {
                 createResponse { flow { emit(ResponsesStreamEvent.OutputItemDone(0, providerAnswer)); entered.complete(Unit); finish.await(); emit(ResponsesStreamEvent.Completed(Response(id = "complete"))) } }
             }.use { client ->
@@ -90,9 +89,9 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                     val epoch = host.storage.currentHead().revertClock
                     host.storage.patchSettingsIfAt(epoch, timestamp = OracleTimestamp) { it.copy(name = "renamed") }
                     val renamed = host.storage.getSettingsAt(host.storage.latestIndex())
-                    assertTrue(state.compareAndSetSettings(renamed, renamed.copy(instructions = "new instructions")))
+                    assertTrue(host.compareAndSetSettings(renamed, renamed.copy(instructions = "new instructions")))
                     val beforeCreate = host.currentFrontier()
-                    state.recordSubagentCreation(created)
+                    host.storage.appendTestSubagentEvent(created, host.clock)
                     assertEquals(beforeCreate, host.currentFrontier())
                 } finally { finish.complete(Unit) }
                 assertEquals(RequestFinish.Finish, request.await())
@@ -108,8 +107,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
         val host = openProviderHost()
         host.appendCommits(providerUser, host.providerContinuation("previous"))
         val event = StableSubagentCreatedEvent(AgentId(42))
-        val state = KodexAgentState(host.storage, { _, _ -> error("unexpected ask") })
-        state.recordSubagentCreation(event)
+        host.storage.appendTestSubagentEvent(event, host.clock)
         assertTrue(host.storage.latestIndex() > host.currentFrontier().mainTrackIndex)
         mockOpenAiClient {
             createResponse { req -> assertEquals("previous", req.previousResponseId); assertEquals(event.toResponseHistoryItems(), req.input); flowOf(ResponsesStreamEvent.Completed(Response(id = "empty"))) }
@@ -118,20 +116,19 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
             val provider = testResponsesProvider(client)
             assertEquals(RequestFinish.Finish, testResponsesProvider(client, storeResponses = true).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             val tail = StableSubagentCreatedEvent(AgentId(43))
-            state.recordSubagentCreation(tail)
+            host.storage.appendTestSubagentEvent(tail, host.clock)
             provider.compact(host, EmptyTestPrefixSource, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
             assertEquals(listOf(event, tail), assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single()).retainedItems.filterIsInstance<StableSubagentCreatedEvent>())
 
             val switchTail = StableSubagentCreatedEvent(AgentId(44))
-            state.recordSubagentCreation(switchTail)
-            val execution = KodexAgentState(host.storage, { _, _ -> error("unexpected ask") }, AgentStateExecution(provider, host))
+            host.storage.appendTestSubagentEvent(switchTail, host.clock)
             var checked = false
             val codec = object : SwitchCodec by provider.switchCodec {
                 override suspend fun validateReplay(replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?): SwitchReplaySelection {
                     assertTrue(switchTail in replay.window); checked = true; return SwitchReplaySelection(false)
                 }
             }
-            assertIs<SwitchLlmResult.Applied>(execution.switchLlm(SwitchLlmRequest(providerSettings.cwd, providerConfig.copy(model = OpenAiModelId("other"))), codec))
+            assertIs<SwitchLlmResult.Applied>(host.switchLlm(SwitchLlmRequest(providerSettings.cwd, providerConfig.copy(model = OpenAiModelId("other"))), codec))
             assertTrue(checked)
         }
     }
@@ -228,7 +225,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
                     val result = async { testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource) }
                     streaming.await()
                     val control = when (controlKind) {
-                        "ReconfigureExecution" -> TurnControl.ReconfigureExecution("reconfigure", before.revertClock, ExecutionConfigurationIntent.Patch.WorkingDirectory("/new"))
+                        "ReconfigureExecution" -> TurnControl.ReconfigureExecution("reconfigure", before.revertClock, ExecutionConfigurationIntent.Workspace(ExecutionWorkspace("/new")))
                         "Revert" -> TurnControl.Revert("revert", before.revertClock, 0)
                         else -> TurnControl.Steer("steer", events = listOf(providerUser))
                     }
@@ -248,7 +245,7 @@ val responsesLlmProviderTest by testSuite(compartment = { TestCompartment.Concur
         run {
             val host = openProviderHost()
             host.appendCommits(providerUser)
-            host.leadingControl.value = TurnControl.ReconfigureExecution("reconfigure", null, ExecutionConfigurationIntent.Patch.WorkingDirectory("/new"))
+            host.leadingControl.value = TurnControl.ReconfigureExecution("reconfigure", null, ExecutionConfigurationIntent.Workspace(ExecutionWorkspace("/new")))
             mockOpenAiClient { createResponse { error("Must not open an HTTP stream when reconfiguration is already pending") } }.use { client ->
                 assertEquals(RequestFinish.Deferred, testResponsesProvider(client).requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
             }
