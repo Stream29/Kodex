@@ -12,10 +12,13 @@ export function endpoint(dir) {
   assert.match(dir, /^\/tmp\/kodex-ingress-[a-zA-Z0-9]+$/);
   const info = lstatSync(dir);
   assert(info.isDirectory() && info.uid === process.getuid() && !(info.mode & 0o077));
-  const { port, mark } = JSON.parse(readFileSync(`${dir}/endpoint.json`));
+  const { port, mark, jettyPort } = JSON.parse(readFileSync(`${dir}/endpoint.json`));
   assert(Number.isInteger(port) && port >= 49152 && port <= 65535);
+  if (jettyPort !== undefined) {
+    assert(Number.isInteger(jettyPort) && jettyPort >= 49152 && jettyPort <= 65535 && jettyPort !== port);
+  }
   assert.match(mark, /^[a-f0-9]{32}$/);
-  return { dir, port, mark, ca: readFileSync(`${dir}/cert.pem`), servername: 'localhost' };
+  return { dir, port, mark, jettyPort, ca: readFileSync(`${dir}/cert.pem`), servername: 'localhost' };
 }
 
 // No automatic retries. The caller keeps both transports alive across the switch.
@@ -75,7 +78,7 @@ export function expectClosed(site, replies) {
 async function fresh(site, closed) {
   const pair = await clients(site);
   try {
-    const replies = await pair.request('/healthz');
+    const replies = await pair.request(site.jettyPort ? '/readyz' : '/healthz');
     if (!closed) return expectOpen(replies);
     expectClosed(site, replies);
     expectClosed(site, await pair.request('/rpc/v1/ingress-probe', 'POST'));
@@ -90,7 +93,13 @@ async function operate(action, site) {
   assert.match(freeze, /^[a-f0-9]{32}$/);
   const open = `${site.dir}/open`;
   const receipt = `${site.dir}/closed`;
-  const proof = `${freeze}:${site.mark}:${site.port}`;
+  const proof = `${freeze}:${site.mark}:${site.port}` + (site.jettyPort ? `:${site.jettyPort}` : '');
+  if (action === 'verify_open') {
+    assert(!existsSync(receipt), 'closure receipt present');
+    assert.equal(readFileSync(open, 'utf8'), proof, 'unverified reopen');
+    await fresh(site, false);
+    return;
+  }
   if (action === 'close_ingress') {
     assert(!existsSync(receipt), 'previous closure not released');
     // Even a failed baseline must leave the fence in place, without a success receipt.
@@ -116,9 +125,12 @@ async function operate(action, site) {
   if (action === 'verify_closed') return;
   assert.equal(action, 'reopen');
   // Check the private fixture first. Only an explicit operator call reaches this point.
-  const req = http.get({ socketPath: `${site.dir}/backend.sock`, path: '/healthz' });
+  const req = http.get(site.jettyPort
+    ? { host: '127.0.0.1', port: site.jettyPort, path: '/readyz' }
+    : { socketPath: `${site.dir}/backend.sock`, path: '/healthz' });
   const [res] = await once(req, 'response');
-  res.resume();
+  for await (const _ of res) { /* require the entire readiness response */ }
+  assert(res.complete);
   assert.equal(res.statusCode, 200);
   renameSync(receipt, open);
   try {
@@ -131,10 +143,13 @@ async function operate(action, site) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [, , action, dir] = process.argv;
-  assert(['close_ingress', 'verify_closed', 'reopen'].includes(action));
+  assert(['close_ingress', 'verify_closed', 'reopen', 'verify_open'].includes(action));
   const site = endpoint(dir);
   const timeout = setTimeout(() => {
-    if (action !== 'verify_closed' && existsSync(`${dir}/open`)) unlinkSync(`${dir}/open`);
+    if (action === 'close_ingress' && existsSync(`${dir}/open`)) unlinkSync(`${dir}/open`);
+    if (action === 'reopen' && existsSync(`${dir}/open`) && !existsSync(`${dir}/closed`)) {
+      renameSync(`${dir}/open`, `${dir}/closed`);
+    }
     process.exit(124);
   }, 12000);
   try {

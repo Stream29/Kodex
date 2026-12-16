@@ -62,13 +62,17 @@ is an argv shape, not a live site file. The drill constructs the paths itself.
 ```json
 {
   "close_ingress": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "close_ingress", "/tmp/kodex-ingress-EXAMPLE"],
-  "verify_closed": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "verify_closed", "/tmp/kodex-ingress-EXAMPLE"]
+  "verify_closed": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "verify_closed", "/tmp/kodex-ingress-EXAMPLE"],
+  "reopen": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "reopen", "/tmp/kodex-ingress-EXAMPLE"],
+  "verify_open": ["/absolute/bin/node", "/absolute/scripts/maintenance/ingress-v11.mjs", "verify_open", "/tmp/kodex-ingress-EXAMPLE"]
 }
 ```
 
 The directory must be owner-only and contain `endpoint.json` (`port` and
-`mark`), `cert.pem`, `key.pem` and `backend.sock` as created by the drill.
-The watcher supplies `FREEZE_ID` (32 lowercase hex characters). Serialize
+`mark`), `cert.pem`, `key.pem` and either `backend.sock` or an additional
+`jettyPort` in `endpoint.json` for the isolated TCP backend. The TCP ports
+must be distinct and in 49152–65535. The watcher supplies the **same**
+`FREEZE_ID` (32 lowercase hex characters) for all four commands. Serialize
 these calls with one owner. `close_ingress` requires a working open baseline,
 removes `open`, then verifies reused connections plus fresh connections.
 Only success writes `closed`, bound to this freeze, marker and port.
@@ -76,11 +80,15 @@ Only success writes `closed`, bound to this freeze, marker and port.
 health, a POST probe and the agent path; neither the file nor a connection
 failure suffices. A 503 may close HTTP/1.1 **after** the denied request.
 
-For a verified closure, explicitly run the same argv with `reopen` and the
-same `FREEZE_ID` only after the backend is approved. The driver checks the
-private fixture's health, renames `closed` to `open`, then requires both
-protocols to succeed. A failed probe restores the fence. Never invoke reopen
-from a failure handler. On interruption, timeout (124), missing receipt or
+For a verified closure, explicitly run `reopen` then `verify_open` only after
+the backend is approved. The driver checks the upstream (`/readyz` for TCP),
+renames `closed` to `open`, then requires both protocols to succeed. A failed
+reopen probe restores the fence. `verify_open` is read-only, requires this
+window's reopen receipt and probes both protocols independently. It cannot
+identify the backend version or authorize handover. A pre-stop abort requires
+positive proof that the original v9 writer is still running, bootout never
+began and the schedule transaction has been released. Never reopen on an
+unclassified failure. On interruption, timeout (124), missing receipt or
 other nonzero exit, do not proceed or manufacture a receipt: inspect actual
 state outside the driver, discard the isolated fixture and repeat the drill.
 
@@ -94,13 +102,31 @@ an isolated home, no inherited site settings and four ephemeral loopback
 ports. PostgreSQL `public.schema_version` returned 9. `/readyz` reported
 `business_protocol=0.14.4`, PostgreSQL, Redis and turn wakeup worker ready.
 
-The v9 connector is TCP, not the fixture's Unix socket. The isolated run used
-`--host 127.0.0.1 --port J --trusted-proxies 127.0.0.1/32 --public-base-url https://127.0.0.1:P`
-with private Jetty port J and temporary Apache TLS port P. Only the temporary
-copy of `ingress-v11.conf` changed: `ProxyPass` targeted `http://127.0.0.1:J/`
-and Apache set `X-Forwarded-Proto=https`, `X-Forwarded-Host=127.0.0.1:P`,
-`X-Forwarded-Port=P` and `X-Forwarded-For=127.0.0.1` for the local client.
-These fixed values describe this isolated run only.
+The v9 connector is TCP. For a separate JVM rehearsal use a new empty
+temporary PG17 cluster (`isolated` role, database `postgres`, schema `public`)
+and Redis bound only to loopback. Set `GATE` to a new owner-only
+`/tmp/kodex-ingress-…` directory, `JAR` to the verified release JAR, `JAVA`
+to the absolute Java 25 executable and `CONF` to the absolute config path.
+Use distinct ephemeral ports for `DB`, `RD`, `JETTY_PORT` and `PORT`.
+Start each foreground process under the rehearsal owner's supervision:
+
+```sh
+env -i PATH=/usr/bin:/bin HOME="$GATE" TMPDIR="$GATE" \
+  "$JAVA" -Duser.home="$GATE" -Djava.io.tmpdir="$GATE" -jar "$JAR" serve \
+  --host 127.0.0.1 --port "$JETTY_PORT" --trusted-proxies 127.0.0.1/32 \
+  --public-base-url "https://127.0.0.1:$PORT" --cli-release-base-url= \
+  --pg-host 127.0.0.1 --pg-port "$DB" --pg-user isolated \
+  --pg-database postgres --pg-schema public --redis-uri "redis://127.0.0.1:$RD/0"
+
+env -i PATH=/usr/bin:/bin GATE="$GATE" PORT="$PORT" MARK="$MARK" \
+  JETTY_PORT="$JETTY_PORT" /usr/sbin/httpd -X -D JETTY_PORT -f "$CONF" -d "$GATE"
+```
+
+Use the drill's temporary certificate and marker setup (include both
+`DNS:localhost` and `IP:127.0.0.1` as SANs). Set `jettyPort` to the number
+in `JETTY_PORT`. Both the httpd define and environment value are required.
+Bootstrap `open` only once in a fresh isolated directory. The foreground
+commands above do not run the fixture or manage database lifetimes.
 
 | Anonymous request through Apache | Open | Closed |
 | --- | --- | --- |
@@ -113,13 +139,27 @@ These fixed values describe this isolated run only.
 `verify_closed` processes succeeded with Jetty running and after it exited.
 **Direct loopback `/readyz` still returned 200 while the gate was closed.**
 This demonstrates independent closure at Apache and the remaining local
-access path. It does not establish exclusive ingress. The socket-only `reopen`
-operation, long streams and authenticated completion flows were not exercised
-against this JAR. All four services and temporary files were removed.
+access path. It does not establish exclusive ingress.
+
+The TCP follow-up used the JAR's `token create` in the temporary database for
+one frontend and one environment identity. The authenticated session returned
+0.14.4. The environment sent `agent_hello` and got `backend_welcome` for the
+same backend instance and generation 1. After closure the frontend received
+a marked 503, while the existing WSS connection answered a ping and processed
+`agent_draining`. The first observation expected 1000; v9
+`EnvironmentConnectionHubImpl.kt:494` specifies `GOING_AWAY`. The follow-up
+confirmed **1001 and reason `AgentDraining`**. This proves orderly detach, not
+completion of a pending tool call. No user work was submitted.
+
+`reopen` and `verify_open` both succeeded with the original process and the
+same authenticated backend ID. In a new freeze, reopening with Jetty stopped
+failed and `verify_closed` still passed. After restarting v9, closure held
+until explicit reopen; independent verification and frontend authentication
+then succeeded. All temporary processes and files were removed.
 
 ### What this does not qualify
 
-* The checked-in fixture uses a Unix socket. For v9 TCP, isolate the upstream
+* For v9 TCP, isolate the upstream
   from all other callers before trusting the proxy peer. An IP allowlist alone
   cannot distinguish local processes. In `TrustedProxy.kt:74,102,153,175,213`,
   the trusted peer supplies the observed scheme and authority; public base URL
@@ -127,8 +167,8 @@ against this JAR. All four services and temporary files were removed.
   the edge with the validated authority, scheme, port and actual client IP.
   Preserve Host, Origin, protocol/CSRF headers and Authorization.
   `CloudBusinessAuthentication.kt:75,130` separates bearer and cookie access
-  and checks the browser origin and CSRF protocol. The anonymous results above
-  do not verify cookie login, authenticated CLI/RPC, SSE, transfers or WSS.
+  and checks the browser origin and CSRF protocol. The bearer and WSS checks
+  do not verify cookie login, authenticated CLI/RPC, real SSE or transfers.
 * An existing `/agent/v1/connect` tunnel can exchange completion frames;
   Apache cannot classify messages inside it. The echo is not an authenticated
   AgentHello, heartbeat, tool completion or proof that only completions are
@@ -173,6 +213,19 @@ against this JAR. All four services and temporary files were removed.
   proxy-only switch cannot certify this condition. Keep production blocked.
 
 ## Minimum prerequisite for a later window
+
+For an idle handover, first obtain a sustained source-side hold on clients
+and an independent JVM drain result covering the old direct listener. Keep
+the hold until that JVM and its direct sessions are gone. If either cannot
+be established, stop the handover. In a separately authorized window, put
+Jetty and its upstream proxy connection in a restricted network boundary
+where only the proxy can reach Jetty (for example an isolated host network
+namespace with only the TLS listener published). `127.0.0.1` on the shared
+macOS host is insufficient. Verify the proxy can reach readiness, that no
+other caller can reach the upstream, and that the public listener is still
+closed before releasing the hold. Keep the gate closed until the watcher
+independently validates the intended writer and stores. This topology has
+not been provisioned or qualified on the deployment host.
 
 In a separately authorized preparation window, put a persistent, independently
 managed TLS endpoint in front of v9. Make it the sole client-facing listener
