@@ -38,6 +38,21 @@ internal fun decodeObservedWebSocketEvent(data: String): DecodedResponseEvent {
 }
 
 private fun decodeObservedResponseEvent(payload: JsonElement): DecodedResponseEvent {
+    // DeepSeek wraps reasoning snapshots in content_part alongside reasoning_text deltas.
+    // Reuse the reasoning replacement slot, never treat a thought as visible message content.
+    if (payload is JsonObject) {
+        val type = (payload["type"] as? JsonPrimitive)?.contentOrNull
+        if (type == "response.content_part.added" || type == "response.content_part.done") {
+            val part = payload["part"] as? JsonObject
+            if (part != null && part["type"] == JsonPrimitive("reasoning_text")) {
+                val snapshot = JsonObject((payload - "part") + mapOf(
+                    "type" to JsonPrimitive("response.reasoning_text.done"),
+                    "text" to part.getValue("text"),
+                ))
+                return DecodedResponseEvent(OpenAiJsonCodec.decodeFromJsonElement(snapshot))
+            }
+        }
+    }
     if (payload is JsonObject && (payload["type"] as? JsonPrimitive)?.contentOrNull == "response.completed") {
         val response = payload["response"] as? JsonObject
         val reasoningRemovals = response?.let(::extractReasoningRemovals)

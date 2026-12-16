@@ -74,7 +74,13 @@ def completed(reply):
 def stream():
     reply = response()
     thought, msg = reply["output"]
+    slot = dict(item_id=thought["id"], output_index=0, content_index=0)
     return sse(dict(type="response.created", response=dict(id=reply["id"], output=[])),
+               dict(type="response.output_item.added", output_index=0, item=thought | {"content": []}),
+               dict(type="response.content_part.added", part=dict(type="reasoning_text", text=""), **slot),
+               dict(type="response.reasoning_text.delta", delta="synthetic", **slot),
+               dict(type="response.reasoning_text.done", text="synthetic", **slot),
+               dict(type="response.content_part.done", part=thought["content"][0], **slot),
                dict(type="response.output_item.done", output_index=0, item=thought),
                dict(type="response.output_item.added", output_index=1, item=msg | {"content": []}),
                dict(type="response.output_text.delta", item_id="m", output_index=1, content_index=0, delta=tp.ANSWER),
