@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.utils.shellclient
 
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
+import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
+import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import kotlinx.coroutines.CancellationException
@@ -135,7 +137,7 @@ internal class ProcessStdinWriter(
 private fun Throwable.asStdinCancellation(): CancellationException =
     this as? CancellationException ?: CancellationException(message ?: "Process standard input was aborted.", this)
 
-@OptIn(ExperimentalAtomicApi::class)
+@OptIn(ExperimentalAtomicApi::class, NativeProcessAdapterApi::class)
 internal class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
@@ -241,7 +243,12 @@ internal class PipeProcessSession(
 
         scope.launch {
             if (outputEofCount.load() == outputReaders.size && !terminationRequested.isCompleted) {
-                stdinWriter.abort(ProcessStdinClosedException())
+                // The reactor detaches completed writes before dispatching their
+                // results. Retire only pending I/O; cancelling the writer here
+                // would also discard a success already consumed by the child.
+                val input = process.stdin
+                if (input is NativeReadyProcessStream) input.requestClose()
+                else stdinWriter.abort(ProcessStdinClosedException())
             }
             stdinWriter.close()
             cancellationGuard.cancel()
@@ -259,8 +266,11 @@ internal class PipeProcessSession(
 
     private suspend fun writeStdinChunk(text: String) {
         val input = Buffer().apply { write(text.encodeToByteArray()) }
-        process.stdin.write(input, input.size)
-        process.stdin.flush()
+        val sink = process.stdin
+        sink.write(input, input.size)
+        // Readiness-based descriptors write directly; their flush only checks
+        // whether a concurrent exit has already retired the descriptor.
+        if (sink !is NativeReadyProcessStream) sink.flush()
     }
 
     private suspend fun closeProcessStdin() {
