@@ -135,7 +135,9 @@ public class OpenAiResponseEncodingException internal constructor(
     public val cfRay: String? = null,
     public val responseEncoding: String? = null,
     cause: Throwable? = null,
-) : IOException(message, cause)
+) : IOException(message, cause) {
+    internal val providerRequestId: String? get() = oaiRequestId ?: requestId
+}
 
 internal interface OpenAiZstdSupport {
     fun isAvailable(): Boolean
@@ -547,11 +549,10 @@ internal class OpenAiResponsesCompressionInterceptor(
         }
 
         val response = chain.proceed(outboundRequest)
-        val oaiRequestId = response.headers("x-oai-request-id").firstOrNull(String::isNotBlank)
-        val preferred = if (attemptToken.startsWith("ds:")) {
-            response.headers("x-ds-trace-id").firstOrNull(String::isNotBlank)
-        } else oaiRequestId
-        val requestId = preferred ?: response.headers("x-request-id").firstOrNull(String::isNotBlank)
+        val deepSeek = attemptToken.startsWith("ds:")
+        val oaiRequestId = if (deepSeek) null else response.headers("x-oai-request-id").firstOrNull(String::isNotBlank)
+        val traceId = if (deepSeek) response.headers("x-ds-trace-id").firstOrNull(String::isNotBlank) else null
+        val requestId = traceId ?: response.headers("x-request-id").firstOrNull(String::isNotBlank)
         val cfRay = response.headers("cf-ray").firstOrNull(String::isNotBlank)
 
         if (!response.promisesEntityBody()) {

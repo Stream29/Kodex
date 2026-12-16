@@ -1223,6 +1223,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                             }
                             // Attempt upstream spoofing of internal response encoding marker
                             call.response.header(InternalResponseEncodingMarkerHeader, OpenAiHttpEncoding.Gzip)
+                            call.response.header("x-request-id", "req_stream_$encoding")
                             call.response.header("x-oai-request-id", "oai_stream_$encoding")
                             call.response.header("x-codex-turn-state", "ts_$encoding")
                             call.response.header(HttpHeaders.RetryAfter, "7")
@@ -1281,6 +1282,8 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                         )
                         assertEquals("resp_$encoding", assertIs<ResponsesStreamEvent.Completed>(events.last()).response.id)
                         assertEquals("oai_stream_$encoding", responseHeaders?.requestId)
+                        assertEquals("req_stream_$encoding", observer.attempts.single().requestId)
+                        assertEquals("oai_stream_$encoding", observer.attempts.single().oaiRequestId)
                         assertEquals("ts_$encoding", responseHeaders?.turnState)
                         assertEquals(200, responseHeaders?.httpStatus)
                         assertEquals(OpenAiRetryAfter.Delay(7.seconds), responseHeaders?.retryAfter)
@@ -1566,6 +1569,7 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                             hits.incrementAndGet()
                             call.receiveChannel().toByteArray()
                             call.response.header("x-request-id", "req_hdr_${status.value}")
+                            call.response.header("x-oai-request-id", "oai_hdr_${status.value}")
                             for (value in case.headers) {
                                 call.response.headers.append(HttpHeaders.ContentEncoding, value)
                             }
@@ -1608,10 +1612,14 @@ val openAiHttpCompressionTest by testSuite(compartment = { TestCompartment.RealT
                         assertEquals(status.value, encError.httpStatus)
                         assertEquals(case.expectedReason, encError.reason)
                         assertEquals(status.value, failure.failureDiagnostic?.httpStatus)
-                        assertEquals("req_hdr_${status.value}", failure.failureDiagnostic?.requestId)
+                        assertEquals("oai_hdr_${status.value}", failure.failureDiagnostic?.requestId)
+                        assertEquals("req_hdr_${status.value}", encError.requestId)
+                        assertEquals("oai_hdr_${status.value}", encError.oaiRequestId)
 
                         assertEquals(1, observer.attempts.size)
                         assertEquals(status.value, observer.attempts.single().status)
+                        assertEquals("req_hdr_${status.value}", observer.attempts.single().requestId)
+                        assertEquals("oai_hdr_${status.value}", observer.attempts.single().oaiRequestId)
                         assertNull(observer.attempts.single().responseEncoding)
                         assertEquals(
                             if (status.value in 200..299) OpenAiCallOutcome.StreamError else OpenAiCallOutcome.HttpError,

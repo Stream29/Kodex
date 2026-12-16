@@ -1055,7 +1055,7 @@ internal fun <Prepared> HttpClient.streamObservedResponseEvents(
                     val encodingFailure = failure.findResponseEncodingException()
                     val failureStatus = acceptedStatus ?: encodingFailure?.httpStatus
                     val failureRequestId = providerRequestId
-                        ?: encodingFailure?.requestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+                        ?: encodingFailure?.providerRequestId?.takeIf(String::isNotEmpty)?.let(text::clean)
                     val safeCause = encodingFailure?.sanitizedWith(text) ?: text.cause(failure)
                     throw OpenAiStreamException(failureStatus, safeCause).apply {
                         failureDiagnostic = failureDiagnostic?.copy(
@@ -1144,7 +1144,8 @@ internal class RemoteCompactionRetryBudget(
         val root = failure.openAiRootCause()
         val diagnostic = (root as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
         (diagnostic?.httpStatus ?: root.openAiHttpStatus())?.let(::recordHttpStatus)
-        (diagnostic?.requestId ?: failure.findResponseEncodingException()?.requestId)?.let(::recordRequestId)
+        (diagnostic?.oaiRequestId ?: diagnostic?.requestId ?: failure.findResponseEncodingException()?.providerRequestId)
+            ?.let(::recordRequestId)
         diagnostic?.responseId?.let(::recordResponseId)
         recordFailure(diagnostic)
         val cause = if (root is OpenAiHttpStreamException || root is OpenAiModerationBlockedException) root.cause else root
@@ -1705,7 +1706,7 @@ private fun OpenAiHttpStreamException.asModerationFailureOrSelf(): Throwable {
     return OpenAiModerationBlockedException(
         reason = diagnostic.reason,
         httpStatus = status,
-        requestId = diagnostic.requestId,
+        requestId = diagnostic.oaiRequestId ?: diagnostic.requestId,
         diagnostic = diagnostic,
         cause = cause,
     )
@@ -1768,8 +1769,10 @@ private suspend fun HttpResponse.httpFailure(
                 OpenAiFailureReason.InsufficientQuota
             } else diagnostic.reason,
             httpStatus = status,
-            requestId = requestId,
-            oaiRequestId = headers.firstNonBlank("x-oai-request-id")?.let(text::clean),
+            requestId = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) requestId
+                else headers.firstNonBlank("x-request-id")?.let(text::clean),
+            oaiRequestId = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) null
+                else headers.firstNonBlank("x-oai-request-id")?.let(text::clean),
             cfRay = headers.firstNonBlank("cf-ray")?.let(text::clean),
         )
     }

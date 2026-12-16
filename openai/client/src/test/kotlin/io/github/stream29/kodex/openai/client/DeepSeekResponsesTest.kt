@@ -222,6 +222,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
                     .header("Content-Type", mediaType)
                     .header("x-ds-trace-id", "trace-${requests.size}")
                     .header("x-request-id", "fallback")
+                    .header("x-oai-request-id", "ignored-gateway-id")
                     .header("x-codex-turn-state", "ignored")
                     .body(payload.toResponseBody(mediaType.toMediaType())).build()
             }
@@ -238,6 +239,7 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             assertFalse(shapes.single().sessionState)
             assertEquals("identity", attempts.single().requestEncoding)
             assertEquals("trace-1", attempts.single().requestId)
+            assertNull(attempts.single().oaiRequestId)
             assertEquals(bodies.single().encodeToByteArray().size.toLong(), attempts.single().requestRawBytes)
             assertEquals("/path/responses", requests.single().url.encodedPath)
             status = 402
@@ -247,6 +249,9 @@ val deepSeekResponsesTest by testSuite(compartment = { TestCompartment.RealTime 
             }
             assertEquals(OpenAiFailureReason.InsufficientQuota, quota.failureDiagnostic?.reason)
             assertEquals("trace-2", quota.failureDiagnostic?.requestId)
+            assertNull(quota.failureDiagnostic?.oaiRequestId)
+            assertEquals("trace-2", attempts.last().requestId)
+            assertNull(attempts.last().oaiRequestId)
             payload = ""
             val catalog = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(gateway))
             assertEquals(OpenAiFailureReason.InsufficientQuota, catalog.diagnostic?.reason)

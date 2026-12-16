@@ -315,8 +315,10 @@ internal class ObservedOpenAiCall(
     ) {
         attempt?.let {
             it.status = status
-            it.requestId = headers.providerRequestId(protocol)?.let(text::clean)
-            it.oaiRequestId = headers.firstNonBlank("x-oai-request-id")?.let(text::clean)
+            val deepSeek = protocol == OpenAiResponsesProtocol.DeepSeekResponses
+            it.requestId = (if (deepSeek) headers.providerRequestId(protocol) else headers.firstNonBlank("x-request-id"))
+                ?.let(text::clean)
+            it.oaiRequestId = if (deepSeek) null else headers.firstNonBlank("x-oai-request-id")?.let(text::clean)
             it.cfRay = headers.firstNonBlank("cf-ray")?.let(text::clean)
             it.responseEncoding = if (readResponseEncoding) {
                 headers[InternalResponseEncodingMarkerHeader]
