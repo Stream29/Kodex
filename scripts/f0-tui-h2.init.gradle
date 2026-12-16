@@ -1,0 +1,17 @@
+// Only the F0 workflow opts into this task. No production distribution or test suite.
+gradle.beforeProject { p ->
+    if (p.path != ':app-cloud-backend') return
+    p.plugins.withId('java') {
+        p.tasks.register('f0TuiH2', JavaExec) {
+            def target = [Linux: 'linuxX64', macOS: 'macosArm64', Windows: 'mingwX64'][System.getenv('RUNNER_OS')]
+            if (!target) throw new GradleException('F0 requires a supported hosted runner')
+            def suffix = target == 'mingwX64' ? 'exe' : 'kexe'
+            dependsOn ":app-cli:linkDebugExecutable${target.capitalize()}"
+            classpath = p.sourceSets.test.runtimeClasspath
+            mainClass.set('io.github.stream29.kodex.app.cloudbackend.F0TuiH2')
+            javaLauncher.set(p.javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
+            args p.rootProject.file("app/cli/build/bin/${target}/debugExecutable/kodex-cli.${suffix}")
+            environment.remove('GITHUB_TOKEN')
+        }
+    }
+}
