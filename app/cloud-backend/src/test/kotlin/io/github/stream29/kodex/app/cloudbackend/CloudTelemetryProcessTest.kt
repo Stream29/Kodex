@@ -429,7 +429,10 @@ private class TelemetryFixture(
     }
 
     private suspend fun snapshot(ingress: String, agent: AgentId) {
-        http.prepareGet("$ingress/api/agents/${agent.value}/controls/changes") { bearerAuth(token) }.execute { response ->
+        http.prepareGet("$ingress/api/agents/${agent.value}/controls/changes") {
+            bearerAuth(token)
+            testBusinessProtocol()
+        }.execute { response ->
             assertEquals(HttpStatusCode.OK, response.status)
             val body = response.bodyAsChannel()
             waitFor { body.readLine()?.startsWith("data:") == true }
@@ -507,6 +510,7 @@ private class TelemetryFixture(
     private suspend fun submit(url: String, agent: AgentId, body: String?, path: String = "messages") =
         http.post("$url/api/agents/${agent.value}/$path") {
             bearerAuth(token)
+            testBusinessProtocol()
             header("traceparent", forged)
             header("x-otel-decoy", headerDecoy)
             header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")

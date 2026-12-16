@@ -954,6 +954,7 @@ val frontendHttpFoundationTest by testSuite(
                             socket.receiveBufferSize = 1024
                             socket.connect(InetSocketAddress("127.0.0.1", port), 2_000)
                             socket.getOutputStream().write(("GET $turnStatePath HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                                "$BusinessCsrfHeader: $TestBusinessProtocolVersion\r\n" +
                                 "Authorization: Bearer $bearer\r\n\r\n").encodeToByteArray())
                             socket.getOutputStream().flush()
                             // Do not consume the 12 MiB response on this connection.

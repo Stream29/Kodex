@@ -523,6 +523,7 @@ val environmentTerminalEndToEndTest by testSuite(
                                     assertTrue(cli.listEnvironmentTerminals(null).any { it.ref == interactive.ref })
                                 }
                                 val agentResp = http.post("$origin/api/environments/terminals/list") {
+                                    testBusinessProtocol()
                                     bearerAuth(betaDaemon.credential)
                                     contentType(ContentType.Application.Json)
                                     setBody("{}")

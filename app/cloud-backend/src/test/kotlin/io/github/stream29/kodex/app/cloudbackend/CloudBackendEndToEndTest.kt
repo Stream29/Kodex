@@ -518,16 +518,18 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                     header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                 }
 
-                val noAuthApi = client.get("$baseHttps/api/settings/backend")
+                val noAuthApi = client.get("$baseHttps/api/settings/backend") { testBusinessProtocol() }
                 assertEquals(HttpStatusCode.Unauthorized, noAuthApi.status)
 
                 val evilOriginApi = client.get("$baseHttps/api/settings/backend") {
+                    testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                     header(HttpHeaders.Origin, "https://evil.example")
                 }
                 assertEquals(HttpStatusCode.Forbidden, evilOriginApi.status)
 
                 val missingOriginApi = client.get("$baseHttps/api/settings/backend") {
+                    testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                 }
                 assertEquals(HttpStatusCode.Forbidden, missingOriginApi.status)
@@ -628,11 +630,13 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 )
 
                 val revokedBearerApi = client.get("$baseHttps/api/settings/backend") {
+                    testBusinessProtocol()
                     header(HttpHeaders.Authorization, "Bearer ${issued.plaintextToken}")
                 }
                 assertEquals(HttpStatusCode.Unauthorized, revokedBearerApi.status)
 
                 val revokedCookieApi = client.get("$baseHttps/api/settings/backend") {
+                    testBusinessProtocol()
                     header(HttpHeaders.Cookie, cookiePair)
                     header(HttpHeaders.Origin, baseHttps)
                 }

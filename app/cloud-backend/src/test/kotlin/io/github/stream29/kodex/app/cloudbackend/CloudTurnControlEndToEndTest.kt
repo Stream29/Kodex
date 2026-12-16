@@ -507,6 +507,7 @@ internal suspend fun DualCloudContext.createAcpRoot(): AgentId {
 internal suspend fun HttpClient.submitToA15(ctx: DualCloudContext, id: AgentId, text: String) {
     val response = post("http://127.0.0.1:${ctx.nodeA.handle.boundPort}/api/agents/${id.value}/messages") {
         bearerAuth(ctx.operatorToken)
+        testBusinessProtocol()
         header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
         contentType(ContentType.Application.Json)
         setBody(Json.encodeToString(TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text)))))

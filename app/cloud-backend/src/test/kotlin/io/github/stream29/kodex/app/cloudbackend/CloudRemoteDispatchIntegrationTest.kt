@@ -1206,6 +1206,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 assertEquals(
                     HttpStatusCode.Forbidden,
                     httpClient.get("$baseHttp/api/environments") {
+                        testBusinessProtocol()
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
                     }.status,
                 )

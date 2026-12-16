@@ -382,6 +382,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
 
                                 // Non-operator EnvironmentAgent token cannot issue connect commands (403 FORBIDDEN on server + typed client fails)
                                 val forbiddenRaw = http.post("$baseUrl/api/environments/connect-command") {
+                                    testBusinessProtocol()
                                     header(HttpHeaders.Authorization, "Bearer ${redeemed.agentToken}")
                                     contentType(ContentType.Application.Json)
                                     setBody("{}")

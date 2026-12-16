@@ -339,6 +339,7 @@ private suspend inline fun <reified T> LiveTlsCloudContext.postAcpCommand(
     body: T,
 ): HttpResponse = httpClient.post("$baseHttps/api/$route") {
     bearerAuth(operator)
+    testBusinessProtocol()
     header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
     contentType(ContentType.Application.Json)
     setBody(OrchestrationJson.encodeToString(body))
