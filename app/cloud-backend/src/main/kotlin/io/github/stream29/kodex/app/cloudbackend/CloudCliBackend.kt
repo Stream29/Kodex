@@ -57,6 +57,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
+import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -338,7 +339,11 @@ internal class CloudCliBackend(
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
         globalOutcome {
-            if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else agent.runWebSearch(agentId, commands)
+            if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else try {
+                agent.runWebSearch(agentId, commands)
+            } catch (failure: AgentProviderUnavailable) {
+                rejectBusiness(BusinessErrorCode.PROVIDER_UNAVAILABLE, failure.message, failure)
+            }
         }
 
     override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.start(target) }
