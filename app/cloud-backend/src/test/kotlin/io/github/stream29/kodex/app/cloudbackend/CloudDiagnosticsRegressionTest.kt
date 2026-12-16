@@ -47,8 +47,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
@@ -106,13 +108,20 @@ class CloudDiagnosticsRegressionTest {
             .getLogger("io.github.stream29.kodex.app.cloudbackend")
         val capture = ListAppender<ILoggingEvent>().apply { start() }
         logger.addAppender(capture)
+        val ended = Channel<String>(Channel.UNLIMITED)
+        suspend fun awaitEnd(requestId: String) = withTimeout(5_000) {
+            while (ended.receive() != requestId) {
+                // Ignore terminal observations belonging to earlier requests.
+            }
+        }
         val server = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             installCloudJsonAndStatusPages()
             routing {
                 installCloudBusinessRoutes(
                     authentication = { identity }, subscriptions = subscriptions,
                     commandAdmission = { error("The diagnostic fixture is read-only") },
-                    access = { error("No access operations expected") }, observe = {},
+                    access = { error("No access operations expected") },
+                    observe = { if (it.stage == BusinessStage.End) ended.trySend(it.requestId) },
                 ) {
                     unary(unary) { _, _ ->
                         throw BusinessRejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied,
@@ -162,6 +171,7 @@ class CloudDiagnosticsRegressionTest {
                 val internalErr = BusinessJson.decode(BusinessError.serializer(), internalResp.bodyAsText())
                 assertEquals(BusinessErrorCode.INTERNAL, internalErr.code)
                 internalErr.assertDiagnostic()
+                awaitEnd(internalErr.requestId)
                 val unaryLogs = capture.list.filter {
                     it.level == Level.ERROR && "business internal failure" in it.formattedMessage && internalErr.requestId in it.formattedMessage
                 }
@@ -175,6 +185,7 @@ class CloudDiagnosticsRegressionTest {
                 val sseErr = BusinessJson.decode(BusinessError.serializer(), sseText.lineSequence().filter { it.startsWith("data:") }
                     .last().substringAfter("data:").trim())
                 sseErr.assertDiagnostic()
+                awaitEnd(sseErr.requestId)
                 val sseLogs = capture.list.filter {
                     it.level == Level.ERROR && "business internal failure" in it.formattedMessage && sseErr.requestId in it.formattedMessage
                 }
@@ -186,6 +197,7 @@ class CloudDiagnosticsRegressionTest {
             logger.detachAppender(capture)
             capture.stop()
             server.stop(100, 1_000)
+            ended.close()
             subscriptions.stop()
             owner.cancel()
         }

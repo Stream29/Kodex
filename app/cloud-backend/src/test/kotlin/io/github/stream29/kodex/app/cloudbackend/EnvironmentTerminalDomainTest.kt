@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTermin
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -26,14 +27,19 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import io.ktor.client.request.bearerAuth
-import io.ktor.client.request.get
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -519,9 +525,14 @@ val environmentTerminalEndToEndTest by testSuite(
                                     assertContains(ownSpawn.output, "from-cli")
                                     assertTrue(cli.listEnvironmentTerminalsFlow().first().any { it.ref == interactive.ref })
                                 }
-                                val agentResp = http.get("$origin/api/environments/terminals/list/changes") {
+                                val agentResp = http.post("$origin/api${GlobalBusinessRoutes.listEnvironmentTerminalsFlow.relativePath}") {
                                     testBusinessProtocol()
                                     bearerAuth(betaDaemon.credential)
+                                    contentType(ContentType.Application.Json)
+                                    setBody(BusinessJson.encode(
+                                        BusinessRequests.EnvironmentTerminalList.serializer(),
+                                        BusinessRequests.EnvironmentTerminalList(null, null),
+                                    ))
                                 }
                                 assertEquals(HttpStatusCode.Forbidden, agentResp.status)
 

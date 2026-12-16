@@ -182,12 +182,8 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                                 defaults = emptyMap(),
                             )
 
-                            // Old G116 subscription terminates cleanly at EOF.
-                            var oldClosed = false
-                            repeat(4) {
-                                if (!oldClosed && oldStates.receiveCatching().isClosed) oldClosed = true
-                            }
-                            assertTrue(oldClosed, "Expected G116 usage stream to reach EOF after launch key change")
+                            // The old transport ends; the public G116 stream reconnects to the new slot.
+                            assertEquals(AcpAccountUsageState.Idle, oldStates.receive())
 
                             // Live G117 waiter resolves cleanly without throwing or auto-starting a v2 probe.
                             liveRefresh.await()
@@ -227,7 +223,7 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                             refreshV2.await()
                             assertIs<AcpAccountUsageState.Available>(v2States.receive())
 
-                            // Switching to a non-agy command ends the old stream; a fresh one reports UnsupportedClient.
+                            // A launch key that is no longer eligible is visible on the recovered subscription.
                             global.upsertAcpClientConfig(
                                 id = clientId,
                                 name = "Codex",
@@ -236,14 +232,9 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { CloudStorageConc
                                 args = emptyList(),
                                 defaults = emptyMap(),
                             )
-                            var v2Closed = false
-                            repeat(4) {
-                                if (!v2Closed && v2States.receiveCatching().isClosed) v2Closed = true
-                            }
-                            assertTrue(v2Closed, "Expected G116 stream to reach EOF after eligibility loss")
                             assertEquals(
                                 AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.UnsupportedClient),
-                                global.getAcpClientAccountUsageFlow(clientId).first(),
+                                v2States.receive(),
                             )
 
                             // Switching back to agy restores eligibility cleanly.
