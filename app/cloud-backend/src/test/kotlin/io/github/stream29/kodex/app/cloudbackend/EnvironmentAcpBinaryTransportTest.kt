@@ -80,7 +80,12 @@ private class OfflineEnvironmentConnectionStore(
         )
     }!!
 
-    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean {
+    private val next = AtomicLong(0)
+    override fun nextConnectionGeneration(environmentId: EnvironmentId) = ConnectionGeneration(next.incrementAndGet())
+    override fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration) =
+        generation.value == next.get()
+    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean {
+        if (!isCurrentGeneration(environmentId, generation)) return false
         records.computeIfPresent(environmentId) { _, existing -> existing.copy(lastHeartbeatAt = heartbeatAt) }
         return true
     }
@@ -137,16 +142,29 @@ private suspend inline fun <reified T : EnvironmentControlFrame> DefaultClientWe
     fail("Socket closed before ${T::class.simpleName}")
 }
 
-val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("bidirectional binary ACP supports threshold compression, incompressible fallback, fragmented frames with Ping/Pong, and fault isolation") {
-        val envId = EnvironmentId("env-offline-acp-bin")
-        val clock = OfflineClock()
-        val auth = AuthenticatedTokenContext("tok-offline", TokenRole.EnvironmentAgent, envId)
+private suspend fun withBinaryHub(block: suspend (EnvironmentConnectionHub) -> Unit) {
+    withIsolatedRedisNamespaces(prefix = "acpbin") { redis, namespaces ->
+        val namespace = namespaces.turnKeyPrefix
         val hub = EnvironmentConnectionHub(
             tokenStore = OfflineEnvironmentConnectionStore(),
             config = EnvironmentHubConfig(heartbeatIntervalMillis = 100L, deadTimeoutMillis = 10_000L),
-            clock = clock,
+            clock = OfflineClock(),
+            redis = redis, bus = redis.bus, namespace = namespace, replicaId = "binary",
+            agentCliRegistry = AgentCliCredentialRegistry(redis, namespace, "binary"),
         )
+        try {
+            block(hub)
+        } finally {
+            hub.closeAll()
+        }
+    }
+}
+
+val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("bidirectional binary ACP supports threshold compression, incompressible fallback, fragmented frames with Ping/Pong, and fault isolation") {
+        val envId = EnvironmentId("env-offline-acp-bin")
+        val auth = AuthenticatedTokenContext("tok-offline", TokenRole.EnvironmentAgent, envId)
+        withBinaryHub { hub ->
         val provider = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = hub))
 
         testApplication {
@@ -168,13 +186,13 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                     val gen = welcome.connectionGeneration
                     hub.environments.first { it.any { d -> d.environmentId == envId && d.status == EnvironmentStatus.Online } }
 
-                    suspend fun open(): EnvironmentAcpTransport = coroutineScope {
+                    suspend fun open(): RedisAcpTransport = coroutineScope {
                         val pending = async { provider.openTransport(envId.value, "fixture", emptyList(), null) }
                         val open = nextOfflineControl<EnvironmentControlFrame.AcpBridgeOpen>()
                         send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
                             EnvironmentControlFrame.AcpBridgeStatePush(gen, open.bridgeId, AcpBridgeState.Ready),
                         )))
-                        assertIs<EnvironmentAcpTransport>(pending.await().second)
+                        assertIs<RedisAcpTransport>(pending.await().second)
                     }
 
                     val healthy = open()
@@ -254,6 +272,7 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                         send(Frame.Binary(fin = true, data = builder(victim.bridgeId)))
                         val close = nextOfflineControl<EnvironmentControlFrame.AcpBridgeClose>()
                         assertEquals(victim.bridgeId, close.bridgeId)
+                        victim.closed.await()
                         assertFalse(victim.isOpen)
                     }
 
@@ -266,6 +285,7 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                     send(Frame.Binary(fin = true, data = ByteArray(40_000) { 0x42 }))
                     val fragClose = nextOfflineControl<EnvironmentControlFrame.AcpBridgeClose>()
                     assertEquals(fragVictim.bridgeId, fragClose.bridgeId)
+                    fragVictim.closed.await()
                     assertFalse(fragVictim.isOpen)
 
                     // Sibling bridge & heartbeats remained completely healthy throughout.
@@ -276,16 +296,13 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                 }
             }
         }
+        }
     }
 
     test("version handshake rejects mismatched daemon before entering binary data state") {
         val envId = EnvironmentId("env-offline-version")
         val auth = AuthenticatedTokenContext("tok-ver", TokenRole.EnvironmentAgent, envId)
-        val hub = EnvironmentConnectionHub(
-            tokenStore = OfflineEnvironmentConnectionStore(),
-            config = EnvironmentHubConfig(heartbeatIntervalMillis = 100L, deadTimeoutMillis = 10_000L),
-            clock = OfflineClock(),
-        )
+        withBinaryHub { hub ->
         testApplication {
             application {
                 install(ServerWebSockets)
@@ -318,6 +335,7 @@ val environmentAcpBinaryTransportTest by testSuite(compartment = { TestCompartme
                 assertEquals(HandshakeErrorCode.INVALID_HELLO, rejected.code)
                 assertEquals(null, hub.activeGeneration(envId))
             }
+        }
         }
     }
 }
