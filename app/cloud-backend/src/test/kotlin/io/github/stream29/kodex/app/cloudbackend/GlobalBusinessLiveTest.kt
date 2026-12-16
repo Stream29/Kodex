@@ -71,6 +71,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.flow.retry
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -519,7 +520,9 @@ val globalBusinessLiveTest by testSuite(
                             // The same value after EOF is still an invalidation; each frame rereads its own resource.
                             eofCatalogChanges.set(true)
                             val markers = mutableListOf<Long>()
-                            g.unifiedSessionCatalogNonce().take(2).collect { token ->
+                            g.unifiedSessionCatalogNonce().retry(1) {
+                                (it as? BusinessCallException)?.failure == BusinessCallFailure.Transient
+                            }.take(2).collect { token ->
                                 markers += token
                                 assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
                                 assertEquals(2, g.listSessionGroupHeads().size)
