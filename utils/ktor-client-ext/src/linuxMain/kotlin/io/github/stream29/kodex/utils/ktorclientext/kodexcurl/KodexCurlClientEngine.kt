@@ -119,5 +119,10 @@ private class CurlReadChannel(private val channel: ByteReadChannel) : ByteReadCh
         throw failure.ioFailure()
     }
 
-    private fun CancellationException.ioFailure(): Throwable = cause as? IOException ?: this
+    private fun CancellationException.ioFailure(): Throwable {
+        // ByteChannel copies cancellation when exposing the close token.
+        var origin: Throwable? = cause
+        while (origin is CancellationException) origin = origin.cause
+        return origin as? IOException ?: this
+    }
 }
