@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import plistlib
 from pathlib import Path
 import runpy
 import shutil
@@ -10,6 +11,10 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+import zipfile
+from contextlib import contextmanager
+from urllib.request import build_opener, ProxyHandler
+from urllib.error import URLError
 from urllib.parse import unquote, urlsplit
 
 
@@ -30,11 +35,14 @@ db = config["database"]
 pg = dict(os.environ, PGHOST=config["host"], PGPORT=str(config["port"]),
           PGDATABASE=db, PGUSER=config["owner"], PGPASSFILE=config["passfile"],
           PGCONNECT_TIMEOUT="8", PGOPTIONS="-c statement_timeout=0")
+admin = dict(pg, PGDATABASE=config["maintenance_db"], PGUSER=config["maintenance_user"],
+             PGPASSFILE=config["maintenance_passfile"])
 redis = urlsplit(config["redis_url"])
 prefix = config["turn_prefix"]
 terminal = config["terminal_prefix"]
 redis_db = int(redis.path.lstrip("/") or "0")
-scope = [db, schema, redis.hostname, redis.port or 6379, redis_db, prefix, terminal]
+scope = [config["host"], config["port"], db, schema, redis.hostname, redis.port or 6379,
+         redis_db, prefix, terminal]
 psql = ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1"]
 
 
@@ -155,12 +163,16 @@ def catalog(env=pg):
     """, env))
 
 
-def frozen():
+def exclusive():
     sp.run(config["verify_closed"], check=True)
-    require(version() == 9, "Unexpected source version")
     require(sql("""SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
                    AND backend_type='client backend' AND pid<>pg_backend_pid();""") == "0",
             "Other clients still connected to the application database")
+
+
+def frozen():
+    exclusive()
+    require(version() == 9, "Unexpected source version")
     require(export(check=True) == 0, "Undrained PG or Redis obligations")
 
 
@@ -178,37 +190,82 @@ def backup():
                         **{f: digest(Path(f)) for f in ("pg.dump", "redis.rdb", "old.jar")}})
 
 
-def restore_check(pair):
-    # A new database on the same PG17 cluster preserves exact role/ACL semantics.
+def restore_archive(name):
+    args = ["pg_restore", "-w", "-e", "-1", "-d", name]
+    if schema == "public":
+        # PG17 dumps CREATE SCHEMA public but ACLs are deltas against template0.
+        # Retain that schema (including default USAGE) and replay all ACL entries.
+        listing = sp.check_output(["pg_restore", "--list", "pg.dump"], text=True)
+        keep = []
+        for entry in listing.splitlines():
+            fields = entry.split()
+            if fields[3:6] != ["SCHEMA", "-", "public"]:
+                keep.append(entry)
+        Path("restore.list").write_text("\n".join(keep) + "\n")
+        args.extend(["--use-list", "restore.list"])
+    sp.run([*args, "pg.dump"], env=admin, check=True)
+
+
+@contextmanager
+def restored_pg(pair):
     name = "kodex_restore_" + FREEZE
     env = dict(pg, PGDATABASE=name)
-    sp.run(["createdb", "-w", "-T", "template0", name], env=pg, check=True)
+    source_owner = sql("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database();")
+    sp.run(["createdb", "-w", "--maintenance-db", admin["PGDATABASE"], "-T", "template0",
+            "-O", source_owner, name], env=admin, check=True)
     try:
-        sp.run(["pg_restore", "-w", "-e", "-d", name, "pg.dump"], env=env, check=True)
+        restore_archive(name)
         require(version(env) == 9 and catalog(env) == pair["catalog"], "Restored PostgreSQL mismatch")
+        yield name
     finally:
-        sp.run(["dropdb", "-w", name], env=pg, check=True)
+        sp.run(["dropdb", "-w", "--maintenance-db", admin["PGDATABASE"], "--if-exists", name],
+               env=admin, check=True)
+
+
+@contextmanager
+def restored_redis(pair):
+    # Never expose or load an existing appendonlydir while importing the RDB.
     with tempfile.TemporaryDirectory(prefix="restore-", dir="/tmp") as tmp:
-        sock = Path(tmp) / "redis.sock"
-        shutil.copyfile("redis.rdb", Path(tmp) / "restore.rdb")
-        with sp.Popen(["redis-server", "--port", "0", "--unixsocket", str(sock),
-                       "--dir", tmp, "--save", "", "--appendonly", "no",
-                       "--dbfilename", "restore.rdb"]) as server:
-            try:
-                while not sock.exists():
-                    require(server.poll() is None, "Redis restore failed")
-                    time.sleep(.1)
-                require(redis_cli("PING", sock=sock).strip() == b"PONG", "Redis unavailable")
-                require(controls(sock) == pair["controls"], "Redis FIFO mismatch")
-            finally:
-                server.terminate()
+        folder = Path(tmp)
+        sock = folder / "redis.sock"
+        snapshot = folder / "restore.rdb"
+        shutil.copyfile("redis.rdb", snapshot)
+        for restart in (False, True):
+            if restart:
+                snapshot.unlink()
+            with sp.Popen(["redis-server", "--port", "0", "--unixsocket", str(sock),
+                           "--dir", tmp, "--save", "", "--appendonly", "yes" if restart else "no",
+                           "--dbfilename", snapshot.name]) as server:
+                try:
+                    while not sock.exists():
+                        require(server.poll() is None, "Redis restore failed")
+                        time.sleep(.1)
+                    while redis_cli("PING", sock=sock).strip() != b"PONG":
+                        require(server.poll() is None, "Redis unavailable")
+                        time.sleep(.1)
+                    require(controls(sock) == pair["controls"], "Redis FIFO mismatch")
+                    if not restart:
+                        require(redis_cli("CONFIG", "SET", "appendonly", "yes", sock=sock).strip() == b"OK",
+                                "Could not enable AOF")
+                        while True:
+                            info = redis_cli("INFO", "persistence", sock=sock).splitlines()
+                            if b"aof_rewrite_in_progress:0" in info and b"aof_rewrite_scheduled:0" in info:
+                                require(b"aof_last_bgrewrite_status:ok" in info and b"aof_enabled:1" in info,
+                                        "AOF rewrite failed")
+                                break
+                            time.sleep(.1)
+                finally:
+                    server.terminate()
+        require((folder / "appendonlydir/appendonly.aof.manifest").is_file(), "No durable AOF")
+        yield folder / "appendonlydir"
 
 
 def checkpoint(phase, expected):
     pair = read("pair.json")
     require(pair["scope"] == scope and pair["freeze"] == FREEZE, "Wrong backup pair")
     if expected == 9:
-        restore_check(pair)
+        with restored_pg(pair), restored_redis(pair):
+            print("Restored catalog and FIFO verified after AOF restart")
     else:
         summary = read("manifest.json")["summary"]
         checks = json.loads(sql("""
@@ -235,6 +292,126 @@ def checkpoint(phase, expected):
     write(phase + ".json", dict(freeze=FREEZE, version=expected, pair_sha256=digest(Path("pair.json"))))
 
 
+def manifest(jar, release):
+    with zipfile.ZipFile(jar) as archive:
+        data = json.loads(archive.read("static/cli/manifest.json"))
+        require(archive.read("kodex-cloud-version.txt").decode().strip() == release and
+                data["version"] == data["business_protocol"] == release, "Release version mismatch")
+        require(len(bytes.fromhex(data["targets"]["macos-arm64"]["core"]["sha256"])) == 32,
+                "Invalid CLI core digest")
+        return data
+
+
+def bootstrap(plist):
+    sp.run([WATCH["LAUNCHCTL"], "bootstrap", WATCH["DOMAIN"], plist], check=True)
+
+
+def verify_backend(expected):
+    url = config["backend_url"].rstrip("/")
+    http = build_opener(ProxyHandler({}))
+    while True:
+        try:
+            with http.open(url + "/readyz", timeout=4) as response:
+                ready = json.load(response)
+            break
+        except URLError as error:
+            if getattr(error, "code", 503) != 503:
+                raise
+            time.sleep(1)
+    release = expected["version"]
+    require(ready["status"] == "ready" and ready["business_protocol"] == release and
+            all(ready[key] is True for key in ("postgres", "redis", "turn_wakeup_worker")), "Not ready")
+    with http.open(url + "/downloads/cli/manifest.json", timeout=10) as response:
+        require(json.load(response) == expected, "Live manifest differs from pinned JAR")
+    launcher = config["launcher"]
+    output = sp.check_output([launcher, "launcher", "update", "--backend-url", url], text=True)
+    require(output.split() == [release, expected["targets"]["macos-arm64"]["core"]["sha256"]],
+            "CLI core mismatch")
+    sp.run([launcher, "--help"], check=True, stdout=sp.DEVNULL)
+
+
+def recover(pair):
+    # Preserve the failed schema under a quarantine name. Never replace an entire
+    # database from a schema-only dump or replay the Redis server's prior AOF.
+    with restored_pg(pair), restored_redis(pair) as rebuilt:
+        directory = Path(config["redis_dir"]).resolve(strict=True)
+        settings = json.loads(redis_cli("--json", "CONFIG", "GET", "dir", "appenddirname",
+                                       "appendfilename", "appendonly", "dbfilename"))
+        require(directory == Path(settings["dir"]).resolve() and settings["appendonly"] == "yes"
+                and settings["appenddirname"] == "appendonlydir" and settings["appendfilename"] == "appendonly.aof",
+                "Unexpected Redis storage layout")
+        redis_plist = Path(config["redis_plist"])
+        label = plistlib.loads(redis_plist.read_bytes())["Label"]
+        require(label == config["redis_label"] and "/" not in label, "Redis label mismatch")
+        quarantine = directory / ("pre-recovery-" + FREEZE)
+        quarantine.mkdir(mode=0o700)
+        shutil.copytree(rebuilt, quarantine / "new-aof")
+        exclusive()
+        sp.run([WATCH["LAUNCHCTL"], "bootout", "--wait", WATCH["DOMAIN"] + "/" + label], check=True)
+        for name in ("appendonlydir", settings["dbfilename"]):
+            require(Path(name).name == name and name not in ("", ".", ".."), "Invalid Redis filename")
+            if (directory / name).exists():
+                (directory / name).rename(quarantine / name)
+        (quarantine / "new-aof").rename(directory / "appendonlydir")
+        bootstrap(redis_plist)
+        while True:
+            try:
+                if redis_cli("PING").strip() == b"PONG":
+                    break
+            except sp.CalledProcessError:
+                pass
+            time.sleep(.3)
+        require(controls() == pair["controls"], "Recovered Redis controls mismatch")
+        if version() != 9:
+            # Preserve the failed schema and restore the template baseline for public.
+            target = dict(admin, PGDATABASE=db)
+            ddl = f'ALTER SCHEMA {ident} RENAME TO "held_{FREEZE}";'
+            if schema == "public":
+                ddl += "CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;"
+            sql(ddl, target)
+            restore_archive(db)
+        require(version() == 9 and catalog() == pair["catalog"], "Recovered v9 mismatch")
+
+
+def activate(phase):
+    require(not Path("writer-attempted").exists(), "A writer may already have started; no overwrite")
+    exclusive()
+    pair = read("pair.json")
+    require(pair["scope"] == scope and pair["freeze"] == FREEZE, "Scope mismatch")
+    rollback = phase == "recover"
+    receipt = read("status.json")
+    require(receipt["phase"] == phase and receipt["exit"] is None and receipt["freeze"] == FREEZE
+            and receipt["pair_sha256"] == digest(Path("pair.json")), "No active handoff")
+    for check, expected_version in (("restore", 9),) if rollback else (("restore", 9), ("10", 10), ("11", 11)):
+        require(read(f"verify-{check}.json") == dict(freeze=FREEZE, version=expected_version,
+                                                   pair_sha256=receipt["pair_sha256"]), "Wrong checkpoint")
+    jar = Path("old.jar" if rollback else os.environ["KODEX_MIGRATION_CLASSPATH"])
+    expected = manifest(jar, config["old_version" if rollback else "target_version"])
+    live = Path(config["old_jar"])
+    require(version() in ((9, 10, 11) if rollback else (11,)), "Unknown schema state")
+    require(digest(live) in (config["old_sha256"], os.environ["TARGET_SHA256"]), "Unexpected installed JAR")
+    if rollback:
+        recover(pair)
+    with tempfile.NamedTemporaryFile(dir=live.parent, delete=False) as dst:
+        staged = Path(dst.name)
+        with jar.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+    require(digest(staged) == (config["old_sha256"] if rollback else os.environ["TARGET_SHA256"]),
+            "Staged JAR changed")
+    staged.replace(live)
+    exclusive()
+    # Startup itself may write, even with ingress closed. Persist the boundary
+    # before launchctl can accept a request whose response might be lost.
+    with Path("writer-attempted").open("x") as marker:
+        marker.write(phase)
+        marker.flush()
+        os.fsync(marker.fileno())
+    bootstrap(config["backend_plist"])
+    verify_backend(expected)
+
+
 def main(phase):
     if phase == "preflight":
         for name in ("psql", "pg_dump", "pg_restore", "createdb", "dropdb", "redis-cli", "redis-server"):
@@ -245,11 +422,21 @@ def main(phase):
                     and os.access(cmd[0], os.X_OK), "Missing ingress operation")
         require(sql("SHOW server_version_num;").startswith("17") and version() == 9, "Need PG17 v9")
         require(sql("SELECT current_schema();") == schema, "Unexpected schema")
+        require(admin["PGDATABASE"] != db and admin["PGUSER"] != pg["PGUSER"] and
+                sql("SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname=current_user;", admin) == "t",
+                "Need a separate restore operator with database creation rights")
+        require(sql("SELECT pg_get_userbyid(relowner)=current_user FROM pg_class WHERE oid='schema_version'::regclass;")
+                == "t", "Migration must run as object owner")
         require(redis.scheme in ("redis", "rediss") and redis.hostname and prefix and terminal,
                 "Invalid Redis scope")
         require(redis_cli("PING").strip() == b"PONG", "Missing Redis server")
         require(digest(Path(config["old_jar"])) == config["old_sha256"], "Old binary mismatch")
         require(config["dedicated_redis"] is True, "RDB requires a dedicated Redis instance")
+        manifest(config["old_jar"], config["old_version"])
+        manifest(os.environ["KODEX_MIGRATION_CLASSPATH"], config["target_version"])
+        require(plistlib.loads(Path(config["backend_plist"]).read_bytes())["Label"] == os.environ["WRITER_LABEL"],
+                "Unexpected backend launch unit")
+        require(os.access(config["launcher"], os.X_OK), "Missing stable launcher")
         for key in ("app_role", "read_only_role", "zone"):
             require(isinstance(config[key], str), "Missing role or zone")
     elif phase == "drain":
@@ -263,12 +450,15 @@ def main(phase):
     elif phase == "export":
         sys.exit(export())
     elif phase in ("migrate-10", "migrate-11"):
+        exclusive()
         first = phase == "migrate-10"
         script = "v9-to-v10.sql" if first else "v10-to-v11.sql"
         args = ["-v", "manifest_sql=" + str(WINDOW / "staging.sql")] if first else []
         sp.run([*psql, "-v", "target_schema=" + schema, "-v", "app_role=" + config["app_role"],
                 "-v", "read_only_role=" + config["read_only_role"], *args, "-f", HERE / script],
                env=pg, check=True)
+    elif phase in ("activate", "recover"):
+        activate(phase)
     else:
         raise ValueError("Unknown maintenance phase")
 

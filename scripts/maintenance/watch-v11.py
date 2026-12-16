@@ -26,6 +26,19 @@ def digest(path):
     return h.hexdigest()
 
 
+def stop_worker(child):
+    # A launchd job may lose permission to signal a group as it exits. Keep
+    # the original phase/exit and require reconciliation if cleanup is unclear.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        if child.poll() is None:
+            Path("cleanup-unknown").touch()
+            child.kill()
+
+
 def submit(args):
     work = args.work.resolve()
     work.mkdir(mode=0o700)
@@ -49,9 +62,10 @@ def supervise(label, site, jar, expected, timeout, *writers):
     work = Path.cwd()
     freeze = label.split(".")[-1]
     deadline = time.monotonic() + int(timeout)
-    receipt = dict(unit=f"{DOMAIN}/{label}", freeze=freeze, target_sha256=expected,
+    receipt = dict(unit=f"{DOMAIN}/{label}", freeze=freeze, target_sha256=expected, writers=writers,
                    deadline=int(time.time()) + int(timeout), pid=os.getpid())
-    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site)
+    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site,
+                      TARGET_SHA256=expected, WRITER_LABEL=writers[0])
     driver = [sys.executable, str(EXPORTER.with_name("site-v11.py"))]
 
     def report(phase, code=None):
@@ -71,7 +85,7 @@ def supervise(label, site, jar, expected, timeout, *writers):
             try:
                 code = child.wait(timeout=left)
             except BaseException:
-                os.killpg(child.pid, signal.SIGKILL)
+                stop_worker(child)
                 raise
         if code != expected_code:
             raise subprocess.CalledProcessError(code or 1, cmd)
@@ -104,6 +118,7 @@ def supervise(label, site, jar, expected, timeout, *writers):
         for writer in writers:
             run(LAUNCHCTL, "print", f"{DOMAIN}/{writer}")
         os.environ["SITE_SHA256"] = digest(Path(site))
+        receipt["site_sha256"] = os.environ["SITE_SHA256"]
         run(*driver, "preflight")
         report("await-takeover")
         while not (work / "proceed").exists():
@@ -132,7 +147,7 @@ def supervise(label, site, jar, expected, timeout, *writers):
                     raise subprocess.CalledProcessError(drain.returncode, driver)
             finally:
                 if drain.poll() is None:
-                    os.killpg(drain.pid, signal.SIGKILL)
+                    stop_worker(drain)
         for phase in ("verify-frozen", "backup", "verify-restore", "export", "migrate-10",
                       "verify-10", "migrate-11", "verify-11"):
             report(phase)
@@ -151,7 +166,20 @@ def supervise(label, site, jar, expected, timeout, *writers):
         fenced()
         if digest(Path(jar)) != expected:
             raise ValueError("Release changed during outage")
-        report("verified-11-writers-stopped", 0)
+        report("verified-11-writers-stopped")
+        while not (work / "decision").exists():
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("decision", int(timeout))
+            time.sleep(.5)
+        action, token = (work / "decision").read_text().split()
+        if token != freeze or action not in ("activate", "recover"):
+            raise ValueError("Invalid handoff")
+        fenced()
+        if pair() != receipt["pair_sha256"]:
+            raise ValueError("Backup pair changed")
+        report(action)
+        run(*driver, action)
+        report(action + "-ready-ingress-closed", 0)
         return 0
     except subprocess.TimeoutExpired:
         code = 124
@@ -166,10 +194,61 @@ def supervise(label, site, jar, expected, timeout, *writers):
     return code
 
 
+def recover_stopped(work, freeze, timeout):
+    """Explicit offline rescue after a failed watch; never retry an ambiguous handoff."""
+    os.chdir(work)
+    previous = json.loads(Path("status.json").read_text())
+    if (freeze != previous["freeze"] or previous["exit"] in (None, 0)
+            or previous["phase"] not in {"export", "migrate-10", "verify-10", "migrate-11",
+                                          "verify-11", "verified-11-writers-stopped"}
+            or Path("cleanup-unknown").exists() or Path("writer-attempted").exists() or Path("decision").exists()):
+        raise ValueError("Not a confirmed pre-start failure; reconcile offline")
+    command = plistlib.loads(Path("watch.plist").read_bytes())["ProgramArguments"]
+    site, jar = command[4:6]
+    if digest(Path(site)) != previous["site_sha256"] or digest(Path("pair.json")) != previous["pair_sha256"]:
+        raise ValueError("Changed site or backup receipt")
+    pair = json.loads(Path("pair.json").read_text())
+    for name in ("pg.dump", "redis.rdb", "old.jar"):
+        if digest(Path(name)) != pair[name]:
+            raise ValueError("Changed backup artifact")
+    for writer in previous["writers"]:
+        if subprocess.run([LAUNCHCTL, "print", f"{DOMAIN}/{writer}"], capture_output=True).returncode != 113:
+            raise ValueError("Old writer not fenced")
+    with Path("decision").open("x") as out:
+        print("recover", freeze, file=out)
+    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site,
+                      SITE_SHA256=previous["site_sha256"], TARGET_SHA256=previous["target_sha256"])
+    previous.update(phase="recover", exit=None, updated=int(time.time()), pid=os.getpid(),
+                    deadline=int(time.time()) + timeout)
+    Path("status.json").write_text(json.dumps(previous))
+    with subprocess.Popen([sys.executable, str(EXPORTER.with_name("site-v11.py")), "recover"],
+                          stdin=subprocess.DEVNULL, start_new_session=True) as proc:
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_worker(proc)
+            code = 124
+    previous.update(phase="recover-ready-ingress-closed" if code == 0 else "recover", exit=code,
+                    updated=int(time.time()))
+    Path("status.json").write_text(json.dumps(previous))
+    with Path("history.jsonl").open("a") as out:
+        print(json.dumps(previous), file=out)
+    return code
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1:2] == ["_run"]:
         sys.exit(supervise(*sys.argv[2:]))
+    if sys.argv[1:2] == ["recover-stopped"]:
+        rescue = argparse.ArgumentParser()
+        rescue.add_argument("--work", type=Path, required=True)
+        rescue.add_argument("--freeze", required=True)
+        rescue.add_argument("--timeout", type=int, required=True)
+        request = rescue.parse_args(sys.argv[2:])
+        if request.timeout <= 0:
+            rescue.error("Supply a positive timeout")
+        sys.exit(recover_stopped(request.work, request.freeze, request.timeout))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--site", type=Path, required=True)
