@@ -84,14 +84,51 @@ from a failure handler. On interruption, timeout (124), missing receipt or
 other nonzero exit, do not proceed or manufacture a receipt: inspect actual
 state outside the driver, discard the isolated fixture and repeat the drill.
 
+### Isolated 0.14.4 release observation (2026-12-16)
+
+The separate release checkout was at `2ad3af4218afc8c9359ee755bfb304e615bb45ae`.
+The existing `kodex-cloud-backend-0.14.4-all.jar` had SHA-256
+`8e0ca341d3443284c103ad816b566aa7622c52ee8a8b352a3f4a75d4f5f69f5e`.
+Java 25 ran its normal `serve` command with empty temporary PG17 and Redis,
+an isolated home, no inherited site settings and four ephemeral loopback
+ports. PostgreSQL `public.schema_version` returned 9. `/readyz` reported
+`business_protocol=0.14.4`, PostgreSQL, Redis and turn wakeup worker ready.
+
+The v9 connector is TCP, not the fixture's Unix socket. The isolated run used
+`--host 127.0.0.1 --port J --trusted-proxies 127.0.0.1/32 --public-base-url https://127.0.0.1:P`
+with private Jetty port J and temporary Apache TLS port P. Only the temporary
+copy of `ingress-v11.conf` changed: `ProxyPass` targeted `http://127.0.0.1:J/`
+and Apache set `X-Forwarded-Proto=https`, `X-Forwarded-Host=127.0.0.1:P`,
+`X-Forwarded-Port=P` and `X-Forwarded-For=127.0.0.1` for the local client.
+These fixed values describe this isolated run only.
+
+| Anonymous request through Apache | Open | Closed |
+| --- | --- | --- |
+| `GET /readyz` | 200 | marked 503 |
+| `GET /api/v1/auth/session` | 200 | marked 503 |
+| `GET /agent/v1/connect` | 401 | marked 503 |
+| `GET /agent/v1/file-transfers/isolated` | 401 | marked 503 |
+
+`close_ingress` checked the next H2 stream and reused H1 socket; separate
+`verify_closed` processes succeeded with Jetty running and after it exited.
+**Direct loopback `/readyz` still returned 200 while the gate was closed.**
+This demonstrates independent closure at Apache and the remaining local
+access path. It does not establish exclusive ingress. The socket-only `reopen`
+operation, long streams and authenticated completion flows were not exercised
+against this JAR. All four services and temporary files were removed.
+
 ### What this does not qualify
 
-* The fixture is **not** the installed Jetty backend. Apache preserves Host,
-  strips forwarded headers and speaks HTTP/1.1 over a Unix socket upstream.
-  The actual deployment needs a supported private connector, correct trusted
-  proxy and HTTPS origin handling, cookie/CSRF, CLI, RPC, SSE, upload and
-  environment authentication checks. No direct-port, IPv6, alternate listener
-  or production supervision coverage is claimed.
+* The checked-in fixture uses a Unix socket. For v9 TCP, isolate the upstream
+  from all other callers before trusting the proxy peer. An IP allowlist alone
+  cannot distinguish local processes. In `TrustedProxy.kt:74,102,153,175,213`,
+  the trusted peer supplies the observed scheme and authority; public base URL
+  sets the expected origin, not the observed one. Replace forwarded values at
+  the edge with the validated authority, scheme, port and actual client IP.
+  Preserve Host, Origin, protocol/CSRF headers and Authorization.
+  `CloudBusinessAuthentication.kt:75,130` separates bearer and cookie access
+  and checks the browser origin and CSRF protocol. The anonymous results above
+  do not verify cookie login, authenticated CLI/RPC, SSE, transfers or WSS.
 * An existing `/agent/v1/connect` tunnel can exchange completion frames;
   Apache cannot classify messages inside it. The echo is not an authenticated
   AgentHello, heartbeat, tool completion or proof that only completions are
@@ -103,6 +140,37 @@ state outside the driver, discard the isolated fixture and repeat the drill.
   validated authenticated completion-only admission for preexisting work.
   Do not allowlist a path prefix as a substitute. The drill does not establish
   PG/Redis quiescence or authorize writer shutdown.
+
+### Minimum drain boundary at `2ad3af421`
+
+* `EnvironmentWebSocketSessionHandler.kt:867,921,951` handles heartbeats,
+  results matched to a pending call and generation, MCP and ACP state pushes.
+  The agent cannot submit a `DispatchCall` as a result. But
+  `EnvironmentCallDispatcher.kt:48` can still dispatch **new** operations to a
+  live session. Neither keeping a tunnel nor receiving `AgentDraining`
+  restricts it to completions; the latter detaches the session.
+* `CloudBackendAuthAndPlugins.kt:270` requires an active environment bearer.
+  `FileTransferHub.kt:166,179` requires an existing, unexpired, single-claim
+  slot for that environment and direction. A GET or PUT claims a slot; it
+  cannot create one. `EnvironmentTerminalStore.kt:280,790` requires existing
+  terminal state and matching environment, applies output/offset and exit
+  semantics, and may renew a running lease. Exit can enqueue a terminal event
+  for delivery (`:418`). Neither check binds the object to the freeze time.
+* For strict completion-only drain, fence **creation** of new work at the
+  owning backend before admitting completion requests. Account for requests
+  already past the proxy, schedule claims, queued wakeups, live calls,
+  transfer slots, terminal allocation and MCP/ACP operations. Keep serving
+  heartbeats and matching completions, then wait for those owners and their
+  outboxes to settle. If a running turn needs new child work, explicitly
+  retain its pre-fence ownership or defer cutover; unrestricted dispatch is
+  not a drain policy. Stop and recheck writers only after the existing PG and
+  Redis drain checks also pass. `site-v11.py:88` at `aa687ef05` takes the
+  schedule lock **after** closure and does not observe JVM-local slots.
+* Unmodified v9 has no atomic admission fence or inventory covering those
+  owners. Without an independently proven idle window and exclusive ingress,
+  the minimum product change is a coordinated admission barrier and observable
+  drain state in those owners, plus authenticated completion routing. A
+  proxy-only switch cannot certify this condition. Keep production blocked.
 
 ## Minimum prerequisite for a later window
 
