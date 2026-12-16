@@ -7,6 +7,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.webrenderersmoke.OffscreenScene
+import io.github.stream29.kodex.app.webrenderersmoke.WorkspacePreviewFixture
 import io.github.stream29.kodex.app.webrenderersmoke.offscreenTest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
@@ -17,7 +18,7 @@ val workspacePreviewPaneTest by testSuite {
         var version = 1
         var refreshCalls = 0
         val states = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
-        val preview = object : WorkspacePreviewViewModel {
+        val preview = object : WorkspacePreviewFixture() {
             override val state = states
             override val activationRequests = MutableStateFlow(0L)
             override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) =
@@ -33,7 +34,6 @@ val workspacePreviewPaneTest by testSuite {
             override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
             override fun toggleExpanded() = error("Unexpected expand")
             override fun openHtmlLocally() = error("Unexpected open-local")
-            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() {
                 refreshCalls++
                 version++

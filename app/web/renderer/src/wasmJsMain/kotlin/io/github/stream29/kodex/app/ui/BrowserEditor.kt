@@ -671,7 +671,7 @@ internal fun browserEditorFontEvents(): org.w3c.dom.events.EventTarget? = js(
     """(typeof document !== "undefined" && document.fonts && typeof document.fonts.addEventListener === "function") ? document.fonts : null""",
 )
 
-private fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
+internal fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
     if (document.getElementById("kodex-browser-editor-style")) return;
     const style = document.createElement("style");
     style.id = "kodex-browser-editor-style";
@@ -740,5 +740,5 @@ private fun restoreReleasedEditorCanvas(canvas: HTMLElement, input: HTMLTextArea
     }
 }
 
-private fun Color.css(): String =
+internal fun Color.css(): String =
     "rgba(${(red * 255).roundToInt()},${(green * 255).roundToInt()},${(blue * 255).roundToInt()},$alpha)"

@@ -110,7 +110,7 @@ val offscreenSessionLayoutTest by testSuite {
             override fun toggleDirectory(path: String) = error("Unexpected directory expansion")
             override fun refreshDirectory(path: String) = error("Unexpected directory refresh")
         }
-        val preview = object : WorkspacePreviewViewModel {
+        val preview = object : WorkspacePreviewFixture() {
             override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
             override val activationRequests = MutableStateFlow(0L)
             override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
@@ -135,7 +135,6 @@ val offscreenSessionLayoutTest by testSuite {
             }
             override fun toggleExpanded() = error("Unexpected HTML expansion")
             override fun openHtmlLocally() = error("Unexpected open-local")
-            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() = error("Unexpected retry")
         }
         val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by firstAgent {
@@ -209,7 +208,7 @@ val offscreenSessionLayoutTest by testSuite {
         }
     } }
 
-    test("conversation Markdown file URI links open the workspace preview while invalid file URIs stay blocked") { runtimeScene { _, runtime, owner ->
+    test("conversation Markdown opens local links outside cwd but still blocks remote file URIs") { runtimeScene { _, runtime, owner ->
         val root = "/Users/stream/ACodeSpace/push/BuildKodex"
         val planFile = "$root/kanban/planning/2026-12-13-unify-cli-clikt-math-model.md"
         val settingsFile = "$root/Kodex/settings.gradle.kts"
@@ -224,7 +223,7 @@ val offscreenSessionLayoutTest by testSuite {
         val tab = NavigationAgentTab(2716, "CLI plan", agent)
         val openedFiles = mutableListOf<WorkspaceFileTarget>()
         val browserOpened = mutableListOf<String>()
-        val preview = object : WorkspacePreviewViewModel {
+        val preview = object : WorkspacePreviewFixture() {
             override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
             override val activationRequests = MutableStateFlow(0L)
             override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
@@ -244,7 +243,6 @@ val offscreenSessionLayoutTest by testSuite {
             override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
             override fun toggleExpanded() = error("Unexpected expand")
             override fun openHtmlLocally() = error("Unexpected open-local")
-            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() = error("Unexpected retry")
         }
         val app = object : NavigationApplication(listOf(tab)) {
@@ -255,7 +253,7 @@ val offscreenSessionLayoutTest by testSuite {
             "[plan-doc](file://$planFile)",
             "[settings-lines](file://$settingsFile#L69-L71)",
             "[remote-file](file://remote-host$planFile)",
-            "[outside-file](file:///etc/passwd)",
+            "[outside-file](file:///tmp/agent-artifacts/plan.md)",
             "[external-http](https://example.test/docs)",
         ).joinToString("\n\n")
         try {
@@ -291,17 +289,19 @@ val offscreenSessionLayoutTest by testSuite {
                 scene.settle("settings file with line anchor opened") { openedFiles.size == 2 }
                 clickTextGlyph("remote-file")
                 clickTextGlyph("outside-file")
+                scene.settle("outside-cwd document open") { openedFiles.size == 3 }
                 clickTextGlyph("external-http")
                 scene.settle("external link delegated to browser") { browserOpened.size == 1 }
                 assertEquals(
                     listOf(
                         WorkspaceFileTarget("macbook-env", "MacBook", root, planFile),
                         WorkspaceFileTarget("macbook-env", "MacBook", root, settingsFile),
+                        WorkspaceFileTarget("macbook-env", "MacBook", root, "/tmp/agent-artifacts/plan.md"),
                     ),
                     openedFiles,
                 )
                 assertEquals(listOf("https://example.test/docs"), browserOpened)
-                assertEquals(2L, preview.activationRequests.value)
+                assertEquals(3L, preview.activationRequests.value)
             }
         } finally {
             agent.closeFixture()

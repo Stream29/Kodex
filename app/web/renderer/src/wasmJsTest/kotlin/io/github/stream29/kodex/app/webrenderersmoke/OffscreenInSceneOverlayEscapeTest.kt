@@ -58,6 +58,54 @@ import kotlin.coroutines.suspendCoroutine
 import kotlin.test.*
 
 val offscreenInSceneOverlayEscapeTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("Workspace draft replacement asks at the root while Preview is closed") {
+        runtimeScene { _, runtime, owner ->
+            val agent = pageAgent("Hidden draft", runtime, owner)
+            val tab = NavigationAgentTab(24, "Hidden draft", agent)
+            val preview = object : EscapePreview() {
+                override val pendingReplacement = MutableStateFlow(false)
+                val decisions = mutableListOf<Boolean>()
+
+                override fun resolveReplacement(discard: Boolean) {
+                    decisions += discard
+                    pendingReplacement.value = false
+                }
+            }
+            val app = object : OverlayApplication(tab) {
+                override val workspacePreview = preview
+            }
+            app.selectTab(tab)
+            val sidebars = TestSidebarPreferences(SidebarSettings(activeLeft = null, activeRight = null))
+            val host = document.createElement("div") as HTMLElement
+            host.style.cssText = "position:fixed;left:0;top:0;width:600px;height:480px;opacity:0;pointer-events:none"
+            document.body!!.appendChild(host)
+            var mounted by mutableStateOf(true)
+            try {
+                ComposeViewport(host) {
+                    if (mounted) WithUiRenderer(OverlayRasterRenderer) {
+                        MaterialTheme { WithUiEditorSurface { OverlayApplicationContent(app, sidebars) } }
+                    }
+                }
+                fun element(label: String) = overlayDomElement(host, "[aria-label='$label']")
+                awaitOverlay("workspace root", host) { overlayDomElement(host, "canvas") != null }
+                preview.pendingReplacement.value = true
+                awaitOverlay("keep draft action", host) { element("Keep editing") != null }
+                assertNull(element("Right sidebar"))
+                assertNotNull(element("Keep editing")).click()
+                awaitOverlay("keep draft recorded", host) { preview.decisions == listOf(false) }
+                preview.pendingReplacement.value = true
+                awaitOverlay("discard draft action", host) { element("Discard changes") != null }
+                assertNotNull(element("Discard changes")).click()
+                awaitOverlay("discard recorded", host) { preview.decisions == listOf(false, true) }
+                assertNull(sidebars.state.value.activeRight)
+            } finally {
+                mounted = false
+                host.remove()
+                agent.closeFixture()
+            }
+        }
+    }
+
     test("Drawer consumes modified keys, closes once by either channel and restores the rail") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("Drawer Escape", runtime, owner)
@@ -341,7 +389,7 @@ private open class OverlayApplication(tab: NavigationAgentTab) : NavigationAppli
     }
 }
 
-private class EscapePreview : WorkspacePreviewViewModel {
+private open class EscapePreview : WorkspacePreviewFixture() {
     override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.File(
         target = WorkspaceFileTarget("scene", "Scene", "/", "/escape.html"),
         loadState = WorkspaceFileLoadState.Loaded(WorkspaceFilePayload(
@@ -361,7 +409,6 @@ private class EscapePreview : WorkspacePreviewViewModel {
     override fun selectReviewPatch(index: Int) = error("Unexpected Review selection")
     override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode change")
     override fun openHtmlLocally() = error("Unexpected HTML open")
-    override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
     override fun retryFile() = error("Unexpected retry")
 }
 

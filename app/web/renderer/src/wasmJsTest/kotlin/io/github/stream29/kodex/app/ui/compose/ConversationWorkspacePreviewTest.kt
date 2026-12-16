@@ -157,29 +157,30 @@ val conversationWorkspacePreviewTest by testSuite {
             override val history: AgentHistoryViewModel = historyWithTurnPatches
         }
         val tab = NavigationAgentTab(77, "Review session", agent)
-        val preview = object : WorkspacePreviewViewModel {
+        val preview = object : WorkspacePreviewFixture() {
             override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
             override val activationRequests = MutableStateFlow(0L)
             override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) =
                 error("Unexpected file open")
+            override fun openReview(
+                sourceAgentId: AgentId, sourceTitle: String, environmentName: String?, turnLabel: String,
+                patches: List<WorkspaceReviewPatch>,
+            ) = error("Review must carry the requested selection in its opening command")
             override fun openReview(
                 sourceAgentId: AgentId,
                 sourceTitle: String,
                 environmentName: String?,
                 turnLabel: String,
                 patches: List<WorkspaceReviewPatch>,
+                selectedIndex: Int,
             ) {
-                state.value = WorkspacePreviewState.Review(sourceAgentId, sourceTitle, environmentName, turnLabel, patches, 0)
+                state.value = WorkspacePreviewState.Review(sourceAgentId, sourceTitle, environmentName, turnLabel, patches, selectedIndex)
                 activationRequests.value++
             }
-            override fun selectReviewPatch(index: Int) {
-                val current = state.value as WorkspacePreviewState.Review
-                state.value = current.copy(selectedIndex = index)
-            }
+            override fun selectReviewPatch(index: Int) = error("Unexpected second Review command")
             override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
             override fun toggleExpanded() = error("Unexpected expand")
             override fun openHtmlLocally() = error("Unexpected open-local")
-            override suspend fun saveText(original: WorkspaceFilePayload, text: String) = error("Unexpected save")
             override fun retryFile() = error("Unexpected retry")
         }
         val app = object : NavigationApplication(listOf(tab)) {

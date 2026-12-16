@@ -26,10 +26,12 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.ui.BrowserWorkspaceDocumentEditor
+import io.github.stream29.kodex.app.ui.WorkspaceDocumentInput
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
@@ -43,6 +45,7 @@ internal fun WorkspacePreviewPane(
     onToggleExpanded: () -> Unit,
     focusExpansionButton: Boolean,
     onExpansionButtonFocused: () -> Unit,
+    onDocumentBack: () -> (() -> Unit)? = { null },
 ) {
     val file = state as? WorkspacePreviewState.File
     val review = state as? WorkspacePreviewState.Review
@@ -53,14 +56,25 @@ internal fun WorkspacePreviewPane(
         is WorkspacePreviewState.File -> workspaceFileName(state.target.path)
         is WorkspacePreviewState.Review -> "Review"
     }
-    val owner = file?.target ?: review?.let { it.sourceAgentId to it.turnLabel }
+    val owner = file?.identity ?: file?.target ?: review?.let { it.sourceAgentId to it.turnLabel }
     var detailsOpen by remember(owner) { mutableStateOf(false) }
-    var editing by remember(owner, payload) { mutableStateOf(false) }
-    val location = file?.let {
-        val device = environmentName?.takeIf(String::isNotBlank)
-            ?: it.target.environmentName?.takeIf(String::isNotBlank) ?: "Unknown device"
-        "$device:${payload?.canonicalPath ?: it.target.path}"
+    val session = file?.editSession
+    val identity = file?.identity
+    val input = if (session != null && identity != null) remember(identity) { WorkspaceDocumentInput() } else null
+    var focusDocumentOnEdit by remember(owner) { mutableStateOf(false) }
+    val saveState = session?.saveState
+    val saving = saveState is WorkspaceSaveState.Saving
+    val conflict = saveState is WorkspaceSaveState.Failed && saveState.isConflict
+    val readOnly = saving || session?.isReconciling == true
+    val obscured = isUiEditorObscured()
+    fun currentEdit(): WorkspaceEditSession? = (viewModel.state.value as? WorkspacePreviewState.File)
+        ?.takeIf { it.identity == identity }?.editSession
+    fun updateDraft(text: String): Long? {
+        if (identity != null && currentEdit()?.draftText != text) viewModel.updateDraft(identity, text)
+        return currentEdit()?.takeIf { it.draftText == text }?.draftRevision
     }
+    val device = environmentName?.takeIf(String::isNotBlank)
+    val location = file?.let { "${device ?: "Unknown device"}:${payload?.canonicalPath ?: it.target.path}" }
     val html = payload?.kind == WorkspaceFileKind.Html
     val bundle = (file?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
     val canEnlarge = html && bundle != null && file.documentMode == DocumentPreviewMode.Render
@@ -77,14 +91,45 @@ internal fun WorkspacePreviewPane(
             if (review != null && patch != null) {
                 WorkspaceReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
             }
-            if (payload?.textContent != null && payload.contentSha256 != null &&
-                (payload.kind == WorkspaceFileKind.Text || file.documentMode == DocumentPreviewMode.Raw)
-            ) {
-                CompactTextButton({ editing = true }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+            if (session != null && input != null && identity != null) {
+                CompactTextButton(
+                    onClick = save@{
+                        val draft = input.textForSave() ?: return@save
+                        val current = currentEdit() ?: return@save
+                        if (current.isDirty || draft != current.draftText) {
+                            viewModel.saveText(identity, draft)
+                            if (currentEdit()?.saveState is WorkspaceSaveState.Saving) input.lock()
+                        }
+                    },
+                    // The button must admit a same-frame DOM change even before the dirty flag renders.
+                    modifier = Modifier.semantics { contentDescription = "Save document" },
+                    enabled = !readOnly && !obscured && !input.composing &&
+                        !conflict && saveState !is WorkspaceSaveState.OutcomeUnknown,
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                ) {
+                    Text(if (saving) "Saving…" else "Save", style = MaterialTheme.typography.labelSmall)
+                }
+                CompactTextButton(
+                    {
+                        if (!input.composing && currentEdit() != null) {
+                            input.textForSave()?.let(::updateDraft)
+                            viewModel.exitEdit()
+                        }
+                    },
+                    enabled = !readOnly && !obscured && !input.composing,
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                ) {
+                    Icon(ToolWindowIcon.Close.vector, "Exit editing", Modifier.size(16.dp))
+                }
+            } else if (file?.canEdit == true) {
+                CompactTextButton({
+                    viewModel.beginEdit()
+                    focusDocumentOnEdit = currentEdit() != null
+                }, contentPadding = PaddingValues(horizontal = 5.dp)) {
                     Text("Edit", style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (file != null && (html || payload?.kind == WorkspaceFileKind.Markdown)) {
+            if (session == null && file != null && (html || payload?.kind == WorkspaceFileKind.Markdown)) {
                 WorkspaceModeControl(file.documentMode, viewModel::setMode)
             }
             if (file != null && canEnlarge) {
@@ -103,8 +148,6 @@ internal fun WorkspacePreviewPane(
                 )
             }
             if (file != null && html) {
-                val device = environmentName?.takeIf(String::isNotBlank)
-                    ?: file.target.environmentName?.takeIf(String::isNotBlank)
                 val label = device?.let { "Open at $it" } ?: "Open on device"
                 CompactTextButton(
                     viewModel::openHtmlLocally,
@@ -115,7 +158,7 @@ internal fun WorkspacePreviewPane(
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (file != null) {
+            if (file != null && session == null) {
                 ToolWindowIconButton(
                     "Refresh file", ToolWindowIcon.Refresh, viewModel::retryFile, size = 26.dp,
                 )
@@ -161,10 +204,23 @@ internal fun WorkspacePreviewPane(
         when (state) {
             WorkspacePreviewState.Empty ->
                 WorkspacePaneMessage("Open a file or recorded change from Files or a conversation.")
-            is WorkspacePreviewState.File ->
+            is WorkspacePreviewState.File -> if (session != null && input != null && identity != null) {
+                key(identity) {
+                    WorkspaceDocumentSaveFeedback(session, input, viewModel, ::currentEdit)
+                    BrowserWorkspaceDocumentEditor(
+                        input, session.draftText, session.draftRevision, "Edit $title", readOnly,
+                        requestInitialFocus = focusDocumentOnEdit,
+                        onInitialFocusConsumed = { focusDocumentOnEdit = false },
+                        onDraft = ::updateDraft,
+                        onBack = onDocumentBack,
+                    )
+                }
+            } else {
+                state.readOnlyReason?.let { WorkspacePaneMessage(it) }
                 key(state.target, state.documentMode) {
                     WorkspaceFileBody(state, viewModel::retryFile, htmlPlacement)
                 }
+            }
             is WorkspacePreviewState.Review -> if (patch == null) {
                 WorkspacePaneMessage("No recorded file changes.")
             } else {
@@ -175,9 +231,6 @@ internal fun WorkspacePreviewPane(
                 }
             }
         }
-    }
-    if (editing && payload != null) {
-        WorkspaceTextEditor(payload, viewModel) { editing = false }
     }
     if (detailsOpen) {
         EditorDialog(onDismissRequest = { detailsOpen = false }) {
@@ -216,47 +269,82 @@ internal fun WorkspacePreviewPane(
 }
 
 @Composable
-private fun WorkspaceTextEditor(original: WorkspaceFilePayload, viewModel: WorkspacePreviewViewModel, close: () -> Unit) {
+private fun WorkspaceDocumentSaveFeedback(
+    session: WorkspaceEditSession,
+    input: WorkspaceDocumentInput,
+    viewModel: WorkspacePreviewViewModel,
+    currentEdit: () -> WorkspaceEditSession?,
+) {
+    val save = session.saveState
+    session.notice?.let { WorkspacePaneMessage(it) }
+    when (save) {
+        is WorkspaceSaveState.Failed -> WorkspacePaneMessage(save.message, error = true)
+        is WorkspaceSaveState.OutcomeUnknown -> {
+            WorkspacePaneMessage(save.message, error = true)
+            CompactTextButton({
+                if (!input.composing) {
+                    viewModel.reconcileSave()
+                    if (currentEdit()?.isReconciling == true) input.lock()
+                }
+            }, enabled = !session.isReconciling && !input.composing) {
+                Text(if (session.isReconciling) "Checking disk…" else "Check disk version")
+            }
+        }
+        WorkspaceSaveState.Idle, is WorkspaceSaveState.Saving -> Unit
+    }
+    if (save !is WorkspaceSaveState.Failed || !save.isConflict) return
+
     val scope = rememberCoroutineScope()
-    var text by remember(original) { mutableStateOf(checkNotNull(original.textContent)) }
-    var saving by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val changed = text != original.textContent
-    EditorDialog(onDismissRequest = { if (!saving && !changed) close() }) {
+    var copyStatus by remember { mutableStateOf<Boolean?>(null) }
+    var confirmReload by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        CompactTextButton({
+            val text = input.committedText() ?: session.draftText
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                copyStatus = copyBrowserText(text)
+            }
+        }, contentPadding = PaddingValues(horizontal = 5.dp)) { Text("Copy draft") }
+        CompactTextButton(
+            { if (!input.composing) confirmReload = true },
+            enabled = !session.isReconciling && !input.composing,
+            contentPadding = PaddingValues(horizontal = 5.dp),
+        ) { Text(if (session.isReconciling) "Reloading…" else "Reload disk version") }
+    }
+    copyStatus?.let { WorkspacePaneMessage(if (it) "Draft copied." else "Could not copy draft.", error = !it) }
+    if (confirmReload) {
+        WorkspaceDraftConfirmation(
+            "Reload disk version?",
+            "This replaces your current draft with the file on disk.",
+            confirmLabel = "Reload disk version",
+            onKeepEditing = { confirmReload = false },
+            onConfirm = {
+                confirmReload = false
+                viewModel.reloadDiskVersion()
+                if (currentEdit()?.isReconciling == true) input.lock()
+            },
+        )
+    }
+}
+
+@Composable
+internal fun WorkspaceDraftConfirmation(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onKeepEditing: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    EditorDialog(onDismissRequest = onKeepEditing) {
         Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-            Column(Modifier.widthIn(max = 800.dp).fillMaxHeight(0.85f).padding(16.dp)) {
-                Text(original.canonicalPath, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it; error = null },
-                    readOnly = saving,
-                    modifier = Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp).sceneFocusAnchor(),
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = browserMonospaceFontFamily()),
-                )
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
-                    CompactTextButton(close, enabled = !saving) { Text(if (changed) "Discard changes" else "Cancel") }
-                    Button(
-                        enabled = changed && !saving,
-                        onClick = {
-                            if (!saving) {
-                                saving = true
-                                error = null
-                                scope.launch {
-                                    try {
-                                        viewModel.saveText(original, text)
-                                        close()
-                                    } catch (cancelled: CancellationException) {
-                                        throw cancelled
-                                    } catch (failure: Exception) {
-                                        error = describeFrontendFailure(failure)
-                                    } finally {
-                                        saving = false
-                                    }
-                                }
-                            }
-                        },
-                    ) { Text(if (saving) "Saving…" else "Save") }
+            Column(
+                Modifier.widthIn(max = 440.dp).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(message, style = MaterialTheme.typography.bodyMedium)
+                Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    CompactTextButton(onKeepEditing, Modifier.sceneFocusAnchor().semantics { contentDescription = "Keep editing" }) { Text("Keep editing") }
+                    CompactTextButton(onConfirm, Modifier.semantics { contentDescription = confirmLabel }) { Text(confirmLabel, color = MaterialTheme.colorScheme.error) }
                 }
             }
         }

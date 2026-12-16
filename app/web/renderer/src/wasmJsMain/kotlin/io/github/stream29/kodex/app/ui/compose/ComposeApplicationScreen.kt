@@ -99,6 +99,7 @@ private fun GraphicalApplication(
     val workspaceAvailable = files != null && preview != null
     val filesState = files?.state?.collectAsState()?.value
     val previewState = preview?.state?.collectAsState()?.value ?: WorkspacePreviewState.Empty
+    val pendingPreviewReplacement = preview?.pendingReplacement?.collectAsState()?.value == true
     val previewFile = previewState as? WorkspacePreviewState.File
     val htmlBundle = (previewFile?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
     val htmlPlacement = remember { WorkspaceHtmlPlacement() }
@@ -195,7 +196,8 @@ private fun GraphicalApplication(
         CompositionLocalProvider(
             LocalMermaidCache provides mermaidCache,
             LocalSidebarFocusRestoreAllowed provides {
-                overlays.menu == null && viewModel.popup.value == ApplicationPopupState.Closed
+                overlays.menu == null && viewModel.popup.value == ApplicationPopupState.Closed &&
+                    preview?.pendingReplacement?.value != true
             },
             LocalHistoryIndexNavigation provides indexNavigation,
             LocalHistorySubagentNavigation provides historySubagentNavigation,
@@ -298,7 +300,8 @@ private fun GraphicalApplication(
                     val requests = sidebarSettings.requestedWidths.value.let { if (it == observed) observed else it }
                     val layout = allocateDockedSidebars(space, requests, layoutHistory.previous)
                     SideEffect { layoutHistory.previous = layout }
-                    val overlaysUncovered = frame.popup == ApplicationPopupState.Closed && overlays.menu == null
+                    val overlaysUncovered = frame.popup == ApplicationPopupState.Closed && overlays.menu == null &&
+                        !pendingPreviewReplacement
                     val resizeEnabled = overlaysUncovered && !hasEnlargedPreview && !isUiEditorObscured()
                     val leftPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val rightPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
@@ -307,6 +310,7 @@ private fun GraphicalApplication(
                     fun resizeAllowed(): Boolean =
                         !hasEnlargedPreview && mermaid == null &&
                             viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
+                            preview?.pendingReplacement?.value != true &&
                             sidebarSettings.requestedWidths.value == requests &&
                             sidebarSettings.state.value.let {
                                 it.activeLeft == configuration.activeLeft && it.activeRight == configuration.activeRight
@@ -348,7 +352,8 @@ private fun GraphicalApplication(
                     }
                     val modalCovered = scene?.isTop == false
                     fun stillCurrent(): Boolean = viewModel.navigation.value.selectedTab === tab &&
-                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null && scene?.isTop != false
+                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
+                        preview?.pendingReplacement?.value != true && scene?.isTop != false
                     var restore by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
                         mutableStateOf<Pair<EnlargedMermaid, HTMLElement>?>(null)
                     }
@@ -409,6 +414,7 @@ private fun GraphicalApplication(
                                     focusExpansionButton = activeEnlarged !is EnlargedMermaid && overlaysUncovered && !modalCovered &&
                                         (previewFocusPending.value || enlargedHtml && (workspaceFocused.value || scene?.hasFocus != true)),
                                     onExpansionButtonFocused = { previewFocusPending.value = false },
+                                    onDocumentBack = overlayBack::activeAction,
                                 )
                             }
                         } else {
@@ -787,7 +793,7 @@ private fun GraphicalApplication(
                                 visible = rightShown && rightTool == ToolWindowId.Preview &&
                                     activeEnlarged !is EnlargedMermaid &&
                                     previewFile.documentMode == DocumentPreviewMode.Render &&
-                                    frame.popup == ApplicationPopupState.Closed && overlays.menu == null,
+                                    overlaysUncovered,
                             )
                         }
                     }
@@ -858,6 +864,15 @@ private fun GraphicalApplication(
                 viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, onOperationFailure, openExternalUrl),
                 onOperationFailure, openExternalUrl,
             )
+            if (pendingPreviewReplacement) {
+                WorkspaceDraftConfirmation(
+                    "Discard unsaved changes?",
+                    "Your draft has not been saved. Discard it to continue.",
+                    confirmLabel = "Discard changes",
+                    onKeepEditing = { preview.resolveReplacement(discard = false) },
+                    onConfirm = { preview.resolveReplacement(discard = true) },
+                )
+            }
         }
         }
     }
@@ -866,6 +881,7 @@ private fun GraphicalApplication(
 /** Share the active Back action with the Canvas focus tree, including the rails and top bar. */
 private class InSceneOverlayBack {
     private var close: (() -> Unit)? = null
+    fun activeAction(): (() -> Unit)? = close
 
     @Composable
     fun Handler(enabled: Boolean, onClose: () -> Unit) {

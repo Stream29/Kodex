@@ -10,7 +10,9 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
+import io.github.stream29.kodex.app.application.contract.WorkspaceSaveState
 import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
@@ -29,6 +31,7 @@ internal class ConversationWorkspacePreview(
     val review: (Long, PatchHistoryItemViewModel) -> Unit,
     val loadingPatchIndex: Int?,
     val failure: Pair<Int, String>?,
+    val saving: Boolean = false,
 )
 
 @Composable
@@ -49,9 +52,12 @@ internal fun WithWorkspaceConversationPreview(
     var request by remember(agent) { mutableStateOf<Job?>(null) }
     var pending by remember(agent) { mutableStateOf<Pair<Int, Any>?>(null) }
     var failure by remember(agent) { mutableStateOf<Pair<Int, String>?>(null) }
+    val previewState by preview.state.collectAsState()
+    fun WorkspacePreviewState.isSaving() =
+        this is WorkspacePreviewState.File && editSession?.saveState is WorkspaceSaveState.Saving
     fun committedEnvironmentName(id: String): String? =
-        agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
-            ?: environments.firstOrNull { it.environmentId.value == id }?.displayName
+        environments.firstOrNull { it.environmentId.value == id }?.displayName
+            ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
     val actions = ConversationWorkspacePreview(
         openReference = open@{ reference ->
             val captured = agent.settings.value.cwd
@@ -64,7 +70,8 @@ internal fun WithWorkspaceConversationPreview(
             )
             true
         },
-        review = { generation, item ->
+        review = review@{ generation, item ->
+            if (preview.state.value.isSaving()) return@review
             val patchIndex = item.index
             val clickedState = item.state.value
             val clickedCallId = (clickedState as? PatchHistoryItemState.Expanded)?.event?.callId
@@ -102,8 +109,7 @@ internal fun WithWorkspaceConversationPreview(
                             }
                             else -> 0
                         }.coerceAtLeast(0)
-                        preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files)
-                        if (selectedIndex > 0) preview.selectReviewPatch(selectedIndex)
+                        preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files, selectedIndex)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -116,6 +122,7 @@ internal fun WithWorkspaceConversationPreview(
         },
         loadingPatchIndex = pending?.first,
         failure = failure,
+        saving = previewState.isSaving(),
     )
     CompositionLocalProvider(LocalWorkspaceConversationPreview provides actions, content = content)
 }
@@ -127,7 +134,7 @@ internal fun WorkspaceReviewButton(item: PatchHistoryItemViewModel) {
     val loading = actions.loadingPatchIndex == item.index
     CompactTextButton(
         onClick = { actions.review(generation, item) },
-        enabled = !loading,
+        enabled = !loading && !actions.saving,
         contentPadding = PaddingValues(horizontal = 6.dp),
     ) {
         Text(
