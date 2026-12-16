@@ -339,7 +339,7 @@ internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfi
     install(SSE)
     install(SseCompatibility)
     defaultRequest {
-        headers[HttpHeaders.UserAgent] = config.userAgent
+        if (HttpHeaders.UserAgent !in headers) headers[HttpHeaders.UserAgent] = config.userAgent
     }
 }
 
