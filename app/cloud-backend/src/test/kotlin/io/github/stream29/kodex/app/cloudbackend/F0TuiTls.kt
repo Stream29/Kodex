@@ -51,6 +51,27 @@ internal fun createF0Tls(dir: Path): CloudTlsConfig {
     return CloudTlsConfig(certificatePath = cert, privateKeyPath = key)
 }
 
+// Only on the disposable hosted Mac. remove-trusted-cert can wait for authorization UI;
+// delete-certificate -t only clears user trust. Edit the current admin export by CA hash
+// and check that every other entry survives the import.
+private fun removeF0AdminTrust(dir: Path, thumbprint: String) {
+    val settings = dir.resolve("admin.plist").toString()
+    val verified = dir.resolve("verified.plist").toString()
+    tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", settings)
+    tlsCommand("plutil", "-remove", "trustList.$thumbprint", settings)
+    tlsCommand("sudo", "-n", "security", "trust-settings-import", "-d", settings)
+    tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", verified)
+    tlsCommand("/usr/bin/python3", "-I", "-c", """
+        import plistlib, sys
+        def entries(path):
+            with open(path, "rb") as f:
+                return plistlib.load(f)["trustList"]
+        expected, actual = map(entries, sys.argv[1:3])
+        if sys.argv[3] in actual or expected != actual:
+            sys.exit("F0 admin trust cleanup mismatch")
+    """.trimIndent(), settings, verified, thumbprint)
+}
+
 internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String>) -> Unit) {
     val root = dir.resolve("root.crt")
     val command = listOf(cli.toString(), "tui")
@@ -71,7 +92,7 @@ internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String
         "macOS" -> {
             val keychain = "/Library/Keychains/System.keychain"
             AutoCloseable { tlsCommand("sudo", "-n", "security", "delete-certificate", "-Z", thumbprint, keychain) }.use {
-                AutoCloseable { tlsCommand("sudo", "-n", "security", "remove-trusted-cert", "-d", root.toString()) }.use {
+                AutoCloseable { removeF0AdminTrust(dir, thumbprint) }.use {
                     tlsCommand("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot",
                         "-p", "ssl", "-s", "127.0.0.1", "-k", keychain, root.toString())
                     run(command)

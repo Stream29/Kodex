@@ -35,6 +35,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.system.exitProcess
 import kotlin.time.Duration.Companion.seconds
 
 /** TUI startup opens a separate business client after preflight, before Mosaic takes the TTY. */
@@ -50,7 +51,14 @@ internal object F0TuiH2 {
     }
 
     @JvmStatic
-    fun main(args: Array<String>) = runBlocking<Unit> {
+    fun main(args: Array<String>) {
+        // JavaExec owns this JVM. Finish all structured cleanup before reporting its status.
+        val failure = runCatching { runBlocking { runFixture(args) } }.exceptionOrNull()
+        failure?.printStackTrace()
+        exitProcess(if (failure == null) 0 else 1)
+    }
+
+    private suspend fun kotlinx.coroutines.CoroutineScope.runFixture(args: Array<String>) {
         check(System.getenv("RUNNER_ENVIRONMENT") == "github-hosted" &&
             System.getenv("GITHUB_EVENT_NAME") == "push" &&
             System.getenv("GITHUB_REF") == "refs/heads/feat/f0-h2-2020-3357")
