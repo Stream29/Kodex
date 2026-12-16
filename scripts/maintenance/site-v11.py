@@ -13,8 +13,6 @@ import tempfile
 import time
 import zipfile
 from contextlib import contextmanager
-from urllib.request import build_opener, ProxyHandler
-from urllib.error import URLError
 from urllib.parse import unquote, urlsplit
 
 
@@ -337,12 +335,51 @@ def checkpoint(phase, expected):
     write(phase + ".json", dict(freeze=FREEZE, version=expected, pair_sha256=digest(Path("pair.json"))))
 
 
+def registered_devices(v11):
+    # v9 has only JVM-local sessions. v11 adds a durable counter, which alone
+    # does not establish that the handshake reached the owner-claim step.
+    expected = WATCH["expected_devices"](config)
+    counter = "next_connection_generation" if v11 else "NULL"
+    rows = json.loads(sql(f"""
+        SELECT coalesce(json_agg(json_build_array(environment_id,
+            coalesce(nullif(btrim(custom_display_name), ''), display_name), {counter})), '[]')
+        FROM cloud_environments WHERE revoked_at IS NULL;
+    """))
+    generations = {}
+    for device, name in expected.items():
+        matches = [(identity, value) for identity, label, value in rows if label == name]
+        require(len(matches) == 1 and matches[0][0] == device, "Missing or ambiguous pinned environment")
+        generations[device] = matches[0][1]
+    return generations
+
+
+def verify_connections():
+    observed = read("backend-verified.json")
+    v11 = observed["action"] == "activate"
+    require(observed["freeze"] == FREEZE and version() == (11 if v11 else 9), "Wrong reconnect window")
+    current = registered_devices(v11)
+    if not v11:
+        return  # A restarted v9 backend projects Online from its own live sessions.
+    for device, generation in current.items():
+        key = f'{config["command_admission_namespace"]}:env:owner:{device}'
+        owner = json.loads(redis_cli("GET", key))
+        require(generation > observed["generations"][device] and type(owner["generation"]) is int
+                and owner["generation"] == generation and int(redis_cli("PTTL", key)) > 0,
+                "No matching post-start owner lease")
+
+
 def manifest(jar, release):
     with zipfile.ZipFile(jar) as archive:
         data = json.loads(archive.read("static/cli/manifest.json"))
+        protocol = data["business_protocol"]
         require(archive.read("kodex-cloud-version.txt").decode().strip() == release and
-                data["version"] == data["business_protocol"] == release, "Release version mismatch")
-        require(len(bytes.fromhex(data["targets"]["macos-arm64"]["core"]["sha256"])) == 32,
+                data["version"] == release and (protocol == release or
+                (protocol.startswith(release + "-bw") and protocol[len(release) + 3:].isdigit())),
+                "Release version or business protocol mismatch")
+        core = data["targets"]["macos-arm64"]["core"]
+        require(core["path"] == f"/downloads/cli/kodex-core-{release}-macos-arm64",
+                "Unexpected launcher core path")
+        require(len(bytes.fromhex(core["sha256"])) == 32,
                 "Invalid CLI core digest")
         return data
 
@@ -352,27 +389,24 @@ def bootstrap(plist):
 
 
 def verify_backend(expected):
-    url = config["backend_url"].rstrip("/")
-    http = build_opener(ProxyHandler({}))
     while True:
         try:
-            with http.open(url + "/readyz", timeout=4) as response:
-                ready = json.load(response)
+            ready = WATCH["maintenance_json"](config, "/readyz")
             break
-        except URLError as error:
-            if getattr(error, "code", 503) != 503:
-                raise
+        except ConnectionRefusedError:
             time.sleep(1)
     release = expected["version"]
-    require(ready["status"] == "ready" and ready["business_protocol"] == release and
+    require(ready["status"] == "ready" and ready["business_protocol"] == expected["business_protocol"] and
             all(ready[key] is True for key in ("postgres", "redis", "turn_wakeup_worker")), "Not ready")
-    with http.open(url + "/downloads/cli/manifest.json", timeout=10) as response:
-        require(json.load(response) == expected, "Live manifest differs from pinned JAR")
+    require(WATCH["maintenance_json"](config, "/downloads/cli/manifest.json") == expected,
+            "Live manifest differs from pinned JAR")
     launcher = config["launcher"]
-    output = sp.check_output([launcher, "launcher", "update", "--backend-url", url], text=True)
+    env = WATCH["launcher_env"](config)
+    output = sp.check_output([launcher, "launcher", "update", "--backend-url", env["KODEX_BACKEND_URL"]],
+                             text=True, env=env)
     require(output.split() == [release, expected["targets"]["macos-arm64"]["core"]["sha256"]],
             "CLI core mismatch")
-    sp.run([launcher, "--help"], check=True, stdout=sp.DEVNULL)
+    sp.run([launcher, "--help"], env=env, check=True, stdout=sp.DEVNULL)
 
 
 def recover(pair):
@@ -437,6 +471,7 @@ def activate(phase):
     require(digest(live) in (config["old_sha256"], os.environ["TARGET_SHA256"]), "Unexpected installed JAR")
     if rollback:
         recover(pair)
+    generations = registered_devices(not rollback)
     with tempfile.NamedTemporaryFile(dir=live.parent, delete=False) as dst:
         staged = Path(dst.name)
         with jar.open("rb") as src:
@@ -456,12 +491,15 @@ def activate(phase):
     bootstrap(config["backend_plist"])
     verify_backend(expected)
     sp.run(config["verify_closed"], check=True)
+    write("backend-verified.json", dict(freeze=FREEZE, action=phase, version=expected["version"],
+                                       protocol=expected["business_protocol"], generations=generations))
     Path("gate-restart-closed").write_text(FREEZE)
 
 
 def main(phase):
     if phase == "preflight":
         WATCH["validate_gate"](config)
+        WATCH["launcher_env"](config)  # Resolve only; no requests to a draining JVM.
         require(not os.path.lexists(drain_directory() / "request"), "Prior JVM drain request exists")
         for name in ("psql", "pg_dump", "pg_restore", "createdb", "dropdb", "redis-cli", "redis-server"):
             require(shutil.which(name), "Missing " + name)
@@ -471,6 +509,12 @@ def main(phase):
                     and os.access(cmd[0], os.X_OK), "Missing ingress operation")
         require(sql("SHOW server_version_num;").startswith("17") and version() == 9, "Need PG17 v9")
         require(sql("SELECT current_schema();") == schema, "Unexpected schema")
+        registered_devices(False)
+        namespace = config["command_admission_namespace"]
+        require(isinstance(namespace, str) and namespace and ":" not in namespace, "Missing owner namespace")
+        for device in WATCH["expected_devices"](config):
+            require(redis_cli("EXISTS", f"{namespace}:env:owner:{device}").strip() == b"0",
+                    "Unexpected preexisting v11 owner")
         require(admin["PGDATABASE"] != db and admin["PGUSER"] != pg["PGUSER"] and
                 sql("SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname=current_user;", admin) == "t",
                 "Need a separate restore operator with database creation rights")
@@ -485,9 +529,12 @@ def main(phase):
         manifest(os.environ["KODEX_MIGRATION_CLASSPATH"], config["target_version"])
         require(plistlib.loads(Path(config["backend_plist"]).read_bytes())["Label"] == os.environ["WRITER_LABEL"],
                 "Unexpected backend launch unit")
-        require(os.access(config["launcher"], os.X_OK), "Missing stable launcher")
+        require(Path(config["launcher"]).is_absolute() and os.access(config["launcher"], os.X_OK),
+                "Missing stable launcher")
         for key in ("app_role", "read_only_role", "zone"):
             require(isinstance(config[key], str), "Missing role or zone")
+    elif phase == "verify-reconnected":
+        verify_connections()
     elif phase == "drain":
         drain()
     elif phase == "verify-frozen":
