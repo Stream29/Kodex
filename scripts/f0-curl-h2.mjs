@@ -55,11 +55,11 @@ server.on('stream', (stream, headers) => {
       break;
     case '/checkpoint':
       sibling.write('paused\n');
-      stream.end();
+      stream.respond({ ':status': 200 }, { endStream: true });
       break;
     case '/finish':
       sibling.end('done\n');
-      stream.end();
+      stream.respond({ ':status': 200 }, { endStream: true });
       break;
     default:
       assert.fail(`unexpected request ${path}`);
