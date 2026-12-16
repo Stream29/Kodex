@@ -124,7 +124,12 @@ class FrontendHttpModelGoldenTest {
     }
 
     @Test
-    fun sessionArchiveReceiptAndSubagentsSnapshotWireShapes() {
+    fun sessionReceiptsAndSubagentsSnapshotWireShapes() {
+        val created = SessionSpawnResult.Created(AgentId(7), "", RevertClock(9_007_199_254_740_993L))
+        val createdWire = """{"rootAgentId":7,"invocationId":"","initialRevertClock":"9007199254740993"}"""
+        assertEquals(createdWire, BusinessJson.encode(SessionSpawnResult.Created.serializer(), created))
+        assertEquals(created, BusinessJson.decode(SessionSpawnResult.Created.serializer(), createdWire))
+
         val archivedAt = Instant.parse("2026-12-13T09:30:00Z")
         val archivedReceipt = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Archived(archivedAt), changed = true)
         val archivedWire = """{"rootAgentId":7,"lifecycle":{"type":"archived","at":"$archivedAt"},"changed":true}"""
@@ -136,8 +141,8 @@ class FrontendHttpModelGoldenTest {
         assertEquals(activeWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), activeReceipt))
         assertEquals(activeReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), activeWire))
 
-        val query = SubagentsQuery(includeCompleted = false, idleLimit = 10, metadataOnly = false)
-        val queryWire = """{"includeCompleted":false,"idleLimit":10,"metadataOnly":false}"""
+        val query = SubagentsQuery(includeCompleted = false, idleLimit = 10)
+        val queryWire = """{"includeCompleted":false,"idleLimit":10}"""
         assertEquals(queryWire, BusinessJson.encode(SubagentsQuery.serializer(), query))
         assertEquals(query, BusinessJson.decode(SubagentsQuery.serializer(), queryWire))
         assertFailsWith<SerializationException> {

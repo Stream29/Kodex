@@ -129,7 +129,7 @@ internal class PostgresUnifiedSessionCatalog(
     }
 
     suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult = when (query) {
-        CatalogReadQuery.GroupsOnly -> CatalogReadResult.GroupsOnly(groupHeads())
+        CatalogReadQuery.GroupsOnly -> withCatalog { CatalogReadResult.GroupsOnly(groupHeads(it)) }
         is CatalogReadQuery.GroupPage -> CatalogReadResult.GroupPage(groupPage(query.query))
         is CatalogReadQuery.View -> {
             val online = onlineEnvironments()
@@ -142,8 +142,6 @@ internal class PostgresUnifiedSessionCatalog(
             }
         }
     }
-
-    suspend fun groupHeads(): List<UnifiedSessionGroupSummary> = withCatalog { groupHeads(it) }
 
     private fun Connection.groupHeads(running: Set<AgentId>): List<UnifiedSessionGroupSummary> =
         withIds(running) { ids ->
@@ -178,7 +176,7 @@ internal class PostgresUnifiedSessionCatalog(
             }
         }
 
-    suspend fun groupPage(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+    private suspend fun groupPage(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val online = onlineEnvironments()
         val key = Key(query.environmentId.trim(), query.cwd)
         return withCatalog { running ->
@@ -328,10 +326,10 @@ internal class PostgresUnifiedSessionCatalog(
 
     suspend fun subagents(agentId: AgentId, query: SubagentsQuery): SubagentsSnapshot? {
         val limit = query.idleLimit ?: DefaultIdleLimit
-        val running = if (query.metadataOnly) emptySet() else sessions.readRunningAgents()
+        val running = sessions.readRunningAgents()
         val online = onlineEnvironments()
         val neighborhood = sessions.readAgentNeighborhood(
-            agentId, query.includeCompleted, limit, running, query.metadataOnly,
+            agentId, query.includeCompleted, limit, running,
         ) ?: return null
         fun summary(row: StoredAgentSummary) = row.toSubagentSummary(running, online)
         val children = neighborhood.children.map(::summary).sortedWith(
@@ -343,7 +341,6 @@ internal class PostgresUnifiedSessionCatalog(
             children = children,
             parent = neighborhood.parent?.let(::summary),
             hiddenIdleCount = neighborhood.hiddenIdleCount,
-            selected = neighborhood.selected?.let(::summary),
             selectedSessionLifecycle = neighborhood.selectedSessionLifecycle,
         )
     }

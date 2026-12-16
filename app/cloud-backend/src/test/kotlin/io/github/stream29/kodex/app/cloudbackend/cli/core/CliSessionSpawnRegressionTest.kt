@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
@@ -138,7 +139,7 @@ private class SpawnQueueBackend(
         check(createdRoot == null)
         createdProvider = request.providerConfig
         createdRoot = newRoot
-        return SessionSpawnResult.Created(newRoot, invocationId = "")
+        return SessionSpawnResult.Created(newRoot, invocationId = "", initialRevertClock = RevertClock(1L))
     }
 
     override suspend fun submitAgentMessage(

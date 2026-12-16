@@ -1,10 +1,6 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
-
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -14,34 +10,16 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.serialization.KSerializer
-import kotlinx.serialization.Serializable
 import kotlin.reflect.KFunction
-
-@Serializable
-public data class AgentStatePosition(
-    public val agentId: AgentId,
-    public val revertClock: RevertClock,
-    /** Inclusive history position; `-1` is empty. */
-    public val commitIndex: Int,
-) {
-    init {
-        require(commitIndex >= -1)
-    }
-}
 
 /** Session-kernel operations registered through [AgentBusinessRoutes.all]. */
 public object StatelessAgentRoutes {
-    public val stateAt: BusinessHttpRoute<AgentStatePosition, Unit, AgentStateSnapshot> =
-        agent("A56", AgentBusiness::getStateAt, "/history/state", BusinessScope.HistoryWindow,
-            REVERT_CLOCK_MISMATCH, INVALID_HISTORY_BOUNDARY)
-            .get(statePositionUrl, AgentStateSnapshot.serializer(), BusinessBudget.QX)
-
     public val headChanges: BusinessHttpRoute<BusinessParameters.Agent, Unit, TimelineHead> =
         agent("A50", AgentBusiness::observeHead, "/history/head/changes", BusinessScope.PersistentAgent)
             .watch(agentUrl, TimelineHead.serializer())
@@ -117,14 +95,8 @@ public object StatelessAgentRoutes {
             .post(agentUrl, AgentReopenReceipt.serializer(), BusinessBudget.W)
 
     public val routes: List<BusinessHttpRoute<*, *, *>> =
-        listOf(stateAt, submitAskUserAnswer, completeAgent, stop, reopenAgent) + subscriptions + controls
+        listOf(submitAskUserAnswer, completeAgent, stop, reopenAgent) + subscriptions + controls
 }
-
-private val statePositionUrl = BusinessUrl(
-    AgentStatePosition.serializer(),
-    path = agentUrl.path,
-    query = listOf(BusinessUrlField("revertClock", BusinessToken.Long), BusinessUrlField("commitIndex", BusinessToken.Int)),
-)
 
 private fun agent(
     id: String,

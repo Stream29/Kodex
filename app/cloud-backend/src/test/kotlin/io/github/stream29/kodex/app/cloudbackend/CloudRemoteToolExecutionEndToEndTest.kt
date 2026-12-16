@@ -43,7 +43,7 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -625,7 +625,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val remoteGroup = UnifiedSessionGroupQuery(
                                         remoteEnvId.value, remoteWorkspace.canonicalPath, includeArchived = true, limit = 20,
                                     )
-                                    val groupPage = globalRpc.listUnifiedSessionsInGroup(remoteGroup)
+                                    val groupPage = globalRpc.catalogPage(remoteGroup)
                                     val catalogEntry = groupPage.entries.single { it.rootAgentId == rootAgentId }
                                     assertEquals(remoteEnvId.value, catalogEntry.environmentId)
 
@@ -656,7 +656,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     withTimeout(15.seconds) {
                                         childTurnFinished.await()
                                         turns.observeHead(subSpawn.agentId).first { head ->
-                                            turns.getStateAt(AgentStatePosition(subSpawn.agentId, head.revertClock, head.headIndex)) ==
+                                            turns.snapshot(subSpawn.agentId, AgentSnapshotQuery.Core(head)).core.state ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
                                         val rootBeforeChildComplete = turns.observeHead(rootAgentId).first().headIndex
@@ -664,7 +664,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         turns.observeTurnState(subSpawn.agentId).first { it == TurnState.NotActive }
                                         turns.observeHead(rootAgentId).first { head ->
                                             head.headIndex > rootBeforeChildComplete &&
-                                                turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
+                                                turns.snapshot(rootAgentId, AgentSnapshotQuery.Core(head)).core.state ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
                                         turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
@@ -675,7 +675,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         val activeShellId = interactiveSessionReady.await()
                                         val term = withTimeout(10.seconds) {
                                             turns.observeHead(rootAgentId).first { head ->
-                                                val state = turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex))
+                                                val state = turns.snapshot(rootAgentId, AgentSnapshotQuery.Core(head)).core.state
                                                 val pending = when (state) {
                                                     is AgentStateSnapshot.AwaitPending -> state.events
                                                     is AgentStateSnapshot.ToolPending -> state.events.filterIsInstance<PendingAwait>()
@@ -744,7 +744,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val newPageChanged = async(start = CoroutineStart.UNDISPATCHED) {
                                         newPage.first { nonce ->
                                             nonce != newPageBaseline &&
-                                                globalRpc.listUnifiedSessionsInGroup(recoveryGroup).entries.any { it.rootAgentId == rootAgentId }
+                                                globalRpc.catalogPage(recoveryGroup).entries.any { it.rootAgentId == rootAgentId }
                                         }
                                     }
                                     val midflightDropJob = launch {
@@ -755,7 +755,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             // A PID only proves the command started. Wait for the backend
                                             // to register the terminal and park the tool call before disconnecting.
                                             turns.observeHead(rootAgentId).first { head ->
-                                                val state = turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex))
+                                                val state = turns.snapshot(rootAgentId, AgentSnapshotQuery.Core(head)).core.state
                                                 state is AgentStateSnapshot.AwaitPending &&
                                                     state.events.any { it.callId == "call-midflight-drop" }
                                             }
@@ -781,7 +781,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     withTimeout(45.seconds) {
                                         turns.observeHead(rootAgentId).first { head ->
                                             head.headIndex > rootBeforeAuthorized &&
-                                                turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
+                                                turns.snapshot(rootAgentId, AgentSnapshotQuery.Core(head)).core.state ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
                                         turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
@@ -817,8 +817,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertEquals(remoteEnvId.value, services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId)
                                     assertEquals(rootAgentId, services.sessionRepository.getAgentRecord(subSpawn.agentId)?.parentAgentId)
                                     assertEquals(AgentCwd(recoveryEnvId.value, recoveryWorkspace.canonicalPath), rootStorage.getSettingsAt(latestIdx).cwd)
-                                    assertTrue(globalRpc.listUnifiedSessionsInGroup(remoteGroup.copy(includeArchived = false)).entries.isEmpty())
-                                    assertEquals(listOf(rootAgentId), globalRpc.listUnifiedSessionsInGroup(recoveryGroup).entries.map { it.rootAgentId })
+                                    assertTrue(globalRpc.catalogPage(remoteGroup.copy(includeArchived = false)).entries.isEmpty())
+                                    assertEquals(listOf(rootAgentId), globalRpc.catalogPage(recoveryGroup).entries.map { it.rootAgentId })
                                     val commits = rootStorage
                                         .getFirstCommitsIn(0..latestIdx, AgentCommitType.WorkTypes, 200)
                                         .map { it.commit }

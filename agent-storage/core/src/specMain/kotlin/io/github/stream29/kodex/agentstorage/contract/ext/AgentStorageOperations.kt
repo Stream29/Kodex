@@ -17,8 +17,8 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlin.time.Instant
 
-/** Publishes the required snapshot-zero state into an empty AgentStorage. */
-public expect suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings)
+/** Publishes snapshot zero into empty storage and returns the generation that accepted it. */
+public expect suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings): RevertClock
 
 /**
  * Reconstructs the model-visible message window at [index].

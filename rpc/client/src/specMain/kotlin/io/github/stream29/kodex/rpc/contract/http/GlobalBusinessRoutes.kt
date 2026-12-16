@@ -9,9 +9,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -174,10 +171,6 @@ public object GlobalBusinessRoutes {
         g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
         errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
-    // Root-session workspace refresh still uses this signal, separately from the unified catalog.
-    public val isRootAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
-        g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent)
-        .get(agentUrl, Boolean.serializer(), Q)
     public val spawnSession: BusinessHttpRoute<Unit, SessionSpawnRequest, SessionSpawnResult> =
         g("G45", GlobalBusiness::spawnSession, "/sessions/spawn", SpawnSource)
         .post(SessionSpawnRequest.serializer(), SessionSpawnResult.serializer(), W)
@@ -235,13 +228,6 @@ public object GlobalBusinessRoutes {
         g("G121", GlobalBusiness::readTabs, "/session-catalog/tabs", Global, errors = arrayOf(INVALID_REQUEST))
             .post(noUrl, TabsQuery.serializer(), TabsSnapshot.serializer(), Q,
                 recovery = BusinessRecovery.RetrySameQuery)
-    public val listSessionGroupHeads: BusinessHttpRoute<Unit, Unit, List<UnifiedSessionGroupSummary>> =
-        g("G84", GlobalBusiness::listSessionGroupHeads, "/session-catalog/groups", Global)
-        .get(ListSerializer(UnifiedSessionGroupSummary.serializer()), QX)
-    public val listUnifiedSessionsInGroup: BusinessHttpRoute<Unit, UnifiedSessionGroupQuery, UnifiedSessionGroupPage> =
-        g("G85", GlobalBusiness::listUnifiedSessionsInGroup, "/session-catalog/groups/query", Global,
-            errors = arrayOf(INVALID_REQUEST))
-        .post(UnifiedSessionGroupQuery.serializer(), UnifiedSessionGroupPage.serializer(), QX)
     public val listTaskSessions: BusinessHttpRoute<Unit, UnifiedTasksQuery, UnifiedTasksSnapshot> =
         g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", Global,
             errors = arrayOf(INVALID_REQUEST))
@@ -316,13 +302,12 @@ public object GlobalBusinessRoutes {
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServersFlow, reconnectMcpServer, logoutMcpServer,
         getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
-        isRootAgent, spawnSession, deleteSchedule,
+        spawnSession, deleteSchedule,
         forkAgentHistory, deleteSession, archiveSession, unarchiveSession,
         followEnvironmentTerminalOutput, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         getSchedulesFlow, updateSchedule,
         turnErrors,
-        readCatalog, readTabs,
-        listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
+        readCatalog, readTabs, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listWorkspaceEntries, openWorkspaceFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
         setEnvironmentDefaultShell, refreshEnvironmentShells,

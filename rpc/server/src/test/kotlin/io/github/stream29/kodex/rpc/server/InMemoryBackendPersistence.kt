@@ -76,9 +76,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -836,7 +833,7 @@ internal class StatelessTestSessionRepository(
     ): SubagentsSnapshot? {
         val active = turnStore.listActiveAgents()
         val neighbors = withAgentReadSnapshot(agentId) {
-            readNeighborhood(agentId, !query.metadataOnly, active)
+            readNeighborhood(agentId, includeChildren = true, activeAgentIds = active)
         } ?: return null
         fun project(row: StoredAgentSummary) = row.toSubagentSummary(active, onlineEnvironments)
         val limit = query.idleLimit ?: 20
@@ -848,7 +845,6 @@ internal class StatelessTestSessionRepository(
             children = page,
             parent = neighbors.parent?.let(::project),
             hiddenIdleCount = (idle - limit).coerceAtLeast(0),
-            selected = neighbors.selected?.let(::project),
             selectedSessionLifecycle = neighbors.selectedSessionLifecycle,
         )
     }
@@ -995,12 +991,6 @@ internal class InMemoryBackendPersistence(
     ) { g, s, envs ->
         g * 1_000_003L + s * 1_009L + envs.hashCode()
     }.distinctUntilChanged()
-
-    override suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> =
-        (readCatalog(CatalogReadQuery.GroupsOnly) as CatalogReadResult.GroupsOnly).groups
-
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage =
-        (readCatalog(CatalogReadQuery.GroupPage(query)) as CatalogReadResult.GroupPage).page
 
     override suspend fun readTabs(query: TabsQuery): TabsSnapshot {
         ensureAdmission()

@@ -311,10 +311,17 @@ class FakeRpcSupportTest {
                 fakeTestAnswer()
             },
         ) { backend ->
-            val id = backend.seedHistory(Path("."), "Test", emptyMap())
+            val spawned = assertIs<SessionSpawnResult.Created>(
+                backend.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, Path(".").toString()))),
+            )
+            val id = spawned.rootAgentId
             val agent = backend.agent
-            val start = agent.observeHead(id).first()
-            agent.submit(id, TurnControlRequests.Submit(Uuid.random().toString(), listOf(ContentItem.InputText("hello"))))
+            val start = backend.kernel.requireAgent(id).storage.currentHead()
+            assertEquals(start.revertClock, spawned.initialRevertClock)
+            val request = TurnControlRequests.Submit(
+                Uuid.random().toString(), listOf(ContentItem.InputText("hello")), targetEpoch = spawned.initialRevertClock,
+            )
+            assertEquals(request.commandId, agent.submit(id, request).commandId)
             val active = agent.observeTurnState(id).filterIsInstance<TurnState.Active>().first {
                 (it.phase as? TurnPhase.RequestLlm)?.stream != null
             }

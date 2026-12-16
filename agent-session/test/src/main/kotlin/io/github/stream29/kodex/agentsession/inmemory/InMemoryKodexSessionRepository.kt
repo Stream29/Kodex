@@ -210,7 +210,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             ): AgentNeighborhood? {
                 check(open && isActive) { "Agent snapshot is closed." }
                 require(agentId == agent)
-                return neighborhoodLocked(agentId, metadataOnly = !includeChildren)
+                return neighborhoodLocked(agentId, includeChildren)
             }
         }
         try {
@@ -662,14 +662,14 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     public suspend fun readAgentMetadata(agentIds: List<AgentId>): Map<AgentId, AgentNeighborhood> = locked {
         buildMap {
-            for (id in agentIds) neighborhoodLocked(id, metadataOnly = true)?.let { put(id, it) }
+            for (id in agentIds) neighborhoodLocked(id, includeChildren = false)?.let { put(id, it) }
         }
     }
 
-    public suspend fun readAgentNeighborhood(agentId: AgentId, metadataOnly: Boolean = false): AgentNeighborhood? =
-        locked { neighborhoodLocked(agentId, metadataOnly) }
+    public suspend fun readAgentNeighborhood(agentId: AgentId, includeChildren: Boolean = true): AgentNeighborhood? =
+        locked { neighborhoodLocked(agentId, includeChildren) }
 
-    private suspend fun neighborhoodLocked(agentId: AgentId, metadataOnly: Boolean): AgentNeighborhood? {
+    private suspend fun neighborhoodLocked(agentId: AgentId, includeChildren: Boolean): AgentNeighborhood? {
         val selected = store.agents[agentId]?.identity ?: return null
         val selectedSessionLifecycle = if (selected.parentAgentId == null) {
             store.agents[selected.rootAgentId]?.let {
@@ -694,7 +694,7 @@ public class InMemoryKodexSessionRepository internal constructor(
                 hasPendingAsk = storage.hasPendingAsk(),
             )
         }
-        if (metadataOnly) return AgentNeighborhood(
+        if (!includeChildren) return AgentNeighborhood(
             children = emptyList(),
             parent = store.agents[selected.parentAgentId]?.summary(),
             selected = store.agents[agentId]?.summary(),

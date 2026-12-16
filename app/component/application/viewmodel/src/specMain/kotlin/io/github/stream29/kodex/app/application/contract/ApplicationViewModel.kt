@@ -173,19 +173,20 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun reopenAgent(target: AgentTabViewModel): Boolean
 
     /**
-     * Submits the singleton's exact composer revision, then appends/selects the result.
-     * Zero-length, stale and in-progress duplicate events return null without effects.
+     * Selects the created tab and observes its errors before submitting the first turn.
+     * Blank, stale and in-progress duplicate events return null without effects.
      * Admission rejects duplicates before waiting for the application command mutex;
      * revision is checked again at the mutation boundary.
      *
-     * Creation, append, 202 resume admission, reset and navigation belong to
+     * Creation, 202 submit admission, reset and navigation belong to
      * the surviving frontend command owner, not the renderer's waiting coroutine.
      * Acceptance is not a successful Turn; execution failures arrive via the live error feed.
      * Cancelling that wait does not cancel accepted work. A live waiter receives the
      * original failure; an abandoned wait routes failures through the owner's existing
      * CoroutineExceptionHandler (the host's reportUnhandledError outlet), never both.
-     * The singleton is not closed. Failure does not publish partial results, recover,
-     * retry, delete the created entity or navigate.
+     * A failed or unknown admission preserves the opened tab and draft for explicit retry.
+     * A late receipt never changes selection; closing the tab detaches it and returns null
+     * if admission completes after removal.
      *
      * @throws IllegalStateException if the Application is closed.
      * @throws Exception if creation, storage, opening, or

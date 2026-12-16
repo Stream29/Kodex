@@ -39,6 +39,8 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -76,15 +78,20 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
-internal interface SessionViewsBackend {
+/** The first turn is independent of the tab's Open response and live subscriptions. */
+internal interface SessionDraftBackend {
+    suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
+    suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
+    suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted
+}
+
+internal interface SessionViewsBackend : SessionDraftBackend {
     suspend fun archiveSession(rootAgentId: AgentId)
     suspend fun unarchiveSession(rootAgentId: AgentId)
     suspend fun reopenAgent(agentId: AgentId)
     suspend fun readTabs(query: TabsQuery): TabsSnapshot
     suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
-    suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
-    suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,
@@ -124,16 +131,9 @@ public actual class RpcSessionViews private constructor(
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
     catalogSource: (CoroutineScope) -> SharedFlow<Long>,
 ) : AgentTabRegistry, AutoCloseable {
-    internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
-        backend.validateDirectory(query)
+    internal val draftBackend: SessionDraftBackend get() = backend
 
     internal fun reportDraftFailure(failure: Throwable) = reportUnhandledError(failure)
-
-    internal suspend fun spawnSession(request: SessionSpawnRequest): AgentId =
-        when (val result = backend.spawnSession(request)) {
-            is SessionSpawnResult.Created -> result.rootAgentId
-            is SessionSpawnResult.Rejected -> error("Could not create the session: ${result.reason}.")
-        }
 
     internal companion object {
         fun createHttp(
@@ -163,6 +163,8 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
                     global.validateDirectory(query)
                 override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
+                override suspend fun admitFirstSubmit(agentId: AgentId, request: TurnControlRequests.Submit) =
+                    agent.submit(agentId, request)
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,

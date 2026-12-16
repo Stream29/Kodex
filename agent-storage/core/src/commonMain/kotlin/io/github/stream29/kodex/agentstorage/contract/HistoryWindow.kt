@@ -168,7 +168,13 @@ private class WindowProjection(
         var remaining = range
         var budget = HistoryPaging.MaxSize
         val visible = mutableListOf<List<UnitRow>>()
-        var next: Continuation = Continuation.Exhausted
+        fun page(next: Continuation, cursor: Int?): Page {
+            val first = if (backward && cursor != null) cursor + 1 else range.first
+            val last = if (!backward && cursor != null) cursor else range.last
+            val items = (if (backward) visible else visible.asReversed()).flatten()
+            return if (backward) Page(items, Span(first, last), older = next)
+            else Page(items, Span(first, last), newer = next)
+        }
         while (true) {
             val limit = if (range == remaining) size else minOf(budget, maxOf(HistoryPaging.PageSize, size - visible.size))
             // The backwards lookahead supplies elapsed time for the oldest returned row.
@@ -185,12 +191,13 @@ private class WindowProjection(
                 val group = rows.getValue(index)
                 val cursor = if (backward) index else index - 1
                 if (group.isNotEmpty() && visible.size == size) {
-                    next = Continuation.MoreVisible(cursor)
-                    break
+                    return page(Continuation.MoreVisible(cursor), cursor)
                 }
                 if (budget == 0) {
-                    next = if (group.isEmpty()) Continuation.ScanBudgetReached(cursor) else Continuation.MoreVisible(cursor)
-                    break
+                    return page(
+                        if (group.isEmpty()) Continuation.ScanBudgetReached(cursor) else Continuation.MoreVisible(cursor),
+                        cursor,
+                    )
                 }
                 if (group.isNotEmpty()) visible.add(group)
                 budget--
@@ -198,18 +205,9 @@ private class WindowProjection(
                     remaining = if (backward) range.first until index else (index + 1)..range.last
                 }
             }
-            if (next != Continuation.Exhausted || indexes.size <= limit || remaining.isEmpty()) break
+            if (indexes.size <= limit || remaining.isEmpty()) break
         }
-        val cursor = when (next) {
-            Continuation.Exhausted -> null
-            is Continuation.MoreVisible -> next.cursor
-            is Continuation.ScanBudgetReached -> next.cursor
-        }
-        val first = if (backward && cursor != null) cursor + 1 else range.first
-        val last = if (!backward && cursor != null) cursor else range.last
-        val items = (if (backward) visible else visible.asReversed()).flatten()
-        return if (backward) Page(items, Span(first, last), older = next)
-        else Page(items, Span(first, last), newer = next)
+        return page(Continuation.Exhausted, null)
     }
 
     private suspend fun candidates(

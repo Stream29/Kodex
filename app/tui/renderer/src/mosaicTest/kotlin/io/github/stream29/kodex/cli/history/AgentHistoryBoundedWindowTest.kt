@@ -74,6 +74,7 @@ val agentHistoryBoundedWindowTest by testSuite {
                         withContext(Dispatchers.Default) {
                             withTimeout(5.seconds) {
                                 model.loadState.first { state ->
+                                    if (state is AgentHistoryLoadState.Failed) throw state.cause ?: error(state.message)
                                     state == AgentHistoryLoadState.Ready
                                 }
                             }

@@ -721,7 +721,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 draft.editResponses({ it.model }, { it.copy(model = OpenAiModelId("shared")) })
                 global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared") }
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
-                val view = assertNotNull(draft.submit(draft.composer.update("first"), views::open))
+                val view = assertNotNull(draft.submit(draft.composer.update("first"), views::openImmediate))
+                view.status.first { it == SessionViewStatus.Ready }
                 assertEquals("Session ${view.agentId}", view.name.value)
                 assertEquals(OpenAiModelId("shared"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).providerConfig.model)
                 val source = RpcSessionSettingsSource(view, this)

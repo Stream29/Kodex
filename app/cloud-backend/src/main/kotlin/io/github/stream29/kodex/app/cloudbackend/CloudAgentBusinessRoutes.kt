@@ -52,7 +52,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
         requireProjectionOperator()
         agent.history(p.agentId, query)
     }
-    agentUnary(S.stateAt) { p, _ -> agent.getStateAt(p) }
     registerStatelessAgentSubscriptions(agent)
 
     agentUnary(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
@@ -70,10 +69,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     }
     agentUnary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
 
-    agentUnary(A.countCommitsIn) { p, b -> agent.countCommitsIn(p.agentId, b) }
-    agentUnary(A.getFirstCommitsIn) { p, b -> agent.getFirstCommitsIn(p.agentId, b) }
-    agentUnary(A.getLastCommitsIn) { p, b -> agent.getLastCommitsIn(p.agentId, b) }
-    agentUnary(A.summarizeWorkIntervals) { p, b -> agent.summarizeWorkIntervals(p.agentId, b) }
     agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
     agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
     agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }

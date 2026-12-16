@@ -10,6 +10,7 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.cli.components.LazyColumn
@@ -41,11 +42,14 @@ val agentHistoryAnchorTest by testSuite {
                 try {
                     withContext(Dispatchers.Default) {
                         withTimeout(5.seconds) {
-                            model.loadState.first { it == AgentHistoryLoadState.Ready }
+                            model.loadState.first {
+                                if (it is AgentHistoryLoadState.Failed) throw it.cause ?: error(it.message)
+                                it == AgentHistoryLoadState.Ready
+                            }
                             model.requestScrollToStorageIndex(500)
                             model.historyItems.first { window ->
-                                window.size == 64 &&
-                                    (window.peek(0) as MessageHistoryItemViewModel).index == 500
+                                window.size == HistoryPaging.InitialLoadSize &&
+                                    (window.peek(HistoryPaging.InitialLoadSize / 2) as MessageHistoryItemViewModel).index == 500
                             }
                             while (model.historyItems.value.size < 256) {
                                 model.loadState.first { it == AgentHistoryLoadState.Ready }

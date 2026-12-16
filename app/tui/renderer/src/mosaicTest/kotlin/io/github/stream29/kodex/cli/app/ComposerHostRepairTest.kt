@@ -18,9 +18,11 @@ import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.faketest.FakeRpcFrontendFixture
@@ -37,12 +39,9 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDro
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.*
@@ -197,11 +196,11 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
             withTimeout(5.seconds) { agent.turnState.first { it == TurnState.NotActive } }
             val agentId = view.agentId
             val head = fixture.backend.agent.observeHead(agentId).first()
-            val messages = fixture.backend.client.unary(
-                AgentBusinessRoutes.getFirstCommitsIn,
-                BusinessParameters.Agent(agentId),
-                BusinessRequests.HistoryPage(head.revertClock.value, 1, head.headIndex, setOf(AgentCommitType.UserMessage)),
-            ).map { it.commit }
+            val page = assertIs<AgentHistoryResult.IndexPage>(fixture.backend.agent.history(
+                agentId, AgentHistoryQuery.IndexPage(head, Span(1, head.headIndex), limit = null),
+            ))
+            assertEquals(head, page.head)
+            val messages = page.commits.map { it.commit }
                 .filterIsInstance<StableUserMessage>()
                 .map { it.content }
             val expected: List<List<ContentItem>> =
@@ -218,15 +217,32 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
         var headSubscriptions = 0
         val disconnect = CompletableDeferred<Unit>()
         val reconnect = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
         composerHost(
-            seedUserMessage = "accepted once",
+            response = {
+                entered.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            },
             decorate = { delegate ->
                 object : BusinessHttpClient by delegate {
+                    override suspend fun <P, B, R> unary(
+                        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+                    ): R {
+                        val result = delegate.unary(route, parameters, body, mayRetry)
+                        if (route.id == StatelessAgentRoutes.submit.id && ++submits == 1) {
+                            // Drop the real receipt only after the submitted message is persisted.
+                            entered.await()
+                            disconnect.complete(Unit)
+                            throw BusinessCallException(BusinessCallFailure.Unconfirmed)
+                        }
+                        return result
+                    }
+
                     override fun <P, B, R> snapshots(
                         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
                     ): Flow<R> {
                         val upstream = delegate.snapshots(route, parameters, body)
-                        if (route != StatelessAgentRoutes.headChanges) return upstream
+                        if (route.id != StatelessAgentRoutes.headChanges.id) return upstream
                         return flow {
                             if (++headSubscriptions == 1) {
                                 emit(upstream.first())
@@ -239,15 +255,18 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                     }
                 }
             },
-            beforeCommand = { route ->
-                if (route.id == StatelessAgentRoutes.submit.id && ++submits == 1) {
-                    disconnect.complete(Unit)
-                    throw BusinessCallException(BusinessCallFailure.Unconfirmed)
-                }
-            },
         ) {
             val agent = requireNotNull(view.agent.value)
             val oldBinding = view.current()
+            view.setActive(true)
+            suspend fun awaitSync(expected: AgentCoreSyncState) {
+                check(kotlinx.coroutines.withTimeoutOrNull(8.seconds) {
+                    agent.coreSync.first { it == expected }
+                } != null) {
+                    "Expected $expected, got ${agent.coreSync.value}; submits=$submits, heads=$headSubscriptions"
+                }
+            }
+            awaitSync(AgentCoreSyncState.Ready)
             agent.composer.update("not replayed")
             runComposerHostMosaicTest {
                 val focus = FocusRequester()
@@ -257,9 +276,9 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertTrue(focus.requestFocus())
                 sendKeyEvent(KeyboardEvent(13))
                 awaitSnapshot()
-                agent.coreSync.first { it == AgentCoreSyncState.Reconnecting }
+                awaitSync(AgentCoreSyncState.Reconnecting)
                 reconnect.complete(Unit)
-                agent.coreSync.first { it == AgentCoreSyncState.Ready }
+                awaitSync(AgentCoreSyncState.Ready)
                 assertEquals(1, submits)
                 assertEquals(2, headSubscriptions)
                 assertEquals(AgentStateSnapshot.UserMessage, storedState())
@@ -270,7 +289,9 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
                 assertEquals("not replayed", agent.composer.state.value.text)
                 view.rename("usable after reconnect")
-                view.name.first { it == "usable after reconnect" }
+                check(kotlinx.coroutines.withTimeoutOrNull(8.seconds) {
+                    view.name.first { it == "usable after reconnect" }
+                } != null) { "Rename after reconnect did not arrive: ${view.name.value}" }
                 assertEquals(1, submits)
             }
         }
@@ -404,11 +425,13 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 }
                 snapshotContaining("discarded history row")
                 assertTrue(agent.history.contains(previous.revertClock.value, 1))
+                agent.coreSync.first { it == AgentCoreSyncState.Ready }
                 agent.revertHistory(1, previous.revertClock.value)
                 agent.history.historyItems.first { it.generation != previous.revertClock.value }
                 agent.turnState.first { it == TurnState.NotActive }
                 snapshotMatching { "discarded history row" !in it }
                 assertFalse(agent.history.contains(previous.revertClock.value, 1))
+                agent.coreSync.first { it == AgentCoreSyncState.Ready }
                 assertFailsWith<RevertClockMismatchException> {
                     agent.revertHistory(1, previous.revertClock.value)
                 }
@@ -470,7 +493,7 @@ private class ComposerHostFixture(
     suspend fun storedState(): AgentStateSnapshot {
         val agent = fixture.backend.agent
         val head = agent.observeHead(view.agentId).first()
-        return agent.getStateAt(AgentStatePosition(view.agentId, head.revertClock, head.headIndex))
+        return agent.snapshot(view.agentId, AgentSnapshotQuery.Core(head)).core.state
     }
 }
 

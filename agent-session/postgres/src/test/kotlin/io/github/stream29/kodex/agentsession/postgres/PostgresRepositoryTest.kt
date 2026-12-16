@@ -398,8 +398,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
 
                     // Root selectedSessionLifecycle reflects Active / Archived / Scheduled, while subagents always report null.
                     assertNotNull(repo.archiveSession(root))
-                    assertTrue(assertNotNull(repo.readAgentNeighborhood(root, metadataOnly = true)).selectedSessionLifecycle?.isArchived == true)
-                    assertNull(assertNotNull(repo.readAgentNeighborhood(child.agentId, metadataOnly = true)).selectedSessionLifecycle)
+                    assertTrue(assertNotNull(repo.readAgentNeighborhood(root, includeChildren = false)).selectedSessionLifecycle?.isArchived == true)
+                    assertNull(assertNotNull(repo.readAgentNeighborhood(child.agentId, includeChildren = false)).selectedSessionLifecycle)
                     assertNotNull(repo.unarchiveSession(root))
                     db.transaction {
                         SchedulesTable.insert {
@@ -409,8 +409,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         }
                     }
                     assertEquals(SessionLifecycle.Scheduled, assertNotNull(repo.readAgentNeighborhood(root)).selectedSessionLifecycle)
-                    assertEquals(SessionLifecycle.Scheduled, assertNotNull(repo.readAgentNeighborhood(root, metadataOnly = true)).selectedSessionLifecycle)
-                    assertNull(assertNotNull(repo.readAgentNeighborhood(child.agentId, metadataOnly = true)).selectedSessionLifecycle)
+                    assertEquals(SessionLifecycle.Scheduled, assertNotNull(repo.readAgentNeighborhood(root, includeChildren = false)).selectedSessionLifecycle)
+                    assertNull(assertNotNull(repo.readAgentNeighborhood(child.agentId, includeChildren = false)).selectedSessionLifecycle)
                     assertNull(repo.readAgentNeighborhood(AgentId(Int.MAX_VALUE)))
                     assertTrue(repo.openSessions.value.isEmpty())
                 }

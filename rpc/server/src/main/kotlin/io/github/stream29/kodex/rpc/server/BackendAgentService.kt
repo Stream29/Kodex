@@ -28,13 +28,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.findTurnStartCommit
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.lastStreamInvalidatingIndex
@@ -55,13 +56,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentCoreView
-import io.github.stream29.kodex.rpc.models.AgentHistoryQuery
-import io.github.stream29.kodex.rpc.models.AgentHistoryResult
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -233,17 +231,17 @@ public class BackendAgentService internal constructor(
         return commit
     }
 
-    public suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = mapRevertMismatch {
-        val storage = access.storage(position.agentId)
+    public suspend fun getStateAt(agentId: AgentId, revertClock: RevertClock, commitIndex: Int): AgentStateSnapshot = mapRevertMismatch {
+        require(commitIndex >= -1)
+        val storage = access.storage(agentId)
         val head = storage.currentHead()
-        if (head.revertClock != position.revertClock) {
-            throw RevertClockMismatchException(position.revertClock, head.revertClock)
+        if (head.revertClock != revertClock) {
+            throw RevertClockMismatchException(revertClock, head.revertClock)
         }
-        if (position.commitIndex > head.headIndex) {
+        if (commitIndex > head.headIndex) {
             throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
         }
-        storage.getStateAt(position.revertClock, position.commitIndex)
-            .toSnapshot(storage, position.revertClock, position.commitIndex)
+        storage.getStateAt(revertClock, commitIndex).toSnapshot(storage, revertClock, commitIndex)
     }
 
     public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId)
@@ -251,39 +249,6 @@ public class BackendAgentService internal constructor(
     public fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = streams.controls(agentId)
     public fun observeStreamingContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> =
         streams.content(agentId, cursor)
-
-    public suspend fun countCommitsIn(agentId: AgentId, request: BusinessRequests.HistoryCount): Int =
-        mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
-            access.storage(agentId).countCommitsIn(
-                request.fromInclusive..request.toInclusive, request.types, RevertClock(request.cacheNonce),
-            )
-        }
-
-    public suspend fun getFirstCommitsIn(agentId: AgentId, request: BusinessRequests.HistoryPage): List<IndexedAgentCommit> =
-        mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
-            access.storage(agentId).getFirstCommitsIn(
-                request.fromInclusive..request.toInclusive, request.types, request.limit, RevertClock(request.cacheNonce),
-            )
-        }
-
-    public suspend fun getLastCommitsIn(agentId: AgentId, request: BusinessRequests.HistoryPage): List<IndexedAgentCommit> =
-        mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
-            access.storage(agentId).getLastCommitsIn(
-                request.fromInclusive..request.toInclusive, request.types, request.limit, RevertClock(request.cacheNonce),
-            )
-        }
-
-    public suspend fun summarizeWorkIntervals(agentId: AgentId, request: BusinessRequests.WorkIntervals): List<WorkIntervalSummary> =
-        mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
-            val storage = access.storage(agentId)
-            val expected = RevertClock(request.cacheNonce)
-            suspend fun verifyGeneration() {
-                val actual = storage.currentHead().revertClock
-                if (actual != expected) throw RevertClockMismatchException(expected, actual)
-            }
-            verifyGeneration()
-            storage.summarizeWorkIntervals(request.ranges).also { verifyGeneration() }
-        }
 
     public suspend fun getSessionName(agentId: AgentId): String? {
         if (access.record(agentId).parentAgentId != null) throw SessionNotFound()

@@ -56,6 +56,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -339,6 +341,9 @@ class CatalogFanoutCoalescingTest {
             override suspend fun deleteSession(rootAgentId: AgentId): Boolean = true
             override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult = error("Unused")
             override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = error("Unused")
+            override suspend fun admitFirstSubmit(
+                agentId: AgentId, request: TurnControlRequests.Submit,
+            ): TurnControlAccepted = error("Unexpected first submission in a catalog read")
             override suspend fun openBinding(
                 agentId: AgentId,
                 scope: CoroutineScope,

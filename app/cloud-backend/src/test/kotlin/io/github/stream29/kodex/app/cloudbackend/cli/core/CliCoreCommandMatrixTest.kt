@@ -1541,7 +1541,8 @@ internal class FakeCliCoreBackend : CliCoreBackend {
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
         lastSessionSpawn = request
-        return SessionSpawnResult.Created(AgentId(10), "inv-10")
+        val root = AgentId(10)
+        return SessionSpawnResult.Created(root, "inv-10", revertClockByAgent.getOrDefault(root, RevertClock(1L)))
     }
 
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = Unit

@@ -14,9 +14,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -76,8 +73,6 @@ public interface BackendPersistence {
     public val unifiedSessionCatalogNonce: Flow<Long>
     public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun readTabs(query: TabsQuery): TabsSnapshot
-    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
-    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
     public suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery): SubagentsSnapshot? =
         throw UnsupportedOperationException("Subagent catalog is not available.")

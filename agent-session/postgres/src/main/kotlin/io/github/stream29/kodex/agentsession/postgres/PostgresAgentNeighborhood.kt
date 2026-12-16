@@ -24,7 +24,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
     includeCompleted: Boolean,
     idleLimit: Int?,
     running: Set<AgentId>,
-    metadataOnly: Boolean,
+    includeChildren: Boolean,
     selectedHead: Int = Int.MAX_VALUE,
 ): AgentNeighborhood? {
     require(idleLimit == null || idleLimit >= 0) { "idleLimit must not be negative: $idleLimit" }
@@ -48,7 +48,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 WHERE a.agent_id = ?
             ), args AS (
                 SELECT ?::integer[] AS running, ?::boolean AS include_completed,
-                       ?::boolean AS metadata_only, ?::integer AS idle_limit
+                       ?::boolean AS include_children, ?::integer AS idle_limit
             ), children AS (
                 SELECT a.agent_id,
                        (
@@ -58,7 +58,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        ) AS tail
                 FROM selected CROSS JOIN args JOIN agents a
                     ON a.root_agent_id = selected.root_agent_id AND a.parent_agent_id = selected.agent_id
-                WHERE NOT args.metadata_only AND (args.include_completed OR a.completion_status IS NULL)
+                WHERE args.include_children AND (args.include_completed OR a.completion_status IS NULL)
             ), ordered_tail AS (
                 SELECT c.agent_id, activity.created_at AS updated_at
                 FROM children c
@@ -74,7 +74,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 SELECT agent_id FROM children WHERE NOT tail
                 UNION ALL SELECT agent_id FROM ordered_tail
                 UNION ALL SELECT parent_agent_id FROM selected WHERE parent_agent_id IS NOT NULL
-                UNION ALL SELECT selected.agent_id FROM selected CROSS JOIN args WHERE args.metadata_only
+                UNION ALL SELECT selected.agent_id FROM selected CROSS JOIN args WHERE NOT args.include_children
             )
             SELECT a.agent_id,
                    a.root_agent_id,
@@ -123,7 +123,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             statement.setInt(2, agentId.value)
             statement.setArray(3, ids)
             statement.setBoolean(4, includeCompleted)
-            statement.setBoolean(5, metadataOnly)
+            statement.setBoolean(5, includeChildren)
             if (idleLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, idleLimit)
             statement.setString(7, AgentCommitType.SettingsSnapshot.wireName)
             statement.executeQuery().use result@{ rows ->

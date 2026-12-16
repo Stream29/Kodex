@@ -68,27 +68,18 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
         updateWorkingDirectory(workingDirectory)
     }
 
+    /** Drop the retry target for a closed root without discarding the text. */
+    public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
+
     /**
-     * Admits the exact Composer revision, creates/opens a Session, appends the unmodified text
-     * and admits its resume. Empty (length zero), stale and in-flight duplicate calls return null
-     * without queueing another creation. Nonzero whitespace is valid input.
+     * Creates or reuses the pending root and submits the trimmed text. Blank, stale and duplicate
+     * attempts return null. The returned tab may still be loading. Only matching admission (202)
+     * consumes the captured revision; execution failures arrive via the live TurnErrors stream.
+     * Built-in creation resets an unedited directory; ACP keeps the selected workspace.
      *
-     * Creation uses a deterministic entity receipt. Resume returns after admission (202), not execution;
-     * later rejection is reported by the Session's live TurnErrors stream.
-     * Admission clears only the consumed revision. Built-in creation resets an unedited directory
-     * to the selected daemon's default; ACP creation keeps the selected workspace. Later edits are
-     * never consumed by an old callback. Failure propagates, without replay, compensation,
-     * deletion or forced navigation.
-     *
-     * The host must call this from its surviving frontend command owner, not a renderer Job.
-     * Cancelling a renderer's wait must not cancel that accepted command or lose its error outlet.
-     * The host adds/selects the returned persisted handle; this operation does not navigate.
-     *
-     * @throws IllegalStateException if this child is closed, the created binding expires before
-     * resume admission, or the consumed Composer cannot advance its revision.
-     * @throws kotlinx.coroutines.CancellationException if the command owner is cancelled.
-     * @throws Exception if creation, opening, initial append or synchronous resume admission fails.
-     * An exception does not establish whether an entity or message was already persisted.
+     * Call from a surviving frontend command owner. Failures propagate without automatic replay.
+     * An unknown creation does not prove the root is absent. Once known, the root remains the
+     * retry target until admission, a workspace/provider change or [detachFirstSubmit].
      */
     public suspend fun submit(expectedRevision: Long): AgentTabViewModel?
 

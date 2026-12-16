@@ -60,7 +60,6 @@ import kotlinx.coroutines.launch
 import kotlin.time.Instant
 
 internal interface SessionBindingActions {
-    suspend fun submit(content: List<ContentItem>)
     suspend fun resume()
     suspend fun stop()
     fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
@@ -127,7 +126,7 @@ public actual class RpcSessionBinding private constructor(
         runSessionCommand(owner, invalidate, if (requiresCore) core else null, action)
 
     public actual suspend fun submit(content: List<ContentItem>): Unit =
-        command { actions.submit(content) }
+        command { agent.submit(content) }
     public actual suspend fun resume(): Unit = command { actions.resume() }
     public actual suspend fun stop(): Unit = command { actions.stop() }
     public actual fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
@@ -228,7 +227,6 @@ public actual class RpcSessionBinding private constructor(
                 }
             }
             val actions = object : SessionBindingActions {
-                override suspend fun submit(content: List<ContentItem>) = httpBinding.submit(content)
                 override suspend fun resume() = httpBinding.resume()
                 override suspend fun stop() = httpBinding.stop()
                 override fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong) =

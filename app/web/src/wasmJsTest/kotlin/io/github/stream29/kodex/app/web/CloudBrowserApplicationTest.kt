@@ -1035,6 +1035,8 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
                 }] });
             }
             case '/api/session-catalog/agents/37/subagents': {
+                const request = query();
+                if (Object.keys(request).some(key => key !== 'includeCompleted' && key !== 'idleLimit')) break;
                 count('G106');
                 const children = state.childName == null ? [] : [{
                     ...selected, agentId: 38, parentAgentId: 37, name: state.childName,

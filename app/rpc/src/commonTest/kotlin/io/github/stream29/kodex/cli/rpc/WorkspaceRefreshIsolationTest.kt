@@ -30,6 +30,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
@@ -84,6 +85,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -100,6 +102,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -126,7 +129,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             draft.updateWorkingDirectory("/remote/project")
             withTimeout(5.seconds) { draft.settings.first { it.cwd?.path == "/remote/project" } }
             draft.runtimeConfiguration.select(RuntimeMenuSelection.AcpConfiguration(clientConfigId, mapOf("mode" to "code")))
-            assertNotNull(app.viewModel.submitNewSession(draft.composer.update("first ACP message")))
+            assertNotNull(app.viewModel.submitNewSession(draft.composer.update(" \nfirst ACP message\t ")))
             assertEquals(
                 SessionSpawnRequest(AgentCwd("remote", "/remote/project"), AgentProviderConfig.Acp("remote-acp", mapOf("mode" to "code"))),
                 http.spawnRequest,
@@ -134,6 +137,119 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
             assertEquals(1, http.count("G45"))
             assertEquals(0, http.count(S.reopenAgent.id))
             assertEquals(listOf(ContentItem.InputText("first ACP message")), http.submittedContent)
+            assertEquals(RevertClock(http.cacheNonceFlow.value), http.submissions.single().second.targetEpoch)
+        }
+    }
+
+    test("a lost G45 receipt is unconfirmed and never opens or submits a guessed root") {
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"))
+        http.afterSpawn = { throw BusinessCallException(BusinessCallFailure.Unconfirmed, G.spawnSession.id) }
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val draft = app.viewModel.newSession
+            draft.updateEnvironmentAndDirectory("local", "/local")
+            assertNull(draft.submit(draft.composer.update(" \n\t ")))
+            assertEquals(0, http.count(G.spawnSession.id))
+            val revision = draft.composer.update("keep this prompt")
+            val failure = assertFailsWith<BusinessCallException> { draft.submit(revision) }
+            assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+            assertEquals(1, http.count(G.spawnSession.id))
+            assertEquals(0, http.count(A.snapshot.id))
+            assertEquals(0, http.count(S.submit.id))
+            assertEquals("keep this prompt", draft.composer.state.value.text)
+            assertEquals(revision, draft.composer.state.value.revision)
+        }
+    }
+
+    test("A57 uses the G45 clock before Open finishes and a late 202 leaves later edits intact") {
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"))
+        val opened = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        http.beforeOpen = { opened.complete(Unit); release.await() }
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val draft = app.viewModel.newSession
+            draft.updateEnvironmentAndDirectory("local", "/local")
+            val revision = draft.composer.update("first")
+            val before = http.latestIndexFlow.value
+            http.beforeAdmission = {
+                opened.await()
+                draft.composer.update("later edit")
+            }
+            try {
+                val tab = assertIs<ApplicationTab.BuiltInAgent>(
+                    withTimeout(5.seconds) { app.viewModel.submitNewSession(revision) },
+                )
+                assertEquals(WorkspaceTestSessionId, tab.tab.agentId)
+                assertEquals(1, http.count(A.snapshot.id))
+                val (target, request) = http.submissions.single()
+                assertEquals(WorkspaceTestSessionId, target)
+                assertEquals(RevertClock(http.cacheNonceFlow.value), request.targetEpoch)
+                assertEquals("later edit", draft.composer.state.value.text)
+                assertEquals(before, http.latestIndexFlow.value, "Admission alone has not appended a message")
+            } finally {
+                release.complete(Unit)
+            }
+        }
+    }
+
+    test("A57 retries preserve the root and command identity only for the unchanged draft") {
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"))
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val draft = app.viewModel.newSession
+            draft.updateEnvironmentAndDirectory("local", "/local")
+            val revision = draft.composer.update("first")
+            http.beforeAdmission = { throw BusinessCallException(BusinessCallFailure.Unconfirmed, S.submit.id) }
+            repeat(2) {
+                val failure = assertFailsWith<BusinessCallException> { draft.submit(revision) }
+                assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+                assertEquals("first", draft.composer.state.value.text)
+                assertEquals(revision, draft.composer.state.value.revision)
+            }
+            assertEquals(2, http.submissions.size)
+            assertEquals(http.submissions.first(), http.submissions.last())
+            val edited = draft.composer.update("  edited  ")
+            http.beforeAdmission = {}
+            assertEquals(WorkspaceTestSessionId, assertNotNull(draft.submit(edited)).agentId)
+            assertEquals(1, http.count(G.spawnSession.id))
+            assertEquals(3, http.submissions.size)
+            assertTrue(http.submissions.all { (id, request) ->
+                id == WorkspaceTestSessionId && request.targetEpoch == RevertClock(http.cacheNonceFlow.value)
+            })
+            assertNotEquals(http.submissions.first().second.commandId, http.submissions.last().second.commandId)
+            assertEquals(listOf(ContentItem.InputText("edited")), http.submittedContent)
+            assertEquals("", draft.composer.state.value.text)
+            assertNull(draft.submit(edited))
+            assertEquals(1, http.count(G.spawnSession.id))
+        }
+    }
+
+    for (change in listOf("cwd", "provider", "close")) {
+        test("changing $change detaches the pending first submit") {
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"))
+            withFrontendApplication(httpFrontendServices(http)) { app ->
+                val draft = app.viewModel.newSession
+                draft.updateEnvironmentAndDirectory("local", "/local")
+                val revision = draft.composer.update("retry me")
+                http.beforeAdmission = { throw BusinessCallException(BusinessCallFailure.NotSent, S.submit.id) }
+                val failure = assertFailsWith<BusinessCallException> { draft.submit(revision) }
+                assertEquals(BusinessCallFailure.NotSent, failure.failure)
+                val (firstRoot, first) = http.submissions.single()
+                when (change) {
+                    "cwd" -> draft.updateWorkingDirectory("/local/other")
+                    "provider" -> {
+                        withTimeout(5.seconds) { draft.settings.first { it.cwd == AgentCwd("local", "/local") } }
+                        val config = AgentProviderConfig.Responses("test-provider", OpenAiModelId("gpt-6.2-sol"))
+                        draft.updateModelConfiguration(config.providerId, config.model, config.reasoningEffort, config.serviceTier)
+                    }
+                    "close" -> draft.detachFirstSubmit(firstRoot)
+                }
+                http.beforeAdmission = {}
+                val next = assertNotNull(draft.submit(revision))
+                assertEquals(2, http.count(G.spawnSession.id))
+                assertNotEquals(firstRoot, next.agentId)
+                assertEquals(next.agentId, http.submissions.last().first)
+                assertNotEquals(first.commandId, http.submissions.last().second.commandId)
+                assertEquals("", draft.composer.state.value.text)
+            }
         }
     }
 
@@ -521,8 +637,11 @@ private class WorkspaceFaultHttpClient(
     private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
     var spawnRequest: SessionSpawnRequest? = null
         private set
-    var submittedContent: List<ContentItem>? = null
-        private set
+    val submissions = mutableListOf<Pair<AgentId, TurnControlRequests.Submit>>()
+    val submittedContent: List<ContentItem>? get() = submissions.lastOrNull()?.second?.content
+    var afterSpawn: () -> Unit = {}
+    var beforeOpen: suspend () -> Unit = {}
+    var beforeAdmission: suspend () -> Unit = {}
     var lastExecutionControl: TurnControl.ReconfigureExecution? = null
         private set
     private val settingsCommit = IndexedAgentCommit(
@@ -642,7 +761,11 @@ private class WorkspaceFaultHttpClient(
             ))
             G.spawnSession.id -> {
                 spawnRequest = body as SessionSpawnRequest
-                SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")
+                val n = count(G.spawnSession.id)
+                val root = AgentId(WorkspaceTestSessionId.value + 2 * (n - 1))
+                val created = SessionSpawnResult.Created(root, "fixture-invocation-$n", RevertClock(cacheNonceFlow.value))
+                afterSpawn()
+                created
             }
             G.listDirectories.id -> {
                 val query = body as DirectoryQuery
@@ -656,16 +779,17 @@ private class WorkspaceFaultHttpClient(
             S.submit.id -> {
                 check(spawnRequest != null)
                 val req = body as TurnControlRequests.Submit
-                submittedContent = req.content
-                val nextIndex = latestIndexFlow.value + 1
-                rootCommits.update { it + IndexedAgentCommit(nextIndex, StableUserMessage(req.content), ts) }
-                latestIndexFlow.value = nextIndex
+                submissions += (parameters as BusinessParameters.Agent).agentId to req
+                beforeAdmission()
                 TurnControlAccepted(req.commandId)
             }
             A.snapshot.id, A.history.id -> {
                 val id = (parameters as BusinessParameters.Agent).agentId
                 val at = TimelineHead(RevertClock(cacheNonceFlow.value), if (isChild) childTail.value else latestIndexFlow.value)
-                val selected = if (body is AgentSnapshotQuery.Open) tab(id) else null
+                val selected = if (body is AgentSnapshotQuery.Open) {
+                    beforeOpen()
+                    tab(id)
+                } else null
                 val fixture = RpcProjectionFixture(
                     id, at, commits, stateFlow.value, selected, parentName = selected?.parentAgentId?.let { tab(it).name },
                 )

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -113,7 +114,7 @@ internal object F0TuiH2 {
                         commandAdmission = { error("Read-only F0 fixture") },
                         access = { error("No access operations in F0") },
                         observe = { event ->
-                            if (event.operation == G.listSessionGroupHeads.id && event.stage == BusinessStage.End) {
+                            if (event.operation == G.readCatalog.id && event.stage == BusinessStage.End) {
                                 result.complete(event)
                             }
                             if (event.stage == BusinessStage.FirstSse && pendingSettings.remove(event.operation)) {
@@ -122,7 +123,7 @@ internal object F0TuiH2 {
                             }
                         },
                     ) {
-                        unary(G.listSessionGroupHeads) { _, _ -> emptyList() }
+                        unary(G.readCatalog) { _, query -> query.project(emptyList()) }
                         unary(G.listAcpClientConfigs) { _, _ -> emptyList() }
                         fun <T> watch(route: BusinessHttpRoute<Unit, Unit, T>, value: T) {
                             pendingSettings.add(route.id)
@@ -155,7 +156,7 @@ internal object F0TuiH2 {
                     }.start()
                     runAndClose({
                         process.onExit().thenAccept {
-                            val failure = IllegalStateException("TUI exited before G84 and settings were ready: ${it.exitValue()}")
+                            val failure = IllegalStateException("TUI exited before G120 and settings were ready: ${it.exitValue()}")
                             result.completeExceptionally(failure)
                             settingsReady.completeExceptionally(failure)
                         }

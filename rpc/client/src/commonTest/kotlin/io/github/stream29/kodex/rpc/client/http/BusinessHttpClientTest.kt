@@ -2,9 +2,13 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -20,14 +24,17 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.models.AgentCoreView
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.AttemptRef
@@ -107,8 +114,10 @@ class BusinessHttpClientTest {
         BusinessSseEvent.Snapshot, stateRoute.responseSerializer, state,
     )
 
-    @Test fun stateAtDecodesBothMailboxAwaitRecords() = runTest {
-        val route = StatelessAgentRoutes.stateAt
+    @Test fun coreSnapshotDecodesBothMailboxAwaitRecords() = runTest {
+        val route = AgentBusinessRoutes.snapshot
+        val head = TimelineHead(RevertClock(13), 7)
+        val query = AgentSnapshotQuery.Core(head)
         val startedAt = Instant.parse("2026-12-11T12:00:00Z")
         val timeoutAt = Instant.parse("2026-12-11T12:00:05Z")
         val snapshot = AgentStateSnapshot.AwaitPending(listOf(
@@ -121,14 +130,25 @@ class BusinessHttpClientTest {
                 timeoutAt = timeoutAt,
             ),
         ))
+        val core = AgentCoreView(
+            state = snapshot,
+            settings = KodexAgentSettings(
+                cwd = AgentCwd("env-test", "."),
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", OpenAiModelId("fixture"))),
+            ),
+            settingsCommitIndex = 0, previousSettingsCwd = null, ask = null, pending = snapshot.events,
+            llmRequestMeta = null, latestResponseTpsSample = null, lastStreamInvalidatingIndex = null,
+            lastCompactionIndex = null, activeTurnStart = startedAt, updatedAt = startedAt,
+        )
+        val result = AgentSnapshotResult.Core(head, core)
         val script = Script { _, request ->
-            assertEquals(BusinessHttpMethod.GET, request.method)
-            assertEquals("/api/agents/37/history/state?revertClock=13&commitIndex=7", request.target)
-            assertNull(request.body)
-            reply(request, route.encodeValue(snapshot))
+            assertEquals(BusinessHttpMethod.POST, request.method)
+            assertEquals("/api/agents/37/snapshot", request.target)
+            assertNull(request.commandNonce)
+            assertEquals(query, BusinessJson.decode(checkNotNull(route.requestSerializer), checkNotNull(request.body)))
+            reply(request, route.encodeValue(result))
         }
-        val position = AgentStatePosition(id.agentId, RevertClock(13), 7)
-        assertEquals(snapshot, httpAgentBusiness(script.http).getStateAt(position))
+        assertEquals(result, httpAgentBusiness(script.http).snapshot(id.agentId, query))
         assertEquals(1, script.seen.size)
     }
 

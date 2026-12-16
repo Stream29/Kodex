@@ -10,7 +10,6 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
@@ -55,15 +54,16 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 43, 45, 50) +
-            listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (84..93) + (95..96) + (98..100) +
+        val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 45, 50) +
+            listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (86..93) + (95..96) + (98..100) +
             (102..107) + (109..114) + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(37, 41, 43) + (50..54) + (56..68)).map {
+        } + (listOf(11, 41, 43) + (50..54) + (57..68)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(expectedIds.size, routes.size)
+        assertEquals(19, routes.count { it.response.event != null })
         assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
         assertEquals(routes.size * 2, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
         assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
@@ -383,10 +383,10 @@ class BusinessRoutesGoldenTest {
     @Test
     fun unifiedCatalogQueriesHaveStableWireShapes() = with(GlobalBusinessRoutes) {
         assertEquals(
-            UnifiedSessionGroupQuery("env", null),
+            CatalogReadQuery.GroupPage(UnifiedSessionGroupQuery("env", null)),
             BusinessJson.decode(
-                assertNotNull(listUnifiedSessionsInGroup.requestSerializer),
-                """{"environmentId":"env","cwd":null}""",
+                assertNotNull(readCatalog.requestSerializer),
+                """{"type":"group_page","query":{"environmentId":"env","cwd":null}}""",
             ),
         )
         assertEquals(UnifiedTasksQuery(), BusinessJson.decode(assertNotNull(listTaskSessions.requestSerializer), "{}"))
@@ -439,11 +439,6 @@ class BusinessRoutesGoldenTest {
 
     @Test
     fun approvedDefaultsAndExistingDomainValues() {
-        val history = assertNotNull(AgentBusinessRoutes.getLastCommitsIn.requestSerializer)
-        assertEquals(
-            BusinessRequests.HistoryPage(Long.MAX_VALUE, 0, 5, AgentCommitType.All, Int.MAX_VALUE),
-            BusinessJson.decode(history, """{"cacheNonce":"9223372036854775807","fromInclusive":0,"toInclusive":5}"""),
-        )
         val directories = GlobalBusinessRoutes.listDirectories
         val request = assertNotNull(directories.requestSerializer)
         assertEquals(DirectoryQuery("子", "/tmp"), BusinessJson.decode(request, """{"path":"子","launchBaseDirectory":"/tmp"}"""))

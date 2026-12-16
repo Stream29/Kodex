@@ -142,11 +142,10 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         backend.notifications.collect { notifications += it }
                     }
                     try {
-                        val initialHead = agent.observeHead(agentId).first()
                         val submitReq = TurnControlRequests.Submit(
                             commandId = "cmd-submit-1",
                             content = listOf(ContentItem.InputText("greet")),
-                            targetEpoch = initialHead.revertClock,
+                            targetEpoch = spawned.initialRevertClock,
                         )
                         assertEquals("cmd-submit-1", agent.submit(agentId, submitReq).commandId)
                         // Idempotent duplicate with identical payload returns 202 Accepted.
@@ -182,6 +181,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             val message = backend.agent.appendMessageCommit(agentId, "While streaming")
                             val turnStore = backend.sessionRepository.turnStore
                             val noteHead = turnStore.subscribeHead(agentId).first { it.headIndex >= message.index }
+                            assertEquals(spawned.initialRevertClock, noteHead.revertClock)
                             assertEquals(message.index, noteHead.headIndex)
                             assertEquals(activeTurn, turnStore.getTurnState(agentId))
                             val group = assertIs<AgentHistoryResult.Group>(

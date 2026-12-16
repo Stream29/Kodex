@@ -7,7 +7,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -22,7 +24,6 @@ import io.github.stream29.kodex.app.test.readFixtureSessions
 import io.github.stream29.kodex.app.test.withRpcFrontend
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
@@ -52,6 +53,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val old = input("old")
             val accepted = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(old) }
             gate.entered.await()
+            application.openNewSession()
             val next = input("newer draft")
             assertNull(application.submitNewSession(next), "A new revision cannot queue behind an accepted submission.")
             assertEquals(1, first.submissions)
@@ -75,7 +77,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(1, first.submissions)
             gate.proceed.complete(Unit)
             val persisted = assertNotNull(accepted.await()).builtInSession()
-            assertSame(persisted, application.navigation.value.selectedSession)
+            assertSame(persisted, application.navigation.value.selectedTab)
             assertEquals(listOf(persisted), application.navigation.value.builtInTabs)
             assertEquals("", first.composer.state.value.text)
             assertEquals(0, first.closes)
@@ -85,40 +87,41 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val second = assertNotNull(application.submitNewSession(next)).builtInSession()
             assertNotSame(persisted, second)
             assertEquals(listOf(persisted, second), application.navigation.value.builtInTabs)
-            assertSame(second, application.navigation.value.selectedSession)
+            assertSame(second, application.navigation.value.selectedTab)
             assertEquals(2, backend.services.global.readFixtureSessions().size)
             assertSame(first, application.newSession)
             assertEquals(1, drafts.size)
         }
     }
-    for ((label, text) in listOf("spaces" to "   ", "newlines" to "\n\n", "padded" to " \n original \t\n")) {
-        test("Application submits nonzero $label text unchanged through real RPC") {
-            withCommandApplication {
-                val persisted = assertNotNull(application.submitNewSession(input(text))).builtInSession()
-                val message = readFirstUserMessage(persisted.agentId)
-                assertEquals(listOf(ContentItem.InputText(text)), message.content)
-                assertEquals("", first.composer.state.value.text)
-                assertSame(persisted, application.navigation.value.selectedSession)
-            }
+    test("blank input never allocates and first submit trims like the Agent Composer") {
+        withCommandApplication {
+            assertNull(application.submitNewSession(input(" \n\t ")))
+            assertEquals(0, first.submissions)
+            assertTrue(backend.services.global.readFixtureSessions().isEmpty())
+            val persisted = assertNotNull(application.submitNewSession(input(" \n original \t\n"))).builtInSession()
+            assertEquals(listOf(ContentItem.InputText("original")), readFirstUserMessage(persisted.agentId).content)
+            assertEquals("", first.composer.state.value.text)
+            assertSame(persisted, application.navigation.value.selectedTab)
         }
     }
-    test("late success publishes the captured Session but preserves newer input and ABA cwd edits") {
+    test("late success submits the captured text but preserves the newer draft and its cwd") {
         withCommandApplication {
             val gate = commandGate()
-            beforeOpen = gate::wait
+            first.beforeAdmission = gate::wait
             val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
             first.updateWorkingDirectory(tmpDir)
             val original = input("captured text")
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(original) }
             gate.entered.await()
             val later = input("later text")
-            first.updateWorkingDirectory(backend.root.toString())
-            first.updateWorkingDirectory(tmpDir)
+            val persisted = assertNotNull(application.navigation.value.selectedTab)
+            application.openNewSession()
             assertNull(application.submitNewSession(later))
             renderer.cancelAndJoin()
             gate.proceed.complete(Unit)
-            val persisted = assertNotNull(application.navigation.first { it.tabs.size == 1 }.selectedSession)
-            assertEquals(tmpDir, persisted.settings.value.cwd.path)
+            application.newSessionSubmitting.first { !it }
+            assertNull(application.navigation.value.selectedTab)
+            assertEquals(tmpDir, persisted.agent.filterNotNull().first().settings.value.cwd.path)
             assertEquals("later text", first.composer.state.value.text)
             assertEquals(later, first.composer.state.value.revision)
             first.settings.first { it.cwd?.path == tmpDir }
@@ -170,6 +173,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             renderer.cancelAndJoin()
             gate.proceed.complete(Unit)
             application.navigation.first { it.tabs.size == 1 }
+            application.newSessionSubmitting.first { !it }
             assertEquals(1, first.submissions)
             assertEquals("", first.composer.state.value.text)
             assertTrue(reports.value.isEmpty())
@@ -211,6 +215,42 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(listOf(failure), reports.value)
             assertEquals(1, first.submissions)
             assertEquals(1, backend.services.global.readFixtureSessions().size)
+            failOpening = null
+            val retried = assertNotNull(application.submitNewSession(revision)).builtInSession()
+            assertEquals(retried.agentId, backend.services.global.readFixtureSessions().single().rootAgentId)
+        }
+    }
+    test("first admission failure retains the selected root and draft until retry or tab close") {
+        withCommandApplication {
+            val failure = IllegalStateException("first admission unavailable")
+            first.beforeAdmission = { throw failure }
+            suspend fun assertAdmissionFailure(revision: Long) {
+                val thrown = assertFailsWith<IllegalStateException> { application.submitNewSession(revision) }
+                assertEquals(failure.message, thrown.message)
+                // Deferred.await may recover the stack in a copy with the original as its cause.
+                assertSame(failure, thrown.cause ?: thrown)
+            }
+            val revision = input("retry me")
+            assertAdmissionFailure(revision)
+            val created = assertNotNull(application.navigation.value.selectedTab)
+            assertEquals("retry me", first.composer.state.value.text)
+            application.openNewSession()
+            val edited = input("edited retry")
+            assertNull(application.submitNewSession(revision))
+            assertAdmissionFailure(edited)
+            assertSame(created, application.navigation.value.selectedTab)
+            assertEquals(created.agentId, backend.services.global.readFixtureSessions().single().rootAgentId)
+            first.updateWorkingDirectory(Fs.resolve(SystemTemporaryDirectory).toString())
+            first.updateWorkingDirectory(backend.root.toString())
+            assertAdmissionFailure(edited)
+            val moved = assertNotNull(application.navigation.value.selectedTab)
+            assertNotEquals(created.agentId, moved.agentId, "Changing cwd and back must detach the old root.")
+            assertTrue(application.closeTab(moved))
+            first.beforeAdmission = {}
+            val replacement = assertNotNull(application.submitNewSession(edited)).builtInSession()
+            assertNotEquals(moved.agentId, replacement.agentId)
+            assertEquals(3, backend.services.global.readFixtureSessions().size)
+            assertEquals(listOf(ContentItem.InputText("edited retry")), readFirstUserMessage(replacement.agentId).content)
         }
     }
     test("completion and reopen keep the exact subagent binding mounted and reject root sessions") {
@@ -384,7 +424,6 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             renderer.cancelAndJoin()
             assertTrue(application.navigation.value.tabs.isEmpty())
             val handle = assertNotNull(opened)
-            assertNotNull(handle.agent.value)
             application.shutdown()
             assertNull(handle.agent.value)
             assertEquals(PersistedSessionLifecycleState.Closed, handle.lifecycle.value)
@@ -428,13 +467,14 @@ private class ObservedDraft(private val delegate: NewSessionViewModel) : NewSess
     var submissions = 0
     var closes = 0
     var beforeSubmit: suspend () -> Unit = {}
+    var beforeAdmission: suspend () -> Unit = {}
     override suspend fun submit(
         expectedRevision: Long,
         open: suspend (AgentId) -> AgentTabViewModel,
     ): AgentTabViewModel? {
         submissions++
         beforeSubmit()
-        return delegate.submit(expectedRevision, open)
+        return delegate.submit(expectedRevision) { id -> open(id).also { beforeAdmission() } }
     }
     override fun close() { closes++; delegate.close() }
 }
@@ -466,10 +506,10 @@ private class CommandApplicationFixture(
     }
     private var releaseGate: CommandGate? = null
     private val registry = object : AgentTabRegistry by backend.sessions {
-        override suspend fun open(rootAgentId: AgentId): AgentTabViewModel {
+        override suspend fun openImmediate(agentId: AgentId): AgentTabViewModel {
             beforeOpen()
             failOpening?.let { throw it }
-            return backend.sessions.open(rootAgentId).also { afterOpen(it) }
+            return backend.sessions.openImmediate(agentId).also { afterOpen(it) }
         }
         override suspend fun openAgent(agentId: AgentId): AgentTabViewModel =
             children[agentId] ?: backend.sessions.openAgent(agentId)
@@ -511,28 +551,12 @@ private class CommandApplicationFixture(
         application.openSession(backend.services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd("test-daemon", backend.root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId })
 
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
-        while (true) {
-            try {
-                val head = backend.services.agent.observeHead(agentId).first()
-                val nonce = head.revertClock.value
-                val latest = head.headIndex
-                val entry = backend.services.agent.getFirstCommitsIn(
-                    agentId,
-                    nonce,
-                    0,
-                    latest,
-                    setOf(AgentCommitType.UserMessage),
-                    limit = 1,
-                ).firstOrNull()
-                if (entry != null) {
-                    return@withTimeout assertIs<StableUserMessage>(entry.commit)
-                }
-            } catch (_: CacheNonceMismatch) {
-            }
-            delay(10)
-        }
-        @Suppress("UNREACHABLE_CODE")
-        error("unreachable")
+        val agent = backend.services.agent
+        agent.observeHead(agentId).mapNotNull { head ->
+            val query = AgentHistoryQuery.IndexPage(head, Span(0, head.headIndex), null)
+            assertIs<AgentHistoryResult.IndexPage>(agent.history(agentId, query))
+                .commits.firstNotNullOfOrNull { it.commit as? StableUserMessage }
+        }.first()
     }
 
     suspend fun blockCommands(): CommandBlocker {

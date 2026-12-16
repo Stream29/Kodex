@@ -284,10 +284,12 @@ public expect class RpcSessionDraft(
     override fun updateEnvironmentAndDirectory(environmentId: String, path: String): Unit
     override suspend fun selectEnvironment(environmentId: String): Unit
 
+    override fun detachFirstSubmit(rootAgentId: AgentId): Unit
+
     /**
-     * [open] opens the host's stable persisted handle before any submit; RPC-only consumers may
-     * supply [RpcSessionViews.open]. Creation and submit remain distinct commits. The caller
-     * owns accepted work and errors, so this suspends directly rather than launching hidden work.
+     * [open] publishes the tab immediately and attaches its error observer. First admission
+     * uses the creation receipt directly, independently of loading that tab. Unconfirmed
+     * admission keeps the command identity for explicit retry of this exact draft.
      */
     override suspend fun <T> submit(
         expectedRevision: Long,

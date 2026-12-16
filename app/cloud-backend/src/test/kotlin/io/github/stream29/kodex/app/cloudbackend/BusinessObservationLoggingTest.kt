@@ -63,8 +63,8 @@ private fun businessEvent(
     writeToMs: Long? = 0L,
     respondMs: Long? = 12L,
     writeFailure: String? = "none",
-    operation: String = "A10",
-    route: String = "/api/providers",
+    operation: String = "A68",
+    route: String = "/api/agents/{agentId}/history",
     requestId: String = "request-id",
 ): BusinessObservationEvent = BusinessObservationEvent(
     operation = operation,
@@ -379,8 +379,8 @@ val businessObservationLoggingTest by testSuite(compartment = { TestCompartment.
             val secretToken = "sk-proj-SECRETTOKEN1234567890ABCDEF"
             val passwordSentinel = "super-secret-password-sentinel"
             val observation = BusinessObservation(
-                operation = "A10",
-                pathTemplate = "/api/agents/{id}/history/last",
+                operation = "A68",
+                pathTemplate = "/api/agents/{agentId}/history",
                 requestId = "req-redact",
                 method = "POST",
                 sse = false,
@@ -460,10 +460,10 @@ val businessObservationLoggingTest by testSuite(compartment = { TestCompartment.
 
                     // 3. Error End
                     val failed = BusinessObservation(
-                        operation = "A56",
-                        pathTemplate = "/api/agents/{id}/history/state",
+                        operation = "A67",
+                        pathTemplate = "/api/agents/{agentId}/snapshot",
                         requestId = "req-err",
-                        method = "GET",
+                        method = "POST",
                         sse = false,
                         requiresCommandNonce = false,
                         observe = ::logBusinessObservation,

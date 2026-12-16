@@ -6,11 +6,15 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.ktor.server.engine.embeddedServer
@@ -52,9 +56,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
-private const val HistoryPath = "/api/agents/37/history/last"
+private val historyRoute = AgentBusinessRoutes.history
+private val historyPath = historyRoute.pathTemplate.replace("{agentId}", "37")
 private const val HealthyPath = "/api/providers"
-private val historyRequest = BusinessJson.encode(BusinessRequests.HistoryPage.serializer(), BusinessRequests.HistoryPage(1, 0, 0))
+private val historyQuery = AgentHistoryQuery.IndexPage(TimelineHead(RevertClock(1), 0), Span(0, 0), 1)
+private val historyRequest = BusinessJson.encode(checkNotNull(historyRoute.requestSerializer), historyQuery)
 private const val ProbeHeader = "X-Fixture-Probe"
 
 val ktorJettyAbortedWriteTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -67,7 +73,7 @@ val ktorJettyAbortedWriteTest by testSuite(compartment = { TestCompartment.RealT
                         if (version == HttpClient.Version.HTTP_2) {
                             HttpClient.newBuilder().version(version).sslContext(tls.clientContext)
                                 .proxy(ProxySelector.of(null)).connectTimeout(Duration.ofSeconds(3)).build().useHistoryClient { client ->
-                                    val request = HttpRequest.newBuilder(URI("$origin$HistoryPath"))
+                                    val request = HttpRequest.newBuilder(URI("$origin$historyPath"))
                                         .timeout(Duration.ofSeconds(5))
                                         .header(ProbeHeader, "abort")
                                         .header("Accept-Encoding", encoding)
@@ -101,7 +107,7 @@ val ktorJettyAbortedWriteTest by testSuite(compartment = { TestCompartment.RealT
                                 socket.use {
                                     socket.soTimeout = 5_000
                                     socket.startHandshake()
-                                    val request = "POST $HistoryPath HTTP/1.1\r\nHost: ${uri.host}:${uri.port}\r\n" +
+                                    val request = "POST $historyPath HTTP/1.1\r\nHost: ${uri.host}:${uri.port}\r\n" +
                                         "$ProbeHeader: abort\r\nAccept-Encoding: $encoding\r\nContent-Type: application/json\r\n" +
                                         "Content-Length: ${historyRequest.length}\r\n\r\n$historyRequest"
                                     socket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
@@ -126,11 +132,11 @@ val ktorJettyAbortedWriteTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
-    test("A10 captures write timing and encoding for a slow successful response") {
+    test("A68 captures write timing and encoding for a slow successful response") {
         val probe = HistoryWriteProbe(1024)
         withHistoryWriteServer(probe) { origin, tls ->
             HttpClient.newBuilder().sslContext(tls.clientContext).proxy(ProxySelector.of(null)).build().useHistoryClient { client ->
-                val request = HttpRequest.newBuilder(URI("$origin$HistoryPath"))
+                val request = HttpRequest.newBuilder(URI("$origin$historyPath"))
                     .header(ProbeHeader, "slow")
                     .header("Accept-Encoding", "deflate")
                     .header("Content-Type", "application/json")
@@ -164,10 +170,13 @@ private suspend fun HttpClient.useHistoryClient(block: suspend (HttpClient) -> U
 
 private class HistoryWriteProbe(size: Int) {
     private val random = Random(size)
-    val history = listOf(IndexedAgentCommit(0, StableUserMessage(listOf(ContentItem.InputText(buildString(size) {
+    private val text = buildString(size) {
         repeat(size) { append(('a'.code + random.nextInt(26)).toChar()) }
-    })))))
-    val wireBytes = AgentBusinessRoutes.getLastCommitsIn.encodeValue(history).encodeToByteArray().size.toLong()
+    }
+    val history = AgentHistoryResult.IndexPage(
+        historyQuery.atHead, listOf(IndexedAgentCommit(0, StableUserMessage(listOf(ContentItem.InputText(text))))),
+    )
+    val wireBytes = historyRoute.encodeValue(history).encodeToByteArray().size.toLong()
     val writerJob = CompletableDeferred<ReaderJob>()
     val end = CompletableDeferred<BusinessObservationEvent>()
     val pendingWrite = CompletableDeferred<Unit>()
@@ -255,10 +264,13 @@ private suspend fun withHistoryWriteServer(
                     commandAdmission = { error("The history fixture is read-only") },
                     access = { error("The history fixture does not use access operations") },
                     observe = { event ->
-                        if (event.operation == "A10" && event.stage == BusinessStage.End) probe.end.complete(event)
+                        if (event.operation == historyRoute.id && event.stage == BusinessStage.End) probe.end.complete(event)
                     },
                 ) {
-                    unary(AgentBusinessRoutes.getLastCommitsIn) { _, _ -> probe.history }
+                    unary(historyRoute) { _, query ->
+                        check(query == historyQuery)
+                        probe.history
+                    }
                     unary(GlobalBusinessRoutes.listProviders) { _, _ -> emptyList() }
                 }
             }

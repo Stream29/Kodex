@@ -23,6 +23,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.io.files.Path
@@ -70,9 +71,9 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(input, composer.state.value)
             assertEquals(cwd, singleton.settings.value.cwd?.path)
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
-            assertSame(created, vm.navigation.value.selectedSession)
+            assertSame(created, vm.navigation.value.selectedTab)
             assertEquals(listOf(tab, created), vm.navigation.value.builtInTabs)
-            assertEquals(cwd, created.settings.value.cwd.path)
+            assertEquals(cwd, created.agent.filterNotNull().first().settings.value.cwd.path)
             assertEquals("", composer.state.value.text)
             singleton.settings.first { it.cwd?.path == Fs.resolve(home).toString() }
             assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
@@ -98,7 +99,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(listOf(root), vm.navigation.value.builtInTabs)
             assertEquals(originalCwd, root.settings.value.cwd)
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
-            assertEquals(target, created.settings.value.cwd.path)
+            assertEquals(target, created.agent.filterNotNull().first().settings.value.cwd.path)
             // The same draft resets to the launch directory, not the selected group's directory.
             draft.settings.first { it.cwd?.path == Fs.resolve(home).toString() }
         }
@@ -147,6 +148,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 assertTrue(vm.dismissPopup(pickerPopup))
 
                 val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
+                created.agent.filterNotNull().first()
                 assertEquals("remote-linux", created.environmentId.value)
                 assertEquals(target, created.settings.value.cwd.path)
 
@@ -248,7 +250,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 val loginEffects = async(start = CoroutineStart.UNDISPATCHED) { login.viewModel.effects.firstOrNull() }
                 try {
                     assertFalse(loginEffects.isCompleted)
-                    assertNotNull(tab.agent.value).turnState.first { it != TurnState.NotActive }
+                    tab.agent.filterNotNull().first().turnState.first { it != TurnState.NotActive }
                     vm.shutdown()
                     assertEquals(ComposerLifecycle.Closed, singleton.composer.state.value.lifecycle)
                     assertTrue(singleton.runtimeConfiguration.state.value.closed)

@@ -2,21 +2,17 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as R
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -31,7 +27,6 @@ private class HttpAgentBusinessAdapter(
         client.unary(A.snapshot, P.Agent(agentId), query)
     override suspend fun history(agentId: AgentId, query: AgentHistoryQuery) =
         client.unary(A.history, P.Agent(agentId), query)
-    override suspend fun getStateAt(position: AgentStatePosition) = client.unary(R.stateAt, position, Unit)
     override fun observeHead(agentId: AgentId) = client.snapshots(R.headChanges, P.Agent(agentId), Unit)
     override fun observeTurnState(agentId: AgentId) = client.snapshots(R.turnState, P.Agent(agentId), Unit)
     override fun observeControlsSnapshot(agentId: AgentId) = client.snapshots(R.controlsSnapshot, P.Agent(agentId), Unit)
@@ -61,19 +56,6 @@ private class HttpAgentBusinessAdapter(
         client.unary(R.completeAgent, P.Agent(agentId), request)
     override suspend fun reopenAgent(agentId: AgentId) = client.unary(R.reopenAgent, P.Agent(agentId), Unit)
 
-    override suspend fun countCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int, types: Set<AgentCommitType>,
-    ) = client.unary(A.countCommitsIn, P.Agent(agentId), B.HistoryCount(cacheNonce, fromInclusive, toInclusive, types))
-    override suspend fun getFirstCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int, types: Set<AgentCommitType>, limit: Int,
-    ) = client.unary(A.getFirstCommitsIn, P.Agent(agentId), B.HistoryPage(cacheNonce, fromInclusive, toInclusive, types, limit))
-    override suspend fun getLastCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int, types: Set<AgentCommitType>, limit: Int,
-    ) = client.unary(A.getLastCommitsIn, P.Agent(agentId), B.HistoryPage(cacheNonce, fromInclusive, toInclusive, types, limit))
-    override suspend fun summarizeWorkIntervals(
-        agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
-    ): List<WorkIntervalSummary> =
-        client.unary(A.summarizeWorkIntervals, P.Agent(agentId), B.WorkIntervals(cacheNonce, ranges))
     override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings) =
         client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun renameSession(agentId: AgentId, name: String) =

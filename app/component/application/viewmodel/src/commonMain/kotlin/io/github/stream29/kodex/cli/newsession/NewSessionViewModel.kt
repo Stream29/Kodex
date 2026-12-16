@@ -226,7 +226,9 @@ private class DefaultNewSessionViewModel(
     }
 
     override suspend fun submit(expectedRevision: Long): AgentTabViewModel? =
-        submit(expectedRevision, sessions::open)
+        submit(expectedRevision, sessions::openImmediate)
+
+    override fun detachFirstSubmit(rootAgentId: AgentId) = draft.detachFirstSubmit(rootAgentId)
 
     override suspend fun submit(
         expectedRevision: Long,

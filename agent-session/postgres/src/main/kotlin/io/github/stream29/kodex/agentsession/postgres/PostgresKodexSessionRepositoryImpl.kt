@@ -232,7 +232,7 @@ public class PostgresKodexSessionRepository internal constructor(
                         require(agentId == view.agentId)
                         return tx.readAgentNeighborhood(
                             agentId, includeCompleted = true, idleLimit = null,
-                            running = activeAgentIds, metadataOnly = !includeChildren,
+                            running = activeAgentIds, includeChildren = includeChildren,
                             selectedHead = view.currentHead().headIndex,
                         )
                     }
@@ -269,9 +269,9 @@ public class PostgresKodexSessionRepository internal constructor(
         includeCompleted: Boolean = true,
         idleLimit: Int? = null,
         running: Set<AgentId> = emptySet(),
-        metadataOnly: Boolean = false,
+        includeChildren: Boolean = true,
     ): AgentNeighborhood? =
-        dbTransaction { readAgentNeighborhood(agentId, includeCompleted, idleLimit, running, metadataOnly) }
+        dbTransaction { readAgentNeighborhood(agentId, includeCompleted, idleLimit, running, includeChildren) }
 
     /** Returns `true` if [agentId] exists and is a root Session Agent (`parent_agent_id IS NULL`). */
     public suspend fun isRootAgent(agentId: AgentId): Boolean =

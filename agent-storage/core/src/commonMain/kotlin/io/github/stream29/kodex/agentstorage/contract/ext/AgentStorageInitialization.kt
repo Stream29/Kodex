@@ -3,13 +3,13 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-/** Publishes the required snapshot-zero state into an empty AgentStorage. */
 @OptIn(ExperimentalUuidApi::class)
-public actual suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings) {
+public actual suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings): RevertClock {
     val head = currentHead()
     require(head.headIndex < 0) { "AgentStorage is already initialized." }
     val threadId = Uuid.generateV7().toString()
@@ -31,4 +31,5 @@ public actual suspend fun MutableKodexAgentStorage.initialize(initialSettings: K
         ),
         initialTimestamp,
     )
+    return head.revertClock
 }

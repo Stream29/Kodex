@@ -82,9 +82,9 @@ public class BackendSessionManagement internal constructor(
             val root = repository.create(settings.cwd, settings.runner.providerConfig)
             try {
                 val storage = repository.getAgentStorage(root) as MutableKodexAgentStorage
-                storage.initialize(settings.copy(name = ""))
+                val initialRevertClock = storage.initialize(settings.copy(name = ""))
                 // The wire retains this historical field. A newly created root has no live invocation.
-                SessionSpawnResult.Created(root, invocationId = "")
+                SessionSpawnResult.Created(root, invocationId = "", initialRevertClock = initialRevertClock)
             } catch (failure: Throwable) {
                 runCatching { repository.delete(root) }.onFailure(failure::addSuppressed)
                 throw failure

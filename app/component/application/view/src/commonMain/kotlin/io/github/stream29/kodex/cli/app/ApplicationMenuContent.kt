@@ -155,20 +155,20 @@ public actual fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
-): Unit = key(opening) {
-    val current = opening ?: return@key
+): Unit {
+    val current = opening ?: return
     val role = current.target.role.collectAsState().value
     val running = current.target.running.collectAsState().value
     val lifecycle = current.target.lifecycle.collectAsState().value
     val binding = current.target.agent.collectAsState().value
     // Loading and failed tabs can still be copied/closed, without admitting binding-dependent actions.
-    val openedOn = remember { binding }
-    val openedLifecycle = remember { lifecycle }
+    val openedOn = remember(current) { binding }
+    val openedLifecycle = remember(current) { lifecycle }
     val openReady = lifecycle == PersistedSessionLifecycleState.Open && binding != null
     val valid = targetIsOpen && renderer.isTabPlaced(current.placement) &&
         if (openedOn != null) openReady && binding === openedOn else lifecycle == openedLifecycle && binding == null
-    LaunchedEffect(valid) { if (!valid) onDismiss(current) }
-    if (!valid) return@key
+    LaunchedEffect(current, valid) { if (!valid) onDismiss(current) }
+    if (!valid) return
     fun isCurrent() = renderer.isTabPlaced(current.placement) && current.target.role.value == role &&
         if (openedOn != null) {
             current.target.lifecycle.value == PersistedSessionLifecycleState.Open && current.target.agent.value === openedOn
@@ -238,7 +238,7 @@ public actual fun ApplicationTabMenuContent(
         },
         statusLabels = statusLabels,
     )
-    renderer.Tab(current.placement, entries) { onDismiss(current) }
+    key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }
 
 @Composable

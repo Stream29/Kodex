@@ -74,8 +74,8 @@ internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixt
     newSession.composer.update(text, text.length)
     val session = (submitNewSession(newSession.composer.state.value.revision) as ApplicationTab.BuiltInAgent)
         .tab
-    val agent = checkNotNull(session.agent.value)
-    // The turn is initially inactive before asynchronous resume admission arrives.
+    val agent = session.agent.filterNotNull().first()
+    // The turn can initially be inactive while the accepted submit is queued.
     // Observe this fixture's answer first instead of racing that initial value.
     agent.state.first { it == AgentStateSnapshot.AssistantFinal }
     agent.turnState.first { it == TurnState.NotActive }

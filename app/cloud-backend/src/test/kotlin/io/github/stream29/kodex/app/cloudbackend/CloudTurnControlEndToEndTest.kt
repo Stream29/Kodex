@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -1280,7 +1282,11 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertIs<TurnState.Active>(ctx.nodeA.services.agent.observeTurnState(agentId).first())
                 assertTrue(ctx.nodeA.services.sessionRepository.getEntry(agentId).running)
                 assertTrue(ctx.nodeA.services.sessionRepository.listEntries().single { it.rootAgentId == agentId }.running)
-                assertTrue(ctx.nodeA.services.global.listSessionGroupHeads().single { it.cwd == "/scenario-1" }.partitions.values.any { it.hasRunning })
+                suspend fun groupRunning(): Boolean {
+                    val groups = assertIs<CatalogReadResult.GroupsOnly>(ctx.nodeA.services.global.readCatalog(CatalogReadQuery.GroupsOnly))
+                    return groups.groups.single { it.cwd == "/scenario-1" }.partitions.values.any { it.hasRunning }
+                }
+                assertTrue(groupRunning())
                 assertTrue(ctx.nodeA.turnStore.listControlsWithVersion(agentId).commands.isEmpty())
 
                 // Cross-instance delete() check: seed an active Turn lease on a child subagent and verify Node A refuses deletion.
@@ -1310,7 +1316,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 release.complete(Unit)
                 ctx.nodeA.turnStore.awaitIdle(agentId)
                 assertEquals(TurnState.NotActive, ctx.nodeA.turnStore.getTurnState(agentId))
-                assertFalse(ctx.nodeA.services.global.listSessionGroupHeads().single { it.cwd == "/scenario-1" }.partitions.values.any { it.hasRunning })
+                assertFalse(groupRunning())
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
             }
         }

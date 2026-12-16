@@ -744,14 +744,6 @@ internal class FakeGlobalBackend(
             val selectedLifecycle = kernel.lifecycleLocked(selected)
             suspend fun summary(agent: FakeAgent) = kernel.summaryLocked(agent, online)
             val parent = selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) }
-            if (query.metadataOnly) {
-                return@withLock SubagentsSnapshot(
-                    children = emptyList(),
-                    parent = parent,
-                    selected = summary(selected),
-                    selectedSessionLifecycle = selectedLifecycle,
-                )
-            }
             val children = kernel.agents.values.filter {
                 it.parentAgentId == agentId && (query.includeCompleted || !it.completed)
             }.map { summary(it) }
@@ -803,7 +795,11 @@ internal class FakeGlobalBackend(
                 ),
                 cwd.environmentId,
             )
-            SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
+            SessionSpawnResult.Created(
+                created.rootAgentId,
+                created.invocationId,
+                initialRevertClock = created.storage.currentHead().revertClock,
+            )
         }
 
         private suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt = kernel.mutex.withLock {

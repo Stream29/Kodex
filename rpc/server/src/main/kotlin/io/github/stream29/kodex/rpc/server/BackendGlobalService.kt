@@ -20,9 +20,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
@@ -480,16 +477,6 @@ public class BackendGlobalService internal constructor(
     public suspend fun readTabs(query: TabsQuery): TabsSnapshot = inBackend(cancelWithCaller = true) {
         if (!query.isValid()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Expected at most 32 unique agent IDs.")
         persistence.readTabs(query)
-    }
-
-    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> =
-        inBackend(cancelWithCaller = true) { persistence.listSessionGroupHeads() }
-
-    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage = inBackend(cancelWithCaller = true) {
-        if ((query.limit ?: 0) < 0 || query.cwd == "" || query.environmentId.isBlank()) {
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
-        }
-        persistence.listUnifiedSessionsInGroup(query)
     }
 
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot =

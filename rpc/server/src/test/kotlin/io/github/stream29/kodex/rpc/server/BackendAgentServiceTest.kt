@@ -49,7 +49,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.contract.AskUserDisabledException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -72,7 +75,6 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
@@ -183,7 +185,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val emptyErr = append(StableError("empty err"))
             assertEquals(
                 AgentStateSnapshot.Error(canResume = false, canCompact = false),
-                f.agent.getStateAt(AgentStatePosition(f.root, epoch, emptyErr)),
+                f.agent.getStateAt(f.root, epoch, emptyErr),
             )
             val finalErr = append(
                 StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null),
@@ -200,15 +202,15 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             // Historical query at finalErr stays (false, true) even after later resumable commits exist.
             assertEquals(
                 AgentStateSnapshot.Error(canResume = false, canCompact = true),
-                f.agent.getStateAt(AgentStatePosition(f.root, epoch, finalErr)),
+                f.agent.getStateAt(f.root, epoch, finalErr),
             )
             assertEquals(
                 AgentStateSnapshot.Error(canResume = true, canCompact = true),
-                f.agent.getStateAt(AgentStatePosition(f.root, epoch, userErr)),
+                f.agent.getStateAt(f.root, epoch, userErr),
             )
             assertEquals(
                 AgentStateSnapshot.Error(canResume = true, canCompact = true),
-                f.agent.getStateAt(AgentStatePosition(f.root, epoch, compactedErr)),
+                f.agent.getStateAt(f.root, epoch, compactedErr),
             )
         }
     } }
@@ -589,7 +591,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val note = f.agent.appendMessageCommit(f.root, "While the tool is pending")
             assertEquals(before, storage.currentMainTrackFrontier())
             assertEquals(AgentStateSnapshot.ToolPending(listOf(pending)),
-                f.agent.getStateAt(AgentStatePosition(f.root, before.revertClock, note.index)))
+                f.agent.getStateAt(f.root, before.revertClock, note.index))
             assertIs<TurnState.Active>(f.store.getTurnState(f.root))
             resume.complete(Unit)
             assertEquals(note.index + 1, turnWrite.await())
@@ -653,7 +655,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val cursor = StreamingCursor(initial.revertClock, TurnClock(3), "flow", 0uL)
             assertEquals(StreamingContentFrame.Snapshot(cursor), f.agent.observeStreamingContent(id, cursor).first())
             assertEquals(TurnState.NotActive, f.agent.observeTurnState(id).first())
-            assertEquals(AgentStateSnapshot.Empty, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, 0)))
+            assertEquals(AgentStateSnapshot.Empty, f.agent.getStateAt(id, initial.revertClock, 0))
             val observed = async { f.agent.observeHead(id).first { it != initial } }
             val error = async { f.bus.controlSubmission.observeTurnErrors().first() }
             runCurrent()
@@ -665,13 +667,15 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             f.store.publishTurnError(id, rejection)
             assertEquals(id, error.await().agentId)
             assertEquals(rejection, error.await().error)
-            assertEquals(newIndex, observed.await().headIndex)
-            assertEquals(AgentStateSnapshot.UserMessage, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, newIndex)))
-            val history = BusinessRequests.HistoryPage(initial.revertClock.value, 0, newIndex, limit = 1)
-            assertEquals(0, f.agent.getFirstCommitsIn(id, history).first().index)
-            assertEquals(newIndex, f.agent.getLastCommitsIn(id, history).single().index)
-            assertEquals(BusinessErrorCode.CACHE_NONCE_MISMATCH, assertFailsWith<AgentOperationRejected> {
-                f.agent.getFirstCommitsIn(id, history.copy(cacheNonce = history.cacheNonce + 1))
+            val head = observed.await()
+            assertEquals(newIndex, head.headIndex)
+            assertEquals(AgentStateSnapshot.UserMessage, f.agent.getStateAt(id, initial.revertClock, newIndex))
+            val history = AgentHistoryQuery.IndexPage(head, Span(0, newIndex), limit = 1)
+            val page = assertIs<AgentHistoryResult.IndexPage>(f.agent.history(id, history))
+            assertEquals(head, page.head)
+            assertEquals(newIndex, page.commits.single().index)
+            assertEquals(BusinessErrorCode.REVERT_CLOCK_MISMATCH, assertFailsWith<AgentOperationRejected> {
+                f.agent.history(id, history.copy(atHead = head.copy(revertClock = RevertClock(head.revertClock.value + 1))))
             }.code)
         }
     } }

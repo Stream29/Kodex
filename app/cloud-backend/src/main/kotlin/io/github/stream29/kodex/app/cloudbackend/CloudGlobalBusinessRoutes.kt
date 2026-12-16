@@ -48,14 +48,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         requireProjectionOperator()
         globalOutcome { global.readTabs(query) }
     }
-    unary(G.listSessionGroupHeads) { _, _ ->
-        requireProjectionOperator()
-        global.listSessionGroupHeads()
-    }
-    unary(G.listUnifiedSessionsInGroup) { _, b ->
-        requireProjectionOperator()
-        globalOutcome { global.listUnifiedSessionsInGroup(b) }
-    }
     unary(G.listTaskSessions) { _, b ->
         requireProjectionOperator()
         globalOutcome { global.listTaskSessions(b) }
@@ -129,7 +121,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { global.deleteEnvironmentShell(b) } }
     unary(G.setEnvironmentDefaultShell) { _, b -> globalOutcome { global.setEnvironmentDefaultShell(b) } }
     unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { global.refreshEnvironmentShells(p.environmentId) } } }
-    unary(G.isRootAgent) { p, _ -> sessions.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
     unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }

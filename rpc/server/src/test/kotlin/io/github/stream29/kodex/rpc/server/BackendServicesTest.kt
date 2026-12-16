@@ -17,16 +17,16 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
 import io.github.stream29.kodex.agentstorage.cleanmodels.encode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
@@ -304,6 +304,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val bound = register("bound")
             val created = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(cwd)))
             val storage = checkNotNull(services.sessionRepository.getAgentStorage(created.rootAgentId))
+            assertEquals(storage.currentHead().revertClock, created.initialRevertClock)
             val settings = storage.getSettingsAtOrNull(0)!!
             assertEquals(bound.id, assertIs<AgentProviderConfig.Responses>(settings.runner.providerConfig).providerId)
             register("replacement")
@@ -330,10 +331,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val firstCwd = "/daemon/workspace/旧目录 with spaces"
             val first = global.spawnTestSession(firstCwd)
             val firstHead = agent.getHead(first)
-            val original = agent.getLastCommitsIn(
-                first,
-                BusinessRequests.HistoryPage(firstHead.revertClock.value, 0, 0, AgentCommitType.SettingsTypes, 1),
-            ).single().commit as KodexAgentSettings
+            val original = agent.snapshot(first, AgentSnapshotQuery.Core(firstHead)).core.settings
             val defaults = KodexNewSessionSettings(
                 providerConfig = AgentProviderSelection.Responses(
                     providerId = original.runner.providerConfig.let { assertIs<AgentProviderConfig.Responses>(it).providerId },
@@ -348,10 +346,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val cwd = "/daemon/workspace/新目录 with spaces"
             val second = global.spawnTestSession(cwd)
             val secondHead = agent.getHead(second)
-            val current = agent.getLastCommitsIn(
-                second,
-                BusinessRequests.HistoryPage(secondHead.revertClock.value, 0, 0, AgentCommitType.SettingsTypes, 1),
-            ).single().commit as KodexAgentSettings
+            val current = agent.snapshot(second, AgentSnapshotQuery.Core(secondHead)).core.settings
             val currentRunner = assertIs<AgentRunnerSettings.Responses>(current.runner)
             val originalRunner = assertIs<AgentRunnerSettings.Responses>(original.runner)
             assertEquals(defaults.providerConfig, currentRunner.providerConfig.toSelection())
@@ -370,13 +365,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     providerId = (staleFrontend.newSession.providerConfig as AgentProviderSelection.Responses).providerId,
                 ),
             )
-            assertEquals(
-                original,
-                agent.getLastCommitsIn(
-                    first,
-                    BusinessRequests.HistoryPage(firstHead.revertClock.value, 0, 0, AgentCommitType.SettingsTypes, 1),
-                ).single().commit as KodexAgentSettings,
-            )
+            assertEquals(original, agent.snapshot(first, AgentSnapshotQuery.Core(firstHead)).core.settings)
         }
     }
 
@@ -423,15 +412,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val head = agent.getHead(agentId)
             assertEquals(0, head.headIndex)
             assertEquals(head, agent.observeHead(agentId).first())
-            for (types in listOf(
-                AgentCommitType.IndexTypes,
-                AgentCommitType.WorkTypes,
-                AgentCommitType.SettingsTypes,
-                AgentCommitType.LlmRequestMetaTypes,
-                AgentCommitType.UnstableTypes,
-            )) {
-                agent.getFirstCommitsIn(agentId, BusinessRequests.HistoryPage(head.revertClock.value, 0, 1, types))
-            }
+            val core = agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core
+            assertEquals(0, core.settingsCommitIndex)
+            assertEquals(AgentStateSnapshot.Empty, core.state)
             assertEquals(
                 BusinessErrorCode.INVALID_REQUEST,
                 assertFailsWith<AgentOperationRejected> {
@@ -609,9 +592,10 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             )
 
             val root = global.spawnTestSession("/workspace/unified")
-            val heads = global.listSessionGroupHeads()
+            val heads = assertIs<CatalogReadResult.GroupsOnly>(global.readCatalog(CatalogReadQuery.GroupsOnly)).groups
             assertEquals(listOf("/workspace/unified"), heads.map { it.cwd })
-            val page = global.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(FixtureDaemonId, "/workspace/unified"))
+            val group = UnifiedSessionGroupQuery(FixtureDaemonId, "/workspace/unified")
+            val page = assertIs<CatalogReadResult.GroupPage>(global.readCatalog(CatalogReadQuery.GroupPage(group))).page
             assertEquals(listOf(root), page.entries.map { it.rootAgentId })
 
             val future = Clock.System.now() + 3600.seconds

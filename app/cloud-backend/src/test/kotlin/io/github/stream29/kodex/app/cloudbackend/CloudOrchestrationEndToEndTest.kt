@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
@@ -504,7 +504,8 @@ val cloudAcpNewSessionTest by testSuite(
                         api.agent.observeTurnState(root).first { it == TurnState.NotActive }
                         ctx.withBridgeBusiness(childOpen) {
                             val source = childOpen.spawnSource()
-                            assertEquals(AgentCwd(childEnvironment.value, "/fixture"), it.agent.currentSettings(child).cwd)
+                            val config = bridgeCli(childOpen).run("agent", "config", "get", source = source).requireSuccess()
+                            assertEquals("$childEnvironmentName:/fixture", Json.parseToJsonElement(config).jsonObject.getValue("cwd").jsonPrimitive.content)
                             it.agent.completeAgent(source.agentId, BusinessRequests.CompleteAgent(source.invocationId))
                         }
                         val completed = StableSubagentCompletedEvent(
@@ -1529,7 +1530,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     val cookiePair = loginForBrowserCookie(ctx.httpClient, ctx.baseHttps, frontend2Token.plaintextToken)
                     withTestCookieBusiness(ctx.baseHttps, cookiePair, ctx.certFile) { browserPorts ->
                         val cookieSessionId = browserPorts.global.spawnTestSession(betaWork.absolutePath, envBetaId.value)
-                        assertTrue(browserPorts.global.isRootAgent(cookieSessionId))
+                        assertEquals(cookieSessionId, browserPorts.global.rootTab(cookieSessionId))
                         assertEquals(envBetaId.value, browserPorts.agent.currentSettings(cookieSessionId).cwd.environmentId)
                         val catalog = browserPorts.global.listTaskSessions().entries
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
@@ -1634,19 +1635,11 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                         try {
                             withTestBearerBusiness(ctx.baseHttps, fe1Token.plaintextToken, ctx.certFile) { fe1 ->
                                 val sessionId = fe1.global.spawnTestSession(alphaWork.absolutePath, envAlphaId.value)
-                                val head = fe1.agent.observeHead(sessionId).first()
-                                val nonce1 = head.revertClock.value
-                                val latestIdx1 = head.headIndex
+                                val initial = fe1.agent.openSnapshot(sessionId)
+                                val latestIdx1 = initial.head.headIndex
                                 assertTrue(latestIdx1 >= 0)
-                                val initialState = fe1.agent.getStateAt(AgentStatePosition(sessionId, head.revertClock, latestIdx1))
-                                assertNotNull(initialState)
-                                val initialCommits = fe1.agent.getFirstCommitsIn(
-                                    agentId = sessionId,
-                                    cacheNonce = nonce1,
-                                    fromInclusive = 0,
-                                    toInclusive = latestIdx1,
-                                )
-                                assertTrue(initialCommits.isNotEmpty())
+                                assertEquals(AgentStateSnapshot.Empty, initial.core.state)
+                                assertTrue(initial.core.settingsCommitIndex in 0..latestIdx1)
                                 val sseJob = launch { fe1.global.getEnvironmentsFlow().collect {} }
                                 fe1Ready.complete(sessionId to latestIdx1)
                                 try {
@@ -1672,7 +1665,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                                 val fe2Catalog = fe2.global.listTaskSessions().entries
                                 val matchingEntry = fe2Catalog.singleOrNull { it.rootAgentId == sessionId }
                                 assertNotNull(matchingEntry, "frontend-2 must see session $sessionId persisted by frontend-1")
-                                assertTrue(fe2.global.isRootAgent(sessionId))
+                                assertEquals(sessionId, fe2.global.rootTab(sessionId))
                                 assertEquals(latestIdx1, fe2.agent.observeHead(sessionId).first().headIndex)
                                 assertEquals(
                                     latestIdx1,
@@ -1690,7 +1683,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                                 delay(150L)
 
                                 // 4. frontend-2 remains 100% operational and sees persisted session state!
-                                assertTrue(fe2.global.isRootAgent(sessionId))
+                                assertEquals(sessionId, fe2.global.rootTab(sessionId))
                                 val fe2CatalogAfterDrop = fe2.global.listTaskSessions().entries
                                 assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
                                 val rootComplete = assertFailsWith<BusinessCallException> {

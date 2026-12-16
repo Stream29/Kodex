@@ -19,9 +19,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -94,7 +97,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -164,11 +167,13 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
@@ -463,8 +468,16 @@ private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
 private suspend fun MutableKodexAgentStorage.appendUserMessage(content: List<ContentItem>) =
     seedCommits(StableUserMessage(content))
 
-private suspend fun AgentBusiness.stateAtHead(agentId: AgentId): AgentStateSnapshot =
-    observeHead(agentId).first().let { getStateAt(AgentStatePosition(agentId, it.revertClock, it.headIndex)) }
+private suspend fun AgentBusiness.stateAtHead(agentId: AgentId, head: TimelineHead? = null): AgentStateSnapshot =
+    snapshot(agentId, AgentSnapshotQuery.Core(head ?: observeHead(agentId).first())).core.state
+
+private fun AgentSnapshotResult.Open.recordFirstPacket(history: String) {
+    val bytes = AgentBusinessRoutes.snapshot.encodeValue(this).encodeToByteArray()
+    val gzip = ByteArrayOutputStream()
+    GZIPOutputStream(gzip).use { it.write(bytes) }
+    println("A67.Open history=$history head=${head.headIndex} scannedRange=${window.scannedRange?.toIntRange()} " +
+        "rows=${window.items.size} bytes=${bytes.size} gzipBytes=${gzip.size()}")
+}
 
 private fun ControlsSnapshot.pendingMessages() =
     commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events }.filterIsInstance<StableUserMessage>()
@@ -511,7 +524,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
     ) = withRealAgentHttp(adminPool(), sharedRedis(), createClient, run)
 
-    test("A52 exposes ClearPending public fields verbatim and stateAt reports Error capabilities") {
+    test("A52 exposes ClearPending public fields verbatim and A67 Core reports Error capabilities") {
         withAgentHttp { f ->
             val id = f.root(active = false)
             val head = f.storage(id).currentHead()
@@ -538,7 +551,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
             f.business { ports ->
                 assertEquals(
                     AgentStateSnapshot.Error(canResume = false, canCompact = false),
-                    ports.agent.getStateAt(AgentStatePosition(id, frontier.revertClock, errorIndex)),
+                    ports.agent.stateAtHead(id, TimelineHead(frontier.revertClock, errorIndex)),
                 )
             }
         }
@@ -815,7 +828,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         }
     }
 
-    test("history nonce and window, settings false, AskId rejection, inactive owner and cross-agent CLI") {
+    test("history generation and window, settings false, AskId rejection, inactive owner and cross-agent CLI") {
         withAgentHttp { f ->
             val id = f.root()
             val other = f.root(askMode = RequestUserInputMode.NoQuestion)
@@ -827,11 +840,13 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val turns = ports.agent
                 val head = turns.observeHead(id).first()
                 val epoch = head.revertClock
-                val nonce = epoch.value
                 val before = head.headIndex
-                assertEquals(f.storage(id).currentHead(), head)
-                val settings = f.storage(id).getSettingsAt(before)
-                val opened = assertIs<AgentSnapshotResult.Open>(a.snapshot(id, AgentSnapshotQuery.Open(InitialWindow.Latest(192))))
+                val storage = f.storage(id)
+                assertEquals(storage.currentHead(), head)
+                val settings = storage.getSettingsAt(before)
+                val opened = assertIs<AgentSnapshotResult.Open>(
+                    a.snapshot(id, AgentSnapshotQuery.Open(InitialWindow.Latest(HistoryPaging.InitialLoadSize))),
+                )
                 assertEquals(id, opened.metadata.selected.agentId)
                 assertEquals(head, opened.head)
                 val groups = assertIs<CatalogReadResult.GroupsOnly>(ports.global.readCatalog(CatalogReadQuery.GroupsOnly))
@@ -853,15 +868,23 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 }
                 assertTrue(a.compareAndSetSettings(id, settings, settings.copy(autoCompactionTokenLimit = 200_000)))
                 assertFalse(a.compareAndSetSettings(id, settings, settings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
-                val afterSettings = turns.observeHead(id).first().headIndex
+                val settingsHead = turns.observeHead(id).first()
+                val afterSettings = settingsHead.headIndex
                 assertTrue(afterSettings > before)
+                val changed = a.snapshot(id, AgentSnapshotQuery.Core(settingsHead)).core
+                assertEquals(before, snapshot.core.settingsCommitIndex)
+                assertEquals(afterSettings, changed.settingsCommitIndex)
+                assertEquals(settings.copy(autoCompactionTokenLimit = 200_000), changed.settings)
+                assertEquals(settings.cwd, changed.previousSettingsCwd)
+                // Settings belong to Core, not the history index. Check the underlying inclusive range separately.
                 val types = AgentCommitType.SettingsTypes
-                assertEquals(2, a.countCommitsIn(id, nonce, before, afterSettings, types))
-                assertEquals(listOf(before), a.getFirstCommitsIn(id, nonce, before, afterSettings, types, 1).map { it.index })
-                assertEquals(listOf(afterSettings), a.getLastCommitsIn(id, nonce, before, afterSettings, types, 1).map { it.index })
-                assertEquals(0, a.countCommitsIn(id, nonce, afterSettings, before, types))
+                val range = before..afterSettings
+                assertEquals(2, storage.countCommitsIn(range, types, epoch))
+                assertEquals(before, storage.getFirstCommitsIn(range, types, 1, epoch).single().index)
+                assertEquals(afterSettings, storage.getLastCommitsIn(range, types, 1, epoch).single().index)
+                assertEquals(0, storage.countCommitsIn(afterSettings..before, types, epoch))
                 rejected(INVALID_HISTORY_BOUNDARY, BusinessEffect.NotApplied) {
-                    turns.getStateAt(AgentStatePosition(id, epoch, afterSettings + 1))
+                    turns.stateAtHead(id, TimelineHead(epoch, afterSettings + 1))
                 }
                 val invalidRevert = TurnControlRequests.RevertTo("invalid-revert", epoch, afterSettings + 2)
                 assertEquals("INVALID_PAYLOAD", f.turnError(ports.global, id, invalidRevert.commandId) {
@@ -875,12 +898,9 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals("STALE_EPOCH", f.turnError(ports.global, id, staleRevert.commandId) {
                     assertEquals(staleRevert.commandId, turns.revertTo(id, staleRevert).commandId)
                 }.code)
-                rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) {
-                    turns.getStateAt(AgentStatePosition(id, epoch, before))
-                }
                 rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) { a.snapshot(id, core) }
                 rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) { a.history(id, indexPage) }
-                rejected(CACHE_NONCE_MISMATCH) { a.countCommitsIn(id, nonce, 0, before, types) }
+                assertFailsWith<RevertClockMismatchException> { storage.countCommitsIn(0..before, types, epoch) }
                 val subdir = Files.createDirectory(f.fixture.root.resolve("subdir"))
                 val switch = TurnControlRequests.SwitchLlm(
                     "switch-cwd", reverted.revertClock, ExecutionConfigurationIntent.Patch.WorkingDirectory(subdir.toRealPath().toString()),
@@ -1175,7 +1195,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val checkpoint = f.storage(id).getFirstCommitsIn(
                     (before.headIndex + 1)..head.headIndex, AgentCommitType.CompactionCheckpointTypes, limit = 1,
                 ).single().index
-                assertEquals(AgentStateSnapshot.Compacted, a.getStateAt(AgentStatePosition(id, head.revertClock, checkpoint)))
+                assertEquals(AgentStateSnapshot.Compacted, a.stateAtHead(id, head.copy(headIndex = checkpoint)))
                 assertTrue(head.headIndex > checkpoint)
                 releaseSteer.complete(Unit)
                 a.observeTurnState(id).first { it == TurnState.NotActive }
@@ -1256,7 +1276,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals(0, calls.get())
                 f.turns.onEnqueue = { _, _ -> }
                 assertEquals(run.commandId, a.resume(id, run).commandId)
-                a.observeHead(id).first { a.getStateAt(AgentStatePosition(id, it.revertClock, it.headIndex)) == AgentStateSnapshot.AssistantFinal }
+                a.observeHead(id).first { a.stateAtHead(id, it) == AgentStateSnapshot.AssistantFinal }
                 a.observeTurnState(id).first { it == TurnState.NotActive }
                 assertEquals(1, calls.get())
 
@@ -1308,18 +1328,49 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals(retry.commandId, a.clearPending(id, retry).commandId)
                 val after = a.observeHead(id).first { it.headIndex > before + 1 }
                 assertEquals(before + 2, after.headIndex)
-                assertEquals(AgentStateSnapshot.ToolCompleted, a.getStateAt(AgentStatePosition(id, epoch, after.headIndex)))
-                assertEquals(2, ports.agent.countCommitsIn(id, epoch.value, before + 1, after.headIndex, AgentCommitType.WorkTypes))
+                assertEquals(epoch, after.revertClock)
+                assertEquals(AgentStateSnapshot.ToolCompleted, a.stateAtHead(id, after))
+                val work = AgentHistoryQuery.MessageWork(after, Span(before + 1, after.headIndex))
+                assertEquals(listOf(before + 1, before + 2), assertIs<AgentHistoryResult.MessageWork>(
+                    a.history(id, work),
+                ).commits.map { it.index })
             }
         }
     }
 
-    test("Agent CLI and operator see the same current workspace in history") {
+    test("Agent CLI and operator see the same workspace across short and long A67 Open windows") {
         withAgentHttp { f ->
             val id = f.root()
-            val workspace = f.business(f.cli(id)) { it.agent.currentSettings(id).cwd }
+            val storage = f.storage(id)
+            val workspace = f.business { ports ->
+                val query = AgentSnapshotQuery.Open(InitialWindow.Latest(HistoryPaging.InitialLoadSize))
+                val frontier = storage.currentMainTrackFrontier()
+                var index = frontier.mainTrackIndex
+                // Separate commits exercise the distinct-index window budget, not just multiple ordinals.
+                repeat(HistoryPaging.MaxSize) { i ->
+                    index = storage.commitIfAt(
+                        frontier.revertClock, frontier.turnClock, index,
+                        listOf(StableUserMessage(listOf(ContentItem.InputText("message $i")))),
+                    )
+                    if (i == 0) {
+                        val short = assertIs<AgentSnapshotResult.Open>(ports.agent.snapshot(id, query))
+                        assertEquals(index, short.head.headIndex)
+                        assertEquals(1, short.window.items.size)
+                        short.recordFirstPacket("short")
+                    }
+                }
+                val long = assertIs<AgentSnapshotResult.Open>(ports.agent.snapshot(id, query))
+                assertEquals(index, long.head.headIndex)
+                assertEquals(HistoryPaging.InitialLoadSize, long.window.items.size)
+                long.recordFirstPacket("long")
+                long.core.settings.cwd
+            }
             assertEquals(testEnvironment.value, workspace.environmentId)
-            f.business { assertEquals(workspace, it.agent.currentSettings(id).cwd) }
+            val displayName = f.hub.environments.first().single { it.environmentId == testEnvironment }.displayName
+            f.withLiveCli(id) { cli ->
+                val config = Json.parseToJsonElement(cli.run("agent", "config", "get").requireSuccess()).jsonObject
+                assertEquals("$displayName:${workspace.path}", config.getValue("cwd").jsonPrimitive.content)
+            }
         }
     }
 

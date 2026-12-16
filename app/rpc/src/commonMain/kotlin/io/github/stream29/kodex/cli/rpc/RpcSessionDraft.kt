@@ -6,21 +6,27 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createComposerDraft
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -39,14 +45,28 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlin.uuid.Uuid
+
+private data class PendingFirstSubmit(
+    val rootAgentId: AgentId,
+    val initialRevertClock: RevertClock,
+    val commandId: String,
+    val draftRevision: Long,
+    val cwd: AgentCwd,
+    val provider: AgentProviderSelection,
+    val locationRevision: Long,
+)
 
 public actual class RpcSessionDraft actual constructor(
     private val initialWorkingDirectory: String,
-    private val views: RpcSessionViews,
+    views: RpcSessionViews,
     private val global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
     initialEnvironmentId: String,
 ) : NewSessionDraftPort {
+    private val backend = views.draftBackend
+    private val reportFailure = views::reportDraftFailure
+    private val pendingFirstSubmit = MutableStateFlow<PendingFirstSubmit?>(null)
     private val preferredEnvironmentId = initialEnvironmentId.trim()
     private val seedDefaults = global.settings.value.newSession
     private val seedEnvironmentId = defaultEnvironment(seedDefaults, global.environments.value.onlineIds())
@@ -92,7 +112,9 @@ public actual class RpcSessionDraft actual constructor(
             combine(environments, global.settings.projectState { it.newSession }) { environments, defaults ->
                 environments.onlineIds() to defaults
             }.distinctUntilChanged().collectLatest { (online, defaults) ->
-                resolveHome(reconcileEnvironment(online, defaults))
+                val current = reconcileEnvironment(online, defaults)
+                pendingFirstSubmit.update { it?.takeIf { pending -> pending.matches(location.value) } }
+                resolveHome(current)
             }
         }
     }
@@ -142,6 +164,21 @@ public actual class RpcSessionDraft actual constructor(
         return copy(environmentId = environmentId, path = path, revision = revision + 1)
     }
 
+    private fun DraftLocation.withProvider(selection: AgentProviderSelection): DraftLocation {
+        val selected = DraftProviderSelection.Selected(selection)
+        val current = providerFor(global.settings.value.newSession, this)
+        val target = if (current == selected) this else next(environmentId, path)
+        return target.copy(providerOverride = selected, environmentEdited = true)
+    }
+
+    private fun PendingFirstSubmit.matches(
+        current: DraftLocation,
+        defaults: KodexNewSessionSettings = global.settings.value.newSession,
+    ): Boolean =
+        // Home expansion alone can change the path without advancing the location revision.
+        locationRevision == current.revision && (cwd == current.cwd || cwd.path == "~") &&
+            provider == (providerFor(defaults, current) as? DraftProviderSelection.Selected)?.configuration
+
     private fun checkOpen() {
         check(!closed) { "The draft is closed." }
         owner.ensureActive()
@@ -177,7 +214,7 @@ public actual class RpcSessionDraft actual constructor(
             } else {
                 location.update {
                     check(it.cwd == before.cwd) { "The workspace changed. Select a provider again." }
-                    it.copy(providerOverride = DraftProviderSelection.Selected(replacement), environmentEdited = true)
+                    it.withProvider(replacement)
                 }
             }
         }
@@ -192,7 +229,7 @@ public actual class RpcSessionDraft actual constructor(
         location.update {
             check(it.cwd == expectedCwd) { "The workspace changed. Select a provider again." }
             // An explicit choice pins the current location, rather than following new global defaults.
-            it.copy(providerOverride = DraftProviderSelection.Selected(selection), environmentEdited = true)
+            it.withProvider(selection)
         }
     }
 
@@ -226,21 +263,21 @@ public actual class RpcSessionDraft actual constructor(
     private suspend fun resolveHome(expected: DraftLocation) {
         if (expected.path != "~" || expected.environmentId !in environments.value.onlineIds()) return
         val validated = try {
-            views.validateDirectory(
+            backend.validateDirectory(
                 DirectoryQuery(path = "~", launchBaseDirectory = "", environmentId = expected.environmentId),
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             if (!closed && owner.isActive && location.value == expected) {
-                views.reportDraftFailure(
+                reportFailure(
                     IllegalStateException("Could not resolve '~' in environment ${expected.environmentId}: ${failure.frontendDiagnostic()}", failure),
                 )
             }
             return
         }
         if (validated is DirectoryValidationResult.Failure && !closed && owner.isActive && location.value == expected) {
-            views.reportDraftFailure(
+            reportFailure(
                 IllegalStateException("Could not resolve '~' in environment ${expected.environmentId}: ${validated.reason}"),
             )
         }
@@ -252,6 +289,10 @@ public actual class RpcSessionDraft actual constructor(
                 }
             }
         }
+    }
+
+    actual override fun detachFirstSubmit(rootAgentId: AgentId) {
+        pendingFirstSubmit.update { it?.takeUnless { pending -> pending.rootAgentId == rootAgentId } }
     }
 
     actual override suspend fun <T> submit(
@@ -267,7 +308,7 @@ public actual class RpcSessionDraft actual constructor(
             checkOpen()
             val captured = composer.state.value
             if (captured.lifecycle != ComposerLifecycle.Open ||
-                captured.revision != expectedRevision || captured.text.length == 0
+                captured.revision != expectedRevision || captured.text.isBlank()
             ) return null
             val capturedLocation = location.value
             val cwd = capturedLocation.cwd ?: return null
@@ -275,25 +316,46 @@ public actual class RpcSessionDraft actual constructor(
             val defaults = global.settings.value.newSession
             val provider = (providerFor(defaults, capturedLocation) as? DraftProviderSelection.Selected)?.configuration ?: return null
             if (provider is AgentProviderConfig.Acp && !canUseAcp(cwd, provider)) return null
-            val index = views.spawnSession(SessionSpawnRequest(
-                cwd = cwd,
-                providerConfig = when (provider) {
-                    is AgentProviderConfig.Acp -> provider
-                    is AgentProviderSelection.Responses -> provider.takeIf { capturedLocation.providerOverride != null }
-                },
+            // Drop an obsolete target before leaving for G45. Closing that earlier tab while
+            // creation is in flight must not discard the receipt for a different root.
+            val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
+            val intent = if (previous != null) {
+                if (previous.draftRevision == captured.revision) previous
+                else previous.copy(commandId = Uuid.random().toString(), draftRevision = captured.revision)
+            } else {
+                // G45 has no client idempotency key. Propagate Unconfirmed; never replay creation.
+                val result = backend.spawnSession(SessionSpawnRequest(
+                    cwd = cwd,
+                    providerConfig = when (provider) {
+                        is AgentProviderConfig.Acp -> provider
+                        is AgentProviderSelection.Responses -> provider.takeIf { capturedLocation.providerOverride != null }
+                    },
+                ))
+                when (result) {
+                    is SessionSpawnResult.Created -> PendingFirstSubmit(
+                        result.rootAgentId, result.initialRevertClock, Uuid.random().toString(),
+                        captured.revision, cwd, provider, capturedLocation.revision,
+                    )
+                    is SessionSpawnResult.Rejected -> error("Could not create the session: ${result.reason}.")
+                }
+            }
+            checkOpen()
+            if (!pendingFirstSubmit.compareAndSet(previous, intent)) return null
+            val persisted = open(intent.rootAgentId)
+            checkOpen()
+            if (pendingFirstSubmit.value != intent) return null
+            val receipt = backend.admitFirstSubmit(intent.rootAgentId, TurnControlRequests.Submit(
+                intent.commandId, listOf(ContentItem.InputText(captured.text.trim())), intent.initialRevertClock,
             ))
-            checkOpen()
-            val persisted = open(index)
-            checkOpen()
-            val view = views.open(index)
-            val binding = view.current()
-            binding.submit(listOf(ContentItem.InputText(captured.text)))
-            currentCoroutineContext().ensureActive()
-            checkOpen()
-            composer.clear(captured.revision)
-            // Compare revisions: A -> B -> A is still a later user edit.
+            if (receipt.commandId != intent.commandId) {
+                throw BusinessCallException(
+                    BusinessCallFailure.Unconfirmed, StatelessAgentRoutes.submit.id, "Accepted a different command ID",
+                )
+            }
+            if (!pendingFirstSubmit.compareAndSet(intent, null)) return persisted
             val current = location.value
-            if (provider is AgentProviderSelection.Responses && current.revision == capturedLocation.revision) {
+            if (!intent.matches(current) || !composer.clear(intent.draftRevision)) return persisted
+            if (provider is AgentProviderSelection.Responses) {
                 val next = current.next(current.environmentId, defaultPath(current.environmentId))
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }
@@ -306,6 +368,7 @@ public actual class RpcSessionDraft actual constructor(
 
     actual override fun close() {
         closed = true
+        pendingFirstSubmit.value = null
         composer.close()
         composerScope.cancel()
     }

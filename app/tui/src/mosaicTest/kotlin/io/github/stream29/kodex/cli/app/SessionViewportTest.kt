@@ -70,16 +70,16 @@ val sessionViewportTest by testSuite {
                 withTimeoutOrNull(50) { awaitSnapshot() }
                 sendKeyEvent(KeyboardEvent(9))
                 sendKeyEvent(KeyboardEvent(13))
+                fun String.showsModelMenu() = lineSequence().any { line ->
+                    val entry = line.trim()
+                    entry.endsWith(">]") && (entry.startsWith("[test-model") || entry.startsWith("[Fixture Provider"))
+                }
                 awaitNewSessionSnapshot("First Tab focuses and activates the model trigger") {
-                    requireNotNull(dropdowns).model.expanded &&
-                        (Regex("""\[test-model\s+>]""").containsMatchIn(it) ||
-                            Regex("""\[Fixture Provider\s+>]""").containsMatchIn(it))
+                    requireNotNull(dropdowns).model.expanded && it.showsModelMenu()
                 }
                 sendKeyEvent(KeyboardEvent(27))
                 awaitNewSessionSnapshot("Model menu dismissed before the next Tab") {
-                    !requireNotNull(dropdowns).model.expanded &&
-                        !Regex("""\[test-model\s+>]""").containsMatchIn(it) &&
-                        !Regex("""\[Fixture Provider\s+>]""").containsMatchIn(it)
+                    !requireNotNull(dropdowns).model.expanded && !it.showsModelMenu()
                 }
                 sendKeyEvent(KeyboardEvent(9))
                 val focusedMode = awaitNewSessionSnapshot(

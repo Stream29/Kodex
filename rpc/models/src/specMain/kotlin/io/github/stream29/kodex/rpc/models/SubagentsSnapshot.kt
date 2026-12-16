@@ -14,8 +14,6 @@ public data class SubagentsQuery(
     public val includeCompleted: Boolean = true,
     /** Null uses the server's default Idle page size (20). */
     public val idleLimit: Int? = null,
-    /** Reads the selected Agent and its immediate parent without querying children. */
-    public val metadataOnly: Boolean = false,
 )
 
 /** Direct children of the selected Agent, plus its immediate parent when it has one. */

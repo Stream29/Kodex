@@ -51,7 +51,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -360,13 +359,11 @@ internal class TestInMemoryBackendPersistence(
         })
     }
 
-    override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
 
     override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery): SubagentsSnapshot? {
         ensureAdmission()
-        val neighborhood = delegateSessions.readAgentNeighborhood(agentId, query.metadataOnly) ?: return null
+        val neighborhood = delegateSessions.readAgentNeighborhood(agentId) ?: return null
         val active = ownedTurnStore.listActiveAgents()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
         val limit = query.idleLimit ?: 20

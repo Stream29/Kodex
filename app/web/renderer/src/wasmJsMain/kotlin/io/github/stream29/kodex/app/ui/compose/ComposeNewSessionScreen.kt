@@ -73,7 +73,7 @@ internal fun ComposeNewSessionScreen(
                 val submitRevision: (Long) -> Unit = { revision ->
                     val current = composer.state.value
                     if (!submissionPending.value && viewModel.submissionBlock.value == null &&
-                        current.revision == revision && current.text.isNotEmpty()
+                        current.revision == revision && current.text.isNotBlank()
                     ) onSubmit(revision)
                 }
                 block?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -87,7 +87,7 @@ internal fun ComposeNewSessionScreen(
                     trailingAction = {
                         ComposerPrimaryActionButton(
                             label = "Send",
-                            enabled = !submitting && block == null && draft.text.isNotEmpty(),
+                            enabled = !submitting && block == null && draft.text.isNotBlank(),
                             onClick = { submitRevision(composer.state.value.revision) },
                         )
                     },

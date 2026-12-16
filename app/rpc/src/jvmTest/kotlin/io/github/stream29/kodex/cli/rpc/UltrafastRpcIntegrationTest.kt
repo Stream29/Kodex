@@ -37,7 +37,8 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             try {
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
                 val revision = draft.composer.update("first message")
-                val view = assertNotNull(draft.submit(revision, views::open))
+                val view = assertNotNull(draft.submit(revision, views::openImmediate))
+                view.status.first { it == SessionViewStatus.Ready }
                 val binding = view.current()
                 binding.state.first { it == AgentStateSnapshot.AssistantFinal }
                 binding.running.first { !it }

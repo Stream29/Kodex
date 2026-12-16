@@ -6,9 +6,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -58,23 +56,6 @@ public object BusinessRequests {
         public constructor(expectedInvocationId: String? = null) :
             this(AgentCompletionOutcome.Success, expectedInvocationId = expectedInvocationId)
     }
-    @Serializable public data class HistoryCount(
-        public val cacheNonce: Long,
-        public val fromInclusive: Int,
-        public val toInclusive: Int,
-        public val types: Set<AgentCommitType> = AgentCommitType.All,
-    )
-    @Serializable public data class HistoryPage(
-        public val cacheNonce: Long,
-        public val fromInclusive: Int,
-        public val toInclusive: Int,
-        public val types: Set<AgentCommitType> = AgentCommitType.All,
-        public val limit: Int = Int.MAX_VALUE,
-    )
-    @Serializable public data class WorkIntervals(
-        public val cacheNonce: Long,
-        public val ranges: List<WorkIntervalRange>,
-    )
     @Serializable public data class SubmitAnswer(
         public val expectedEpoch: RevertClock,
         public val response: RequestUserInputResponse,

@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -143,12 +142,9 @@ private class HttpGlobalBusiness(
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
     override suspend fun readCatalog(query: CatalogReadQuery) = call(G.readCatalog, query)
     override suspend fun readTabs(query: TabsQuery) = call(G.readTabs, query)
-    override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = call(G.listUnifiedSessionsInGroup, query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)
     override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery) =
         http.unary(G.listSubagents, P.Agent(agentId), query)
-    override suspend fun isRootAgent(agentId: AgentId) = http.unary(G.isRootAgent, P.Agent(agentId), Unit)
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))

@@ -24,6 +24,11 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationEnvelope
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliScheduleDeleteOutput
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliSessionCatalogOutput
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.Key
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -159,9 +164,9 @@ val globalBusinessLiveTest by testSuite(
                             val storage = checkNotNull(sessions.openAgentStorage(child) {})
                             storage.initialize(rootSettings.copy(name = "child settings name"))
                             refreshed { it.children.single().name == "child settings name" }
-                            val metadata = g.listSubagents(child, SubagentsQuery(metadataOnly = true))
-                            assertNotNull(metadata.selected?.createdAt)
-                            assertTrue(metadata.children.isEmpty())
+                            val metadata = assertIs<TabLookup.Found>(g.readTabs(TabsQuery(listOf(child))).entries.single())
+                            assertEquals(root, metadata.parentAgentId)
+                            assertEquals("child settings name", metadata.name)
                             assertEquals(1, g.listSubagents(root, SubagentsQuery(idleLimit = 0)).hiddenIdleCount)
                             services.agent.renameSession(root, "renamed root")
                             assertEquals("renamed root", g.listSubagents(child).parent?.name)
@@ -214,7 +219,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
+    test("G120, G86 and G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
         withTimeout(60.seconds) {
             withLiveFixture(useRedisTurns = true) {
                 val sessions = services.sessionRepository as PostgresKodexSessionRepository
@@ -249,18 +254,18 @@ val globalBusinessLiveTest by testSuite(
                                 .assertCliRejected()
                             productionCli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
                             assertEquals(setOf(scheduled), g.getSchedulesFlow().first().map { it.rootAgentId }.toSet())
-                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.catalogPage(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
                             business(restricted.plaintextToken) { cli ->
-                                reported(BusinessErrorCode.FORBIDDEN) { cli.listSessionGroupHeads() }
-                                reported(BusinessErrorCode.FORBIDDEN) { cli.listUnifiedSessionsInGroup(query) }
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.catalogGroups() }
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.catalogPage(query) }
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.listTaskSessions() }
                                 reported(BusinessErrorCode.FORBIDDEN) { cli.unifiedSessionCatalogNonce().first() }
                             }
 
                             val openBefore = sessions.openSessions.value
                             val default = setOf(asking, waiting, errored, idle)
-                            val head = g.listSessionGroupHeads().single()
+                            val head = g.catalogGroups().single()
                             assertEquals(A.value, head.environmentId)
                             assertEquals(shared, head.cwd)
                             assertEquals(
@@ -278,12 +283,12 @@ val globalBusinessLiveTest by testSuite(
                                     if (s) add(scheduled)
                                 }
                                 val q = query.copy(includeArchived = a, includeScheduled = s)
-                                val complete = g.listUnifiedSessionsInGroup(q.copy(limit = 20))
+                                val complete = g.catalogPage(q.copy(limit = 20))
                                 assertEquals(expected, complete.entries.map { it.rootAgentId }.toSet())
-                                val page = g.listUnifiedSessionsInGroup(q.copy(limit = 1))
+                                val page = g.catalogPage(q.copy(limit = 1))
                                 assertEquals(complete.entries.take(1), page.entries)
                                 assertEquals(expected.size - 1, page.hiddenCount)
-                                assertEquals(expected.size, g.listUnifiedSessionsInGroup(q.copy(limit = 0)).hiddenCount)
+                                assertEquals(expected.size, g.catalogPage(q.copy(limit = 0)).hiddenCount)
                                 val tasks = g.listTaskSessions(UnifiedTasksQuery(a, s)).entries
                                 assertEquals(expected, tasks.map { it.rootAgentId }.toSet())
                                 assertEquals(complete.entries.sortedBy { it.taskStatus }, tasks)
@@ -397,7 +402,7 @@ val globalBusinessLiveTest by testSuite(
                                     WHERE a.agent_id BETWEEN 100000 AND 100509
                                 """.trimIndent())
                             }
-                            val partitions = g.listSessionGroupHeads().single().partitions
+                            val partitions = g.catalogGroups().single().partitions
                             val activePart = partitions.getValue(SessionLifecycleKind.Active)
                             val archivedPart = partitions.getValue(SessionLifecycleKind.Archived)
                             val scheduledPart = partitions.getValue(SessionLifecycleKind.Scheduled)
@@ -420,10 +425,10 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(tasks.entries.filter { it.taskStatus != TaskSessionStatus.Idle }, countIdle.entries)
                             assertEquals(511, countIdle.hiddenIdleCount)
                             val groupQuery = UnifiedSessionGroupQuery(A.value, shared, includeArchived = true)
-                            val page = g.listUnifiedSessionsInGroup(groupQuery)
+                            val page = g.catalogPage(groupQuery)
                             assertEquals((100509 downTo 100505).map(::AgentId), page.entries.map { it.rootAgentId })
                             assertEquals(509, page.hiddenCount)
-                            assertEquals(514, g.listUnifiedSessionsInGroup(groupQuery.copy(limit = 0)).hiddenCount)
+                            assertEquals(514, g.catalogPage(groupQuery.copy(limit = 0)).hiddenCount)
                             with(g.getSchedulesFlow().first().single()) {
                                 assertTrue(sessionRunning)
                                 assertTrue(sessionAwaitingEvent)
@@ -477,22 +482,25 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(DirectoryQueryFailure.NotDirectory, invalidPath.reason)
                             assertEquals(shared, invalidPath.parentDirectory)
                             val rootA = g.spawnTestSession(shared, A.value)
-                            val rootB = assertIs<SessionSpawnResult.Created>(
+                            val spawned = assertIs<SessionSpawnResult.Created>(
                                 g.spawnSession(SessionSpawnRequest(AgentCwd(B.value, shared))),
-                            ).rootAgentId
-                            assertTrue(g.isRootAgent(rootA))
-                            assertFalse(g.isRootAgent(missing))
+                            )
+                            val rootB = spawned.rootAgentId
+                            assertEquals(checkNotNull(services.sessionRepository.getAgentStorage(rootB)).currentHead().revertClock, spawned.initialRevertClock)
+                            val tabs = g.readTabs(TabsQuery(listOf(rootA, missing))).entries
+                            assertEquals(rootA, assertIs<TabLookup.Found>(tabs.first()).rootAgentId)
+                            assertEquals(TabLookup.NotFound(missing), tabs.last())
                             assertEquals(A.value, services.sessionRepository.getAgentCwd(rootA)?.environmentId)
                             assertEquals(B.value, services.sessionRepository.getAgentCwd(rootB)?.environmentId)
                             assertNull(services.sessionRepository.getAgentCwd(missing))
                             val groupA = UnifiedSessionGroupQuery(A.value, shared)
                             val groupB = UnifiedSessionGroupQuery(" ${B.value} ", shared, limit = 1)
                             assertEquals(setOf(A.value, B.value),
-                                g.listSessionGroupHeads().filter { it.cwd == shared }.map { it.environmentId }.toSet())
-                            assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
-                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(groupA.copy(cwd = "")) }
-                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(groupA.copy(environmentId = "")) }
-                            assertTrue(g.listUnifiedSessionsInGroup(groupA.copy(cwd = null)).entries.isEmpty())
+                                g.catalogGroups().filter { it.cwd == shared }.map { it.environmentId }.toSet())
+                            assertEquals(listOf(rootB), g.catalogPage(groupB).entries.map { it.rootAgentId })
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.catalogPage(groupA.copy(cwd = "")) }
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.catalogPage(groupA.copy(environmentId = "")) }
+                            assertTrue(g.catalogPage(groupA.copy(cwd = null)).entries.isEmpty())
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
@@ -515,26 +523,34 @@ val globalBusinessLiveTest by testSuite(
                             )
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
 
-                            // The same value after EOF is still an invalidation; each frame rereads its own resource.
+                            // The same value after EOF still invalidates the whole visible catalog.
                             eofCatalogChanges.set(true)
                             val markers = mutableListOf<Long>()
+                            val focus = Key(B.value, shared)
+                            val query = CatalogReadQuery.View(
+                                showArchived = true, showScheduled = true, focusKey = focus,
+                                manualEnvironmentExpansion = emptyList(), manualExpansion = emptyList(), pageLimits = emptyList(),
+                            )
                             g.unifiedSessionCatalogNonce().retry(1) {
                                 (it as? BusinessCallException)?.failure == BusinessCallFailure.Transient
                             }.take(2).collect { token ->
                                 markers += token
-                                assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
-                                assertEquals(2, g.listSessionGroupHeads().size)
+                                val view = assertIs<CatalogReadResult.View>(g.readCatalog(query))
+                                assertEquals(listOf(rootB), view.pages.single { it.key == focus }.page.entries.map { it.rootAgentId })
+                                assertEquals(2, view.groups.size)
                             }
                             assertEquals(2, markers.size)
                             assertEquals(markers.first(), markers.last())
 
                             suspend fun probe(load: String) {
-                                for ((op, readOp) in listOf<Pair<String, suspend () -> Any>>(
+                                for ((sample, readOp) in listOf<Pair<String, suspend () -> Any>>(
                                     "G08" to suspend { g.validateDirectory(reqA) },
                                     "G09" to suspend { g.listDirectories(reqA) },
-                                    "G84" to suspend { g.listSessionGroupHeads() },
-                                    "G85" to suspend { g.listUnifiedSessionsInGroup(groupA.copy(includeArchived = true, limit = 3)) },
+                                    "G120.GroupsOnly" to suspend { g.catalogGroups() },
+                                    "G120.GroupPage" to suspend { g.catalogPage(groupA.copy(includeArchived = true, limit = 3)) },
                                 )) {
+                                    val op = sample.substringBefore('.')
+                                    val start = observations.size
                                     val newElapsed = mutableListOf<Long>()
                                     val newDaemon = mutableListOf<Pair<String, Long>>()
                                     fun drainIo(to: MutableList<Pair<String, Long>>) {
@@ -549,7 +565,7 @@ val globalBusinessLiveTest by testSuite(
                                     }
                                     val daemonCount = when (op) { "G08" -> 12; "G09" -> 24; else -> 0 }
                                     assertEquals(daemonCount, newDaemon.size)
-                                    println("FHP04 sample load=$load op=$op transport=http_us ${percentiles(newElapsed)}")
+                                    println("FHP04 sample load=$load op=$sample transport=http_us ${percentiles(newElapsed)}")
                                     for (kind in listOf("list", "validate")) {
                                         val newIo = newDaemon.filter { it.first == kind }.map { it.second }
                                         if (newIo.isNotEmpty()) {
@@ -557,8 +573,8 @@ val globalBusinessLiveTest by testSuite(
                                         }
                                     }
                                     for (stage in listOf(BusinessStage.Auth, BusinessStage.Handler, BusinessStage.Daemon)) {
-                                        val samples = observations.filter { it.operation == op && it.stage == stage }.takeLast(12)
-                                        if (samples.size == 12) println("FHP04 sample load=$load op=$op stage=$stage http_ms ${percentiles(samples.map { it.elapsedMs })}")
+                                        val samples = observations.drop(start).filter { it.operation == op && it.stage == stage }
+                                        if (samples.size == 12) println("FHP04 sample load=$load op=$sample stage=$stage http_ms ${percentiles(samples.map { it.elapsedMs })}")
                                     }
                                 }
                             }
@@ -601,8 +617,8 @@ val globalBusinessLiveTest by testSuite(
                             val forkResult = productionCli("agent", "fork", "--agent", rootA.value.toString()).operationResult()
                             val forked = AgentId(forkResult.getValue("root_agent_id").jsonPrimitive.int)
                             val forkedHistory = g.forkAgentHistory(rootA, 1, before.revertClock.value)
-                            assertTrue(g.isRootAgent(forked))
-                            assertTrue(g.isRootAgent(forkedHistory))
+                            val forks = listOf(forked, forkedHistory)
+                            assertEquals(forks, g.readTabs(TabsQuery(forks)).entries.map { assertIs<TabLookup.Found>(it).rootAgentId })
                             val missingFork = productionCli("agent", "fork", "--agent", missing.value.toString())
                             val missingForkBody = missingFork.assertCliRejected()
                             val missingForkError = assertNotNull(CliJson.decodeFromString(CliOperationEnvelope.serializer(), missingForkBody).error)
@@ -769,8 +785,7 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals(g.getMcpServersFlow().first(), one)
                                 assertEquals(schema, productionCli("agent", "sql", "--schema", token = token).requireSuccess())
                                 assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
-                                assertTrue(restricted.isRootAgent(owner))
-                                assertTrue(restricted.isRootAgent(other))
+                                reported(BusinessErrorCode.FORBIDDEN) { restricted.readTabs(TabsQuery(listOf(owner, other))) }
                                 val created = createDelaySchedule(owner, 600, "fixture own", token)
                                 val foreign = createDelaySchedule(other, 600, "fixture other")
                                 val ownRecord = cliSchedules(owner, token).single()
@@ -938,7 +953,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(A.value, services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId)
                             assertEquals(
                                 rootAgentId,
-                                g.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(A.value, "/work/shared/host-a")).entries.single().rootAgentId,
+                                g.catalogPage(UnifiedSessionGroupQuery(A.value, "/work/shared/host-a")).entries.single().rootAgentId,
                             )
 
                             // 3. AgentCli can list environments and issue connect commands, while destructive environment remove remains forbidden and `agent spawn` honors parent binding.

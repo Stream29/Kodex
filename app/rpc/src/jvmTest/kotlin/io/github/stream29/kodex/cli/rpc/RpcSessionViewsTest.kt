@@ -573,14 +573,15 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 val revision = draft.composer.update("first")
-                val view = assertNotNull(draft.submit(revision, views::open))
+                val view = assertNotNull(draft.submit(revision, views::openImmediate))
                 assertEquals("", draft.composer.state.value.text)
+                view.status.first { it == SessionViewStatus.Ready }
                 view.current().state.first { it == AgentStateSnapshot.AssistantFinal }
-                assertNull(draft.submit(revision, views::open))
+                assertNull(draft.submit(revision, views::openImmediate))
                 val next = draft.composer.update("second")
-                assertNull(draft.submit(revision, views::open))
+                assertNull(draft.submit(revision, views::openImmediate))
                 assertEquals("second", draft.composer.state.value.text)
-                val second = assertNotNull(draft.submit(next, views::open))
+                val second = assertNotNull(draft.submit(next, views::openImmediate))
                 assertNotEquals(view.agentId, second.agentId)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }
@@ -679,7 +680,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 val revision = draft.composer.update("keep me")
-                assertFailsWith<IllegalStateException> { draft.submit(revision, views::open) }
+                assertFailsWith<IllegalStateException> { draft.submit(revision, views::openImmediate) }
                 val index = services.global.getSessionCatalog(true).single().rootAgentId
                 assertEquals("keep me", draft.composer.state.value.text)
                 services.runtime.getRunningTurnFlow(index).first { !it }

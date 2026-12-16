@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArgument
 import io.github.stream29.kodex.cli.rpc.RpcNewSessionSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.test.*
@@ -148,7 +149,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals("second message", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next))
                 assertNotEquals(first.agentId, second.agentId)
-                assertEquals(root.toString(), second.settings.value.cwd.path)
+                assertEquals(root.toString(), second.agent.filterNotNull().first().settings.value.cwd.path)
                 assertEquals(2, services.global.readFixtureSessions().size)
             } finally { draft.close() }
         }
@@ -169,9 +170,9 @@ val newSessionViewModelTest by testSuite {
 
                 val rev = draft.composer.update("run on remote mac")
                 val created = assertNotNull(draft.submit(rev))
+                val agent = created.agent.filterNotNull().first()
                 assertEquals(fixtureDaemon, created.environmentId.value)
-                assertEquals(fixtureDaemon, created.environmentId.value)
-                assertEquals(fixtureDaemon, assertNotNull(created.agent.value).environmentId.value)
+                assertEquals(fixtureDaemon, agent.environmentId.value)
                 assertEquals(tmpDir, created.settings.value.cwd.path)
 
                 assertEquals(fixtureDaemon, draft.environmentId.value)

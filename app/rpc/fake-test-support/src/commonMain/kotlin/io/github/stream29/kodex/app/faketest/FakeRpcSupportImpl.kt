@@ -200,6 +200,8 @@ public actual class FakeRpcFrontendFixture internal constructor(
             is SessionSpawnResult.Rejected -> error("Could not create fixture session: ${result.reason}")
         }
         return sessions.open(id).also { session ->
+            val agent = session.agent.first { it != null }!!
+            agent.coreSync.first { it == io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState.Ready }
             session.rename(name)
             session.name.first { it == name.trim() }
         }

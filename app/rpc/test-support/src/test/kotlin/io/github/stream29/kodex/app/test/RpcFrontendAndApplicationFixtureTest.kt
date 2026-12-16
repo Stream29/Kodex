@@ -25,6 +25,7 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
@@ -52,8 +53,8 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 draft.composer.update("hello from frontend fixture")
                 val rev = draft.composer.state.value.revision
                 val persisted = assertNotNull(draft.submit(rev))
+                val agent = persisted.agent.filterNotNull().first()
                 assertEquals(AgentTabRole.Root, persisted.role.value)
-                val agent = assertNotNull(persisted.agent.value)
                 agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                 agent.turnState.first { it == TurnState.NotActive }
 
@@ -165,7 +166,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                     val tab = assertIs<ApplicationTab.BuiltInAgent>(
                         vm.submitNewSession(vm.newSession.composer.state.value.revision),
                     ).tab
-                    val agent = assertNotNull(tab.agent.value)
+                    val agent = tab.agent.filterNotNull().first()
                     agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                     agent.turnState.first { it == TurnState.NotActive }
 

@@ -741,7 +741,7 @@ private class GatedSessionHttp(
             G.listSubagents.id -> {
                 val id = (parameters as BusinessParameters.Agent).agentId
                 subagentReads.update { it + id }
-                SubagentsSnapshot(emptyList(), null, selectedSessionLifecycle = sessionLifecycle)
+                SubagentsSnapshot(emptyList(), null)
             }
             G.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
                 TabLookup.Found(

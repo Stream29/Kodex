@@ -31,7 +31,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.ensureCollectE
 import io.github.stream29.kodex.agentstorage.postgres.suspendTransactionRetryingDrift
 import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -323,10 +322,6 @@ internal class PostgresBackendPersistence(
     override suspend fun listManagedSchedules() = admittedRead { catalog.managedSchedules() }
     override suspend fun readCatalog(query: CatalogReadQuery) = admittedRead { catalog.readCatalog(query) }
     override suspend fun readTabs(query: TabsQuery) = admittedRead { catalog.readTabs(query) }
-    override suspend fun listSessionGroupHeads() = admittedRead { catalog.groupHeads() }
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = admittedRead {
-        catalog.groupPage(query.copy(environmentId = query.environmentId.trim()))
-    }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = admittedRead { catalog.tasks(query) }
     override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery) =
         admittedRead { catalog.subagents(agentId, query) }

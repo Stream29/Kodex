@@ -206,10 +206,10 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             var opens = 0
             try {
-                assertNull(draft.submit(draft.composer.state.value.revision) { opens++; views.open(it) })
+                assertNull(draft.submit(draft.composer.state.value.revision) { opens++; views.openImmediate(it) })
                 val old = draft.composer.update("old")
                 draft.composer.update("new")
-                assertNull(draft.submit(old) { opens++; views.open(it) })
+                assertNull(draft.submit(old) { opens++; views.openImmediate(it) })
                 assertEquals("new", draft.composer.state.value.text)
                 assertEquals(0, opens)
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
@@ -244,8 +244,9 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 val cwd = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(cwd)
                 val view = assertNotNull(withTimeout(5.seconds) {
-                    draft.submit(draft.composer.update("no defaults barrier"), views::open)
+                    draft.submit(draft.composer.update("no defaults barrier"), views::openImmediate)
                 })
+                view.status.first { it == SessionViewStatus.Ready }
                 val created = view.current().settings.value
                 val createdRunner = assertIs<AgentRunnerSettings.Responses>(created.runner)
                 assertEquals(OpenAiModelId("backend-current"), createdRunner.providerConfig.model)
@@ -263,15 +264,20 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
         }
     }
     for ((label, text) in listOf("spaces" to "   ", "newlines" to "\n\n", "padded" to " \n first message \t\n")) {
-        test("nonzero $label text is submitted byte-for-byte") {
+        test("first submit rejects blank input and trims outer whitespace: $label") {
             frontend {
                 val draft = RpcSessionDraft(home.toString(), views, global, this)
                 try {
                     val revision = draft.composer.update(text)
-                    val view = assertNotNull(draft.submit(revision, views::open))
-                    val message = readFirstUserMessage(services, view.agentId)
-                    assertEquals(listOf(ContentItem.InputText(text)), message.content)
-                    assertEquals("", draft.composer.state.value.text)
+                    val view = draft.submit(revision, views::openImmediate)
+                    if (text.isBlank()) {
+                        assertNull(view)
+                        assertEquals(text, draft.composer.state.value.text)
+                    } else {
+                        val message = readFirstUserMessage(services, assertNotNull(view).agentId)
+                        assertEquals(listOf(ContentItem.InputText("first message")), message.content)
+                        assertEquals("", draft.composer.state.value.text)
+                    }
                 } finally { draft.close() }
             }
         }
@@ -300,27 +306,28 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 draft.updateWorkingDirectory(capturedCwd)
                 val revision = draft.composer.update("captured")
                 val submitting = async {
-                    draft.submit(revision) { index -> views.open(index).also { opened = true } }
+                    draft.submit(revision) { index -> views.openImmediate(index).also { opened = true } }
                 }
                 try {
                     entered.await()
                     assertEquals("captured", draft.composer.state.value.text)
                     draft.settings.first { it.cwd?.path == capturedCwd }
-                    assertNull(withTimeout(2.seconds) { draft.submit(revision, views::open) })
+                    assertNull(withTimeout(2.seconds) { draft.submit(revision, views::openImmediate) })
                     val later = draft.composer.update("later")
                     draft.updateWorkingDirectory(home.toString())
                     draft.updateWorkingDirectory(capturedCwd)
-                    assertNull(withTimeout(2.seconds) { draft.submit(later, views::open) })
+                    assertNull(withTimeout(2.seconds) { draft.submit(later, views::openImmediate) })
                     assertEquals(1, creations)
                     release.complete(Unit)
                     val first = assertNotNull(submitting.await())
+                    first.status.first { it == SessionViewStatus.Ready }
                     assertEquals(capturedCwd, first.current().settings.value.cwd.path)
                     assertEquals("later", draft.composer.state.value.text)
                     assertEquals(later, draft.composer.state.value.revision)
                     yield()
                     assertEquals(capturedCwd, draft.settings.value.cwd?.path)
-                    assertNull(draft.submit(revision, views::open))
-                    val next = assertNotNull(draft.submit(later, views::open))
+                    assertNull(draft.submit(revision, views::openImmediate))
+                    val next = assertNotNull(draft.submit(later, views::openImmediate))
                     assertNotEquals(first.agentId, next.agentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
@@ -341,7 +348,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             try {
                 draft.updateWorkingDirectory(Fs.resolve(SystemTemporaryDirectory).toString())
                 val revision = draft.composer.update("accepted")
-                val view = assertNotNull(withTimeout(5.seconds) { draft.submit(revision, views::open) })
+                val view = assertNotNull(withTimeout(5.seconds) { draft.submit(revision, views::openImmediate) })
                 running.await()
                 assertTrue(services.runtime.getRunningTurn(view.agentId))
                 assertFalse(finish.isCompleted)
@@ -368,7 +375,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             val frontendScope = CoroutineScope(coroutineContext + commandOwner)
             val draft = RpcSessionDraft(home.toString(), views, global, frontendScope)
             val revision = draft.composer.update("surviving command")
-            val accepted = frontendScope.async { draft.submit(revision, views::open) }
+            val accepted = frontendScope.async { draft.submit(revision, views::openImmediate) }
             val rendererWait = launch { accepted.await() }
             try {
                 entered.await()
@@ -413,7 +420,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertFailsWith<IllegalStateException> {
                         draft.submit(revision) { index ->
                             if (phase == "open") error("open failed")
-                            views.open(index)
+                            views.openImmediate(index)
                         }
                     }
                     assertEquals("keep exact input", draft.composer.state.value.text)
@@ -443,7 +450,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
         }) {
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             val revision = draft.composer.update("retained")
-            val command = async { draft.submit(revision, views::open) }
+            val command = async { draft.submit(revision, views::openImmediate) }
             try {
                 entered.await()
                 command.cancelAndJoin()

@@ -4,13 +4,18 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
@@ -25,6 +30,8 @@ import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -53,7 +60,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
+import kotlin.test.assertIs
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import java.io.File
@@ -66,11 +73,20 @@ internal class TestBusinessPorts(val http: BusinessHttpClient) {
     val agent: AgentBusiness = httpAgentBusiness(http)
 }
 
-internal suspend fun AgentBusiness.currentSettings(agentId: AgentId): KodexAgentSettings {
-    val head = observeHead(agentId).first()
-    return getLastCommitsIn(agentId, head.revertClock.value, 0, head.headIndex, AgentCommitType.SettingsTypes, 1)
-        .single().commit as KodexAgentSettings
-}
+internal suspend fun AgentBusiness.openSnapshot(agentId: AgentId): AgentSnapshotResult.Open =
+    assertIs<AgentSnapshotResult.Open>(snapshot(agentId, AgentSnapshotQuery.Open(InitialWindow.Latest(1))))
+
+internal suspend fun AgentBusiness.currentSettings(agentId: AgentId): KodexAgentSettings =
+    openSnapshot(agentId).core.settings
+
+internal suspend fun GlobalBusiness.catalogGroups() =
+    assertIs<CatalogReadResult.GroupsOnly>(readCatalog(CatalogReadQuery.GroupsOnly)).groups
+
+internal suspend fun GlobalBusiness.catalogPage(query: UnifiedSessionGroupQuery) =
+    assertIs<CatalogReadResult.GroupPage>(readCatalog(CatalogReadQuery.GroupPage(query))).page
+
+internal suspend fun GlobalBusiness.rootTab(id: AgentId) =
+    assertIs<TabLookup.Found>(readTabs(TabsQuery(listOf(id))).entries.single()).rootAgentId
 
 internal suspend fun MutableKodexAgentStorage.seedCommits(vararg commits: AgentCommit): Int {
     val frontier = currentMainTrackFrontier()

@@ -926,7 +926,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             }
                             setCwd(created, b, sharedDir)
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.currentSettings(created).cwd)
-                            val groups = ports.global.listSessionGroupHeads()
+                            val groups = ports.global.catalogGroups()
                             assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
                             val store = checkNotNull(handle.environmentHub.terminalStore)
@@ -978,13 +978,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             try {
                                 registry.withTestCliToken(host(a)) { correct ->
                                     registry.withTestCliToken(host(b)) { wrong ->
-                                        withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.currentSettings(childId).cwd) }
-                                        withTestBearerBusiness(baseHttp, wrong) {
-                                            assertEquals(BusinessErrorCode.UNAUTHENTICATED,
-                                                assertIs<BusinessCallFailure.Reported>(
-                                                    assertFailsWith<BusinessCallException> { it.agent.currentSettings(childId).cwd }.failure,
-                                                ).error.code)
-                                        }
+                                        suspend fun config(token: String) = TestCloudCliCommands(http, baseHttp, token)
+                                            .run("agent", "config", "get")
+                                        val cwd = Stage404Json.parseToJsonElement(config(correct).requireSuccess()).jsonObject.getValue("cwd")
+                                        assertEquals("Cloud test daemon ${a.value}:$sharedDir", cwd.jsonPrimitive.content)
+                                        config(wrong).assertBusinessError(BusinessErrorCode.UNAUTHENTICATED)
                                     }
                                 }
                             } finally {
@@ -1001,7 +999,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             )
                             assertEquals("B", spawnedOn.last())
                             assertEquals(b.value, store.get(childTerm.terminalId)?.environmentId)
-                            assertEquals(listOf(b.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
+                            assertEquals(listOf(b.value to sharedDir), ports.global.catalogGroups().map { it.environmentId to it.cwd })
 
                             val profile = ports.global.upsertAcpClientConfig(
                                 null, "Workspace ACP", a.value, "fixture-acp", emptyList(), emptyMap(),
@@ -1021,7 +1019,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             switch(created, AgentCwd(a.value, sharedDir))
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.currentSettings(childId).cwd)
                             switch(childId, AgentCwd(a.value, childDir))
-                            assertEquals(listOf(a.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
+                            assertEquals(listOf(a.value to sharedDir), ports.global.catalogGroups().map { it.environmentId to it.cwd })
                         }
                     }
                 }
@@ -2228,7 +2226,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         ),
                     )
                     assertFalse(global.revokeEnvironment(EnvironmentId("never-registered-no-token")))
-                    assertTrue(global.listSessionGroupHeads().isEmpty())
+                    assertTrue(global.catalogGroups().isEmpty())
 
                     val (connectedMac, _) = connectAgentAndWelcome(
                         httpClient,
@@ -2292,17 +2290,17 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     }
 
                     // The (environmentId, cwd) key keeps the groups and their pages distinct.
-                    val allGroups = global.listSessionGroupHeads().filter { it.cwd == sharedPath }
+                    val allGroups = global.catalogGroups().filter { it.cwd == sharedPath }
                     assertEquals(2, allGroups.size)
                     assertEquals(
                         setOf(envMac.value, envLinux.value),
                         allGroups.map { it.environmentId }.toSet(),
                     )
 
-                    val macPage = global.listUnifiedSessionsInGroup(
+                    val macPage = global.catalogPage(
                         UnifiedSessionGroupQuery(envMac.value, sharedPath, includeArchived = true, limit = 10),
                     )
-                    val linuxPage = global.listUnifiedSessionsInGroup(
+                    val linuxPage = global.catalogPage(
                         UnifiedSessionGroupQuery(envLinux.value, sharedPath, includeArchived = true, limit = 10),
                     )
                     assertEquals(envMac.value, macPage.environmentId)

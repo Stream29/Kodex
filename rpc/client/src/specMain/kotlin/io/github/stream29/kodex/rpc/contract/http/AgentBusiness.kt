@@ -3,24 +3,19 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
-import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -38,24 +33,8 @@ public interface AgentBusiness {
     public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult
     public suspend fun history(agentId: AgentId, query: AgentHistoryQuery): AgentHistoryResult
 
-    public suspend fun countCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
-        types: Set<AgentCommitType> = AgentCommitType.All,
-    ): Int
-    public suspend fun getFirstCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
-        types: Set<AgentCommitType> = AgentCommitType.All, limit: Int = Int.MAX_VALUE,
-    ): List<IndexedAgentCommit>
-    public suspend fun getLastCommitsIn(
-        agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
-        types: Set<AgentCommitType> = AgentCommitType.All, limit: Int = Int.MAX_VALUE,
-    ): List<IndexedAgentCommit>
-    public suspend fun summarizeWorkIntervals(
-        agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
-    ): List<WorkIntervalSummary>
     public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
     public suspend fun renameSession(agentId: AgentId, name: String)
-    public suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot
 
     /** The first three streams send a current snapshot before live changes. */
     public fun observeHead(agentId: AgentId): Flow<TimelineHead>

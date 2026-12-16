@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -564,7 +566,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
 
                         val sessionId = global.spawnTestSession(daemonCwd, daemonId.value)
                         createdSessionId = sessionId.value
-                        assertTrue(global.isRootAgent(sessionId))
+                        assertEquals(sessionId, global.rootTab(sessionId))
                         assertEquals(daemonId.value, agent.currentSettings(sessionId).cwd.environmentId)
 
                         val catalog = global.listTaskSessions().entries
@@ -601,9 +603,9 @@ val cloudBackendEndToEndTest by testSuite(compartment = { CloudStorageConcurrent
                 withTestCookieBusiness(baseHttps, cookiePair, certFile) { ports ->
                     val global = ports.global
                     val id = AgentId(createdSessionId)
-                    assertTrue(global.isRootAgent(id))
+                    assertEquals(id, global.rootTab(id))
                     assertTrue(global.deleteSession(id))
-                    assertFalse(global.isRootAgent(id))
+                    assertEquals(TabLookup.NotFound(id), global.readTabs(TabsQuery(listOf(id))).entries.single())
                 }
 
                 // Revoking device token immediately invalidates BOTH Bearer token AND browser cookie

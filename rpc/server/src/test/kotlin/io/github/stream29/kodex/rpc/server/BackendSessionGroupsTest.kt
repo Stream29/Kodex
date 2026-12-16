@@ -3,13 +3,14 @@ package io.github.stream29.kodex.rpc.server
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -18,6 +19,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -40,6 +42,12 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+
+private suspend fun BackendGlobalService.groups() =
+    assertIs<CatalogReadResult.GroupsOnly>(readCatalog(CatalogReadQuery.GroupsOnly)).groups
+
+private suspend fun BackendGlobalService.page(query: UnifiedSessionGroupQuery) =
+    assertIs<CatalogReadResult.GroupPage>(readCatalog(CatalogReadQuery.GroupPage(query))).page
 
 val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("subagent query preserves running and completed independently without opening the child") {
@@ -103,14 +111,14 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                 }
             }
 
-            assertTrue(global.listSessionGroupHeads().isEmpty())
+            assertTrue(global.groups().isEmpty())
             var root: AgentId? = null
             change(global.unifiedSessionCatalogNonce()) { root = global.spawnTestSession(oldPath) }
             val sessionId = checkNotNull(root)
             assertEquals(AgentCwd(FixtureDaemonId, oldPath), global.getSessionCatalog(false).single().cwd)
             val oldGroup = UnifiedSessionGroupQuery(FixtureDaemonId, oldPath)
             val newGroup = oldGroup.copy(cwd = newPath)
-            val page = global.listUnifiedSessionsInGroup(oldGroup)
+            val page = global.page(oldGroup)
             assertEquals(FixtureDaemonId, page.environmentId)
             assertEquals(oldPath, page.entries.single().cwd)
             assertEquals(sessionId, page.entries.single().rootAgentId)
@@ -119,23 +127,24 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
             change(global.unifiedSessionCatalogNonce()) {
                 agent.renameSession(sessionId, "Grouped fixture")
             }
-            assertEquals("Grouped fixture", global.listUnifiedSessionsInGroup(oldGroup).entries.single().name)
+            assertEquals("Grouped fixture", global.page(oldGroup).entries.single().name)
             change(global.unifiedSessionCatalogNonce()) {
                 persistence.sessions.updateAgentCwd(sessionId, AgentCwd(FixtureDaemonId, newPath))
             }
-            assertEquals(listOf(FixtureDaemonId to newPath), global.listSessionGroupHeads().map { it.environmentId to it.cwd })
-            assertEquals(sessionId, global.listUnifiedSessionsInGroup(newGroup).entries.single().rootAgentId)
-            assertTrue(global.listUnifiedSessionsInGroup(oldGroup.copy(includeArchived = true)).entries.isEmpty())
+            assertEquals(listOf(FixtureDaemonId to newPath), global.groups().map { it.environmentId to it.cwd })
+            assertEquals(sessionId, global.page(newGroup).entries.single().rootAgentId)
+            assertTrue(global.page(oldGroup.copy(includeArchived = true)).entries.isEmpty())
             change(global.unifiedSessionCatalogNonce()) { global.archiveSession(sessionId) }
-            assertEquals(newPath, global.listSessionGroupHeads().single().cwd)
-            assertTrue(global.listSessionGroupHeads().single().visiblePartitions(false, false).isEmpty())
-            assertTrue(global.listUnifiedSessionsInGroup(newGroup).entries.isEmpty())
-            assertTrue(global.listUnifiedSessionsInGroup(newGroup.copy(includeArchived = true)).entries.single().lifecycle.isArchived)
+            val archived = global.groups().single()
+            assertEquals(newPath, archived.cwd)
+            assertTrue(archived.visiblePartitions(false, false).isEmpty())
+            assertTrue(global.page(newGroup).entries.isEmpty())
+            assertTrue(global.page(newGroup.copy(includeArchived = true)).entries.single().lifecycle.isArchived)
             change(global.unifiedSessionCatalogNonce()) { global.unarchiveSession(sessionId) }
-            assertTrue(global.listSessionGroupHeads().single().visiblePartitions(false, false).isNotEmpty())
+            assertTrue(global.groups().single().visiblePartitions(false, false).isNotEmpty())
             assertEquals(sessionId, global.getSessionCatalog(false).single().rootAgentId)
             change(global.unifiedSessionCatalogNonce()) { assertTrue(global.deleteSession(sessionId)) }
-            assertTrue(global.listSessionGroupHeads().isEmpty())
+            assertTrue(global.groups().isEmpty())
         }
     }
 
@@ -213,38 +222,29 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             ),
                         )
                         assertEquals(AgentCwd("env-b", "/child/work"), persistence.sessionRepository.getAgentCwd(childSpawn.agentId))
-                        assertTrue(global.listSessionGroupHeads().none { it.cwd == "/child/work" })
+                        assertTrue(global.groups().none { it.cwd == "/child/work" })
 
                         // Remote "~" resolves via validateEnvironmentDirectory on target host.
                         val tildeRootB = global.spawnTestSession("~/proj", environmentId = "env-b")
                         val tildeHead = agent.getHead(tildeRootB)
-                        val tildeSettings = agent.getLastCommitsIn(
-                            tildeRootB,
-                            BusinessRequests.HistoryPage(
-                                tildeHead.revertClock.value,
-                                0,
-                                Int.MAX_VALUE,
-                                setOf(AgentCommitType.SettingsSnapshot),
-                                1,
-                            ),
-                        ).single().commit as KodexAgentSettings
+                        val tildeSettings = agent.snapshot(tildeRootB, AgentSnapshotQuery.Core(tildeHead)).core.settings
                         assertEquals(AgentCwd("env-b", "/home/bravo/proj"), tildeSettings.cwd)
 
-                        val repoGroups = global.listSessionGroupHeads().filter { it.cwd == "/workspace/repo" }
+                        val repoGroups = global.groups().filter { it.cwd == "/workspace/repo" }
                         assertEquals(2, repoGroups.size)
                         assertEquals(setOf("env-a", "env-b"), repoGroups.map { it.environmentId }.toSet())
 
                         val query = UnifiedSessionGroupQuery("env-a", "/workspace/repo")
-                        val pageA = global.listUnifiedSessionsInGroup(query)
-                        val pageB = global.listUnifiedSessionsInGroup(query.copy(environmentId = "env-b"))
-                        val otherPage = global.listUnifiedSessionsInGroup(query.copy(environmentId = FixtureDaemonId))
+                        val pageA = global.page(query)
+                        val pageB = global.page(query.copy(environmentId = "env-b"))
+                        val otherPage = global.page(query.copy(environmentId = FixtureDaemonId))
                         assertEquals(listOf(rootA), pageA.entries.map { it.rootAgentId })
                         assertEquals(listOf(rootB), pageB.entries.map { it.rootAgentId })
                         assertTrue(otherPage.entries.isEmpty())
 
                         global.archiveSession(rootA)
-                        assertTrue(global.listUnifiedSessionsInGroup(query).entries.isEmpty())
-                        assertEquals(pageB, global.listUnifiedSessionsInGroup(query.copy(environmentId = "env-b")))
+                        assertTrue(global.page(query).entries.isEmpty())
+                        assertEquals(pageB, global.page(query.copy(environmentId = "env-b")))
 
                         assertTrue(global.revokeEnvironment(EnvironmentId("env-b")))
                         val afterRevoke = withTimeout(5.seconds) { envEvents.receive() }

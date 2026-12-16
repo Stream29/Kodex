@@ -150,21 +150,22 @@ val offscreenNewSessionTest by testSuite {
                     if (!submission.tryLock()) return null
                     try {
                         val input = composer.state.value
-                        if (input.revision != expectedRevision || input.text.isEmpty()) return null
+                        if (input.revision != expectedRevision || input.text.isBlank()) return null
                         val snapshot = settings.value
                         val cwd = snapshot.cwd ?: return null
                         val selected = snapshot.providerConfig ?: return null
                         val result = if (selected is AgentProviderConfig.Acp) {
                             if (!canUseAcp(cwd, selected)) return null
-                            acpSubmissions += Triple(selected.clientConfigId, selected.configOverrides, input.text)
+                            acpSubmissions += Triple(selected.clientConfigId, selected.configOverrides, input.text.trim())
                             acpResult.agentId
                         } else {
-                            nativePrompts += input.text
+                            nativePrompts += input.text.trim()
                             finishBuiltInSubmit.await()
                             builtInResult.agentId
                         }
+                        val tab = open(result)
                         composer.clear(expectedRevision)
-                        return open(result)
+                        return tab
                     } finally {
                         submission.unlock()
                     }
@@ -262,23 +263,29 @@ val offscreenNewSessionTest by testSuite {
                 assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
 
                 val whitespace = " \n "
-                val builtInRev = model.composer.update(whitespace, whitespace.length)
-                scene.settle { scene.hasText("Draft: $whitespace") && !sendDisabled() }
+                model.composer.update(whitespace, whitespace.length)
+                scene.settle { scene.hasText("Draft: $whitespace") && sendDisabled() }
+                assertNotNull(editor.current).submit()
+                scene.settle { true }
+                assertTrue(submittedRevisions.isEmpty())
+                val padded = " \n first message \n "
+                val builtInRev = model.composer.update(padded, padded.length)
+                scene.settle { scene.hasText("Draft: $padded") && !sendDisabled() }
                 val builtInDraft = assertNotNull(editor.current)
                 assertEquals(SubmitKey.Enter, builtInDraft.submitKey)
                 scene.click("Send")
                 scene.settle { nativePrompts.size == 1 && editor.current?.readOnly == true && sendDisabled() }
                 val lockedDraft = assertNotNull(editor.current)
                 assertNull(lockedDraft.onChange("late edit", 9))
-                assertEquals(whitespace, model.composer.state.value.text)
+                assertEquals(padded, model.composer.state.value.text)
                 scene.click("Send")
                 builtInDraft.submit()
                 scene.settle { true }
                 assertEquals(listOf(builtInRev), submittedRevisions)
-                assertEquals(listOf(whitespace), nativePrompts)
+                assertEquals(listOf("first message"), nativePrompts)
                 finishBuiltInSubmit.complete(Unit)
                 scene.settle { scene.hasText("Created locally") && !scene.hasText("Start a new session") }
-                assertEquals(listOf(whitespace), nativePrompts)
+                assertEquals(listOf("first message"), nativePrompts)
                 scene.clickDescription("New session")
                 scene.settle { scene.hasText("Start a new session") }
                 val input = "Two lines\nof draft"

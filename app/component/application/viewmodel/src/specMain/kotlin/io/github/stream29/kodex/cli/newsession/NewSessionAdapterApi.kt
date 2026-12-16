@@ -47,6 +47,8 @@ public expect class DefaultNewSessionViewModelFactory(
  * first Turn. After 202, consume the captured draft without waiting for Turn execution.
  */
 public interface NewSessionDraftPort : AutoCloseable {
+    /** Forget a pending first submission to this root when its tab closes. Keep the editable draft. */
+    public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
     public val settings: StateFlow<NewSessionDraftSettings>
     public val composer: ComposerViewModel
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>

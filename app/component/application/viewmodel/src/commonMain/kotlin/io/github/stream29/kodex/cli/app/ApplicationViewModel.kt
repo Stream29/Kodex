@@ -590,38 +590,23 @@ internal class ApplicationViewModelImpl(
         // This Deferred belongs to Application, never to the renderer/caller Job.
         // Completion resets admission even if shutdown cancels it before its body starts.
         val accepted = commands.async {
-            ensureOpen()
-            val input = newSession.composer.state.value
-            if (input.revision != expectedRevision || input.text.isEmpty()) return@async null
-            var pendingTab: AgentTabViewModel? = null
-            try {
-                val persisted = newSession.submit(expectedRevision) { id ->
-                    sessions.open(id).also { opened ->
-                        pendingTab = opened
-                        commandMutex.withLock {
-                            ensureOpen()
-                            observeTab(opened)
-                        }
-                    }
-                } ?: return@async null
-                commandMutex.withLock {
-                    currentCoroutineContext().ensureActive()
-                    ensureOpen()
-                    if (persisted.lifecycle.value == PersistedSessionLifecycleState.Closed) return@withLock null
-                    selectOpened(persisted).selectedApplicationTab
-                }
-            } finally {
-                pendingTab?.let { pending ->
-                    withContext(NonCancellable) {
-                        commandMutex.withLock {
-                            if (navigation.value.builtInTabs.none { it === pending }) {
-                                stopObserving(pending)
-                                if (pending.agentId !in opening) sessions.releaseAgent(pending)
-                            }
-                        }
-                    }
-                }
+            commandMutex.withLock {
+                ensureOpen()
+                val input = newSession.composer.state.value
+                if (input.revision != expectedRevision || input.text.isBlank()) return@async null
             }
+            // Creation and first-turn admission run outside the navigation lock.
+            val persisted = newSession.submit(expectedRevision) { id ->
+                commandMutex.withLock {
+                    ensureOpen()
+                    val tab = sessions.openImmediate(id)
+                    observeTab(tab)
+                    selectOpened(tab)
+                    tab
+                }
+            } ?: return@async null
+            // A late receipt must not reselect or reopen a tab the user left.
+            navigation.value.tabs.firstOrNull { it is ApplicationTab.BuiltInAgent && it.tab === persisted }
         }
         accepted.invokeOnCompletion { submissionGate.value = false }
         try {
@@ -927,7 +912,10 @@ internal class ApplicationViewModelImpl(
     private suspend fun removeTabsLocked(removed: List<AgentTabViewModel>, deletedRoot: AgentId? = null) {
         if (removed.isEmpty()) return
         val current = navigation.value
-        removed.forEach(::closePopupOwnedBy)
+        for (tab in removed) {
+            newSession.detachFirstSubmit(tab.agentId)
+            closePopupOwnedBy(tab)
+        }
         val remaining = current.tabs.filterNot { entry ->
             entry is ApplicationTab.BuiltInAgent && removed.any { it === entry.tab }
         }
