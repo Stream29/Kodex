@@ -85,7 +85,9 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
     }
 
     BrowserThemeScaffold(
-        state = state,
+        state = if (state is BrowserFontState.Ready) {
+            defaultDocumentBrowserFontOwner.publishedFontSet?.withFallbacks ?: state
+        } else state,
         onRetry = {
             if (state is BrowserFontState.Failed && defaultDocumentBrowserFontOwner.canStartRetry()) {
                 attempt++
@@ -139,7 +141,18 @@ private fun OfflineCompatBrowserTheme(
                 weight = FontWeight.Bold,
                 variationSettings = FontVariation.Settings(FontVariation.weight(700)),
             )
-            val sansFamily = FontFamily(scNormal, scMedium, scSemiBold, scBold)
+            val fallbacks = BrowserFallback.entries.flatMap { font ->
+                try {
+                    val bytes = Res.readBytes(font.resourcePath)
+                    PreparedBrowserWeights.map { weight -> Font(font.family, bytes, weight = weight) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    println("Could not load ${font.resourcePath}: ${failure.message}")
+                    emptyList()
+                }
+            }.toTypedArray()
+            val sansFamily = FontFamily(scNormal, scMedium, scSemiBold, scBold, *fallbacks)
             val monoRegBytes = Res.readBytes(StartupFontKind.MONO_REGULAR.resourcePath)
             val monoBoldBytes = Res.readBytes(StartupFontKind.MONO_BOLD.resourcePath)
             val monoFamily = FontFamily(
@@ -151,6 +164,7 @@ private fun OfflineCompatBrowserTheme(
                 scMedium,
                 scSemiBold,
                 scBold,
+                *fallbacks,
             )
             resolver.preload(sansFamily)
             resolver.preload(monoFamily)

@@ -280,6 +280,9 @@ object WebShellBuildSupport {
         "${ThemeFontPrefix}jetbrains_mono_regular.ttf" to "startup-font-mono-regular",
         "${ThemeFontPrefix}jetbrains_mono_bold.ttf" to "startup-font-mono-bold",
         "${ThemeFontPrefix}noto_sans_math.ttf" to "math-font",
+        "${ThemeFontPrefix}noto_sans_symbols.ttf" to "symbols-font",
+        "${ThemeFontPrefix}noto_sans_symbols_2.ttf" to "symbols-2-font",
+        "${ThemeFontPrefix}noto_emoji.ttf" to "emoji-font",
     )
 
     val ExpectedNoticePaths: Set<String> = setOf(
@@ -301,7 +304,6 @@ object WebShellBuildSupport {
         "app-wasm",
         "gate-script",
         "gate-style",
-        "math-font",
         "mermaid-engine",
         "service-worker",
         "skiko-wasm",
@@ -309,11 +311,8 @@ object WebShellBuildSupport {
         "sqlite-runtime",
         "sqlite-wasm",
         "sqlite-worker",
-        "startup-font-mono-bold",
-        "startup-font-mono-regular",
-        "startup-font-sc",
         "version-text",
-    )
+    ) + ThemeFontRoleByPath.values
 
     data class FontFingerprint(
         val path: String,
@@ -832,7 +831,7 @@ val fingerprintThemeFonts = tasks.register<FingerprintFontsTask>("fingerprintThe
     )
     pathPrefix.set(WebShellBuildSupport.ThemeFontPrefix)
     algorithmVersion.set(WebShellBuildSupport.FontFingerprintAlgorithmVersion)
-    expectedCount.set(4)
+    expectedCount.set(WebShellBuildSupport.ThemeFontRoleByPath.size)
     outputFile.set(layout.buildDirectory.file("generated/web-fingerprints/theme-fonts.json"))
 }
 
@@ -1033,7 +1032,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
                     }
                     val role = WebShellBuildSupport.ThemeFontRoleByPath[relPath]
                         ?: error("Unknown theme font path: $relPath")
-                    val policy = if (role == "math-font") "immutable-sw-lazy" else "immutable-sw-startup"
+                    val policy = if (role.startsWith("startup-font-")) "immutable-sw-startup" else "immutable-sw-lazy"
                     assets += WebShellBuildSupport.WebAssetRecord(
                         role = role,
                         path = relPath,
