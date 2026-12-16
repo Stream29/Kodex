@@ -17,6 +17,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
@@ -40,16 +41,34 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     invocationId: String?,
     exactSession: LiveAgentSession?,
     stdioAdmission: StdioMcpDispatchAdmission? = null,
+    admitRelay: (suspend () -> Boolean)? = null,
 ): DispatchedCallOutcome {
     currentCoroutineContext().ensureActive()
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
     val isStdio = operation is EnvironmentOperation.McpCallTool || operation is EnvironmentOperation.McpReconnect
+    fun offline(message: String) = DispatchedCallOutcome(
+        RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, message), null,
+    )
+
+    // Bind once. A relay consumer always supplies its exact socket and must never route again.
+    val owner = if (exactSession == null) {
+        owners.current(environmentId) ?: return offline("Environment '${environmentId.value}' has no active connection.")
+    } else null
+    if (owner != null && owner.replicaId != replicaId) {
+        if (isStdio && stdioAdmission?.generation != owner.generation) {
+            return offline("The remote MCP server is unavailable or its configuration has changed.")
+        }
+        return DispatchedCallOutcome(
+            relayEnvironmentCommand(environmentId, owner, effectiveCallId, operation, agentId, invocationId, stdioAdmission),
+            null,
+        )
+    }
 
     fun resolveActiveSessionLocked(): Pair<LiveAgentSession?, RemoteCallState.FailedNotDispatched?> {
         val live = if (exactSession != null) {
             if (!exactSession.closed && liveSessions[environmentId] === exactSession) exactSession else null
         } else {
-            liveSessions[environmentId]?.takeIf { !it.closed }
+            liveSessions[environmentId]?.takeIf { !it.closed && it.generation == owner?.generation }
         }
         return when {
             live == null -> null to RemoteCallState.FailedNotDispatched(
@@ -57,7 +76,7 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
                 exactSession?.let { it.disconnect?.describe(environmentId, it.generation) }
                     ?: "Environment '${environmentId.value}' has no active connection.",
             )
-            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission)) -> null to RemoteCallState.FailedNotDispatched(
+            isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission, operation)) -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
                 "The remote MCP server is unavailable or its configuration or catalog has changed.",
             )
@@ -120,6 +139,10 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
                     null,
                 )
             }
+            // Capacity waits and credential issuance can outlive the generation or queue deadline.
+            val admitted = admitRelay?.invoke() ?: (owners.current(environmentId)?.generation == initialSession.generation)
+            if (!admitted) return offline("Environment '${environmentId.value}' dispatch expired or connection changed.")
+            currentCoroutineContext().ensureActive()
             val rejected = synchronized(stateLock) {
                 val (live, failed) = resolveActiveSessionLocked()
                 if (failed != null) return@synchronized failed
@@ -170,15 +193,16 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
         withContext(NonCancellable) {
             val handle = registeredHandle
             if (handle != null) {
+                val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
                 val shouldSendCancel = synchronized(stateLock) {
                     if (initialSession.pendingCalls[effectiveCallId] === handle && !initialSession.closed) {
-                        if (initialSession.outgoing.removeUnsentDispatch(effectiveCallId)) {
-                            initialSession.pendingCalls.remove(effectiveCallId)
-                            false
-                        } else {
-                            true
-                        }
+                        initialSession.pendingCalls.remove(effectiveCallId)
+                        val unsent = initialSession.outgoing.removeUnsentDispatch(effectiveCallId)
+                        // The socket pump may stop before detachSession classifies in-flight calls.
+                        retainCliTokenForTerminal = !unsent && !callerCancelled
+                        !unsent && callerCancelled
                     } else {
+                        retainCliTokenForTerminal = !callerCancelled
                         false
                     }
                 }
@@ -197,7 +221,11 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     } finally {
         if (!retainCliTokenForTerminal) {
             issuedCliTokenId?.let { ephemeralCredentialId ->
-                agentCliRegistry.revokeByCredentialId(ephemeralCredentialId)
+                withContext(NonCancellable) {
+                    withTimeout(config.deadTimeoutMillis) {
+                        agentCliRegistry.revokeByCredentialId(ephemeralCredentialId)
+                    }
+                }
             }
         }
     }
@@ -331,17 +359,22 @@ public class RemoteEnvironmentExecutionGateway(
         readFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, sink)
     }
 
-    /** [source] is opened only once the authenticated daemon requests a body; this call owns it. */
+    /**
+     * [source] is opened only once the authenticated daemon requests a body; this call owns it.
+     * Supply [contentLength] when known. [maxBytes] is a cap, not proof of a complete download.
+     */
     public suspend fun writeFileStream(
         path: String,
         condition: FileWriteCondition,
         workingDirectory: String? = null,
         createParents: Boolean = false,
         maxBytes: Long? = null,
+        contentLength: Long? = null,
         source: suspend () -> ByteReadChannel,
     ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.openWriteStream(
         environmentId = environmentId,
         maxBytes = maxBytes,
+        contentLength = contentLength,
         dispatch = { slot ->
             dispatchTyped<EnvironmentOperationResult.FileWriteOutcome>(
                 EnvironmentOperation.WriteFile(path, workingDirectory, slot.transferId, condition, createParents, maxBytes),
@@ -359,7 +392,7 @@ public class RemoteEnvironmentExecutionGateway(
         createParents: Boolean = false,
         maxBytes: Long = bytes.size.toLong(),
     ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.writeBytes(bytes, maxBytes) { source ->
-        writeFileStream(path, condition, workingDirectory, createParents, maxBytes, source)
+        writeFileStream(path, condition, workingDirectory, createParents, maxBytes, bytes.size.toLong(), source)
     }
 
     public suspend fun scanEnvironmentContext(

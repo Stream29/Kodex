@@ -18,6 +18,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -42,6 +43,11 @@ internal class RemoteStdioProxyClients(
     init {
         bridge.bindStdioSettings(settings)
         reconcile()
+        scope.launch {
+            bridge.hubs.collectLatest { hub ->
+                if (hub != null) hub.stdioMcp.runDirectory(StdioMcpDirectory(hub))
+            }
+        }
         scope.launch { settings.collect { bridge.refreshStdioSettings(settings) } }
         scope.launch {
             val runtimes = bridge.hubs.flatMapLatest { it?.stdioMcp?.runtimes ?: flowOf(emptyMap()) }
@@ -73,7 +79,11 @@ internal class RemoteStdioProxyClients(
     private suspend fun dispatch(client: RemoteStdioMcpClient, operation: EnvironmentOperation): RemoteCallState {
         val hub = bridge.currentHub()
         val environmentId = client.environmentId
-        if (hub == null || environmentId == null) {
+        val catalog = client.catalog
+        if (hub == null || environmentId == null || catalog == null || client.state.value == McpClientState.Closed ||
+            settings.value.mcpServers[client.serverName].enabledStdioTarget() != client.target ||
+            hub.stdioMcp.runtimes.value[client.serverName]?.catalog !== catalog
+        ) {
             return RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline, "The remote MCP environment is unavailable.",
             )
@@ -86,11 +96,7 @@ internal class RemoteStdioProxyClients(
             invocationId = null,
             exactSession = null,
             stdioAdmission = StdioMcpDispatchAdmission(
-                client.serverName, client.target, client.catalog, requiresHealthy = operation is EnvironmentOperation.McpCallTool,
-                stillConfigured = {
-                    bridge.currentHub() === hub && client.state.value != McpClientState.Closed &&
-                        settings.value.mcpServers[client.serverName].enabledStdioTarget() == client.target
-                },
+                client.serverName, client.target.commandHash, catalog.generation, catalog.remoteGeneration,
             ),
         ).state
     }
@@ -112,7 +118,7 @@ internal class RemoteStdioMcpClient(
     initialState: McpClientState,
     private val dispatch: suspend (RemoteStdioMcpClient, EnvironmentOperation) -> RemoteCallState,
 ) : McpClient {
-    val environmentId = runCatching { EnvironmentId(target.environmentId) }.getOrNull()
+    val environmentId = target.id
     private val mutableState = MutableStateFlow(initialState)
     override val state: StateFlow<McpClientState> = mutableState.asStateFlow()
     private val tools: List<McpTool> = catalog?.tools.orEmpty().map { RemoteStdioMcpTool(this, it) }

@@ -29,7 +29,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
@@ -41,7 +40,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitAtta
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WaitAttachmentPolicy
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.defaultAcpControlEncoder
 import kotlinx.coroutines.flow.first
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliTerminalFollowBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAskWaitCommands
@@ -126,7 +124,7 @@ public suspend fun <R> withCloudBackendServer(
     turnWakeupSource: TurnWakeupSource? = null,
     enableTurnWakeupWorker: Boolean = true,
     enableTurnWatchdog: Boolean = true,
-    sharedRedis: SharedRedisClient? = null,
+    sharedRedis: SharedRedisClient,
     drainSessionsOnShutdown: suspend () -> Unit = {},
     acpBridges: AcpBridgeRegistry? = null,
     listenHub: PostgresListenHub? = null,
@@ -169,7 +167,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     turnWakeupSource: TurnWakeupSource? = null,
     enableTurnWakeupWorker: Boolean = true,
     enableTurnWatchdog: Boolean = true,
-    sharedRedis: SharedRedisClient? = null,
+    sharedRedis: SharedRedisClient,
     drainSessionsOnShutdown: suspend () -> Unit = {},
     acpBridges: AcpBridgeRegistry? = null,
     turnStreaming: CloudTurnStreaming? = null,
@@ -182,7 +180,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
     val environmentConnectStore = CloudEnvironmentConnectStore(
-        sharedRedis = sharedRedis,
+        redis = sharedRedis,
         tokenStore = tokenStore,
         namespace = config.commandAdmissionNamespace,
     )
@@ -193,36 +191,40 @@ internal suspend fun <R> withCloudBackendServerInternal(
     )
     val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
     val loadedTls = config.tls?.let(::loadPemKeyStore)
-    val adminStore = CloudAdminStore(database)
+    val namespace = config.commandAdmissionNamespace
+    val bus = sharedRedis.bus
+    val adminStore = CloudAdminStore(database, onRevoked = authRevocationPublisher(sharedRedis, namespace))
     val bootstrapCode = withContext(database.ioDispatcher) {
         if (adminStore.read() == null) randomUrlSafeToken(24) else null
     }
-    val passwordAuth = CloudPasswordAuth(adminStore, bootstrapCode)
+    val passwordAuth = CloudPasswordAuth(adminStore, bootstrapCode, sharedRedis, namespace)
 
     val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
-    val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry ?: AgentCliCredentialRegistry()
+    val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry
+        ?: AgentCliCredentialRegistry(sharedRedis, namespace, java.util.UUID.randomUUID().toString())
     val activeHub = environmentHub ?: EnvironmentConnectionHub(
         tokenStore = tokenStore,
         config = config.environmentHub,
         backendUrlProvider = resolvedBackendUrl::get,
         agentCliRegistry = effectiveRegistry,
+        redis = sharedRedis,
+        bus = bus,
+        namespace = namespace,
+        replicaId = effectiveRegistry.replicaId,
     )
-    val environmentTerminalStore = (sharedRedis ?: environmentBridge?.terminalRedis)?.let {
-        EnvironmentTerminalStore(
-            sharedClient = it,
-            keyPrefix = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
-            clock = activeHub.clock,
-        )
-    }
+    val environmentTerminalStore = EnvironmentTerminalStore(
+        redis = sharedRedis,
+        bus = bus,
+        namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
+        environments = activeHub.environments,
+        clock = activeHub.clock,
+    )
     val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
     val deviceAuth = CloudDeviceAuth(database, tokenStore)
     val previousBridgeDatabase = environmentBridge?.currentDatabase()
     environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
     environmentBridge?.attachDatabase(database)
-    environmentTerminalStore?.let {
-        activeHub.attachTerminalStore(it)
-        environmentBridge?.attachTerminalStore(it)
-    }
+    activeHub.attachTerminalStore(environmentTerminalStore)
 
     val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
     val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = checkTurnWakeupWorkerReady ?: {
@@ -243,9 +245,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
     val attachmentStore = EventAwaitAttachmentStore(database, attachmentPolicy)
     val persistence = lookupPostgresPersistence(services.sessionRepository)
     val sharedListenHub = listenHub ?: persistence?.listenHub
-    val terminalOperations = environmentTerminalStore?.let {
-        CloudTerminalOperations(activeHub, it, database, sharedListenHub?.dynamicEventWakeups)
-    }
+    val terminalOperations = CloudTerminalOperations(activeHub, environmentTerminalStore, database, sharedListenHub?.dynamicEventWakeups)
     val cliDraining = CompletableDeferred<Unit>()
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
@@ -269,14 +269,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
         )
         registerCliEventAwaitCommand(waits)
-        registerCliTerminalFollowCommand(
-            environmentTerminalStore?.asCliTerminalFollowBackend(draining = cliDraining) ?: object : CliTerminalFollowBackend {
-                override suspend fun validateFollow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
-                    rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-                override fun follow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
-                    rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-            },
-        )
+        registerCliTerminalFollowCommand(environmentTerminalStore.asCliTerminalFollowBackend(draining = cliDraining))
         registerCliAskWaitCommands(cliBackend, services.agent, waits)
         registerCliOAuthCommands(cliBackend)
         registerCliImageCommand(cliMedia) { agentId, arguments ->
@@ -360,6 +353,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
             installCloudHttpRoutes(
                 protocolVersion = protocolVersion,
                 config = config,
+                sharedRedis = sharedRedis,
                 trustedProxies = trustedProxies,
                 database = database,
                 tokenStore = tokenStore,
@@ -389,7 +383,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 registerGlobalDomains(services)
                 registerAgentDomains(services)
                 registerOAuthDomains(oauthAttemptStore)
-                terminalOperations?.let { registerEnvironmentTerminalDomains(it) }
+                registerEnvironmentTerminalDomains(terminalOperations)
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
             route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion = protocolVersion) }
@@ -421,7 +415,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                 }
             }
 
-            environmentTerminalStore?.let { installCloudAgentTerminalReportRoutes(it) }
+            installCloudAgentTerminalReportRoutes(environmentTerminalStore)
             installCloudAgentFileTransferRoutes(activeHub.fileTransfers)
 
             installCloudStaticWebRoutes(config, webAssets = webAssets)
@@ -495,42 +489,23 @@ internal suspend fun <R> withCloudBackendServerInternal(
             val scheme = if (loadedTls != null) "https" else "http"
             resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
         }
-        backgroundScope.launch(CoroutineName("cloud-browser-revocations")) {
-            listenForBrowserRevocations(database) {
-                businessSubscriptions.reverifyActive(browserOnly = true)
-            }
+        backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
+            activeHub.observeEnvironmentDirectory()
         }
-        backgroundScope.launch(CoroutineName("cloud-business-auth-reverify")) {
-            while (isActive) {
-                delay(15.seconds)
+        backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
+            monitorCloudAuthRevocations(bus, namespace, config.authReverifyIntervalMs, activeHub::reverifyActiveConnections) {
                 businessSubscriptions.reverifyActive()
                 serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
             }
         }
-        terminalBridgeJob = environmentTerminalStore?.let {
-            startEnvironmentTerminalLeaseReaper(
-                scope = backgroundScope,
-                hub = activeHub,
-                terminalStore = it,
-                database = database,
-                clock = activeHub.clock,
-            )
-        }
+        terminalBridgeJob = startEnvironmentTerminalLeaseReaper(
+            scope = backgroundScope,
+            hub = activeHub,
+            terminalStore = environmentTerminalStore,
+            database = database,
+            clock = activeHub.clock,
+        )
         unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, activeTurnStore)
-        // Start bounded periodic PG re-verification for active persistent environment connections (§1.5.3).
-        backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
-            while (isActive) {
-                delay(config.authReverifyIntervalMs)
-                runCatching {
-                    withTimeoutOrNull(3.seconds) {
-                        activeHub.reverifyActiveConnections()
-                    }
-                }.onFailure { failure ->
-                    if (failure is CancellationException) throw failure
-                    serverLogger.warn(failure) { "Periodic environment PG re-verification failed." }
-                }
-            }
-        }
         val activeTurnWatchdog = if (turnStore != null) {
             val workerScope = supervisorChildScope().also { turnWorkerScope = it }
             // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
@@ -594,10 +569,10 @@ internal suspend fun <R> withCloudBackendServerInternal(
                         stopError?.let { throw it }
                     } finally {
                         effectiveRegistry.setRevocationListener(null)
-                        effectiveRegistry.revokeAll()
+                        runCatching { effectiveRegistry.revokeOwnedEphemeral(effectiveRegistry.replicaId) }
+                            .onFailure { serverLogger.warn(it) { "Failed to revoke this replica's ephemeral CLI credentials." } }
                         runCatching { turnStreaming?.setHookSink(null) }
                         runCatching { notificationHookDispatcher.closeAndJoin() }
-                        environmentBridge?.attachTerminalStore(null)
                         environmentBridge?.attachDatabase(previousBridgeDatabase)
                         activeHub.attachTerminalStore(null)
                         try {
@@ -614,7 +589,7 @@ internal suspend fun <R> withCloudBackendServerInternal(
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { subscriptionMultiplexer.close() }
-                        runCatching { environmentTerminalStore?.close() }
+                        runCatching { environmentTerminalStore.close() }
                     }
                 }
             }

@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
@@ -10,8 +11,12 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
 
-internal data class StdioMcpTarget(val environmentId: String, val spec: StdioMcpSpec)
+internal data class StdioMcpTarget(val environmentId: String, val spec: StdioMcpSpec) {
+    val commandHash by lazy { sha256Hex(spec.command) }
+    val id = runCatching { EnvironmentId(environmentId) }.getOrNull()
+}
 
 internal fun McpServerConfiguration?.enabledStdioTarget(): StdioMcpTarget? =
     (this as? McpServerConfiguration.Stdio)?.takeIf { it.enabled }?.let {
@@ -38,6 +43,19 @@ internal class EnvironmentStdioMcpControl(
     private val stateLock: Any,
     private val liveSessions: Map<EnvironmentId, LiveAgentSession>,
 ) {
+    private val local = MutableStateFlow<Map<EnvironmentId, StdioMcpSnapshot>>(emptyMap())
+    private val wanted = MutableStateFlow<List<EnvironmentId>>(emptyList())
+    private var shared = emptyMap<EnvironmentId, StdioMcpSnapshot>()
+
+    suspend fun runDirectory(directory: StdioMcpDirectory): Nothing = directory.run(local, wanted) { ids, snapshots ->
+        synchronized(stateLock) {
+            if (ids == wanted.value) {
+                shared = snapshots
+                publishRuntimesLocked()
+            }
+        }
+    }
+
     // Only an explicit detach clears the projection without reconciling daemon configuration.
     private var targets: Map<String, StdioMcpTarget>? = emptyMap()
     private var readTargets: (() -> Map<String, StdioMcpTarget>)? = null
@@ -90,12 +108,25 @@ internal class EnvironmentStdioMcpControl(
         publishLocked()
     }
 
-    fun admitsLocked(live: LiveAgentSession, admission: StdioMcpDispatchAdmission): Boolean {
-        val runtime = runtimes.value[admission.serverName] ?: return false
-        return live.environmentId.value == admission.target.environmentId &&
-            runtime.target == admission.target && runtime.catalog === admission.catalog &&
-            admission.stillConfigured() && admission.serverName in live.stdioStates &&
-            (!admission.requiresHealthy || runtime.state == McpClientState.Healthy)
+    fun admitsLocked(
+        live: LiveAgentSession,
+        admission: StdioMcpDispatchAdmission,
+        operation: EnvironmentOperation,
+    ): Boolean {
+        val name = when (operation) {
+            is EnvironmentOperation.McpCallTool -> operation.serverName
+            is EnvironmentOperation.McpReconnect -> operation.serverName
+            else -> return false
+        }
+        val target = targets?.get(name) ?: return false
+        val remote = live.stdioStates[name] ?: return false
+        return liveSessions[live.environmentId] === live && !live.closed &&
+            target == readTargets?.invoke()?.get(name) && live.environmentId == target.id &&
+            live.stdioSync?.servers?.get(name) == target.spec &&
+            admission.serverName == name && admission.commandHash == target.commandHash &&
+            admission.generation == live.generation && admission.remoteGeneration == remote.catalogGeneration &&
+            (operation !is EnvironmentOperation.McpCallTool || remote.state == McpClientState.Healthy &&
+                remote.tools.any { it.serverName == name && it.toolName == operation.toolName })
     }
 
     private fun syncLocked(live: LiveAgentSession, specs: Map<String, StdioMcpSpec>) {
@@ -109,22 +140,41 @@ internal class EnvironmentStdioMcpControl(
     }
 
     private fun publishLocked() {
+        val targets = targets.orEmpty()
+        val ids = targets.values.mapNotNullTo(linkedSetOf()) { it.id }
+        local.value = buildMap {
+            for (id in ids) {
+                val live = liveSessions[id]?.takeUnless { it.closed } ?: continue
+                val sync = live.stdioSync ?: continue
+                val servers = sync.servers.mapNotNull { (name, spec) ->
+                    val target = targets[name]?.takeIf { it.environmentId == id.value && it.spec == spec }
+                        ?: return@mapNotNull null
+                    name to PublishedStdioServer(target.commandHash, live.stdioStates[name])
+                }.toMap()
+                put(id, StdioMcpSnapshot(live.generation, servers))
+            }
+        }
+        wanted.value = ids.filterNot { it in liveSessions }
+        shared = shared.filterKeys { it in ids && it !in liveSessions }
+        publishRuntimesLocked()
+    }
+
+    private fun publishRuntimesLocked() {
         val previous = mutableRuntimes.value
-        val liveById = liveSessions.values.associateBy { it.environmentId.value }
         mutableRuntimes.value = targets.orEmpty().mapValues { (name, target) ->
-            val live = liveById[target.environmentId]?.takeUnless { it.closed }
-            val remote = live?.stdioStates?.get(name)
+            val snapshot = target.id?.let { local.value[it] ?: shared[it] }
+            val remote = snapshot?.servers?.get(name)?.takeIf { it.commandHash == target.commandHash }?.state
             val state = when {
-                live == null -> StdioEnvironmentOffline
+                snapshot == null -> StdioEnvironmentOffline
                 remote == null -> McpClientState.Initializing
                 else -> remote.state
             }
             val previousCatalog = previous[name]?.takeIf { it.target == target }?.catalog
-            val catalog = if (live != null && remote != null) {
+            val catalog = if (snapshot != null && remote != null) {
                 val tools = remote.tools.filter { it.serverName == name }
                 previousCatalog?.takeIf {
-                    it.generation == live.generation && it.remoteGeneration == remote.catalogGeneration && it.tools == tools
-                } ?: StdioMcpCatalog(live.generation, remote.catalogGeneration, tools)
+                    it.generation == snapshot.generation && it.remoteGeneration == remote.catalogGeneration && it.tools == tools
+                } ?: StdioMcpCatalog(snapshot.generation, remote.catalogGeneration, tools)
             } else {
                 previousCatalog
             }
@@ -133,10 +183,11 @@ internal class EnvironmentStdioMcpControl(
     }
 }
 
-internal class StdioMcpDispatchAdmission(
+/** No command or closure crosses the relay. The owner rechecks this pin at WS enqueue. */
+@Serializable
+internal data class StdioMcpDispatchAdmission(
     val serverName: String,
-    val target: StdioMcpTarget,
-    val catalog: StdioMcpCatalog?,
-    val requiresHealthy: Boolean,
-    val stillConfigured: () -> Boolean,
+    val commandHash: String,
+    val generation: ConnectionGeneration,
+    val remoteGeneration: Long,
 )

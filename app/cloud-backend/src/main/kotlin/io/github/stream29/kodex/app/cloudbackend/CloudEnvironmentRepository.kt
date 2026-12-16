@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -10,6 +11,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
@@ -72,8 +74,30 @@ internal class CloudEnvironmentRepository(
         }
     }
 
-    fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean = database.transaction {
-        env.update({ env.environmentId eq environmentId.value }) { it[lastHeartbeatAt] = heartbeatAt } > 0
+    fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration? = database.transaction {
+        env.updateReturning(listOf(env.nextConnectionGeneration), where = {
+            (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
+        }) {
+            it[nextConnectionGeneration] = nextConnectionGeneration + 1L
+        }.singleOrNull()?.let { ConnectionGeneration(it[env.nextConnectionGeneration]) }
+    }
+
+    private fun current(environmentId: EnvironmentId, generation: ConnectionGeneration) =
+        (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and
+            (env.nextConnectionGeneration eq generation.value)
+
+    fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean = database.transaction {
+        env.select(env.environmentId).where { current(environmentId, generation) }.singleOrNull() != null
+    }
+
+    fun updateEnvironmentHeartbeat(
+        environmentId: EnvironmentId,
+        heartbeatAt: Instant,
+        generation: ConnectionGeneration? = null,
+    ): Boolean = database.transaction {
+        env.update({
+            if (generation == null) env.environmentId eq environmentId.value else current(environmentId, generation)
+        }) { it[lastHeartbeatAt] = heartbeatAt } > 0
     }
 
     fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean = database.transaction {

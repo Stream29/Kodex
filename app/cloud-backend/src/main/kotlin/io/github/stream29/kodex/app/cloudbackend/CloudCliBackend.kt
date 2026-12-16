@@ -66,7 +66,7 @@ import kotlin.time.Clock
 internal class CloudCliBackend(
     private val services: BackendServices,
     private val turnStore: TurnStore,
-    private val terminals: CloudTerminalOperations?,
+    private val terminals: CloudTerminalOperations,
     private val connectStore: CloudEnvironmentConnectStore,
     private val oauthStore: PostgresOAuthAttemptStore,
     private val backendUrl: () -> String,
@@ -97,18 +97,17 @@ internal class CloudCliBackend(
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
         globalOutcome { global.refreshEnvironmentShells(environmentId) }
 
-    private fun terminals() = terminals ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE)
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
-        terminals().spawn(host, request)
-    override suspend fun listEnvironmentTerminals(environmentName: String?) = terminals().list(environmentName)
-    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) = terminals().details(ref)
+        terminals.spawn(host, request)
+    override suspend fun listEnvironmentTerminals(environmentName: String?) = terminals.list(environmentName)
+    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) = terminals.details(ref)
     override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
-        terminals().read(ref, offset, limit)
+        terminals.read(ref, offset, limit)
     override suspend fun writeEnvironmentTerminal(
         host: AgentCliHostKey?, ref: EnvironmentTerminalRef, request: EnvironmentTerminalWriteRequest,
-    ) = terminals().write(host, ref, request)
+    ) = terminals.write(host, ref, request)
     override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) =
-        terminals().kill(host, ref)
+        terminals.kill(host, ref)
 
     private suspend inline fun <T> askOutcome(call: () -> T): T = globalOutcome {
         try {
