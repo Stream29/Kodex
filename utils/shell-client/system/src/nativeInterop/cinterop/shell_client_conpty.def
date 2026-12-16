@@ -163,6 +163,9 @@ static inline int kodex_spawn_windows_pty(
 
     ZeroMemory(&startup_info, sizeof(startup_info));
     startup_info.StartupInfo.cb = sizeof(startup_info);
+    /* Even with bInheritHandles=FALSE, Windows can copy redirected standard
+       handles from the host. Explicit NULLs let ConPTY supply all three. */
+    startup_info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup_info.lpAttributeList = attribute_list;
     ZeroMemory(&process_info, sizeof(process_info));
     if (!CreateProcessW(
