@@ -2,8 +2,8 @@ package io.github.stream29.kodex.utils.ktorclientext
 
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
-import io.ktor.client.engine.winhttp.WinHttp
+import io.github.stream29.kodex.utils.ktorclientext.kodexwinhttp.KodexWinHttp
 
 public actual fun createPlatformHttpClient(
     block: HttpClientConfig<*>.() -> Unit,
-): HttpClient = HttpClient(WinHttp, block)
+): HttpClient = HttpClient(KodexWinHttp, block)

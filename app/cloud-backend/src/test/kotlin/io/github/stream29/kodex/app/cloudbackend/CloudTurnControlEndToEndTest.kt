@@ -1713,6 +1713,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             for (skew in listOf(30.seconds, (-30).seconds)) {
                 val heartbeats = AtomicInteger(0)
                 val hookEvents = CopyOnWriteArrayList<CloudNotificationHookEvent>()
+                val hookDelivered = CompletableDeferred<Unit>()
                 var streamingBRef: CloudTurnStreaming? = null
                 val skewedClock = object : Clock {
                     override fun now(): Instant = Clock.System.now() + skew
@@ -1742,13 +1743,18 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                     enableWakeupWorkerB = true,
                     clockB = skewedClock,
                     onHeartbeatB = { heartbeats.incrementAndGet() },
-                    onTurnHookEventB = { hookEvents += it },
+                    onTurnHookEventB = { event ->
+                        hookEvents += event
+                        if (event is CloudNotificationHookEvent.TurnCompleted) hookDelivered.complete(Unit)
+                    },
                     onTurnStreamingB = { streamingBRef = it },
                 ) { ctx ->
                     val agentId = createInitializedUnopenedRootAgent(ctx, cwd = "/scenario-7-${skew.inWholeSeconds}")
                     ctx.nodeA.submit(agentId, "hello")
                     ctx.awaitWakeupFinal(agentId, "streamed-hello")
                     ctx.nodeA.turnStore.awaitIdle(agentId)
+                    // Redis publishes idle before node B delivers its local completion hook.
+                    hookDelivered.await()
 
                     val hbCount = heartbeats.get()
                     assertTrue(
