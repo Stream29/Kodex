@@ -49,10 +49,16 @@ def local(case, ticket):
     return 200, "application/json", json.dumps({"output": json.dumps([case])}).encode()
 
 
-def result(model, text=None, tool=None):
+def result(model, text=None, tool=None, *, private=None):
     reply = response()
     reply.update(model=model, id="resp_" + secrets.token_hex(8))
     thought, answer = reply["output"]
+    if private:
+        if model == SMALL:
+            thought.pop("content")
+            thought["encrypted_content"] = private
+        else:
+            thought["content"][0]["text"] = private
     for item in (thought, answer):
         item["id"] += reply["id"]
     if tool:
@@ -316,6 +322,106 @@ class Journey:
                         "AND type='assistant_message_final' "
                         f"AND payload_json::jsonb #>> '{{content,0,text}}'='{answer}';") == b"1", "handoff_final")
         done.extend(["codex_to_deepseek_sql", "single_media_execution"])
+
+
+class OAuthSwitch(Journey):
+    steps = ("oauth_seed", "oauth_to_deepseek", "deepseek_to_oauth")
+
+    def get(self, path):
+        from urllib.parse import parse_qs, urlsplit
+        url = urlsplit(path)
+        if url.path == "/oauth/models":
+            require(parse_qs(url.query).get("client_version"), "oauth_version")
+            self.seen.append("oauth_models")
+            return self.catalog()
+        if path == "/account/wham/profiles/me":
+            self.seen.append("oauth_profile")
+            return b'{"stats":{"lifetime_tokens":0}}'
+        if path == "/account/wham/rate-limit-reset-credits":
+            self.seen.append("oauth_reset_credits")
+            return b'{"credits":[],"available_count":0}'
+        require(path == "/account/wham/usage", "account_endpoint")
+        self.seen.append("oauth_usage")
+        return b'{"rate_limit":{"allowed":true,"limit_reached":false}}'
+
+    def reply(self, req, oauth=False):
+        step = self.next
+        require(step in self.steps and oauth == (step != self.steps[1]), "handoff_route")
+        require(req["model"] == (SMALL if oauth else FLASH) and req["stream"] is True
+                and req["reasoning"]["effort"] == "low", "handoff_model")
+        items = req["input"]
+        messages = [(item["role"], part["text"]) for item in items if item.get("type") == "message"
+                    for part in item["content"] if isinstance(part, dict) and "text" in part]
+        expected = []
+        for name in self.steps:
+            expected.append(("user", self.submission(name)))
+            if name == step:
+                break
+            expected.append(("assistant", "GATEB_" + name))
+        require([pair for pair in messages if pair in expected] == expected, "handoff_history")
+        require("previous_response_id" not in req and "conversation" not in req, "handoff_cursor")
+        body = json.dumps(req)
+        require("private_oauth_to_deepseek" not in body, "deepseek_reasoning_replayed")
+        if not oauth:
+            require("private_oauth_seed" not in body and "encrypted_content" not in body
+                    and not any(item.get("type") == "reasoning" for item in items), "oauth_ciphertext_replayed")
+        self.seen.append(step)
+        self.next = "idle"
+        return result(req["model"], "GATEB_" + step, private="private_" + step)
+
+    def run(self, cmd, sql, provider, restart, until, report, gateway):
+        report.update(stage="device_login", loopback_requests=self.seen)
+        login = cmd("provider", "login", "--label", "gateb-oauth")
+        require(login["status"] == "committed", "login_commit")
+        profiles = cmd("provider", "list")["providers"]
+        oauth, = [p for p in profiles if p["protocol"] == "chatgpt_oauth"]
+        require(not oauth.get("baseUrl") and oauth["id"] != provider, "oauth_profile")
+        refresh = cmd("provider", "models", "refresh", oauth["id"])["status"]
+        require(refresh["source"] == "remote" and refresh["modelCount"] == 1
+                and "oauth_models" in self.seen, "oauth_catalog")
+        report["completed"].append("oauth_login_catalog")
+        receipt = cmd("session", "spawn", "--provider", oauth["id"], "--model", SMALL, "--reasoning-effort", "low",
+                      "--request-user-input-mode", "no_question", "--cwd", "gateb:" + str(self.work))
+        agent = int(receipt["root_agent_id"])
+        require(agent == 1 and not receipt["submitted"], "oauth_session")
+        target = ("--agent", str(agent))
+
+        def ready():
+            state = cmd("agent", "status", *target)
+            require(not state["has_error"], "handoff_agent_error")
+            return (state["provider_id"] == destination and state["model"] == model
+                    and state["reasoning_effort"] == "low" and not state["running"])
+
+        def history():
+            return sql(f"""SELECT payload_json::jsonb #>> '{{content,0,text}}' FROM agent_commits
+                WHERE agent_id={agent} AND type='assistant_message_final' ORDER BY commit_index,ordinal"""
+                       ).decode().splitlines()
+
+        answers = []
+        for index, step in enumerate(self.steps):
+            report["stage"] = step
+            destination, model = (provider, FLASH) if index == 1 else (oauth["id"], SMALL)
+            if index:
+                cmd("agent", "config", "set", *target, "--provider", destination, "--model", model,
+                    "--reasoning-effort", "low")
+            until(ready)
+            self.next = step
+            cmd("agent", "submit", *target, "--message", self.submission(step))
+            answers.append("GATEB_" + step)
+            until(lambda: ready() and step in self.seen and history() == answers, self.timeout)
+            report["completed"].append(step)
+        report["stage"] = "oauth_restart"
+        restart()
+        until(ready)
+        require({"oauth_usage", "oauth_profile"}.issubset(self.seen), "oauth_account_calls")
+        require(history() == answers and [s for s in self.seen if s in self.steps] == list(self.steps),
+                "oauth_restart_history")
+        reasons = sql(f"""SELECT payload_json::jsonb #>> '{{item,encrypted_content}}',
+                 payload_json::jsonb #>> '{{item,content,0,text}}' FROM agent_commits
+                 WHERE agent_id={agent} AND type='reasoning' ORDER BY commit_index,ordinal""").decode().splitlines()
+        require(reasons == ["private_oauth_seed|", "|private_oauth_to_deepseek", "private_deepseek_to_oauth|"],
+                "private_reasoning_storage")
+        report["completed"].extend(["private_state_isolation", "oauth_restart_history"])
 
 
 if __name__ == "__main__":

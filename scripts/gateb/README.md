@@ -30,6 +30,12 @@ uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
 5. 两次目标回读均由本机合成对端以临时实例的 `agent sql --stdin` 执行实际指引中的查询，再按 `(commit_index, ordinal)` 读取原 `read_media` 的图片及 `detail`。恢复后再重启并继续，检查新标记各一次、旧正文和工具不重新装入，原工具记录一份、接手和续跑答复各一份。这证明只读入口和目标请求可用，不是外部模型自主调用工具的证据。
 6. 在同一合成会话继续切回 CodexApi，检查目标首包带有 DeepSeek 的续跑答复且未装回旧长文。再由本机 ACP 生成新长文并直接切到 DeepSeek，核对普通全量回放携带前序答复和 ACP 长文。两个方向都核对新输入一次、无跨协议游标、答复各落库一次，原工具仍只有一条。
 
+### 同一会话的 ChatGPT OAuth ↔ DeepSeek 首包
+
+将示例末尾换为 `--stage session --synthetic --oauth-switch`。classpath 需包含同版 `:app-cloud-backend:compileTestKotlin` 生成的 test/main classes 及运行依赖。只有该模式用 `GateBOAuthBackend` 启动临时服务；生产 `user init`、Native CLI、Provider 仓储和模型 HTTP 客户端沿用正常入口。设备码由 `FixtureLogin` 合成，目录、账户用量、个人资料、Responses 全部访问本机回环。此模式拒绝正式账本和中继参数。
+
+同一根 Agent 先在 OAuth 生成含模拟密文的历史，切入 Flash，再切回 OAuth。每次提交前等待配置生效，按目标地址、认证头、模型和消息顺序检查三个实际 POST。两次切换均检查旧可见历史和新输入各一次、无跨协议游标或私有推理，再核对终态、重启后的答复和三条推理记录。该模式只验证合成身份的本地 HTTP SSE 接手，不代表真实账号授权、外部模型或 WS 行为。
+
 ### 已有跨协议复现入口
 
 复用已有 Kotlin 入口，不对 OAuth、CodexApi 或 ACP 发真实请求。按需只选下列场景；`--synthetic` 的通过不代替它们：

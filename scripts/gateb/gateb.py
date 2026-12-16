@@ -334,6 +334,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body, content_type = self.exchange()
             self.send_response(getattr(self, "status", 200))
+            if hasattr(self, "turn_state"):
+                self.send_header("x-codex-turn-state", self.turn_state)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -347,18 +349,36 @@ class Handler(BaseHTTPRequestHandler):
     def exchange(self):
         relay = self.server
         relay.check()
-        if relay.stage == "journey" and relay.synthetic and self.path.startswith("/codex/"):
+        oauth = relay.stage == "journey" and relay.synthetic and getattr(relay, "oauth_switch", False)
+        if oauth:
+            require("x-codex-turn-state" not in self.headers, "reused_turn_state")
+            if self.path.startswith(("/oauth/", "/account/")):
+                require(self.headers.get_all("Authorization") == ["Bearer access"]
+                        and self.headers.get_all("ChatGPT-Account-Id") == ["account"]
+                        and self.headers.get("originator"), "oauth_headers")
+                if self.command == "GET":
+                    return relay.journey.get(self.path), "application/json"
+                require(self.path == "/oauth/responses", "oauth_endpoint")
+                self.turn_state = "fixture-oauth-state"
+            elif self.command == "POST":
+                self.turn_state = "fixture-deepseek-state"
+        if relay.stage == "journey" and relay.synthetic and self.path.startswith("/oauth/" if oauth else "/codex/"):
             import gzip
-            require(self.headers.get_all("Authorization") == ["Bearer " + relay.journey.ticket], "codex_route")
+            if not oauth:
+                require(self.headers.get_all("Authorization") == ["Bearer " + relay.journey.ticket], "codex_route")
             if (self.command, self.path) == ("GET", "/codex/models"):
                 return relay.journey.catalog(), "application/json"
-            require((self.command, self.path) == ("POST", "/codex/responses"), "codex_endpoint")
+            require(self.command == "POST" and self.path in ("/codex/responses", "/oauth/responses"), "codex_endpoint")
             size = int(self.headers["Content-Length"])
             require(0 < size <= MAX_REPLY, "codex_size")
             body = self.rfile.read(size)
             if self.headers.get("Content-Encoding") == "gzip":
                 body = gzip.decompress(body)
-            self.status, mime, data = relay.journey.reply(json.loads(body, object_pairs_hook=unique))
+            request = json.loads(body, object_pairs_hook=unique)
+            if oauth:
+                self.status, mime, data = relay.journey.reply(request, oauth=True)
+            else:
+                self.status, mime, data = relay.journey.reply(request)
             return data, mime
         case = relay.case if relay.stage == "search" else relay.stage
         scope = "shared" if case == "journey" else route(case)
@@ -459,6 +479,8 @@ def stop(proc):
 
 
 def run(opts, stack):
+    require(not opts.oauth_switch or (opts.synthetic and opts.stage == "session" and not opts.product
+            and not opts.text_evidence and opts.resume_at == "media"), "oauth_switch_synthetic_session_only")
     if opts.synthetic:
         require(opts.remaining_fen is None and not opts.confirm_peak_rates and not opts.approved_gate_b,
                 "synthetic_has_no_budget")
@@ -481,6 +503,7 @@ def run(opts, stack):
            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh"}
     relay = Relay((HOST, 0), Handler)
     relay.synthetic = opts.synthetic
+    relay.oauth_switch = opts.oauth_switch
     relay.product = opts.product
     relay.text_evidence = opts.text_evidence
     require(not opts.text_evidence or (opts.stage == "session" and opts.resume_at in ("media", "manual", "retry")
@@ -492,7 +515,7 @@ def run(opts, stack):
         import synthetic
         relay.tickets = {key: "synthetic-" + secrets.token_hex(24) for key in scopes(plan)}
         relay.forward = synthetic.local
-        relay.journey = synthetic.Journey(work)
+        relay.journey = synthetic.OAuthSwitch(work) if opts.oauth_switch else synthetic.Journey(work)
         relay.record = lambda balance: None
         relay.budget = sum(cap for _, cap in LIMIT.values())
     else:
@@ -575,6 +598,8 @@ def run(opts, stack):
         config.update(KODEX_PG_RO_USER="gateb_ro", KODEX_PG_RO_PASSWORD=ropass)
     login = (password + "\n").encode()
     call(backend + ["user", "init", "--username", "gateb", "--password-stdin"], login, config)
+    if opts.oauth_switch:
+        backend[-1:] = ["io.github.stream29.kodex.app.cloudbackend.GateBOAuthBackend", str(relay.server_port)]
     def backend_ready():
         check()
         conn = HTTPConnection(HOST, app, timeout=2)
@@ -668,14 +693,15 @@ def run(opts, stack):
     call(cli + ["settings", "set", "--stdin"], json.dumps(settings).encode())
     verify_context(cmd("settings", "get"))
     do_llm = "session" in plan
-    first_message = do_llm and not opts.product and not opts.text_evidence
+    first_message = do_llm and not opts.product and not opts.text_evidence and not opts.oauth_switch
     if first_message:
         relay.stage = REPORT["stage"] = "session"
-    result = cmd("session", "spawn", "--provider", provider, "--model", FLASH,
-                 "--reasoning-effort", "low", "--cwd", "gateb:" + str(work),
-                 "--request-user-input-mode", "no_question", *(["--message", PROMPT] if first_message else []))
-    agent = int(result["root_agent_id"])
-    require(agent == 1 and result["submitted"] == first_message, "spawn_receipt")
+    if not opts.oauth_switch:
+        result = cmd("session", "spawn", "--provider", provider, "--model", FLASH,
+                     "--reasoning-effort", "low", "--cwd", "gateb:" + str(work),
+                     "--request-user-input-mode", "no_question", *(["--message", PROMPT] if first_message else []))
+        agent = int(result["root_agent_id"])
+        require(agent == 1 and result["submitted"] == first_message, "spawn_receipt")
     if first_message:
         def committed():
             state = cmd("agent", "status", "--agent", str(agent))
@@ -712,6 +738,7 @@ def run(opts, stack):
 
         relay.stage = REPORT["stage"] = "journey"
         relay.journey.run(cmd, sql, provider, restart, until, REPORT, gateway)
+        relay.check()
         relay.stage = "closed"
     if "search" not in plan:
         return
@@ -773,6 +800,7 @@ def main():
     mode.add_argument("--approved-gate-b", action="store_true", help="Only after explicit approval of #12")
     parser.add_argument("--product", action="store_true", help="Forward isolated product bodies using ThinkPad")
     parser.add_argument("--text-evidence", action="store_true", help="Independent text-only consumption journey")
+    parser.add_argument("--oauth-switch", action="store_true", help="Loopback OAuth/DeepSeek handoff only")
     parser.add_argument("--resume-at", choices=("media", "pro", "flash", "manual", "automatic", "retry"),
                         default="media", help="Use loopback fixtures for completed steps before this one")
     parser.add_argument("--remaining-fen", type=int)
