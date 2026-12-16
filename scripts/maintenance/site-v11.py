@@ -379,13 +379,43 @@ def manifest(jar, release):
         core = data["targets"]["macos-arm64"]["core"]
         require(core["path"] == f"/downloads/cli/kodex-core-{release}-macos-arm64",
                 "Unexpected launcher core path")
-        require(len(bytes.fromhex(core["sha256"])) == 32,
-                "Invalid CLI core digest")
+        require(len(core["sha256"]) == 64 and all(c in "0123456789abcdef" for c in core["sha256"])
+                and type(core["size"]) is int and core["size"] > 0, "Invalid CLI core metadata")
         return data
 
 
 def bootstrap(plist):
     sp.run([WATCH["LAUNCHCTL"], "bootstrap", WATCH["DOMAIN"], plist], check=True)
+
+
+def verify_selected_core(launcher, env, core):
+    # Ask the stable launcher which origin mapping it would use with these exact
+    # options. A cached digest is only a selector: hash the executable itself.
+    status = sp.check_output([launcher, "launcher", "status"], text=True, env=env)
+    cache = Path(env["KODEX_CACHE_DIR"])
+    fields = status.splitlines()
+    for name, value in (("cache", str(cache)), ("backend_url", env["KODEX_BACKEND_URL"]),
+                        ("core_sha256", core["sha256"])):
+        require([s for s in fields if s.startswith(name + ":")] == [f"{name}: {value}"],
+                "Launcher selection mismatch: " + name)
+    image = cache / "bin" / core["sha256"] / "kodex-core"
+    require(image.is_absolute() and image.resolve(strict=True) == cache.resolve(strict=True) / image.relative_to(cache)
+            and image.is_file() and os.access(image, os.X_OK), "Unexpected launcher core path")
+    before = image.stat()
+    require(before.st_size == core["size"], "Raw CLI core size mismatch")
+    sha = digest(image)
+    after = image.stat()
+    require(os.path.samestat(before, after) and before.st_mtime_ns == after.st_mtime_ns
+            and after.st_size == core["size"] and sha == core["sha256"], "Raw CLI core SHA-256 mismatch")
+    return dict(path=str(image), size=after.st_size, sha256=sha)
+
+
+def update_core(launcher, env, expected):
+    core = expected["targets"]["macos-arm64"]["core"]
+    output = sp.check_output([launcher, "launcher", "update", "--backend-url", env["KODEX_BACKEND_URL"]],
+                             text=True, env=env)
+    require(output.split() == [expected["version"], core["sha256"]], "CLI core mismatch")
+    return verify_selected_core(launcher, env, core)
 
 
 def verify_backend(expected):
@@ -395,18 +425,18 @@ def verify_backend(expected):
             break
         except ConnectionRefusedError:
             time.sleep(1)
-    release = expected["version"]
     require(ready["status"] == "ready" and ready["business_protocol"] == expected["business_protocol"] and
             all(ready[key] is True for key in ("postgres", "redis", "turn_wakeup_worker")), "Not ready")
     require(WATCH["maintenance_json"](config, "/downloads/cli/manifest.json") == expected,
             "Live manifest differs from pinned JAR")
     launcher = config["launcher"]
     env = WATCH["launcher_env"](config)
-    output = sp.check_output([launcher, "launcher", "update", "--backend-url", env["KODEX_BACKEND_URL"]],
-                             text=True, env=env)
-    require(output.split() == [release, expected["targets"]["macos-arm64"]["core"]["sha256"]],
-            "CLI core mismatch")
+    # Only a new cache establishes that the gate actually serves the core.
+    with tempfile.TemporaryDirectory(dir=WINDOW, prefix="download-") as empty:
+        downloaded = update_core(launcher, dict(env, KODEX_CACHE_DIR=empty), expected)
+    selected = update_core(launcher, env, expected)
     sp.run([launcher, "--help"], env=env, check=True, stdout=sp.DEVNULL)
+    return dict(empty_cache_download=downloaded, service_cache=selected)
 
 
 def recover(pair):
@@ -489,10 +519,10 @@ def activate(phase):
         marker.flush()
         os.fsync(marker.fileno())
     bootstrap(config["backend_plist"])
-    verify_backend(expected)
+    cli = verify_backend(expected)
     sp.run(config["verify_closed"], check=True)
     write("backend-verified.json", dict(freeze=FREEZE, action=phase, version=expected["version"],
-                                       protocol=expected["business_protocol"], generations=generations))
+                                       protocol=expected["business_protocol"], generations=generations, cli=cli))
     Path("gate-restart-closed").write_text(FREEZE)
 
 

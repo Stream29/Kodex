@@ -72,7 +72,13 @@ def launcher_env(config):
             for line in proxies.splitlines()):
         raise ValueError("Require direct maintenance access without system proxies or PAC")
     env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
-    env.update(NO_PROXY="*", no_proxy="*", KODEX_BACKEND_URL=maintenance_origin(config))
+    cache = Path(config["launcher_cache"])
+    if not cache.is_absolute() or not cache.is_dir():
+        raise ValueError("Pin the existing absolute daemon launcher cache")
+    for name in ("KODEX_LAUNCHER_FORCE_UPDATE", "KODEX_LAUNCHER_RETRIED", "KODEX_LAUNCHER_RETRY_BACKEND_URL"):
+        env.pop(name, None)
+    env.update(NO_PROXY="*", no_proxy="*", KODEX_BACKEND_URL=maintenance_origin(config),
+               KODEX_CACHE_DIR=str(cache), KODEX_NO_AUTO_UPDATE="1")
     return env
 
 
