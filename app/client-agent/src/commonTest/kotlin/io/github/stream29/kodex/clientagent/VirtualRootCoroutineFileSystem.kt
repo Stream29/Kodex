@@ -42,7 +42,11 @@ internal class VirtualRootCoroutineFileSystem(
         val exists: Boolean,
     )
 
-    suspend fun toHostPath(path: Path): Path = locate(path).hostPath
+    suspend fun toHostPath(path: Path): Path {
+        val located = locate(path)
+        if (!located.exists) throw FileNotFoundException("Virtual path does not exist: $path")
+        return located.hostPath
+    }
 
     override suspend fun exists(path: Path): Boolean = locate(path).exists
 
@@ -141,10 +145,13 @@ internal class VirtualRootCoroutineFileSystem(
         } else {
             if (matchedLogical.isEmpty()) "/" else "/${matchedLogical.joinToString("/")}"
         }
+        val exists = allMatched && delegate.metadataOrNull(current) != null
         return LocatedPath(
-            hostPath = current,
+            // The listing can mix the host's canonical drive path with slash-separated
+            // child names. Resolve only matched entries, preserving virtual case rules.
+            hostPath = if (exists) delegate.resolve(current) else current,
             virtualPath = Path(virtualText),
-            exists = allMatched && delegate.metadataOrNull(current) != null,
+            exists = exists,
         )
     }
 

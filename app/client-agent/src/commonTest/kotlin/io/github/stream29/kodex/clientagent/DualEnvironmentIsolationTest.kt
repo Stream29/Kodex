@@ -125,12 +125,16 @@ class DualEnvironmentIsolationTest {
                 server.dispatch(envLinux, scanLinux1Call, EnvironmentOperation.ScanEnvironmentContext("/workspace/app"))
                 server.dispatch(envWin, scanWin1Call, EnvironmentOperation.ScanEnvironmentContext("/workspace/app"))
 
-                val scanLinux1 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanLinux1Call).outcome).result,
-                )
-                val scanWin1 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanWin1Call).outcome).result,
-                )
+                suspend fun awaitScan(id: ExecutionCallId): EnvironmentOperationResult.EnvironmentContextScanned {
+                    val outcome = server.awaitResult(id).outcome
+                    val failure = outcome as? EnvironmentCallOutcome.ToolError
+                    val success = assertIs<EnvironmentCallOutcome.Succeeded>(
+                        outcome, "Context discovery $id: ${failure?.code} ${failure?.message}",
+                    )
+                    return assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(success.result)
+                }
+                val scanLinux1 = awaitScan(scanLinux1Call)
+                val scanWin1 = awaitScan(scanWin1Call)
                 assertEquals("/workspace/app", scanLinux1.canonicalWorkingDirectory)
                 assertEquals("\\workspace\\app", scanWin1.canonicalWorkingDirectory)
                 assertTrue(scanLinux1.files.any { "linux-deploy" in it.path && "win-build" !in it.path })
@@ -158,9 +162,7 @@ class DualEnvironmentIsolationTest {
                     scanLinux2Call,
                     EnvironmentOperation.ScanEnvironmentContext("/workspace/app"),
                 )
-                val scanLinux2 = assertIs<EnvironmentOperationResult.EnvironmentContextScanned>(
-                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(scanLinux2Call).outcome).result,
-                )
+                val scanLinux2 = awaitScan(scanLinux2Call)
                 assertEquals(scanLinux1.files.size, scanLinux2.files.size)
                 assertTrue(scanLinux2.files.any { it.content == "LINUX_PROJECT_AGENTS_MD_V2" })
             } finally {
