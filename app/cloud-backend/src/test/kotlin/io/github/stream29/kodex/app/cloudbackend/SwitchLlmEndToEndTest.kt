@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
@@ -36,17 +35,14 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -256,9 +252,8 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val responsesDone = CompletableDeferred<Unit>()
         val fixture = stack()
         withTimeout(60.seconds) {
-            withDualCloudBackend(fixture, adminPool = adminPool(), acpPeer = peer, clientB = {
-                mockOpenAiClient {
-                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+            withDualCloudBackend(fixture, adminPool = adminPool(), enableReadOnlyPool = true, acpPeer = peer, clientB = {
+                mockCloudTurnClient {
                     createResponse {
                         responsesDone.complete(Unit)
                         val message = ResponseItem.Message(
@@ -280,7 +275,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, source)
                 val acp = storage.getSettingsAt(0)
                 val responses = AgentProviderConfig.Responses(
-                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), OpenAiModelId("test-model"),
+                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), CloudTurnTestModel,
                 )
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     suspend fun idle(id: AgentId) = ctx.nodeB.turnStore.awaitSwitchIdle(id)
@@ -332,12 +327,8 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         listOf(StableContinuationInvalid("fork")),
                         historicalStorage.at(acpBoundary - 1).filterIsInstance<StableContinuationInvalid>(),
                     )
-                    // The dual-node fixture has no SQL pool; give the SQL service a read-only pool
-                    // against the same isolated schema without provisioning a cluster-wide role.
-                    val creds = PostgresCredentials(fixture.pgUser, fixture.pgPassword)
-                    openBoundedReadOnlyCopy(ctx.database, creds, readOnlyCredentials = creds).use { sqlDb ->
-                        val sql = PostgresBackendAgentSqlService(sqlDb, sqlDb.ioDispatcher)
-                        sql.expectFresh(source, "work later reverted", retainsResponses = true)
+                    with(PostgresBackendAgentSqlService(ctx.database, ctx.database.ioDispatcher)) {
+                        expectFresh(source, "work later reverted", retainsResponses = true)
                         val fullBoundary = storage.latestIndex()
                         val full = HttpClient(CIO).use { http ->
                             val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
@@ -349,15 +340,15 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                             listOf(StableContinuationInvalid("fork")),
                             PostgresAgentStorage(ctx.database, full).at(fullBoundary).filterIsInstance<StableContinuationInvalid>(),
                         )
-                        sql.expectFresh(historical, "continue historical fork", retainsResponses = false)
-                        sql.expectFresh(full, "continue full fork", retainsResponses = true)
+                        expectFresh(historical, "continue historical fork", retainsResponses = false)
+                        expectFresh(full, "continue full fork", retainsResponses = true)
 
                         val epoch = storage.currentHead().revertClock
                         api.turns.revertTo(source, TurnControlRequests.RevertTo(UUID.randomUUID().toString(), epoch, acpBoundary))
                         ctx.nodeB.turnStore.awaitQueueDrain(source)
                         assertTrue(storage.cacheNonce() > epoch.value)
                         assertEquals(acpBoundary - 1, storage.latestIndex())
-                        sql.expectFresh(source, "continue reverted source", retainsResponses = false)
+                        expectFresh(source, "continue reverted source", retainsResponses = false)
                     }
                 }
             }
@@ -390,8 +381,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val summaries = AtomicInteger()
         withTimeout(60.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
-                mockOpenAiClient {
-                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                mockCloudTurnClient {
                     createResponse {
                         summaries.incrementAndGet()
                         flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, "Responses target summary"))
@@ -424,7 +414,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     api.turns.clearPending(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), storage.currentHead().revertClock))
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
                 }
-                val responses = ctx.switch(id, AgentProviderConfig.Responses(provider, OpenAiModelId("test-model")))
+                val responses = ctx.switch(id, AgentProviderConfig.Responses(provider, CloudTurnTestModel))
                 val failed = storage.acpHistory().single { (it.commit as? StableAcpToolCall)?.toolCallId == "offline-tool" }
                 assertEquals("failed", assertIs<StableAcpToolCall>(failed.commit).status)
                 assertTrue(failed.index > beforeResponses)
@@ -452,8 +442,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val responsesCalls = AtomicInteger()
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
-                mockOpenAiClient {
-                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                mockCloudTurnClient {
                     createResponse {
                         responsesCalls.incrementAndGet()
                         error("An execution switch must not sample Responses")
@@ -628,7 +617,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val cwd = storage.getSettingsAt(0).cwd
                 val responses = AgentProviderConfig.Responses(
-                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), OpenAiModelId("test-model"),
+                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), CloudTurnTestModel,
                 )
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     fun question(id: String) = RequestUserInputArgs(listOf(RequestUserInputQuestion(id, "Fixture", "Choose a value")))
@@ -695,7 +684,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = ControlledAcpPeer()) { ctx ->
                 val provider = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId())
-                val original = AgentProviderConfig.Responses(provider, OpenAiModelId("test-model"))
+                val original = AgentProviderConfig.Responses(provider, CloudTurnTestModel)
                 val id = createInitializedUnopenedRootAgent(ctx, runner = AgentRunnerSettings.Responses(original))
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val settings = storage.getSettingsAt(0)
@@ -941,8 +930,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         val responsesRequests = Channel<ResponsesApiRequest>(Channel.UNLIMITED)
         withTimeout(50.seconds) {
             withDualCloudBackend(stack(), adminPool = adminPool(), acpPeer = peer, clientB = {
-                mockOpenAiClient {
-                    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                mockCloudTurnClient {
                     createResponse { request ->
                         responsesRequests.send(request)
                         val message = ResponseItem.Message(
@@ -962,7 +950,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val acpSettings = storage.getSettingsAt(0)
                 val responses = AgentProviderConfig.Responses(
-                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), OpenAiModelId("test-model"),
+                    checkNotNull(ctx.nodeB.services.providerStore.defaultLlmProviderId()), CloudTurnTestModel,
                 )
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     // 1) Active ACP prompt wins naturally with end_turn while a switch to Responses is queued:

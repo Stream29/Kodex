@@ -43,7 +43,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 
 val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("CLI search and image use global routing for operators and verified Agent context for live Agent CLI callers") {
+    suspend fun verifyProviderTools(registry: AgentCliCredentialRegistry) {
         val calls = ConcurrentLinkedQueue<Pair<AgentId?, String>>()
         val backend = object : CliCoreBackend by FakeCliCoreBackend() {
             override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse {
@@ -60,7 +60,6 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
             }
         }
         val cliHost = AgentCliHostKey(AgentId(42), "current", EnvironmentId("dev"), ConnectionGeneration(1L))
-        val registry = AgentCliCredentialRegistry()
         val cliToken = registry.issue(cliHost).plaintextToken
         val now = Clock.System.now()
         val operator = DeviceTokenRecord("operator-id", "Operator", createdAt = now)
@@ -142,6 +141,12 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
             }
         } finally {
             server.stop(100, 1_000)
+        }
+    }
+
+    test("CLI search and image use global routing for operators and verified Agent context for live Agent CLI callers") {
+        withIsolatedRedisNamespaces(prefix = "provider-tools") { redis, ns ->
+            verifyProviderTools(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
         }
     }
 }

@@ -13,8 +13,10 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.clientagent.DefaultClientAgentExecutor
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -67,7 +69,10 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                     stack,
                     clientB = {
                         mockOpenAiClient {
-                            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                            fetchModelCatalog {
+                                val model = BuiltInModelCatalog.first().copy(slug = OpenAiModelId("test-model"))
+                                OpenAiModelCatalogFetchResult.Success(ModelsResponse(BuiltInModelCatalog + model))
+                            }
                             createResponse { request ->
                                 prompts.send(request.input.filterIsInstance<ResponseItem.Message>()
                                     .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }
@@ -199,11 +204,11 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                         bridge.provideRemoteContext(id, binding, AgentContextSourceSettings()),
                                     ).documents)
                                     userRules.writeText("x".repeat(257 * 1024))
-                                    val scanFailure = assertFailsWith<IllegalStateException> {
-                                        bridge.provideRemoteContext(id, binding, AgentContextSourceSettings())
-                                    }
-                                    assertContains(scanFailure.message.orEmpty(), "FAILED_TOOL_ERROR")
-                                    assertContains(scanFailure.message.orEmpty(), "exceeds max byte count")
+                                    val truncated = assertIs<RemoteContextScan.Available>(
+                                        bridge.provideRemoteContext(id, binding, AgentContextSourceSettings()),
+                                    )
+                                    assertTrue(truncated.truncated)
+                                    assertTrue(truncated.documents.isEmpty(), "Oversized rules must not be partially passed to the provider")
                                     assertTrue(userRules.delete())
                                     assertIs<RemoteContextScan.Offline>(
                                         CloudEnvironmentRuntimeBridge().provideRemoteContext(id, binding, AgentContextSourceSettings()),

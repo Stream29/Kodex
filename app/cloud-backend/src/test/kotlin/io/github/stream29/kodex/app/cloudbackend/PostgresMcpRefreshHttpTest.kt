@@ -15,7 +15,6 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.request.post
@@ -60,7 +59,7 @@ val postgresMcpRefreshHttpTest by testSuite(compartment = { CloudStorageConcurre
         withTimeout(60.seconds) {
             withIsolatedCloudStorage(adminPool(), redis(), prefix = "mcp_refresh") { lease ->
                 withRefreshPeer { origin, active ->
-                    val db = PostgresUnifiedSettingsPersistence(lease.database)
+                    val db = PostgresUnifiedSettingsPersistence(lease.database, lease.redis, lease.commandAdmissionNamespace)
                     val initial = Initialized(
                         client = McpOAuthClient(clientId = "fixture"),
                         resolvedAuthorizationEndpoint = "$origin/authorize",
@@ -135,10 +134,10 @@ val postgresMcpRefreshHttpTest by testSuite(compartment = { CloudStorageConcurre
 private suspend fun IsolatedCloudStorageLease.refreshReplica(
     results: MutableList<Long?>,
     beforeRefreshSave: suspend (Long) -> Unit,
-): McpClientState = RedisPubSubBus(redis).use { bus ->
-    val pg = PostgresUnifiedSettingsPersistence(database, redis, bus, commandAdmissionNamespace)
+): McpClientState {
+    val pg = PostgresUnifiedSettingsPersistence(database, redis, commandAdmissionNamespace)
     val bridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = redis)
-    withBackendServicesWithPersistence(
+    return withBackendServicesWithPersistence(
         settingsPersistence = object : UnifiedSettingsPersistence by pg {
             override suspend fun save(value: UnifiedSettings): Long? {
                 if (currentCoroutineContext()[RefreshClaim] == null) return pg.save(value)

@@ -9,6 +9,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -512,10 +514,15 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { Cloud
                             flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-${requests.size}", endTurn = true)))
                         }
                     }.use { client ->
-                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
+                        val provider = ProviderExecutionTarget(
+                            "test-provider", ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2,
+                        )
+                        val config = ProviderCatalogConfig(provider.providerId, provider.target)
+                        ownedProviderModelCatalog(client, config = config).use { catalog ->
                             val baseDeps = KodexAgentDependencies(
                                 client = client,
                                 modelCatalog = catalog,
+                                providerResolver = { id -> provider.takeIf { it.providerId == id } },
                                 contextSettings = TestAgentContextSettings,
                                 turnStore = turnStore,
                                 remoteContextProvider = { _, _, _ -> RemoteContextScan.Available(emptyList()) },
@@ -529,7 +536,7 @@ val environmentShellRepositoryAndResolverTest by testSuite(compartment = { Cloud
                             )
                             try {
                                 val sessions = persistence.sessionRepository as PostgresKodexSessionRepository
-                                val providerCfg = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
+                                val providerCfg = AgentProviderConfig.Responses(provider.providerId, OpenAiModelId("test-model"))
                                 val cwd = AgentCwd(targetEnv.value, "/work")
                                 val agentId = sessions.create(cwd, providerCfg)
                                 val storage = checkNotNull(sessions.getAgentStorage(agentId)) as MutableKodexAgentStorage

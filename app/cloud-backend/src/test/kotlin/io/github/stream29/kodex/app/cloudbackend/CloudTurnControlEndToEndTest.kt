@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -78,16 +79,21 @@ import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.test.MockOpenAiClientBuilder
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
@@ -124,6 +130,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.emitAll
@@ -176,15 +183,29 @@ internal data class DualCloudContext(
     val redis: SharedRedisClient,
 )
 
+internal val CloudTurnTestModel = OpenAiModelId("test-model")
+internal fun mockCloudTurnClient(
+    models: List<OpenAiModelId> = listOf(CloudTurnTestModel, OpenAiModelId("changed")),
+    block: MockOpenAiClientBuilder.() -> Unit = {},
+): OpenAiClient = mockOpenAiClient {
+    val catalog = ModelsResponse(models.map { model ->
+        ModelInfo(
+            slug = model,
+            displayName = model.value,
+            defaultReasoningLevel = ReasoningEffort.Medium,
+            supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "Standard")),
+            contextWindow = 272_000L,
+        )
+    })
+    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(catalog) }
+    block()
+}
+
 internal suspend fun withDualCloudBackend(
     stack: ManagedTwoPieceStack,
     adminPool: CloudPostgresAdminPool? = null,
-    clientA: () -> OpenAiClient = {
-        mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
-    },
-    clientB: () -> OpenAiClient = {
-        mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } }
-    },
+    clientA: () -> OpenAiClient = { mockCloudTurnClient() },
+    clientB: () -> OpenAiClient = { mockCloudTurnClient() },
     turnLeaseTtlMs: Long = 5_000L,
     turnClaimTtlMs: Long = 10_000L,
     enableWakeupWorkerA: Boolean = false,
@@ -203,6 +224,7 @@ internal suspend fun withDualCloudBackend(
     beforeDrainSessionsB: suspend () -> Unit = {},
     daemonExecutorB: (CoroutineScope.() -> io.github.stream29.kodex.clientagent.ClientAgentExecutor)? = null,
     enableSessionTitles: Boolean = false,
+    enableReadOnlyPool: Boolean = false,
     block: suspend CoroutineScope.(DualCloudContext) -> Unit,
 ) {
     withCloudStorageSlot("dual-cloud") {
@@ -211,11 +233,14 @@ internal suspend fun withDualCloudBackend(
                 adminPool = adminPool,
                 postgres = stack.postgres,
                 schemaPrefix = "turn_505",
-                enableReadOnlyPool = false,
+                enableReadOnlyPool = enableReadOnlyPool,
                 maxAppPoolSize = 8,
                 initializeSchema = { database ->
                     withContext(Dispatchers.IO) {
                         ensureKodexPostgresSchema(database)
+                        if (enableReadOnlyPool) {
+                            grantReadOnlySqlRole(database, stack.postgres.roUser, enforceReadOnlyRole = false)
+                        }
                     }
                 },
             ) { database, _ ->
@@ -283,21 +308,21 @@ internal suspend fun withDualCloudBackend(
                                             ).use { wakeupsB ->
                                                 val bridgeA = CloudEnvironmentRuntimeBridge(
                                                     dispatcher = database.ioDispatcher,
-                                                    sharedRedis = redisA.takeIf { enableSessionTitles },
+                                                    sharedRedis = redisA,
                                                 )
                                                 val bridgeB = CloudEnvironmentRuntimeBridge(
                                                     dispatcher = database.ioDispatcher,
-                                                    sharedRedis = redisB.takeIf { enableSessionTitles },
+                                                    sharedRedis = redisB,
                                                 )
                                                 val titleSettings = SessionTitleSettings(providerId = provider.id.takeIf { enableSessionTitles })
                                                 var acpBridgesA: AcpBridgeRegistry? = null
                                                 var acpBridgesB: AcpBridgeRegistry? = null
                                                 withBackendServicesWithPersistence(
-                                                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
+                                                    settingsPersistence = PostgresUnifiedSettingsPersistence(database, redisA, namespaces.commandAdmissionNamespace),
                                                     defaults = defaultBackendSettings().copy(
                                                         sessionTitle = titleSettings,
                                                         newSession = KodexNewSessionSettings(
-                                                            providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model")),
+                                                            providerConfig = AgentProviderSelection.Responses(provider.id, CloudTurnTestModel),
                                                         ),
                                                     ),
                                                     createLoginClient = { StubOpenAiLoginClient },
@@ -315,11 +340,11 @@ internal suspend fun withDualCloudBackend(
                                                     },
                                                 ) { servicesA ->
                                                     withBackendServicesWithPersistence(
-                                                        settingsPersistence = PostgresUnifiedSettingsPersistence(database),
+                                                        settingsPersistence = PostgresUnifiedSettingsPersistence(database, redisB, namespaces.commandAdmissionNamespace),
                                                         defaults = defaultBackendSettings().copy(
                                                             sessionTitle = titleSettings,
                                                             newSession = KodexNewSessionSettings(
-                                                                providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model")),
+                                                                providerConfig = AgentProviderSelection.Responses(provider.id, CloudTurnTestModel),
                                                             ),
                                                         ),
                                                         createLoginClient = { StubOpenAiLoginClient },
@@ -396,17 +421,24 @@ internal suspend fun withDualCloudBackend(
                                                                     namespaces = namespaces,
                                                                     redis = redisA,
                                                                 )
-                                                                withTrackOneCloudTestDaemon("http://127.0.0.1:${handleA.boundPort}", handleA, TurnControlDaemonId, daemonToken) {
-                                                                    if (acpPeer != null) {
-                                                                        acpPeer.connected(handleB, TurnControlDaemonId, daemonToken) { block(context) }
-                                                                    } else {
-                                                                        withTrackOneCloudTestDaemon(
-                                                                            "http://127.0.0.1:${handleB.boundPort}", handleB,
-                                                                            TurnControlDaemonId, daemonToken, executorFactory = daemonExecutorB,
-                                                                        ) {
-                                                                            block(context)
+                                                                // A owns the only daemon socket; B must discover it through Redis.
+                                                                suspend fun runWhenVisible() = coroutineScope {
+                                                                    withTimeout(15.seconds) {
+                                                                        handleB.environmentHub.environments.first { environments ->
+                                                                            environments.any {
+                                                                                it.environmentId == TurnControlDaemonId && it.status == EnvironmentStatus.Online
+                                                                            }
                                                                         }
                                                                     }
+                                                                    block(context)
+                                                                }
+                                                                if (acpPeer != null) {
+                                                                    acpPeer.connected(handleA, TurnControlDaemonId, daemonToken) { runWhenVisible() }
+                                                                } else {
+                                                                    withTrackOneCloudTestDaemon(
+                                                                        "http://127.0.0.1:${handleA.boundPort}", handleA,
+                                                                        TurnControlDaemonId, daemonToken, executorFactory = daemonExecutorB,
+                                                                    ) { runWhenVisible() }
                                                                 }
                                                             }
                                                         }
@@ -439,7 +471,7 @@ internal suspend fun createInitializedUnopenedRootAgent(
 ): AgentId {
     val boundRunner = runner ?: AgentRunnerSettings.Responses(AgentProviderConfig.Responses(
         providerId = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId()),
-        model = OpenAiModelId("test-model"),
+        model = CloudTurnTestModel,
     ))
     val repoA = ctx.nodeA.services.sessionRepository
     val workspace = AgentCwd(TurnControlDaemonId.value, cwd)
@@ -856,8 +888,7 @@ internal fun assistantFinalFlow(text: String) = flow {
 }
 
 private fun wakeupTestClient(respond: suspend FlowCollector<ResponsesStreamEvent>.(String) -> Unit): OpenAiClient =
-    mockOpenAiClient {
-        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+    mockCloudTurnClient {
         createResponse { request ->
             val prompt = request.input.filterIsInstance<ResponseItem.Message>()
                 .last { it.role == MessageRole.User }
@@ -878,13 +909,11 @@ private suspend fun DualCloudContext.awaitWakeupFinal(agentId: AgentId, text: St
 }
 
 private suspend fun DualCloudContext.awaitWakeupPendingCount(expected: Long) {
-    redis.connectStrings().use { connection ->
-        val commands = connection.async()
-        withTimeout(5.seconds) {
-            while (commands.xpending(namespaces.wakeupStreamKey, namespaces.wakeupConsumerGroup)
-                    .awaitRedisCancellable().count != expected
-            ) delay(20)
-        }
+    val commands = redis.connectStrings().async()
+    withTimeout(5.seconds) {
+        while (commands.xpending(namespaces.wakeupStreamKey, namespaces.wakeupConsumerGroup)
+                .awaitRedisCancellable().count != expected
+        ) delay(20)
     }
 }
 
@@ -1223,8 +1252,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 stack = stack,
                 adminPool = adminPool(),
                 clientB = {
-                    mockOpenAiClient {
-                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                    mockCloudTurnClient {
                         createResponse {
                             flow {
                                 llmCallsB.incrementAndGet()
@@ -1276,7 +1304,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                             it[parentAgentId] = agentId.value
                             it[cwdEnvironment] = TurnControlDaemonId.value
                             it[cwdPath] = "/scenario-1"
-                            it[providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))
+                            it[providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = CloudTurnTestModel)
                         }.single()[AgentsTable.agentId]
                         AgentId(nextId)
                     }
@@ -1313,8 +1341,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 stack = stack,
                 adminPool = adminPool(),
                 clientB = {
-                    mockOpenAiClient {
-                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                    mockCloudTurnClient {
                         createResponse { request ->
                             val attempt = callCount.incrementAndGet()
                             if (attempt == 1) {
@@ -1420,8 +1447,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 stack = stack,
                 adminPool = adminPool(),
                 clientB = {
-                    mockOpenAiClient {
-                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                    mockCloudTurnClient {
                         createResponse {
                             flow {
                                 if (llmCalls.incrementAndGet() > 1) {
@@ -1494,7 +1520,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
     test("Scenario 4: Watchdog recovery clears a crash-leftover tool without dispatching it again") {
         val stack = stackFixture()
         withTimeout(60.seconds) {
-            val recoveredLlmDone = CompletableDeferred<Unit>()
+            val reply = "recovered cleanly"
             val llmCalls = AtomicInteger(0)
 
             withDualCloudBackend(
@@ -1503,21 +1529,10 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 turnLeaseTtlMs = 400L,
                 turnClaimTtlMs = 2_000L,
                 clientB = {
-                    mockOpenAiClient {
-                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
+                    mockCloudTurnClient {
                         createResponse {
                             llmCalls.incrementAndGet()
-                            flow {
-                                val msg = ResponseItem.Message(
-                                    id = ResponseItemId("msg-s4"),
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("recovered cleanly")),
-                                )
-                                emit(ResponsesStreamEvent.OutputItemAdded(0, msg.copy(content = emptyList())))
-                                emit(ResponsesStreamEvent.OutputItemDone(0, msg))
-                                emit(ResponsesStreamEvent.Completed(Response(id = "resp-s4", endTurn = true)))
-                                recoveredLlmDone.complete(Unit)
-                            }
+                            assistantFinalFlow(reply)
                         }
                     }
                 },
@@ -1562,7 +1577,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(1, reconciled)
 
                 // Worker on Node B clears stale pending tool, consumes queued steer, runs LLM, and finishes cleanly.
-                recoveredLlmDone.await()
+                ctx.awaitWakeupFinal(agentId, reply)
                 ctx.nodeA.turnStore.awaitIdle(agentId)
 
                 val postSnap = assertNotNull(inspectPostgresAgentSnapshot(ctx.database, agentId))
@@ -1578,27 +1593,14 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
     test("Scenario 5: AskUser single-Agent admission commits AskUserSnapshot, enqueues Redis Steer, and drives turn") {
         val stack = stackFixture()
         withTimeout(60.seconds) {
-            val llmCompleted = CompletableDeferred<Unit>()
+            val reply = "received ask_user answer"
 
             withDualCloudBackend(
                 stack = stack,
                 adminPool = adminPool(),
                 clientB = {
-                    mockOpenAiClient {
-                        fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
-                        createResponse {
-                            flow {
-                                val msg = ResponseItem.Message(
-                                    id = ResponseItemId("msg-s5"),
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("received ask_user answer")),
-                                )
-                                emit(ResponsesStreamEvent.OutputItemAdded(0, msg.copy(content = emptyList())))
-                                emit(ResponsesStreamEvent.OutputItemDone(0, msg))
-                                emit(ResponsesStreamEvent.Completed(Response(id = "resp-s5", endTurn = true)))
-                                llmCompleted.complete(Unit)
-                            }
-                        }
+                    mockCloudTurnClient {
+                        createResponse { assistantFinalFlow(reply) }
                     }
                 },
             ) { ctx ->
@@ -1628,7 +1630,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 )
 
                 // Consumes the steer, commits event_ask_user in PG, runs LLM, and finishes.
-                llmCompleted.await()
+                ctx.awaitWakeupFinal(agentId, reply)
                 ctx.nodeB.turnStore.awaitIdle(agentId)
 
                 val askCommits = directStorage.getFirstCommitsIn(

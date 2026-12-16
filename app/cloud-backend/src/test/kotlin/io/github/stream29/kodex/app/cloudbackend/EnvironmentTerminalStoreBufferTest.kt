@@ -61,13 +61,50 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
+    test("two stores claim each due terminal once, prune stale deadlines and keep the shared connection open") {
+        withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_kill_batch") { redis, ns ->
+            val env = EnvironmentId("deadline-env")
+            val prefix = ns.terminalKeyPrefix
+            val conn = redis.connectBytes()
+            EnvironmentTerminalStore(redis, redis.bus, prefix).use { a ->
+                suspend fun start(ttl: Long) = a.createPendingRunning(
+                    environmentId = env, command = "sleep 60", cwd = "/", ttlSeconds = ttl,
+                ).ref
+                val due = List(4) { start(10) }
+                val later = start(60)
+                val now = Clock.System.now() + 20.seconds
+                val commands = redis.connectStrings().async()
+                val key = "$prefix:meta:${later.value}"
+                assertNull(commands.hget(key, "environmentName").awaitRedisCancellable())
+                assertEquals(env.value, commands.hget(key, "environmentId").awaitRedisCancellable())
+                commands.zadd("$prefix:hard-deadlines", 1.0, EnvironmentTerminalRef.random().value).awaitRedisCancellable()
+                EnvironmentTerminalStore(redis, redis.bus, prefix).use { b ->
+                    val claims = coroutineScope {
+                        val first = async { a.reapHardDeadlines(now) }
+                        b.reapHardDeadlines(now) + first.await()
+                    }
+                    assertEquals(due.size, claims.size)
+                    assertEquals(due.map { it to env }.toSet(), claims.toSet())
+                    assertEquals(listOf(later.value), commands.zrange("$prefix:hard-deadlines", 0L, -1L).awaitRedisCancellable())
+                }
+                assertTrue(conn === redis.connectBytes() && conn.isOpen)
+                assertEquals(TerminalLifecycle.Running, a.get(later)?.lifecycle)
+                for (ref in due) {
+                    assertEquals(TerminalLifecycle.Killed, a.get(ref)?.lifecycle)
+                    assertFalse(a.markKilled(ref))
+                    assertEquals(TerminalHttpReportResult.Gone, a.acceptHttpReport(ref, env, 0uL, byteArrayOf(), null))
+                }
+            }
+        }
+    }
+
     test("Redis fences expired, extended and metadata-less preparing tickets before dispatch") {
         withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_deadline") { redis, ns ->
-            EnvironmentTerminalStore(redis, ns.terminalKeyPrefix).use { store ->
+            EnvironmentTerminalStore(redis, redis.bus, ns.terminalKeyPrefix).use { store ->
                 val ref = EnvironmentTerminalRef.random()
                 val deadline = (Clock.System.now() + 1.minutes).toEpochMilliseconds()
                 suspend fun reserve(at: Long) = store.reserveTerminalTicket(
-                    ref, "ticket", EnvironmentId("device"), "Device", command = "true", cwd = "/",
+                    ref, "ticket", EnvironmentId("device"), command = "true", cwd = "/",
                     prepareDeadlineEpochMs = at,
                 )
                 assertFailsWith<IllegalStateException> { reserve(1L) }
@@ -75,7 +112,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                 assertFalse(store.claimDispatchTicket(ref, "ticket", 1L))
                 assertFalse(store.claimDispatchTicket(ref, "ticket", deadline + 1))
                 assertFalse(store.claimDispatchTicket(ref, "ticket"))
-                redis.connectStrings().use {
+                redis.connectStrings().let {
                     it.async().del("${ns.terminalKeyPrefix}:meta:${ref.value}").awaitRedisCancellable()
                 }
                 assertFalse(store.claimDispatchTicket(ref, "ticket", deadline))
@@ -86,7 +123,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
     test("bound recovery never dispatches; an external wait uses the PG outcome without Redis metadata") {
         withIsolatedTurnPostgres(adminPool()) { database ->
             withIsolatedRedisNamespacesOnHeldSlot(sharedRedis(), prefix = "term_recover") { redis, ns ->
-                EnvironmentTerminalStore(redis, ns.terminalKeyPrefix).use { store ->
+                EnvironmentTerminalStore(redis, redis.bus, ns.terminalKeyPrefix).use { store ->
                     val env = EnvironmentId("recover-device")
                     val args = SpawnTerminalArguments("true", "recover", 1L)
                     val client = RemoteSpawnTerminalClient(
@@ -98,7 +135,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         database.suspendTransaction {
                             insertTerminalPreparingEventInTx(ref, TerminalPreparingPayload(ticket, env.value), Clock.System.now() + 5.minutes)
                         }
-                        store.reserveTerminalTicket(ref, ticket, env, "Device", command = args.cmd, cwd = "/")
+                        store.reserveTerminalTicket(ref, ticket, env, command = args.cmd, cwd = "/")
                         return ref
                     }
                     val frozen = prepare("frozen")
@@ -114,7 +151,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     assertEquals(TerminalLifecycle.Running, database.awaitTerminalExit(ref, 1L))
                     store.acceptHttpReport(ref, env, 0uL, "done".encodeToByteArray(), 7)
                     assertEquals(1, store.drainTerminalExitOutbox(database))
-                    redis.connectStrings().use {
+                    redis.connectStrings().let {
                         it.async().del("${ns.terminalKeyPrefix}:meta:${ref.value}").awaitRedisCancellable()
                     }
                     assertEquals(TerminalLifecycle.Exited(7), database.awaitTerminalExit(ref, 5L))
@@ -126,7 +163,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     val stale = prepare("stale")
                     assertTrue(store.claimDispatchTicket(stale, "stale"))
                     store.markKilled(stale)
-                    redis.connectStrings().use {
+                    redis.connectStrings().let {
                         val key = "${ns.terminalKeyPrefix}:terminal-event-outbox"
                         val raw = checkNotNull(it.async().hget(key, stale.value).awaitRedisCancellable())
                         val altered = raw.replace("\"version\":2", "\"version\":3")
@@ -172,12 +209,11 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
 
     test("Redis retains a 256 KiB UTF-8-aligned head and tail, paginates exact omission, and enforces idempotency/409/403/410") {
         withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_buf") { redis, namespaces ->
-            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix).use { store ->
+            EnvironmentTerminalStore(redis, redis.bus, namespace = namespaces.terminalKeyPrefix).use { store ->
                 val env = EnvironmentId("buffer-device")
                 val wrongEnv = EnvironmentId("other-device")
                 val ref = store.createPendingRunning(
                     environmentId = env,
-                    environmentName = "Device",
                     command = "build",
                     cwd = "/work",
                     shell = "bash",
@@ -314,7 +350,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = ref,
                         dispatchTicket = ticket,
                         environmentId = env,
-                        environmentName = "Device",
                         agentId = ownerAgentId,
                         rootAgentId = rootAgentId,
                         notifyOnExit = notifyOnExit,
@@ -327,7 +362,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     return ref to ticket
                 }
 
-                EnvironmentTerminalStore(redis, keyPrefix, postTerminalRetention = 1.seconds).use { store ->
+                EnvironmentTerminalStore(redis, redis.bus, keyPrefix, postTerminalRetention = 1.seconds).use { store ->
                     killedRefs = (1..10).map { prepareAndClaim(store, agent, agent, "job-$it").first }
                     asyncExit = prepareAndClaim(store, agent, agent, "exit-job").first
                     silent = prepareAndClaim(store, agent, agent, "silent", notifyOnExit = false).first
@@ -361,8 +396,8 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     assertFalse(store.isTerminalRunning(asyncExit, env, agent))
 
                     for (ref in killedRefs) {
-                        val killed = assertNotNull(store.markKilled(ref))
-                        assertEquals(TerminalLifecycle.Killed, killed.lifecycle)
+                        assertTrue(store.markKilled(ref))
+                        assertEquals(TerminalLifecycle.Killed, store.get(ref)?.lifecycle)
                         assertEquals(
                             TerminalHttpReportResult.Gone,
                             store.acceptHttpReport(ref, env, 0uL, "stale".encodeToByteArray(), null),
@@ -377,11 +412,11 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     withTimeout(5.seconds) {
                         while (store.get(expiredAfterKill) != null) delay(20.milliseconds)
                     }
-                    assertNull(store.markKilled(expiredAfterKill))
+                    assertFalse(store.markKilled(expiredAfterKill))
                     assertFalse(store.markStdinClosed(expiredAfterKill))
                 }
 
-                EnvironmentTerminalStore(redis, keyPrefix).use { reopened ->
+                EnvironmentTerminalStore(redis, redis.bus, keyPrefix).use { reopened ->
                     // 10 killed + asyncExit + silent + ownerless + disabledNotify + missing + completed = 16 outbox entries.
                     assertEquals(16, reopened.drainTerminalExitOutbox(database))
                     assertEquals(0, reopened.drainTerminalExitOutbox(database))
@@ -455,7 +490,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
         withIsolatedTurnPostgres(adminPool()) { database ->
             withIsolatedRedisNamespacesOnHeldSlot(sharedRedis(), prefix = "term_ticket_race") { redis, namespaces ->
                 val env = EnvironmentId("ticket-env")
-                EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix).use { store ->
+                EnvironmentTerminalStore(redis, redis.bus, namespace = namespaces.terminalKeyPrefix).use { store ->
                     // 1. Claim wins first -> second claim fails, freeze fails, late reserve fails.
                     val claimedRef = EnvironmentTerminalRef.random()
                     val claimedTicket = Uuid.generateV7().toString()
@@ -463,7 +498,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = claimedRef,
                         dispatchTicket = claimedTicket,
                         environmentId = env,
-                        environmentName = "TicketHost",
                         notifyOnExit = false,
                         command = "echo claimed",
                         cwd = "/work",
@@ -476,7 +510,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                             ref = claimedRef,
                             dispatchTicket = claimedTicket,
                             environmentId = env,
-                            environmentName = "TicketHost",
                             notifyOnExit = false,
                             command = "echo late",
                             cwd = "/work",
@@ -490,7 +523,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = frozenRef,
                         dispatchTicket = frozenTicket,
                         environmentId = env,
-                        environmentName = "TicketHost",
                         notifyOnExit = false,
                         command = "echo frozen",
                         cwd = "/work",
@@ -502,7 +534,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                             ref = frozenRef,
                             dispatchTicket = frozenTicket,
                             environmentId = env,
-                            environmentName = "TicketHost",
                             notifyOnExit = false,
                             command = "echo after-freeze",
                             cwd = "/work",
@@ -519,7 +550,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                             ref = absentRef,
                             dispatchTicket = absentTicket,
                             environmentId = env,
-                            environmentName = "TicketHost",
                             notifyOnExit = false,
                             command = "echo after-absent-freeze",
                             cwd = "/work",
@@ -534,7 +564,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                             ref = raceRef,
                             dispatchTicket = raceTicket,
                             environmentId = env,
-                            environmentName = "TicketHost",
                             notifyOnExit = false,
                             command = "race-$iteration",
                             cwd = "/work",
@@ -583,7 +612,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = expiredUnclaimedRef,
                         dispatchTicket = expiredUnclaimedTicket,
                         environmentId = env,
-                        environmentName = "TicketHost",
                         notifyOnExit = false,
                         command = "expired-unclaimed",
                         cwd = "/work",
@@ -592,7 +620,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = expiredDispatchedRef,
                         dispatchTicket = expiredDispatchedTicket,
                         environmentId = env,
-                        environmentName = "TicketHost",
                         notifyOnExit = false,
                         command = "expired-dispatched",
                         cwd = "/work",
@@ -602,14 +629,13 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = activeFutureRef,
                         dispatchTicket = activeFutureTicket,
                         environmentId = env,
-                        environmentName = "TicketHost",
                         notifyOnExit = false,
                         command = "active-future",
                         cwd = "/work",
                     )
 
                     for (ref in firstPage) {
-                        store.reserveTerminalTicket(ref, ref.value, env, "Device", command = "true", cwd = "/")
+                        store.reserveTerminalTicket(ref, ref.value, env, command = "true", cwd = "/")
                         assertTrue(store.claimDispatchTicket(ref, ref.value))
                     }
                     assertEquals(1, store.scanExpiredPreparingTickets(database))
@@ -637,8 +663,9 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                 }
 
                 EnvironmentTerminalStore(
-                    sharedClient = redis,
-                    keyPrefix = namespaces.terminalKeyPrefix,
+                    redis = redis,
+                    bus = redis.bus,
+                    namespace = namespaces.terminalKeyPrefix,
                     activeLease = 1.seconds,
                     clock = mutableClock,
                 ).use { store ->
@@ -676,7 +703,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = ownedRef,
                         dispatchTicket = ownedTicket,
                         environmentId = env,
-                        environmentName = "ReapHost",
                         agentId = owner,
                         rootAgentId = owner,
                         notifyOnExit = true,
@@ -688,7 +714,6 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                         ref = silentRef,
                         dispatchTicket = silentTicket,
                         environmentId = env,
-                        environmentName = "ReapHost",
                         agentId = owner,
                         rootAgentId = owner,
                         notifyOnExit = false,
@@ -697,15 +722,21 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     )
                     assertTrue(store.claimDispatchTicket(silentRef, silentTicket))
 
+                    val kills = mutableListOf<Pair<EnvironmentId, EnvironmentTerminalRef>>()
+                    suspend fun reap() = store.reapExpiredTerminals(database) { id, ref -> kills += id to ref }
                     // Not yet expired -> 0 reaped.
-                    assertEquals(0, store.reapExpiredTerminals(database))
+                    assertEquals(0, reap())
                     assertNull(database.readDynamicEventRow(DynamicEventId.Exited(ownedRef).encode())?.occurredAt)
 
                     // Advance past 1s activeLease -> single Disconnected delivery for both.
+                    // Once the rolling metadata TTL lapses, the dispatch ticket still identifies the daemon.
+                    redis.connectStrings().async().del("${namespaces.terminalKeyPrefix}:meta:${silentRef.value}").awaitRedisCancellable()
                     currentNow += 2.seconds
-                    assertEquals(2, store.reapExpiredTerminals(database))
-                    assertEquals(0, store.reapExpiredTerminals(database))
+                    assertEquals(2, reap())
+                    assertEquals(0, reap())
 
+                    assertEquals(2, kills.size)
+                    assertEquals(setOf(env to ownedRef, env to silentRef), kills.toSet())
                     val ownedRow = assertNotNull(database.readDynamicEventRow(DynamicEventId.Exited(ownedRef).encode()))
                     val ownedOccurredAt = assertNotNull(ownedRow.occurredAt)
                     val ownedPayload = DynamicEventJson.decodeFromString(
@@ -732,7 +763,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { CloudStorage
                     assertEquals(1L, database.countPendingWakeupOutbox(owner))
                     // Repeat sweep cannot re-emit or mutate occurred_at.
                     currentNow += 5.seconds
-                    assertEquals(0, store.reapExpiredTerminals(database))
+                    assertEquals(0, reap())
                     assertEquals(ownedOccurredAt, database.readDynamicEventRow(DynamicEventId.Exited(ownedRef).encode())?.occurredAt)
                     assertEquals(1L, database.countPendingWakeupOutbox(owner))
 

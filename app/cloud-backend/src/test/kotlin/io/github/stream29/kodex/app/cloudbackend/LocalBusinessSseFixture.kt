@@ -184,7 +184,8 @@ internal suspend fun <T> withLocalBusinessSse(
         }) {
             routing {
                 installCloudBusinessRoutes(
-                    fixture::authenticate, subscriptions, CloudCommandAdmission(null, "local-sse"),
+                    fixture::authenticate, subscriptions,
+                    commandAdmission = { error("The local SSE fixture is read-only") },
                     access = { error("Local SSE fixture does not use access operations") },
                     timing = timing, observe = { fixture.observations.add(it) },
                 ) {

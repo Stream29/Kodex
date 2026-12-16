@@ -22,8 +22,10 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -41,6 +43,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -49,8 +52,7 @@ import kotlin.time.Duration.Companion.seconds
  * borrowed SharedRedisClient ownership, real server-side Redis connection reclamation,
  * mid-construction failure zero-residue cleanup, and bounded slot concurrency.
  *
- * Suite name matches `*cloudBackendEndToEndTest*` (and does NOT match `*serves pre-compressed Wasm*`)
- * so it runs inside `storageIntegrationTest` without altering any of the 30 selectors in `build.gradle.kts`.
+ * Suite name matches `*cloudBackendEndToEndTest*` in `storageIntegrationTest`.
  */
 val cloudBackendEndToEndTestStorageIsolation by testSuite(
     compartment = { TestCompartment.RealTime },
@@ -71,6 +73,12 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
             }
             assertFailsWith<IllegalArgumentException> {
                 base.copy(turnKeyPrefix = "$CommandAdmissionRedisRoot:${base.commandAdmissionNamespace}")
+            }
+            assertFailsWith<IllegalArgumentException> {
+                base.copy(turnKeyPrefix = "kodex:test:*:turn")
+            }
+            assertFailsWith<IllegalArgumentException> {
+                base.copy(commandAdmissionNamespace = "kodex")
             }
 
             // Concurrent lease reuse of either commandAdmissionNamespace or turnKeyPrefix must be rejected immediately.
@@ -156,10 +164,18 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                             }
                         }
                     }
+                    val commands = dedicated.connectStrings().async()
+                    val otherKey = "${distinct.commandAdmissionNamespace}:env:owner:probe"
+                    commands.set(otherKey, "peer").awaitRedisCancellable()
+                    cleanupRedisKeys(dedicated, base.cleanupKeyPatterns())
+                    assertEquals("peer", commands.get(otherKey).awaitRedisCancellable())
+                    assertFailsWith<BusinessRejected> { admissionIsolated.requireFirst(listOf(nonce)) }
                 } finally {
-                    val patterns = base.cleanupKeyPatterns() + distinct.cleanupKeyPatterns()
-                    cleanupRedisKeys(dedicated, patterns)
-                    assertEquals(0L, countRedisKeys(dedicated, patterns))
+                    withContext(NonCancellable) {
+                        val patterns = base.cleanupKeyPatterns() + distinct.cleanupKeyPatterns()
+                        cleanupRedisKeys(dedicated, patterns)
+                        assertEquals(0L, countRedisKeys(dedicated, patterns))
+                    }
                 }
             }
         }
@@ -317,15 +333,14 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
         }
     }
 
-    test("SharedRedisClient reclaims real server-side Redis connections on close including cancelled connect attempts") {
+    test("SharedRedisClient keeps the socket after borrower cancellation and reclaims it on owner close") {
         withTimeout(30.seconds) {
             val tagPrefix = "kodex-neg-${UUID.randomUUID().toString().replace("-", "").take(12)}"
             val activeTag = "$tagPrefix-active"
-            val workerTag = "$tagPrefix-worker"
 
             sharedRedis().withBorrowedRedis { observer ->
-                observer.connectStrings().use { obsConn ->
-                    val obsAsync = obsConn.async()
+                coroutineScope {
+                    val obsAsync = observer.connectStrings().async()
                     suspend fun serverConnectionsWithPrefix(prefix: String): List<String> =
                         obsAsync.clientList().awaitRedisCancellable()
                             .lineSequence()
@@ -349,26 +364,26 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                             "Expected active connection '$activeTag' to appear in real Redis CLIENT LIST",
                         )
 
-                        // Exercise concurrent connectStrings + immediate cancellations around awaitRedisCancellable.
-                        coroutineScope {
-                            val cancelBurst = List(6) { idx ->
-                                launch {
-                                    val conn = victim.connectStrings()
-                                    try {
-                                        conn.async().clientSetname("$workerTag-$idx").awaitRedisCancellable()
-                                        delay(500L)
-                                    } finally {
-                                        conn.closeAsync()
-                                    }
-                                }
+                        // Cancelling borrowers must not close the tagged shared connection.
+                        val ready = List(6) { CompletableDeferred<Unit>() }
+                        val cancelBurst = ready.map { connected ->
+                            launch {
+                                val conn = victim.connectStrings()
+                                assertSame(activeConn, conn)
+                                conn.async().ping().awaitRedisCancellable()
+                                connected.complete(Unit)
+                                awaitCancellation()
                             }
-                            delay(25L)
-                            cancelBurst.forEach { it.cancel() }
-                            cancelBurst.forEach { it.join() }
                         }
+                        ready.awaitAll()
+                        cancelBurst.forEach { it.cancel() }
+                        cancelBurst.forEach { it.join() }
+                        assertSame(activeConn, victim.connectStrings())
+                        assertTrue(victim.ping())
+                        assertEquals(1, serverConnectionsWithPrefix(activeTag).size)
 
                         // Intentionally leave activeConn open and close victim to verify real shutdown reclamation.
-                        withContext(Dispatchers.IO) { victim.close() }
+                        withContext(NonCancellable + Dispatchers.IO) { victim.close() }
                         assertTrue(victim.isClosed)
                         assertFalse(victim.ping())
                         assertFailsWith<IllegalStateException> { victim.connectStrings() }
@@ -381,7 +396,7 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                         }
                         assertTrue(serverConnectionsWithPrefix(tagPrefix).isEmpty())
                     } finally {
-                        withContext(Dispatchers.IO) { victim.close() }
+                        withContext(NonCancellable + Dispatchers.IO) { victim.close() }
                     }
                 }
             }
@@ -413,14 +428,21 @@ val cloudBackendEndToEndTestStorageIsolation by testSuite(
                     PostgresDeviceTokenStore(lease.database).createToken("mid-failure-token")
                     val probeKeys = listOf(
                         "${lease.turnKeyPrefix}:probe",
+                        "${lease.commandAdmissionNamespace}:agent-cli:probe",
+                        "${lease.commandAdmissionNamespace}:env:owner:probe",
+                        "${lease.commandAdmissionNamespace}:env:cmd:probe:1",
+                        "${lease.commandAdmissionNamespace}:env:stdio:probe",
+                        "${lease.commandAdmissionNamespace}:acp:owner:probe",
+                        "${lease.commandAdmissionNamespace}:bytes:probe",
+                        "${lease.commandAdmissionNamespace}:chunks:probe",
                         "$CommandAdmissionRedisRoot:${lease.commandAdmissionNamespace}:probe",
+                        "$CommandAdmissionRedisRoot:${lease.commandAdmissionNamespace}:ip:password:probe",
                         "$SubscriptionMuxRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                         "$EnvironmentConnectRedisRootForTest:${lease.commandAdmissionNamespace}:probe",
                     )
-                    lease.redis.connectStrings().use { conn ->
-                        for (key in probeKeys) {
-                            conn.async().set(key, "1").awaitRedisCancellable()
-                        }
+                    val commands = lease.redis.connectStrings().async()
+                    for (key in probeKeys) {
+                        commands.set(key, "1").awaitRedisCancellable()
                     }
 
                     val child = ProcessBuilder("/bin/sh", "-c", "sleep 30").start()

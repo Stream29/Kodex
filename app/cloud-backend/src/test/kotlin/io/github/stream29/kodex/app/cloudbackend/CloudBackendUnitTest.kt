@@ -78,6 +78,56 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
+val cloudAgentCliCredentialStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    suspend fun verifyCredentials(registry: AgentCliCredentialRegistry) {
+        withTimeout(10.seconds) {
+            val revokedEvents = mutableListOf<Set<String>>()
+            registry.setRevocationListener { revokedEvents.add(it) }
+
+            val key1 = AgentCliHostKey(
+                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
+                invocationId = "inv-1",
+                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
+                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
+            )
+            val issued1 = registry.issue(key1, ttl = 10.seconds)
+            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
+            assertFalse(issued1.toString().contains(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
+
+            // Rotation revokes old credential for the same host key and issues a new one.
+            val rotated = registry.rotate(key1, ttl = 10.seconds)
+            assertNull(registry.verify(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
+            assertTrue(revokedEvents.any { issued1.credentialId in it })
+
+            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
+            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
+            val ttl = 2.seconds
+            val issuedGen2 = registry.issue(keyGen2, ttl = ttl)
+            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
+            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
+            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
+            assertNull(registry.verify(rotated.plaintextToken))
+            assertNotNull(registry.verify(issuedGen2.plaintextToken))
+            assertNotNull(registry.verify(issuedTerm.plaintextToken))
+            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
+            assertNull(registry.verify(issuedTerm.plaintextToken))
+
+            // Redis sets the deadline from its own clock; wait past it without changing JVM time.
+            delay(ttl + 1.milliseconds)
+            assertNull(registry.verify(issuedGen2.plaintextToken))
+        }
+    }
+
+    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
+        withIsolatedRedisNamespaces(prefix = "cli-host") { redis, ns ->
+            verifyCredentials(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
+        }
+    }
+}
+
 val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("PEM TLS loader loads RSA PKCS#8, EC PKCS#8, and RSA PKCS#1 private keys into PKCS12 KeyStore") {
         val tempDir = Files.createTempDirectory("kodex-cloud-tls-unit-").toFile()
@@ -256,52 +306,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         assertFalse(originsMatch("https://kodex.example.com:8443", "https://kodex.example.com:8444"))
         assertFalse(originsMatch("https://kodex.example.com/path", "https://kodex.example.com"))
         assertFalse(originsMatch("null", "https://kodex.example.com"))
-    }
-
-    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
-        withTimeout(10.seconds) {
-            var now = kotlin.time.Instant.parse("2026-12-03T00:00:00Z")
-            val testClock = object : Clock {
-                override fun now(): kotlin.time.Instant = now
-            }
-            val registry = AgentCliCredentialRegistry(clock = testClock)
-            val revokedEvents = mutableListOf<Set<String>>()
-            registry.setRevocationListener { revokedEvents.add(it) }
-
-            val key1 = AgentCliHostKey(
-                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
-                invocationId = "inv-1",
-                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
-                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
-            )
-            val issued1 = registry.issue(key1, ttl = 10.seconds)
-            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
-            assertFalse(issued1.toString().contains(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
-
-            // Rotation revokes old credential for the same host key and issues a new one.
-            val rotated = registry.rotate(key1, ttl = 10.seconds)
-            assertNull(registry.verify(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
-            assertTrue(revokedEvents.any { issued1.credentialId in it })
-
-            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
-            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
-            val issuedGen2 = registry.issue(keyGen2, ttl = 10.seconds)
-            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
-            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
-            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
-            assertNull(registry.verify(rotated.plaintextToken))
-            assertNotNull(registry.verify(issuedGen2.plaintextToken))
-            assertNotNull(registry.verify(issuedTerm.plaintextToken))
-            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
-            assertNull(registry.verify(issuedTerm.plaintextToken))
-
-            // Expiry invalidates credentials without DB churn.
-            now = kotlin.time.Instant.parse("2026-12-03T00:00:11Z")
-            assertNull(registry.verify(issuedGen2.plaintextToken))
-        }
     }
 
     test("CLI command tree, SSL mode parsing, and IssuedDeviceToken redaction work cleanly") {

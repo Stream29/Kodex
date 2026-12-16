@@ -187,10 +187,10 @@ private suspend fun withLiveTlsCloudBackend(
                 streamKey = lease.wakeupStreamKey,
                 consumerGroup = lease.wakeupConsumerGroup,
             ).use { wakeups ->
-                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = lease.redis)
                 lateinit var acpBridges: AcpBridgeRegistry
                 withBackendServicesWithPersistence(
-                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(database, lease.redis, lease.commandAdmissionNamespace),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(
@@ -1439,7 +1439,6 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     termStore.createPendingRunning(
                         ref = alphaTermRef,
                         environmentId = envAlphaId,
-                        environmentName = "Alpha Node",
                         agentId = sessionId,
                         name = "Verify injected CLI env",
                         command = "verify-env",
@@ -1480,7 +1479,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                         assertEquals(sessionId.value.toString(), envMap["AGENT"])
                         assertEquals(alphaWork.canonicalPath, envMap["PWD"])
                         injectedCliToken = assertNotNull(envMap["TOKEN"])
-                        assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected injected in-memory AgentCli token, got: $injectedCliToken")
+                        assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected an injected AgentCli token")
+                        assertNotNull(ctx.handle.environmentHub.agentCliRegistry.verify(injectedCliToken))
 
                         // The injected credential acts as the user only while its execution host remains live.
                         withTestBearerBusiness(ctx.baseHttps, injectedCliToken, ctx.certFile) { cliPorts ->
@@ -1506,8 +1506,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                         alphaSummary?.lifecycle,
                     )
                     assertNull(
-                        ctx.handle.agentCliRegistry?.verify(injectedCliToken),
-                        "In-memory AgentCli credential must be revoked immediately once remote terminal exits",
+                        ctx.handle.environmentHub.agentCliRegistry.verify(injectedCliToken),
+                        "AgentCli credential must be revoked immediately once remote terminal exits",
                     )
 
                     // One-shot command on env-beta runs strictly in betaWork.

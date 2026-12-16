@@ -393,8 +393,7 @@ val frontendHttpFoundationTest by testSuite(
     test("D1 real Redis expiry reaches end of age window, never extends on duplicate or resurrects") {
         withFixture { f ->
             HttpClient(CIO).use { client ->
-                f.redis.connectStrings().use { redis ->
-                    val commands = redis.async()
+                f.redis.connectStrings().async().let { commands ->
                     val time = commands.time().awaitRedisCancellable()
                     val now = time[0].toLong() * 1000 + time[1].toLong() / 1000
                     val nonce = newNonce(now - 115_000)
@@ -451,9 +450,8 @@ val frontendHttpFoundationTest by testSuite(
                 suspend fun delete(id: Long, n: String?) = f.http(client, path, HttpMethod.Post, bearer = cli,
                     commandNonce = n, json = body(BusinessRequests.DeleteSchedule.serializer(), BusinessRequests.DeleteSchedule(id)))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, delete(Long.MAX_VALUE, null))
-                f.redis.connectStrings().use { redis ->
-                    assertEquals(0L, redis.async().exists(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
-                }
+                val commands = f.redis.connectStrings().async()
+                assertEquals(0L, commands.exists(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
                 assertEquals("true", delete(other.scheduleId, nonce).bodyAsText())
                 assertTrue(f.schedules.list(AgentId(38)).isEmpty())
                 assertEquals("true", delete(own.scheduleId, newNonce()).bodyAsText())
@@ -526,7 +524,7 @@ val frontendHttpFoundationTest by testSuite(
                 ).use { turns ->
                     lateinit var persistence: BackendPersistence
                     withBackendServicesWithPersistence(
-                        settingsPersistence = PostgresUnifiedSettingsPersistence(f.database),
+                        settingsPersistence = PostgresUnifiedSettingsPersistence(f.database, f.redis, f.admissionNamespace),
                         clock = Clock.System,
                         turnStore = turns,
                         createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
@@ -645,9 +643,8 @@ val frontendHttpFoundationTest by testSuite(
                 f.dropAdmissionReceipt.set(true)
                 assertUnconfirmed(BusinessErrorCode.UNAVAILABLE, send(nonce))
                 assertEquals(1, f.droppedAdmissionReceipts.get())
-                f.redis.connectStrings().use { redis ->
-                    assertEquals("1", redis.async().get(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
-                }
+                val commands = f.redis.connectStrings().async()
+                assertEquals("1", commands.get(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
                 assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, send(nonce))
                 f.redis.close()
                 assertUnconfirmed(BusinessErrorCode.UNAVAILABLE, send(newNonce()))

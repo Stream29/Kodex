@@ -90,23 +90,25 @@ internal suspend fun withGlobalBusinessLiveFixture(
         require(lease.postgres.host == "127.0.0.1")
         require(URI(lease.redisUri).host == "127.0.0.1")
         val database = server.database
-        val tokens = server.tokenStore
         val services = server.services
         val cloud = server.handle
         val client = server.httpClient
         val oldHttp = server.baseHttp
         val redis = lease.redis
+        val namespace = lease.commandAdmissionNamespace
+        val onRevoked = authRevocationPublisher(redis, namespace)
+        val tokens = PostgresDeviceTokenStore(database, onRevoked = onRevoked)
         val customTerminalStore = terminalStoreFactory?.invoke(redis, "${lease.terminalKeyPrefix}:override")
         try {
             coroutineScope {
                 val config = lease.namespaces.serverConfig()
                 val proxies = validateTransportConfig(config)
-                val registry = checkNotNull(cloud.agentCliRegistry)
-                val admin = CloudAdminStore(database)
+                val hub = cloud.environmentHub
+                val registry = hub.agentCliRegistry
+                val admin = CloudAdminStore(database, onRevoked = onRevoked)
                 val initialized = admin.initialize("global-test", AdminPasswordHash.hash(GlobalTestPassword.toCharArray()))
                 assertEquals(true, initialized)
-                val password = CloudPasswordAuth(admin, null)
-                val hub = cloud.environmentHub
+                val password = CloudPasswordAuth(admin, null, redis, namespace)
                 val passkey = CloudPasskeyAuth(admin, CloudPasskeyStore(database), tokens, cloud.backendInstanceId)
                 val subscriptions = CloudBusinessSubscriptions(this, config)
                 val detachEnvTokens = hub.addEnvironmentTokenRevocationListener { ids ->
@@ -123,7 +125,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
                         (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration)
                 }
-                val connectStore = CloudEnvironmentConnectStore(redis, tokens, namespace = lease.commandAdmissionNamespace)
+                val connectStore = CloudEnvironmentConnectStore(redis, tokens, namespace)
                 val access = CloudAccessOperationsImpl(
                     tokens, passkey.store, admin, password, "fixture", subscriptions::revokeDevice,
                     connectStore = connectStore, backendBaseUrl = "http://127.0.0.1",
@@ -131,9 +133,9 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                 val dropCreate = AtomicBoolean(false)
                 val eofCatalogChanges = AtomicBoolean(false)
-                val admission = CloudCommandAdmission(redis, lease.commandAdmissionNamespace)
-                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, lease.commandAdmissionNamespace)
-                val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
+                val admission = CloudCommandAdmission(redis, namespace)
+                val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, namespace)
+                val notice = launch { listenForAuthRevocations(redis.bus, namespace) { subscriptions.reverifyActive() } }
                 val jetty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
                     configureCloudJetty(enableHttp2 = true)
@@ -164,8 +166,9 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         }
                     }
                     routing {
-                        installCloudHttpRoutes(protocolVersion, config, proxies, database, tokens, registry, admin, password, passkey,
-                            CloudDeviceAuth(database, tokens), hub, null, subscriptions::revokeBrowser, { true }, { true })
+                        installCloudHttpRoutes(protocolVersion, config, redis, proxies, database, tokens, registry, admin, password, passkey,
+                            CloudDeviceAuth(database, tokens), hub, null, onBrowserSessionRevoked = subscriptions::revokeBrowser,
+                            checkRedisReady = { redis.ping() }, checkTurnWakeupWorkerReady = { true })
                         installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
                             logBusinessObservation(event)
@@ -266,7 +269,7 @@ internal class GlobalLiveFixture(
     }
 
     suspend fun restricted(agent: AgentId, environment: EnvironmentId): IssuedAgentCliCredential =
-        checkNotNull(cloud.agentCliRegistry).issue(
+        cloud.environmentHub.agentCliRegistry.issue(
             AgentCliHostKey(
                 agent,
                 services.sessionRepository.open(agent).runtime.invocationId,

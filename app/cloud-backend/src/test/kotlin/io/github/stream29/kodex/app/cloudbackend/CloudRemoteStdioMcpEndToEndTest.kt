@@ -21,6 +21,10 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.header
@@ -42,7 +46,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -56,6 +62,7 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.Base64
+import java.util.UUID
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -156,6 +163,79 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
         }
     }
 
+    test("a separate backend reads the live stdio directory and relays tools, cancellation and disconnect") {
+        withMcpFixture(adminPool(), sharedRedis()) { fixture ->
+            val owner = fixture.handle.environmentHub
+            val settings = MutableStateFlow(fixture.settings)
+            SharedRedisClient.open(owner.redis.config).use { redis ->
+                val replicaId = UUID.randomUUID().toString()
+                val remote = EnvironmentConnectionHub(
+                    tokenStore = PostgresDeviceTokenStore(fixture.database),
+                    agentCliRegistry = AgentCliCredentialRegistry(redis, owner.namespace, replicaId),
+                    redis = redis,
+                    bus = redis.bus,
+                    namespace = owner.namespace,
+                    replicaId = replicaId,
+                )
+                val scope = supervisorChildScope()
+                val clients = RemoteStdioProxyClients(scope, settings, CloudEnvironmentRuntimeBridge(initialHub = remote))
+                suspend fun healthy() = awaitMarker {
+                    clients.clients.value[StdioServer]?.takeIf { it.state.value == McpClientState.Healthy }
+                }
+                try {
+                    val first = fixture.withEnvironmentB { wire, generation ->
+                        val client = healthy()
+                        assertTrue(remote.liveSessions.isEmpty())
+                        assertEquals(generation, client.catalog?.generation)
+                        assertEquals(setOf("probe", "wait"), client.listTools().map { it.toolName }.toSet())
+                        val key = StdioMcpDirectory(remote).key(EnvironmentB, generation)
+                        val stored = checkNotNull(redis.connectStrings().async().get(key).awaitRedisCancellable())
+                        assertFalse(FixtureCommandMarker in stored)
+                        val result = client.call("probe", arguments("remote"))
+                        assertEquals("environment-b:remote", result.content.first().jsonObject.getValue("text").jsonPrimitive.content)
+                        coroutineScope {
+                            val call = async { client.call("wait", arguments("remote-cancel")) }
+                            val dispatch = withTimeout(10.seconds) { wire.calls.receive() }
+                            fixture.awaitStdioStart("remote-cancel")
+                            call.cancelAndJoin()
+                            val cancel = withTimeout(10.seconds) { wire.cancels.receive() }
+                            assertEquals(dispatch.callId, cancel.callId)
+                            assertEquals(generation, cancel.generation)
+                        }
+                        coroutineScope {
+                            val call = async { client.call("wait", arguments("remote-disconnect")) }
+                            fixture.awaitStdioStart("remote-disconnect")
+                            wire.drop.complete(Unit)
+                            val failed = withTimeout(10.seconds) { call.await() }
+                            assertEquals(true, failed.isError)
+                            assertTrue("FAILED_DISCONNECTED_UNKNOWN_OUTCOME" in failed.content.toString())
+                        }
+                        withTimeout(10.seconds) { client.state.first { it == StdioEnvironmentOffline } }
+                        assertEquals(2, client.listTools().size)
+                        client
+                    }
+                    fixture.withEnvironmentB { _, generation ->
+                        val replacement = healthy()
+                        assertEquals(generation, replacement.catalog?.generation)
+                        assertNotEquals(first.catalog?.generation, generation)
+                        assertEquals(true, first.call("probe", arguments("stale")).isError)
+                        val result = replacement.call("probe", arguments("new-generation"))
+                        assertEquals("environment-b:new-generation", result.content.first().jsonObject.getValue("text").jsonPrimitive.content)
+                        assertEquals(listOf("remote-cancel", "remote-disconnect"), fixture.stdioStarts().map {
+                            it.getValue("label").jsonPrimitive.content
+                        })
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        scope.coroutineContext.job.cancelAndJoin()
+                        clients.close()
+                    }
+                }
+                assertEquals(0, redis.bus.activeSubscriberCount)
+            }
+        }
+    }
+
     test("native AgentCli invoked by A materializes B's image under the caller's Home") {
         // :app-cli is a Native executable, not on the backend's JVM test classpath.
         val cliBinary = requireCloudTestCli()
@@ -247,6 +327,7 @@ private class McpFixture(
     val handle: CloudBackendHandle,
     val gateway: RemoteEnvironmentExecutionGateway,
     val mcpState: GlobalBusiness,
+    val settings: BackendSettings,
     val cli: TestCloudCliCommands,
     val aHome: File,
     val bHome: File,
@@ -343,7 +424,8 @@ private suspend fun withMcpFixture(
                     url = "http://127.0.0.1:${httpMcp.address.port}/mcp",
                 ),
             ))))
-            val persisted = assertIs<McpServerConfiguration.Stdio>(global.getSettings().mcpServers.getValue(StdioServer))
+            val configured = global.getSettings()
+            val persisted = assertIs<McpServerConfiguration.Stdio>(configured.mcpServers.getValue(StdioServer))
             assertTrue(FixtureCommandMarker in persisted.command)
             assertTrue(FixtureCommandMarker in Json.encodeToString(global.getMcpServers()))
             val daemon = ClientAgentDaemon(
@@ -380,7 +462,10 @@ private suspend fun withMcpFixture(
                             invocationId = callerOwner.runtime.invocationId,
                         )
                         val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken, TestBusinessProtocolVersion)
-                        block(McpFixture(database, handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                        block(McpFixture(
+                            database, handle, gateway, ports.global, configured, cli, aHome, bHome,
+                            bToken.plaintextToken, httpClient, baseWs,
+                        ))
                     }
                 } finally {
                     withContext(NonCancellable) {

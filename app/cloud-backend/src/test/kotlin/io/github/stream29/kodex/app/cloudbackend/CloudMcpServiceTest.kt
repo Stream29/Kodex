@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.schema.json.ObjectPropertyDefinition
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -140,11 +141,17 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(McpClientState.Healthy, control.runtime("one").state)
         assertEquals(StdioEnvironmentOffline, control.runtime("two").state)
         assertEquals(listOf(tool), control.runtime("one").catalog?.tools)
-        val catalog = control.runtime("one").catalog
-        val admitted = StdioMcpDispatchAdmission("one", target, catalog, requiresHealthy = true) { true }
+        val catalog = checkNotNull(control.runtime("one").catalog)
+        val serialized = Json.encodeToString(
+            StdioMcpDispatchAdmission("one", target.commandHash, catalog.generation, catalog.remoteGeneration),
+        )
+        assertFalse("SECRET=example" in serialized)
+        val admitted = Json.decodeFromString<StdioMcpDispatchAdmission>(serialized)
         assertTrue(control.admits(envA, admitted))
         assertFalse(control.admits(envC, admitted))
-        assertFalse(control.admits(envA, StdioMcpDispatchAdmission("one", target, catalog, true) { false }))
+        assertFalse(control.admits(envA, admitted.copy(commandHash = sha256Hex("other"))))
+        assertFalse(control.admits(envA, admitted.copy(remoteGeneration = 2)))
+        assertFalse(control.admits(envA, admitted.copy(serverName = "two")))
 
         // Editing another server on the same environment invalidates the revision, not the old catalog.
         control.update(mapOf("one" to target, "three" to target))
@@ -359,7 +366,9 @@ private class StdioControlTestRig {
     fun update(targets: Map<String, StdioMcpTarget>) = stdio.bindTargets { targets }
     fun runtime(name: String) = stdio.runtimes.value.getValue(name)
     fun admits(live: LiveAgentSession, admission: StdioMcpDispatchAdmission) =
-        synchronized(lock) { stdio.admitsLocked(live, admission) }
+        synchronized(lock) {
+            stdio.admitsLocked(live, admission, EnvironmentOperation.McpCallTool("one", "echo", buildJsonObject {}))
+        }
 }
 
 private fun LiveAgentSession.nextSync(): EnvironmentControlFrame.McpStdioConfigSync =
