@@ -5,6 +5,28 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.util.HexFormat
+import java.util.concurrent.TimeUnit
+
+private fun tlsCommand(vararg args: String) {
+    val command = args.joinToString(" ")
+    println("F0 TLS starting: $command")
+    val process = ProcessBuilder(*args)
+        .redirectOutput(ProcessBuilder.Redirect.INHERIT)
+        .redirectError(ProcessBuilder.Redirect.INHERIT)
+        .start()
+    try {
+        process.outputStream.close()
+        check(process.waitFor(30, TimeUnit.SECONDS)) { "F0 TLS timed out after 30s: $command" }
+        check(process.exitValue() == 0) { "F0 TLS failed (${process.exitValue()}): $command" }
+        println("F0 TLS completed: $command")
+    } finally {
+        if (process.isAlive) {
+            process.descendants().use { children -> children.forEach { it.destroyForcibly() } }
+            process.destroyForcibly()
+            if (!process.waitFor(5, TimeUnit.SECONDS)) System.err.println("F0 TLS still running: $command")
+        }
+    }
+}
 
 /** Use a separate serverAuth leaf: a self-signed CA as the TLS endpoint is not portable to Darwin. */
 internal fun createF0Tls(dir: Path): CloudTlsConfig {
@@ -19,11 +41,11 @@ internal fun createF0Tls(dir: Path): CloudTlsConfig {
         extendedKeyUsage=serverAuth
         subjectAltName=IP:127.0.0.1,DNS:localhost
     """.trimIndent())
-    runOpenSsl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-sha256",
+    tlsCommand("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-sha256",
         "-subj", "/CN=Kodex F0 loopback CA", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
         "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", issuer, "-out", root)
-    runOpenSsl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", key, "-out", csr)
-    runOpenSsl("x509", "-req", "-in", csr, "-CA", root, "-CAkey", issuer, "-CAcreateserial",
+    tlsCommand("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", key, "-out", csr)
+    tlsCommand("openssl", "x509", "-req", "-in", csr, "-CA", root, "-CAkey", issuer, "-CAcreateserial",
         "-extfile", extensions.toString(), "-days", "1", "-sha256", "-out", cert)
     Files.delete(Path.of(issuer))
     return CloudTlsConfig(certificatePath = cert, privateKeyPath = key)
@@ -32,9 +54,6 @@ internal fun createF0Tls(dir: Path): CloudTlsConfig {
 internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String>) -> Unit) {
     val root = dir.resolve("root.crt")
     val command = listOf(cli.toString(), "tui")
-    fun invoke(vararg args: String) {
-        check(ProcessBuilder(*args).inheritIO().start().waitFor() == 0) { "Failed: ${args.joinToString(" ")}" }
-    }
     // OS trust-store tools identify certificates by SHA-1 thumbprint (not the signature algorithm).
     val thumbprint = Files.newInputStream(root).use {
         val ca = CertificateFactory.getInstance("X.509").generateCertificate(it)
@@ -42,24 +61,20 @@ internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String
     }
     when (System.getenv("RUNNER_OS")) {
         "Windows" -> {
-            invoke("certutil", "-user", "-addstore", "Root", root.toString())
-            try {
+            // CurrentUser Root prompts on the interactive desktop. The disposable hosted
+            // runner is elevated; certutil defaults to LocalMachine.
+            AutoCloseable { tlsCommand("certutil", "-delstore", "Root", thumbprint) }.use {
+                tlsCommand("certutil", "-f", "-addstore", "Root", root.toString())
                 run(command)
-            } finally {
-                invoke("certutil", "-user", "-delstore", "Root", thumbprint)
             }
         }
         "macOS" -> {
             val keychain = "/Library/Keychains/System.keychain"
-            invoke("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot",
-                "-p", "ssl", "-s", "127.0.0.1", "-k", keychain, root.toString())
-            try {
-                run(command)
-            } finally {
-                try {
-                    invoke("sudo", "-n", "security", "remove-trusted-cert", "-d", root.toString())
-                } finally {
-                    invoke("sudo", "-n", "security", "delete-certificate", "-Z", thumbprint, keychain)
+            AutoCloseable { tlsCommand("sudo", "-n", "security", "delete-certificate", "-Z", thumbprint, keychain) }.use {
+                AutoCloseable { tlsCommand("sudo", "-n", "security", "remove-trusted-cert", "-d", root.toString()) }.use {
+                    tlsCommand("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot",
+                        "-p", "ssl", "-s", "127.0.0.1", "-k", keychain, root.toString())
+                    run(command)
                 }
             }
         }
