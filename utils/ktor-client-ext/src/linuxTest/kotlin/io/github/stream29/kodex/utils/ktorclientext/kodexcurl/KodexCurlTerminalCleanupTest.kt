@@ -325,6 +325,9 @@ val kodexCurlTerminalCleanupTest by testSuite(compartment = { TestCompartment.Re
                     checkNotNull(queue)(actual)
                     withTimeout(5.seconds) { resumed.await() }
                     assertEquals(1, unpauses)
+                    // Unpausing the easy handle does not imply the peer has sent its partial body.
+                    // Finish that write before cancellation shuts down the socket.
+                    withTimeout(5.seconds) { fixture.sent.await() }
                 } finally {
                     currentCall.cancelAndJoin()
                 }

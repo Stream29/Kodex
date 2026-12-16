@@ -79,16 +79,30 @@ class CliWireProtocolTest {
     }
 
     @Test
-    fun requestBoundsCountEncodedUtf8AndApplyOnBothIngressAndEgress() {
+    fun stdinAtUtf8LimitRoundTrips() {
         val exact = CliInvocation.Command(listOf("search", "--stdin"), tty = false, stdin = "é".repeat(CliWireProtocol.MaxStdinBytes / 2))
         assertEquals(exact, CliWireProtocol.decodeRequest(CliWireProtocol.encodeRequest(exact)))
-        val oversized = exact.copy(stdin = checkNotNull(exact.stdin) + "é")
+    }
+
+    @Test
+    fun oversizedUtf8StdinFailsOnBothIngressAndEgress() {
+        val oversized = CliInvocation.Command(listOf("search", "--stdin"), tty = false, stdin = "é".repeat(CliWireProtocol.MaxStdinBytes / 2) + "a")
         assertFailsWith<IllegalArgumentException> { CliWireProtocol.encodeRequest(oversized) }
         val inbound = Json.encodeToString(CliInvocation.serializer(), oversized).encodeToByteArray()
         assertFailsWith<IllegalArgumentException> { CliWireProtocol.decodeRequest(inbound) }
+    }
+
+    @Test
+    fun oversizedRequestBodyFailsOnIngress() {
         assertFailsWith<IllegalArgumentException> { CliWireProtocol.decodeRequest(ByteArray(CliWireProtocol.MaxRequestBytes + 1)) }
+    }
+
+    @Test
+    fun wireLimitAppliesToEncodedArgumentsNotCharacterCount() {
+        // Three UTF-8 bytes per character. The argument fits in characters but not on the wire.
+        val argument = "界".repeat(CliWireProtocol.MaxRequestBytes / 3 + 1)
         assertFailsWith<IllegalArgumentException> {
-            CliWireProtocol.encodeRequest(exact.copy(args = listOf("a".repeat(CliWireProtocol.MaxRequestBytes)), stdin = null))
+            CliWireProtocol.encodeRequest(CliInvocation.Command(listOf(argument), tty = false))
         }
     }
 

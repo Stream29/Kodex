@@ -52,6 +52,7 @@ internal abstract class ComposeSidebarRowOrigin(
     final override val preferAfter: Boolean,
     final override val fallback: FocusRequester?,
 ) : ComposeSidebarMenuPlacement {
+    val rowFocus = FocusRequester()
     final override var bounds: Rect? by mutableStateOf(null)
     var windowOrigin: Offset = Offset.Zero
     internal var coordinates: LayoutCoordinates? = null
@@ -85,7 +86,7 @@ internal fun SidebarPopupRow(
     detail: String? = null,
     badge: String? = null,
 ) {
-    val focus = remember(origin) { FocusRequester() }
+    val focus = origin.rowFocus
     var hovered by remember(origin) { mutableStateOf(false) }
     DisposableEffect(origin) {
         onDispose {
@@ -245,6 +246,7 @@ internal fun SidebarMenuPopup(
     origin: ComposeSidebarMenuPlacement,
     restoration: RowMenuFocusRestoration,
     isOriginValid: () -> Boolean,
+    rowFocus: FocusRequester? = null,
     dismissWhenUnplaced: Boolean = false,
     columnModifier: Modifier = Modifier,
     verticalArrangement: Arrangement.Vertical = Arrangement.Top,
@@ -256,7 +258,7 @@ internal fun SidebarMenuPopup(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val mayRestore = LocalSidebarFocusRestoreAllowed.current
-    restoration.Track(opening, origin.fallback, mayRestore, isValid = isOriginValid)
+    restoration.Track(opening, origin.fallback, mayRestore, rowFocus, isValid = isOriginValid)
     if (dismissWhenUnplaced) {
         LaunchedEffect(opening, origin.isPlaced) { if (!origin.isPlaced) onDismiss() }
         if (!origin.isPlaced) return
@@ -266,8 +268,10 @@ internal fun SidebarMenuPopup(
         PointerPopupPosition(bounds, origin.preferAfter, origin.point)
     }
     val actionFocus = remember(opening) { FocusRequester() }
+    var initializing by remember(opening) { mutableStateOf(true) }
     EditorPopup(
         popupPositionProvider = placement,
+        initialFocusManagedByContent = initializing,
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true, dismissOnBackPress = false),
     ) {
@@ -281,7 +285,7 @@ internal fun SidebarMenuPopup(
                 content()
                 CompactTextButton(
                     onClick = onAction,
-                    modifier = Modifier.fillMaxWidth().focusRequester(actionFocus),
+                    modifier = Modifier.fillMaxWidth().focusRequester(actionFocus).sceneFocusAnchor(),
                     colors = actionColors,
                 ) { Text(actionLabel, Modifier.weight(1f)) }
                 afterAction?.invoke(this)
@@ -292,8 +296,12 @@ internal fun SidebarMenuPopup(
     LaunchedEffect(actionFocus) {
         repeat(3) {
             withFrameNanos { }
-            if (try { actionFocus.requestFocus() } catch (_: IllegalStateException) { false }) return@LaunchedEffect
+            if (actionFocus.requestMenuFocus()) {
+                initializing = false
+                return@LaunchedEffect
+            }
         }
+        initializing = false
     }
 }
 

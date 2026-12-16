@@ -267,10 +267,11 @@ val nodeCommandProvider = providers.gradleProperty("kodex.nodeCommand").orElse("
 val webCompressibleExtensions = listOf("css", "html", "js", "json", "map", "svg", "ttf", "txt", "wasm")
 val webGzipCompressorVersion = "jdk-gzip:default:${Runtime.version()}:${System.getProperty("java.vm.version")}"
 
+val stableWebAssetPatterns = listOf("**/*.ttf", "kodex-mermaid.js")
 val webFontsStageDir = layout.buildDirectory.dir("generated/web-static-stage/fonts")
 val stageWebFonts = tasks.register<Sync>("stageWebFonts") {
     from(webDistribution) {
-        include("**/*.ttf")
+        include(stableWebAssetPatterns)
     }
     includeEmptyDirs = false
     into(webFontsStageDir)
@@ -279,7 +280,7 @@ val stageWebFonts = tasks.register<Sync>("stageWebFonts") {
 val webVolatileStageDir = layout.buildDirectory.dir("generated/web-static-stage/volatile")
 val stageWebVolatileAssets = tasks.register<Sync>("stageWebVolatileAssets") {
     from(webDistribution) {
-        exclude("**/*.ttf")
+        exclude(stableWebAssetPatterns)
     }
     includeEmptyDirs = false
     into(webVolatileStageDir)
@@ -330,7 +331,7 @@ val precompressWebVolatileAssets = tasks.register<PrecompressWebSliceTask>("prec
 
 val precompressedWebRootDir = layout.buildDirectory.dir("generated/web-static")
 val precompressWebResources = tasks.register<Sync>("precompressWebResources") {
-    description = "Merges precompressed immutable fonts and volatile web assets into static/web."
+    description = "Merges precompressed fonts, Mermaid engine and volatile web assets into static/web."
     duplicatesStrategy = DuplicatesStrategy.FAIL
     into(precompressedWebRootDir)
     into("static/web") {
@@ -527,6 +528,7 @@ dependencies {
     testImplementation(libs.ktor.client.websockets)
     testImplementation(libs.ktor.server.test.host)
     testImplementation(libs.opentelemetry.proto)
+    testImplementation("org.brotli:dec:0.1.2")
 }
 
 val cloudE2eEnvNames = listOf(

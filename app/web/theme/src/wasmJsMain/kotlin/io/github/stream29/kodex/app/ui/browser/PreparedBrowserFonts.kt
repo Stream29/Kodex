@@ -5,6 +5,9 @@
 
 package io.github.stream29.kodex.app.ui.browser
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontSynthesis
@@ -14,6 +17,8 @@ import androidx.compose.ui.text.platform.PreparedTypeface
 import io.github.stream29.kodex.app.ui.browser.resources.Res
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.await
 import kotlinx.coroutines.coroutineScope
@@ -44,6 +49,16 @@ internal const val DOM_MATH_FONT_FAMILY: String = "Kodex Browser Math"
 
 private const val THEME_FONT_LOGICAL_PREFIX: String =
     "composeResources/io.github.stream29.kodex.app.ui.browser.resources/"
+
+internal enum class BrowserFallback(val resourcePath: String, val family: String, val bytes: Int) {
+    MATH("font/noto_sans_math.ttf", DOM_MATH_FONT_FAMILY, NOTO_MATH_FALLBACK_BYTES),
+    SYMBOLS("font/noto_sans_symbols.ttf", "Kodex Symbols", 372_684),
+    SYMBOLS_2("font/noto_sans_symbols_2.ttf", "Kodex Symbols 2", 1_233_128),
+    EMOJI("font/noto_emoji.ttf", "Kodex Emoji", 1_982_596);
+
+    fun resolve(): ResolvedFontAssetSpec =
+        resolveFontAssetSpec(resourcePath, THEME_FONT_LOGICAL_PREFIX + resourcePath, bytes)
+}
 
 internal val PreparedBrowserWeights: List<FontWeight> = listOf(
     FontWeight.Normal,
@@ -185,6 +200,43 @@ internal class PreparedBrowserFontSet private constructor(
     var closed: Boolean = false
         private set
 
+    private val fallbackScope = MainScope()
+    private val fallbackFaces = mutableMapOf<BrowserFallback, Pair<String, SkTypeface>>()
+    private val loading = mutableSetOf<BrowserFallback>()
+    var withFallbacks by mutableStateOf<BrowserFontState.Ready?>(null)
+        private set
+
+    fun loadFallbacks(dom: DomFontCoordinator) {
+        for (font in BrowserFallback.entries) {
+            if (font in fallbackFaces || !loading.add(font)) continue
+            fallbackScope.launch {
+                try {
+                    val spec = font.resolve()
+                    val bytes = fetchSupplementalFont(spec).await<JsAny>()
+                    if (closed) return@launch
+                    val face = parseFace(bytes, arrayBufferByteLengthJs(bytes))
+                    fallbackFaces[font] = "kodex-pf-o$ownerId-${font.name}" to face
+                    // New family identities invalidate Compose's cached text layouts. Keep the
+                    // alias order independent of download order and reuse every primary face.
+                    val extra = BrowserFallback.entries.mapNotNull { fallbackFaces[it] }
+                    fun extend(base: PreparedTypeface) = FontFamily(TablePreparedTypeface(
+                        Array(PreparedBrowserWeights.size) { slot ->
+                            base.faces(PreparedBrowserWeights[slot], FontStyle.Normal) + extra
+                        },
+                    ))
+                    withFallbacks = BrowserFontState.Ready(extend(preparedSans), extend(preparedMono))
+                    if (font != BrowserFallback.MATH) dom.scheduleRegistration(font.family, bytes, spec.digest)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    println("Could not load ${font.resourcePath}: ${failure.message}")
+                } finally {
+                    loading.remove(font)
+                }
+            }
+        }
+    }
+
     fun registerWith(resolver: FontFamily.Resolver) {
         check(!closed) { "Cannot register a closed PreparedBrowserFontSet (ownerId=$ownerId)." }
         for (weight in PreparedBrowserWeights) {
@@ -225,7 +277,8 @@ internal class PreparedBrowserFontSet private constructor(
     override fun close() {
         if (closed) return
         closed = true
-        closeOwnedFacesReverse(uniqueOwnedFaces)
+        fallbackScope.cancel()
+        closeOwnedFacesReverse(uniqueOwnedFaces + fallbackFaces.values.map { it.second })
     }
 
     companion object {
@@ -464,7 +517,10 @@ internal object BrowserDomFontOps : DomFontOps {
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
     ) {
-        fetchAndLoadDomFontFaceJs(family, url, expectedBytes, strictBytes, digest, onSuccess, onError)
+        val request = fetchSupplementalFont(url, expectedBytes, strictBytes)
+        onFontBufferJs(request, { buffer ->
+            loadAndAddFontFace(family, buffer, null, digest, onSuccess, onError)
+        }, onError)
     }
 }
 
@@ -483,29 +539,32 @@ internal class DomFontCoordinator(
      * immediately drop Compose-side references, while actual font decode/registration runs
      * asynchronously and independently of Math.
      */
-    fun scheduleScRegistration(scBuffer: JsAny, digest: String) {
-        val current = familyStates[DOM_SC_FONT_FAMILY]
+    fun scheduleScRegistration(scBuffer: JsAny, digest: String) =
+        scheduleRegistration(DOM_SC_FONT_FAMILY, scBuffer, digest, "100 900")
+
+    fun scheduleRegistration(family: String, buffer: JsAny, digest: String, weight: String? = null) {
+        val current = familyStates[family]
         if (current is DomFontFamilyState.Loaded && current.digest == digest) return
         if (current is DomFontFamilyState.Loading && current.digest == digest) return
         if (!ops.isDomFontApiAvailable()) {
-            familyStates[DOM_SC_FONT_FAMILY] = DomFontFamilyState.Failed(digest, "DOM FontFace API unavailable.")
+            familyStates[family] = DomFontFamilyState.Failed(digest, "DOM FontFace API unavailable.")
             return
         }
-        if (ops.hasLoadedFontFamily(DOM_SC_FONT_FAMILY)) {
-            familyStates[DOM_SC_FONT_FAMILY] = DomFontFamilyState.Loaded(digest)
+        if (ops.hasLoadedFontFamily(family)) {
+            familyStates[family] = DomFontFamilyState.Loaded(digest)
             return
         }
-        familyStates[DOM_SC_FONT_FAMILY] = DomFontFamilyState.Loading(digest)
+        familyStates[family] = DomFontFamilyState.Loading(digest)
         ops.loadAndAddFontFace(
-            family = DOM_SC_FONT_FAMILY,
-            buffer = scBuffer,
-            weightDescriptor = "100 900",
+            family = family,
+            buffer = buffer,
+            weightDescriptor = weight,
             digest = digest,
             onSuccess = {
-                familyStates[DOM_SC_FONT_FAMILY] = DomFontFamilyState.Loaded(digest)
+                familyStates[family] = DomFontFamilyState.Loaded(digest)
             },
             onError = { reason ->
-                familyStates[DOM_SC_FONT_FAMILY] = DomFontFamilyState.Failed(digest, reason)
+                familyStates[family] = DomFontFamilyState.Failed(digest, reason)
             },
         )
     }
@@ -582,12 +641,7 @@ internal object LiveBrowserFontPlatformOps : BrowserFontPlatformOps {
     override fun resolveStartupSpec(kind: StartupFontKind): ResolvedFontAssetSpec =
         resolveFontAssetSpec(kind.resourcePath, kind.logicalPath, kind.fallbackBytes)
 
-    override fun resolveMathSpec(): ResolvedFontAssetSpec =
-        resolveFontAssetSpec(
-            resourcePath = "font/noto_sans_math.ttf",
-            logicalPath = "${THEME_FONT_LOGICAL_PREFIX}font/noto_sans_math.ttf",
-            fallbackBytes = NOTO_MATH_FALLBACK_BYTES,
-        )
+    override fun resolveMathSpec(): ResolvedFontAssetSpec = BrowserFallback.MATH.resolve()
 
     override fun isSkikoReadySync(): Boolean = isSkikoReadySyncJs(loadedWasm)
 
@@ -762,6 +816,7 @@ internal class DocumentBrowserFontOwner(
         validatedStartupBuffers[scSpec.url]?.let { scBuf ->
             domFonts.scheduleScRegistration(scBuf.buffer, scSpec.digest)
         }
+        if (ops === LiveBrowserFontPlatformOps) publishedFontSet?.loadFallbacks(domFonts)
         domFonts.scheduleMathRegistration(ops.resolveMathSpec())
         validatedStartupBuffers.clear()
     }
@@ -1535,58 +1590,18 @@ private external fun loadAndAddDomFontFaceJs(
     onError: (String) -> Unit,
 )
 
-@JsFun("""(family, url, expectedBytes, strictBytes, digest, onSuccess, onError) => {
-    (async () => {
-        const response = await fetch(url);
-        if (!response.ok) {
-            throw new Error(url + ": HTTP " + response.status);
-        }
-        let buffer = await response.arrayBuffer();
-        if (buffer.byteLength <= 0) {
-            throw new RangeError(url + ": Empty DOM font response.");
-        }
-        if (strictBytes && expectedBytes > 0 && buffer.byteLength !== expectedBytes) {
-            throw new RangeError(url + ": DOM font length mismatch (expected " + expectedBytes + ", got " + buffer.byteLength + ").");
-        }
-        let face = new FontFace(family, buffer);
-        buffer = null;
-        const loaded = await face.load();
-        face = null;
-        const fontSet = typeof document !== "undefined" ? document.fonts : null;
-        if (!fontSet || typeof fontSet.add !== "function") {
-            throw new Error("document.fonts is unavailable.");
-        }
-        const normalized = family.replace(/^["']|["']$/g, "");
-        let alreadyRegistered = false;
-        if (typeof fontSet[Symbol.iterator] === "function") {
-            for (const existing of fontSet) {
-                const existingFamily = String(existing?.family ?? "").replace(/^["']|["']$/g, "");
-                if (existingFamily === normalized && existing.status === "loaded") {
-                    alreadyRegistered = true;
-                    break;
-                }
-            }
-        }
-        if (!alreadyRegistered) {
-            fontSet.add(loaded);
-        }
-        if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
-            const evt = typeof CustomEvent === "function"
-                ? new CustomEvent("kodex-dom-fonts-updated", { detail: { family, digest } })
-                : new Event("kodex-dom-fonts-updated");
-            window.dispatchEvent(evt);
-        }
-    })().then(
-        () => onSuccess(),
-        (cause) => onError(String(cause?.message ?? cause ?? ("Could not load DOM font " + family)))
-    );
-}""")
-private external fun fetchAndLoadDomFontFaceJs(
-    family: String,
-    url: String,
-    expectedBytes: Int,
-    strictBytes: Boolean,
-    digest: String,
-    onSuccess: () -> Unit,
-    onError: (String) -> Unit,
-)
+// Math is requested independently by the DOM and Skia. Share the in-flight bytes only.
+private val pendingFonts = mutableMapOf<String, Promise<JsAny>>()
+
+private fun fetchSupplementalFont(spec: ResolvedFontAssetSpec): Promise<JsAny> =
+    fetchSupplementalFont(spec.url, spec.expectedBytes, spec.strictBytes)
+
+private fun fetchSupplementalFont(url: String, bytes: Int, strict: Boolean): Promise<JsAny> =
+    pendingFonts.getOrPut(url) {
+        val request = fetchFontArrayBufferJs(url, newAbortControllerJs(), bytes, strict, false) {}
+        onFontBufferJs(request, { pendingFonts.remove(url) }, { pendingFonts.remove(url) })
+        request
+    }
+
+@JsFun("""(request, success, failure) => { request.then(success, e => failure(String(e))); }""")
+private external fun onFontBufferJs(request: Promise<JsAny>, success: (JsAny) -> Unit, failure: (String) -> Unit)

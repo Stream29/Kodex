@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,7 +47,7 @@ private object ComposeHistoryFormRenderer : HistoryFormRenderer {
                 },
             )
         }
-        SelectionContainer {
+        KodexSelectionContainer {
             when (row.kind) {
                 HistoryFormValueKind.SelectedOption -> Surface(
                     modifier = Modifier.padding(vertical = 2.dp).semantics { stateDescription = "Selected" },
@@ -85,7 +84,7 @@ internal object ComposeAnsweredQuestionHistoryFormRenderer : HistoryFormRenderer
                 Box(Modifier.width(20.dp * LocalDensity.current.fontScale)) {
                     Text(">", Modifier.clearAndSetSemantics { testTag = "history-answer-mark" })
                 }
-                SelectionContainer {
+                KodexSelectionContainer {
                     Text(row.value, color = MaterialTheme.colorScheme.onSurface)
                 }
             }

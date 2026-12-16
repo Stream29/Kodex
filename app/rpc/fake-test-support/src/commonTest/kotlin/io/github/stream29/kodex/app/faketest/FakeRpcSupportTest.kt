@@ -67,7 +67,6 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -350,6 +349,7 @@ class FakeRpcSupportTest {
                     }
                 })
                 try {
+                    assertTrue(fixtureDirectories.isDirectory(fixture.root))
                     val session = fixture.create("Renamed fixture")
                     assertEquals("Renamed fixture", session.name.value)
                     assertEquals("", session.settings.value.name)
@@ -363,7 +363,7 @@ class FakeRpcSupportTest {
                 } finally {
                     fixture.closeAndJoin()
                 }
-                assertTrue(!SystemFileSystem.exists(fixture.root))
+                assertFalse(fixtureDirectories.exists(fixture.root))
             }
         }
     }

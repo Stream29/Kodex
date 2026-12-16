@@ -17,6 +17,24 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val browserEditorBridgeTest by testSuite {
+    test("an iframe returns keyboard routing to its own canvas from inside the interop wrapper") {
+        val host = document.createElement("div") as HTMLElement
+        val canvas = document.createElement("canvas") as HTMLElement
+        val wrapper = document.createElement("div") as HTMLElement
+        val frame = document.createElement("iframe") as HTMLElement
+        canvas.tabIndex = 0
+        host.appendChild(canvas)
+        host.appendChild(wrapper)
+        wrapper.appendChild(frame)
+        document.body!!.appendChild(host)
+        try {
+            frame.focus()
+            assertTrue(frame.nativeFocused())
+            frame.focusCanvas()
+            assertTrue(canvas.nativeFocused())
+        } finally { host.remove() }
+    }
+
     test("mount update honors Compose focus with autoFocus false") {
         val input = document.createElement("textarea") as HTMLTextAreaElement
         val bridge = BrowserEditorBridge()

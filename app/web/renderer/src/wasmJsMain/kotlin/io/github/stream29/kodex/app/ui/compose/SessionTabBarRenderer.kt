@@ -67,7 +67,7 @@ internal fun WorkspaceTopBar(
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f)) { tabs(minOf(maxWidth, MaximumTabWidth)) }
-                SettingsEntry(onOpenSettings, Modifier.semantics { contentDescription = "Global settings" })
+                SettingsEntry(onOpenSettings, Modifier.sceneFocusAnchor().semantics { contentDescription = "Global settings" })
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))

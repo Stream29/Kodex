@@ -144,7 +144,10 @@ private class ComposeSettingsRoot(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Settings", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        ToolWindowIconButton("Dismiss settings", ToolWindowIcon.Close, onDismiss)
+                        ToolWindowIconButton(
+                            "Dismiss settings", ToolWindowIcon.Close, onDismiss,
+                            Modifier.sceneFocusAnchor(fallback = true),
+                        )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -156,6 +159,7 @@ private class ComposeSettingsRoot(
                                     val reveal = remember { BringIntoViewRequester() }
                                     val isSelected = entry.page == selectedPage
                                     val modifier = (if (wide) Modifier.fillMaxWidth() else Modifier)
+                                        .sceneFocusAnchor(enabled = isSelected)
                                         .bringIntoViewRequester(reveal).semantics {
                                             contentDescription = "Settings page ${entry.page.name}"
                                             role = Role.Tab

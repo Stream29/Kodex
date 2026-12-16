@@ -61,6 +61,7 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
@@ -577,9 +578,12 @@ internal class BusinessObservation(
         }
     }
 
-    fun observeTransport(call: RoutingCall) {
+    fun observeTransport(call: RoutingCall, streamJob: Job? = null) {
         if (!observingJettyWrite) {
             call.observeJettyWriteFailure { failure ->
+                // Jetty delivers a reset during a pending write to its callback instead of the
+                // request failure listener. The SSE producer may already be waiting for an update.
+                streamJob?.cancel(CancellationException("Client disconnected", failure))
                 if (jettyWriteFailure.compareAndSet(null, failure.businessDiagnostic().singleLineDiagnostic())) {
                     businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation Jetty write failed (requestId=$requestId)" }
                 }

@@ -44,6 +44,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
@@ -367,7 +368,7 @@ internal class CloudSubscriptionMultiplexer(
             if (observation.remaining(spec.wait) == Duration.ZERO) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             lease.ensureActive()
             call.response.header("X-Accel-Buffering", "no")
-            observation.observeTransport(call)
+            observation.observeTransport(call, coroutineContext.job)
             var pendingOpened: BusinessFrame? = openedFrame
             call.respond(object : OutgoingContent.WriteChannelContent() {
                 override val contentType: ContentType = ContentType.parse(BusinessSseContentType)

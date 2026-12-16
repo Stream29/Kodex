@@ -132,6 +132,9 @@ internal fun Project.configureRendererWasmSharding(
         nodeExecutable.set(wasmNodeJsEnvSpec.executable)
         shardReporterScript.set(projectLayout.settingsDirectory.file("gradle/wasm-karma.config.d/shard-junit-reporter.js"))
         esModulesConfigFile.set(projectLayout.settingsDirectory.file("gradle/wasm-karma.config.d/es-modules.js"))
+        moduleKarmaConfigs.from(projectLayout.projectDirectory.dir("src/wasmJsTest/karma.config.d").asFileTree.matching {
+            include("*.js")
+        })
         shardWorkDir.set(projectLayout.buildDirectory.dir("tmp/wasm-shards"))
         historyTimingFile.set(projectLayout.buildDirectory.file("tmp/wasm-shards/suite-outer-timings.json"))
         junitXmlOutputDir.set(projectLayout.buildDirectory.dir(WASM_SHARDED_REPORT_SUBDIR))
@@ -207,6 +210,10 @@ public abstract class WasmJsBrowserShardedTestTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.RELATIVE)
     public abstract val shardReporterScript: RegularFileProperty
 
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    public abstract val moduleKarmaConfigs: ConfigurableFileCollection
+
     @get:InputFile
     @get:PathSensitive(PathSensitivity.RELATIVE)
     public abstract val esModulesConfigFile: RegularFileProperty
@@ -273,6 +280,7 @@ public abstract class WasmJsBrowserShardedTestTask : DefaultTask() {
             throw GradleException("Compiled Wasm test entry file is missing: ${entryFile.absolutePath}")
         }
         val reporterFile = shardReporterScript.get().asFile.canonicalFile
+        val moduleConfig = moduleKarmaConfigs.files.sortedBy { it.name }.joinToString("\n") { it.readText() }
         if (!reporterFile.isFile) {
             throw GradleException("Shard Karma reporter script is missing: ${reporterFile.absolutePath}")
         }
@@ -322,6 +330,7 @@ public abstract class WasmJsBrowserShardedTestTask : DefaultTask() {
                 npmNodeModulesDir = projectNodeModules,
                 npmToolingNodeModulesDir = toolingNodeModules,
                 shardReporterScript = reporterFile,
+                moduleConfig = moduleConfig,
                 forwardedTestBalloonEnv = extraEnv,
                 injectDuplicateExecute = plan.shardId in injectTargets,
             )
@@ -842,6 +851,7 @@ private fun prepareShardDirectory(
     npmNodeModulesDir: File,
     npmToolingNodeModulesDir: File,
     shardReporterScript: File,
+    moduleConfig: String,
     forwardedTestBalloonEnv: Map<String, String>,
     injectDuplicateExecute: Boolean,
 ): PreparedWasmShard {
@@ -887,6 +897,7 @@ private fun prepareShardDirectory(
         npmNodeModulesDir = npmNodeModulesDir,
         npmToolingNodeModulesDir = npmToolingNodeModulesDir,
         shardReporterScript = shardReporterScript,
+        moduleConfig = moduleConfig,
         forwardedTestBalloonEnv = forwardedTestBalloonEnv,
         injectDuplicateExecute = injectDuplicateExecute,
     )
@@ -925,6 +936,7 @@ private fun generateShardKarmaConfigJs(
     npmNodeModulesDir: File,
     npmToolingNodeModulesDir: File,
     shardReporterScript: File,
+    moduleConfig: String,
     forwardedTestBalloonEnv: Map<String, String>,
     injectDuplicateExecute: Boolean,
 ): String {
@@ -1106,6 +1118,8 @@ private fun generateShardKarmaConfigJs(
         |            "/composeResources/": ${jsString(composeResourcesProxyTarget)},
         |        });
         |    }
+        |
+        |    ${moduleConfig.replace("\n", "\n        |    ")}
         |
         |    function loadWebpackAsModules(configuration) {
         |        const controller = configuration.__karmaWebpackController;

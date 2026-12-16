@@ -1,6 +1,7 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
 import java.io.File
+import java.net.URI
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.HexFormat
@@ -32,6 +33,7 @@ import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinUsages
 import org.jetbrains.kotlin.gradle.targets.js.KotlinWasmTargetAttribute
 import org.jetbrains.kotlin.gradle.targets.js.dsl.KotlinWasmTargetDsl
+import org.jsoup.Jsoup
 
 plugins {
     id("kodex.spec-api-module")
@@ -49,11 +51,22 @@ dependencies {
     add(sqliteWebAssets.name, project(path = ":utils-local-storage", configuration = "sqliteWebAssetsElements"))
 }
 
+val prepareMermaidAssets = tasks.register<DownloadMermaidAssets>("prepareMermaidAssets") {
+    destination.set(layout.buildDirectory.dir("generated/web-mermaid"))
+}
+
+configurations.create("mermaidAssetsElements") {
+    isCanBeConsumed = true
+    isCanBeResolved = false
+    outgoing.artifact(prepareMermaidAssets.flatMap { it.destination }) { builtBy(prepareMermaidAssets) }
+}
+
 kotlin {
     wasmJs { browser { commonWebpackConfig { outputFileName = "kodex-web.js" } } }
     sourceSets {
         wasmJsMain {
             resources.srcDir(sqliteWebAssets)
+            resources.srcDir(prepareMermaidAssets.flatMap { it.destination })
             dependencies { implementation(project(":utils-local-storage")) }
         }
         commonMain.dependencies {
@@ -267,6 +280,9 @@ object WebShellBuildSupport {
         "${ThemeFontPrefix}jetbrains_mono_regular.ttf" to "startup-font-mono-regular",
         "${ThemeFontPrefix}jetbrains_mono_bold.ttf" to "startup-font-mono-bold",
         "${ThemeFontPrefix}noto_sans_math.ttf" to "math-font",
+        "${ThemeFontPrefix}noto_sans_symbols.ttf" to "symbols-font",
+        "${ThemeFontPrefix}noto_sans_symbols_2.ttf" to "symbols-2-font",
+        "${ThemeFontPrefix}noto_emoji.ttf" to "emoji-font",
     )
 
     val ExpectedNoticePaths: Set<String> = setOf(
@@ -279,7 +295,7 @@ object WebShellBuildSupport {
         "third-party/latex/LICENSE",
         "third-party/latex/THIRD_PARTY_NOTICES.md",
         "third-party/markdown/NOTICE.md",
-    )
+    ) + DownloadMermaidAssets.Packages.map { it.noticePath }
 
     val UniqueRoles: Set<String> = setOf(
         "app-license",
@@ -288,18 +304,15 @@ object WebShellBuildSupport {
         "app-wasm",
         "gate-script",
         "gate-style",
-        "math-font",
+        "mermaid-engine",
         "service-worker",
         "skiko-wasm",
         "sqlite-client",
         "sqlite-runtime",
         "sqlite-wasm",
         "sqlite-worker",
-        "startup-font-mono-bold",
-        "startup-font-mono-regular",
-        "startup-font-sc",
         "version-text",
-    )
+    ) + ThemeFontRoleByPath.values
 
     data class FontFingerprint(
         val path: String,
@@ -460,6 +473,50 @@ object WebShellBuildSupport {
     fun noticeMimeFor(path: String): String = when {
         path.endsWith(".md") -> "text/markdown"
         else -> "text/plain"
+    }
+
+    fun checkMermaidDistribution(
+        html: String,
+        byRole: Map<String, List<WebAssetRecord>>,
+        root: File,
+        prepared: File,
+        webpackMetadata: File,
+    ) {
+        val engine = byRole.getValue("mermaid-engine").single()
+        check(engine.path == DownloadMermaidAssets.Engine && engine.url == "${engine.path}?h=${engine.sha256}" &&
+            engine.sha256 == DownloadMermaidAssets.EngineSha256 && engine.bytes == DownloadMermaidAssets.EngineBytes.toLong() &&
+            engine.mime == "text/javascript" && engine.policy == "immutable-sw-startup") {
+            "Invalid Mermaid startup asset: $engine"
+        }
+        val notices = byRole.getValue("third-party-notice").associateBy { it.path }
+        check(notices.keys == ExpectedNoticePaths) { "Unexpected third-party notice paths: ${notices.keys}" }
+        for (pkg in DownloadMermaidAssets.Packages) {
+            val notice = notices.getValue(pkg.noticePath)
+            check(notice.mime == "text/plain" && notice.policy == "entry" && notice.sha256 == pkg.licenseSha256 &&
+                root.resolve(notice.path).readBytes().contentEquals(prepared.resolve(notice.path).readBytes())) {
+                "Incorrect packaged ${pkg.name} license"
+            }
+        }
+        val doc = Jsoup.parse(html, "https://kodex.invalid/")
+        check(doc.selectFirst("html")?.attr("data-asset-mode") == "production" &&
+            doc.select("[data-asset-mode=development]").isEmpty()) { "Development asset mode leaked into production" }
+        for (element in doc.select("script[src], link[href]")) {
+            val target = when {
+                element.normalName() == "link" && element.attr("rel").split(Regex("\\s+")).any { it.equals("modulepreload", true) } ->
+                    element.absUrl("href")
+                element.normalName() == "script" && element.attr("type").trim().lowercase() in
+                    setOf("", "module", "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript") ->
+                    element.absUrl("src")
+                else -> continue
+            }
+            check(URI(target).path?.substringAfterLast('/') != engine.path) {
+                "Mermaid must not be loaded by the startup HTML: $element"
+            }
+        }
+        val metadata = asObject(parseJson(webpackMetadata.readText()), "webpack metadata")
+        check(metadata["checkedBundleSha256"] == byRole.getValue("app-script").single().sha256) {
+            "The application bundle differs from the Webpack graph checked for Mermaid imports"
+        }
     }
 
     fun verifySqliteRelativeClosure(sqliteDir: File) {
@@ -774,7 +831,7 @@ val fingerprintThemeFonts = tasks.register<FingerprintFontsTask>("fingerprintThe
     )
     pathPrefix.set(WebShellBuildSupport.ThemeFontPrefix)
     algorithmVersion.set(WebShellBuildSupport.FontFingerprintAlgorithmVersion)
-    expectedCount.set(4)
+    expectedCount.set(WebShellBuildSupport.ThemeFontRoleByPath.size)
     outputFile.set(layout.buildDirectory.file("generated/web-fingerprints/theme-fonts.json"))
 }
 
@@ -788,6 +845,10 @@ val fingerprintKatexFonts = tasks.register<FingerprintFontsTask>("fingerprintKat
 
 @CacheableTask
 abstract class AssembleWebShellTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val mermaidDirectory: DirectoryProperty
+
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val rawDistribution: DirectoryProperty
@@ -865,7 +926,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val sqliteDirRel = "sqlite/$sqliteGroupDigest"
 
         val assets = mutableListOf<WebShellBuildSupport.WebAssetRecord>()
-        val excludedFromRootCopy = setOf("index.html", "sw.js") + WebShellBuildSupport.SqliteFileNames
+        val excludedFromRootCopy = setOf("index.html", "sw.js", DownloadMermaidAssets.DevMetadata) + WebShellBuildSupport.SqliteFileNames
         var gateScriptBytes: ByteArray? = null
         var gateStyleBytes: ByteArray? = null
 
@@ -902,9 +963,9 @@ abstract class AssembleWebShellTask : DefaultTask() {
                         policy = "immutable-sw-startup",
                     )
                 }
-                relPath == "kodex-web.js" -> {
+                relPath == "kodex-web.js" || relPath == DownloadMermaidAssets.Engine -> {
                     assets += WebShellBuildSupport.WebAssetRecord(
-                        role = "app-script",
+                        role = if (relPath == DownloadMermaidAssets.Engine) "mermaid-engine" else "app-script",
                         path = relPath,
                         url = "$relPath?h=$sha256",
                         sha256 = sha256,
@@ -971,7 +1032,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
                     }
                     val role = WebShellBuildSupport.ThemeFontRoleByPath[relPath]
                         ?: error("Unknown theme font path: $relPath")
-                    val policy = if (role == "math-font") "immutable-sw-lazy" else "immutable-sw-startup"
+                    val policy = if (role.startsWith("startup-font-")) "immutable-sw-startup" else "immutable-sw-lazy"
                     assets += WebShellBuildSupport.WebAssetRecord(
                         role = role,
                         path = relPath,
@@ -1069,7 +1130,9 @@ abstract class AssembleWebShellTask : DefaultTask() {
         val sqliteClient = byRole.getValue("sqlite-client").single()
 
         val embeddedManifestJson = WebShellBuildSupport.encodeEmbeddedManifest(release, canonicalModelJson)
-        var renderedHtml = templateText
+        var renderedHtml = WebShellBuildSupport.replaceExactOnce(
+            templateText, """data-asset-mode="development"""", """data-asset-mode="production"""", "asset mode",
+        )
         renderedHtml = WebShellBuildSupport.replaceExactOnce(
             renderedHtml,
             """<link rel="stylesheet" href="./browser-auth.css">""",
@@ -1095,6 +1158,9 @@ abstract class AssembleWebShellTask : DefaultTask() {
             "gate-script module",
         )
 
+        WebShellBuildSupport.checkMermaidDistribution(
+            renderedHtml, byRole, rawRoot, mermaidDirectory.get().asFile, wasmRolesFile.get().asFile,
+        )
         val renderedHtmlBytes = renderedHtml.toByteArray(Charsets.UTF_8)
         val indexSha256 = WebShellBuildSupport.sha256Hex(renderedHtmlBytes)
         val manifestFileText = WebShellBuildSupport.encodeManifestFile(release, canonicalModelJson, indexSha256)
@@ -1102,7 +1168,7 @@ abstract class AssembleWebShellTask : DefaultTask() {
         // Sync clean final output tree, excluding root SQLite files and raw index.html/sw.js.
         files.sync {
             from(rawRoot) {
-                exclude("index.html", "sw.js")
+                exclude("index.html", "sw.js", DownloadMermaidAssets.DevMetadata)
                 exclude(WebShellBuildSupport.SqliteFileNames)
             }
             into(outRoot)
@@ -1122,6 +1188,14 @@ abstract class AssembleWebShellTask : DefaultTask() {
 
 @CacheableTask
 abstract class VerifyWebMathAssetsTask : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val mermaidDirectory: DirectoryProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val webpackMetadata: RegularFileProperty
+
     @get:InputDirectory
     @get:PathSensitive(PathSensitivity.RELATIVE)
     abstract val distributionDirectory: DirectoryProperty
@@ -1264,6 +1338,9 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         }
 
         val byRole = model.assets.groupBy { it.role }
+        WebShellBuildSupport.checkMermaidDistribution(
+            indexText, byRole, root, mermaidDirectory.get().asFile, webpackMetadata.get().asFile,
+        )
         for (uniqueRole in WebShellBuildSupport.UniqueRoles) {
             val matches = byRole[uniqueRole].orEmpty()
             check(matches.size == 1) { "Expected cardinality 1 for role '$uniqueRole', found ${matches.size}" }
@@ -1388,6 +1465,7 @@ val webProtocolVersion = releaseVersion.zip(
 val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") {
     dependsOn(rawBrowserDistributionTask, productionWebpackTask)
     rawDistribution.set(rawWebDistributionDir)
+    mermaidDirectory.set(prepareMermaidAssets.flatMap { it.destination })
     wasmRolesFile.set(webpackRolesFile)
     themeFontFingerprints.set(fingerprintThemeFonts.flatMap { it.outputFile })
     katexFontFingerprints.set(fingerprintKatexFonts.flatMap { it.outputFile })
@@ -1401,6 +1479,9 @@ val assembleWebShell = tasks.register<AssembleWebShellTask>("assembleWebShell") 
 
 val verifyWebMathAssets = tasks.register<VerifyWebMathAssetsTask>("verifyWebMathAssets") {
     distributionDirectory.set(assembleWebShell.flatMap { it.outputDirectory })
+    mermaidDirectory.set(prepareMermaidAssets.flatMap { it.destination })
+    webpackMetadata.set(webpackRolesFile)
+    dependsOn(productionWebpackTask)
     noticeSourceDirectory.set(layout.projectDirectory.dir("licenses/latex"))
     composeNoticesDirectory.set(webCompatibilityNotices.flatMap { it.destination })
     themeFontFingerprints.set(fingerprintThemeFonts.flatMap { it.outputFile })

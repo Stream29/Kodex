@@ -61,16 +61,17 @@ internal fun ComposeComposerCard(
     val localFocus = rememberUiEditorFocusHandle()
     val effectiveFocus = focusHandle ?: localFocus
     var editorFocused by remember { mutableStateOf(false) }
+    val showFocus = editorFocused && allowsFocusProjection()
     val colors = MaterialTheme.colorScheme
     val borderColor by animateColorAsState(
-        if (editorFocused) colors.primary else colors.outlineVariant.copy(alpha = 0.65f),
+        if (showFocus) colors.primary else colors.outlineVariant.copy(alpha = 0.65f),
     )
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(variant.cornerRadius),
         color = colors.surfaceContainerLow,
-        border = BorderStroke(if (editorFocused) 1.5.dp else 1.dp, borderColor),
-        shadowElevation = if (editorFocused) variant.focusedElevation else variant.idleElevation,
+        border = BorderStroke(if (showFocus) 1.5.dp else 1.dp, borderColor),
+        shadowElevation = if (showFocus) variant.focusedElevation else variant.idleElevation,
     ) {
         Column(
             Modifier.padding(variant.contentPadding),

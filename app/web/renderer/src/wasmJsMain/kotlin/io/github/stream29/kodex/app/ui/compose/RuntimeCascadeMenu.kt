@@ -54,6 +54,7 @@ internal fun RuntimeCascadeMenu(
     anchorBoundsInWindow: IntRect? = null,
 ) {
     val state = remember(field) { RuntimeCascadeMenuState() }
+    val scene = LocalSceneFocusScope.current
     val tracker = remember(field) { CascadeOpenTracker() }
     var revision by remember { mutableIntStateOf(0) }
     var restoreOwner by remember { mutableStateOf<Any?>(null) }
@@ -73,9 +74,11 @@ internal fun RuntimeCascadeMenu(
     LaunchedEffect(restoreOwner, state.isOpen, owner) {
         val pending = restoreOwner
         if (pending != null && !state.isOpen) {
+            val generation = scene?.generation
             withFrameNanos { }
             restoreOwner = null
-            if (pending === latestInput.owner && latestInput.enabled &&
+            if ((scene == null || scene.isTop && scene.generation == generation) &&
+                pending === latestInput.owner && latestInput.enabled &&
                 latestInput.roots.isNotEmpty() && !latestInput.expanded) latestRestore()
         }
     }
@@ -178,6 +181,7 @@ internal fun RuntimeCascadeMenu(
     EditorPopup(
         popupPositionProvider = position,
         onDismissRequest = { dismiss(false) },
+        initialFocusManagedByContent = requested != null,
         properties = PopupProperties(
             focusable = true, dismissOnBackPress = false, clippingEnabled = false,
             usePlatformInsets = false,
@@ -186,13 +190,6 @@ internal fun RuntimeCascadeMenu(
         NavigationBackHandler(
             rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = ::back,
         )
-        val fallbackFocus = remember { FocusRequester() }
-        LaunchedEffect(noFocusableRows) {
-            if (noFocusableRows) {
-                withFrameNanos { }
-                fallbackFocus.requestFocus()
-            }
-        }
         val hitRegions = remember { CascadeHitRegions() }
         SubcomposeLayout(
             Modifier.onPreviewKeyEvent { event ->
@@ -223,7 +220,7 @@ internal fun RuntimeCascadeMenu(
                     else -> return@onPreviewKeyEvent false
                 }
                 true
-            }.focusRequester(fallbackFocus).focusable(noFocusableRows).pointerInput(state) {
+            }.pointerInput(state) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -258,6 +255,7 @@ internal fun RuntimeCascadeMenu(
                 subcompose(state.path.take(level)) {
                     CascadeSurface(
                         entries, panels[level], field, state.path.getOrNull(level),
+                        fallback = noFocusableRows && level == 0,
                         onFocus = { focused = CascadeFocus(state.path.take(level), it) },
                         target = { state.target(level, it) },
                         generation = state.eventGeneration,
@@ -302,21 +300,29 @@ private fun CascadeSurface(
     panel: CascadePanel,
     field: String,
     expandedKey: Any?,
+    fallback: Boolean,
     onFocus: (Any) -> Unit,
     target: (Any) -> RuntimeCascadeMenuState.Target?,
     generation: Long,
     onActivate: (RuntimeCascadeMenuState.Target) -> Unit,
 ) {
     panel.requesters.keys.retainAll(entries.map { it.key }.toSet())
+    // Only the panel is visible. The full-window hit region must never own the ring.
+    val (focus, border) = kodexFocusBorder(fallback)
+    val modifier = if (fallback) {
+        rememberInitialFocusModifier(true, true).sceneFocusAnchor().then(focus).focusable()
+    } else Modifier
     Surface(
         shape = MaterialTheme.shapes.extraSmall,
         color = MaterialTheme.colorScheme.surfaceContainer,
         shadowElevation = 3.dp,
-        modifier = Modifier.semantics { contentDescription = "$field menu" },
+        border = border,
+        modifier = modifier.semantics { contentDescription = "$field menu" },
     ) {
         Layout(
             modifier = Modifier.verticalScroll(panel.scroll),
             content = {
+                val initial = entries.firstOrNull { it.enabled && it.selected } ?: entries.firstOrNull { it.enabled }
                 entries.forEach { entry ->
                     key(entry.key) {
                         val requester = panel.requesters.getOrPut(entry.key) { FocusRequester() }
@@ -332,6 +338,7 @@ private fun CascadeSurface(
                             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)
                                 .clip(shape)
                                 .then(if (entry.selected) Modifier.background(colors.secondaryContainer) else Modifier)
+                                .sceneFocusAnchor(entry === initial)
                                 .kodexFocusRing(shape, entry.enabled)
                                 .focusRequester(requester).onFocusChanged {
                                     if (it.isFocused) onFocus(entry.key)

@@ -11,14 +11,61 @@ import io.ktor.client.request.url
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.util.Attributes
 import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readBuffer
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.convert
+import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.*
 import kotlinx.io.IOException
+import kotlinx.io.readByteArray
 import libcurl.curl_slist_append
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val kodexCurlLifetimeTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("successful EOF releases backpressure before the reader drains the full tail") {
+        val call = Job()
+        val unpaused = CompletableDeferred<Unit>()
+        val body = KodexCurlHttpResponseBody(call) { unpaused.complete(Unit) }
+        try {
+            val tail = ByteArray(1024 * 1024) { it.toByte() }
+            tail.usePinned { pinned ->
+                val accepted = body.onBodyChunkReceived(pinned.addressOf(0), 1.convert(), tail.size.convert())
+                assertEquals(tail.size, accepted.toInt())
+            }
+            assertTrue(body.isPausedForBackpressure)
+            body.close()
+            call.complete()
+            withTimeout(5.seconds) { call.join() }
+            assertFalse(body.coroutineContext.job.isCancelled)
+            assertFalse(body.isPausedForBackpressure)
+            assertFalse(unpaused.isCompleted)
+            assertTrue(body.bodyChannel.isClosedForWrite)
+            assertNull(body.bodyChannel.closedCause)
+            assertContentEquals(tail, withTimeout(5.seconds) { body.bodyChannel.readBuffer().readByteArray() })
+        } finally {
+            call.cancelAndJoin()
+        }
+    }
+
+    test("reader cancellation before Curl cleanup preserves the cause and releases the call") {
+        val call = Job()
+        val body = KodexCurlHttpResponseBody(call) {}
+        try {
+            val abort = CancellationException("reader stopped")
+            body.bodyChannel.cancel(abort)
+            body.close(IOException("Curl write failed"))
+            call.complete()
+            withTimeout(5.seconds) { call.join() }
+            assertTrue(body.coroutineContext.job.isCancelled)
+            val failure = assertFailsWith<CancellationException> { body.bodyChannel.readBuffer() }
+            assertTrue(generateSequence<Throwable>(failure) { it.cause }.any { it === abort })
+        } finally {
+            call.cancelAndJoin()
+        }
+    }
+
     test("repeated close cannot finish original owner before native cleanup gate") {
         val owner = Job()
         val entered = CompletableDeferred<Unit>()

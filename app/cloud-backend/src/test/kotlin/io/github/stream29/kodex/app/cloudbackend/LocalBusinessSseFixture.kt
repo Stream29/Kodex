@@ -16,7 +16,6 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
-import org.eclipse.jetty.server.ServerConnector
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.CompletableDeferred
@@ -32,12 +31,17 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.eclipse.jetty.http.MetaData
+import org.eclipse.jetty.server.HttpStream
+import org.eclipse.jetty.server.ServerConnector
+import org.eclipse.jetty.util.Callback
 import java.io.InputStream
 import java.net.ProxySelector
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration as JavaDuration
@@ -68,6 +72,7 @@ internal class LocalBusinessSseFixture(
     val checks = AtomicInteger()
     val connections = ConcurrentHashMap.newKeySet<String>()
     val trackedConnections = ConcurrentHashMap<String, String>()
+    private val heldWrites = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
     val http2Settings = ConcurrentHashMap.newKeySet<String>()
     val tick = MutableStateFlow(0L)
     val trigger = CompletableDeferred<Unit>()
@@ -78,11 +83,18 @@ internal class LocalBusinessSseFixture(
     private val largeState by lazy { localSnapshot(512 * 1024) }
     private val floodState by lazy { localSnapshot(1024 * 1024) }
 
+    fun holdWriteUntilReset(track: String) = CompletableDeferred<Unit>().also { heldWrites[track] = it }
+
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
         val request = checkNotNull(call.jettyRequestOrNull())
         val id = request.connectionMetaData.id
         connections += id
-        call.request.headers["X-Fixture-Track"]?.let { trackedConnections[it] = id }
+        call.request.headers["X-Fixture-Track"]?.let { track ->
+            trackedConnections[track] = id
+            heldWrites.remove(track)?.let { pending ->
+                request.addHttpStreamWrapper { stream -> HoldSseWrite(stream, pending) }
+            }
+        }
         val key = credentials[call.request.headers["X-Fixture-Credential"]] ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         return CloudBusinessIdentity(BusinessCaller.OperatorBearer, key)
     }
@@ -130,6 +142,24 @@ internal class LocalBusinessSseFixture(
                 awaitCancellation()
             }
         }
+    }
+}
+
+private class HoldSseWrite(stream: HttpStream, private val pending: CompletableDeferred<Unit>) : HttpStream.Wrapper(stream) {
+    override fun send(
+        request: MetaData.Request?, response: MetaData.Response?, last: Boolean,
+        content: ByteBuffer?, callback: Callback,
+    ) {
+        if (content == null || !content.hasRemaining() || last) {
+            super.send(request, response, last, content, callback)
+            return
+        }
+        // Deliver the real snapshot but leave Jetty's application write pending for RST_STREAM.
+        super.send(request, response, last, content, object : Callback.Nested(callback) {
+            override fun succeeded() {
+                pending.complete(Unit)
+            }
+        })
     }
 }
 

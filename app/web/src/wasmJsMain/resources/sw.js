@@ -95,6 +95,12 @@ function isStartupSwAsset(asset) {
     return asset?.policy === "immutable-sw-startup";
 }
 
+function isMermaidEngine(asset) {
+    return isStartupSwAsset(asset) && asset.role === "mermaid-engine" &&
+        asset.path === "kodex-mermaid.js" && asset.mime === "text/javascript" &&
+        asset.url === `${asset.path}?h=${asset.sha256}`;
+}
+
 function isLazySwAsset(asset) {
     return asset?.policy === "immutable-sw-lazy";
 }
@@ -141,6 +147,7 @@ async function validateManifestRecord(manifest, { requireIndexSha = true } = {})
         if (!Number.isInteger(asset.bytes) || asset.bytes <= 0) return null;
         if (typeof asset.mime !== "string" || !asset.mime) return null;
         if (typeof asset.policy !== "string" || !asset.policy) return null;
+        if ((asset.role === "mermaid-engine" || asset.path === "kodex-mermaid.js") && !isMermaidEngine(asset)) return null;
         if (prev) {
             const roleCmp = compareUtf8(prev.role, asset.role);
             const pathCmp = roleCmp === 0 ? compareUtf8(prev.path, asset.path) : roleCmp;
@@ -454,15 +461,17 @@ async function hasStorageHeadroom(neededBytes) {
 async function queryClientRelease(client) {
     return new Promise((resolve) => {
         let settled = false;
+        let channel;
         const finish = (value) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            channel?.port1.close();
             resolve(value);
         };
         const timer = setTimeout(() => finish({ timedOut: true, release: null }), CLIENT_QUERY_TIMEOUT_MS);
         try {
-            const channel = new MessageChannel();
+            channel = new MessageChannel();
             channel.port1.onmessage = (event) => {
                 const rel = event?.data?.release;
                 finish({
@@ -487,18 +496,30 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
     if (current) pinnedReleases.add(current);
     if (activeStagingRelease) pinnedReleases.add(activeStagingRelease);
 
-    const liveClients = await self.clients.matchAll({ type: "window", includeUncontrolled: false });
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const liveClients = windows.filter((client) => {
+        if (!clientIsInScope(client)) return false;
+        const url = new URL(client.url);
+        if (url.pathname !== scopePath && url.pathname !== `${scopePath}index.html`) return false;
+        if (url.searchParams.has("device")) return false;
+        return clientReleaseMap.has(client.id) || !url.search || url.search === "?kodex-recover=1";
+    });
     const liveIds = new Set(liveClients.map((c) => c.id));
     for (const id of [...clientReleaseMap.keys()]) {
         if (!liveIds.has(id)) clientReleaseMap.delete(id);
     }
 
     let retainAllConservatively = false;
-    const scopedClients = liveClients.filter((c) => clientIsInScope(c));
-    const replies = await Promise.all(scopedClients.map(async (client) => ({
+    const unknown = liveClients.filter((client) => {
+        const known = clientReleaseMap.get(client.id);
+        if (known) pinnedReleases.add(known);
+        return !known;
+    });
+    const replies = await Promise.all(unknown.map(async (client) => ({
         id: client.id,
         reply: await queryClientRelease(client),
     })));
+    let controlledIds;
     for (const { id, reply } of replies) {
         if (!reply.timedOut && reply.release) {
             clientReleaseMap.set(id, reply.release);
@@ -508,8 +529,9 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
             if (known) {
                 pinnedReleases.add(known);
             } else {
+                controlledIds ??= new Set((await self.clients.matchAll({ type: "window" })).map((client) => client.id));
                 // Conservative retention: never evict objects a frozen/unresponsive client may still need.
-                retainAllConservatively = true;
+                if (controlledIds.has(id)) retainAllConservatively = true;
             }
         }
     }
@@ -629,9 +651,11 @@ async function fillSingleStartupAsset(objCache, canonicalUrl, asset, {
         if (stored) return true;
     }
 
-    const fetchOptions = firstVisitUncontrolled
-        ? { method: "GET", mode: "same-origin", credentials: "omit", redirect: "error", cache: "only-if-cached" }
-        : { method: "GET", mode: "same-origin", credentials: "omit", redirect: "error", cache: cacheMode };
+    // The engine alone has no corresponding page startup request to reuse on the first visit.
+    const fetchOptions = {
+        method: "GET", mode: "same-origin", credentials: "omit", redirect: "error",
+        cache: firstVisitUncontrolled && !isMermaidEngine(asset) ? "only-if-cached" : cacheMode,
+    };
 
     inFlightUrls.add(canonicalUrl);
     try {
@@ -755,7 +779,9 @@ async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, f
         }
 
         let allFilled = true;
-        for (const asset of fresh.startupAssets) {
+        // Persist donated fonts and HTTP-cache hits before waiting on the deferred engine download.
+        const ordered = [...fresh.startupAssets].sort((a, b) => Number(isMermaidEngine(a)) - Number(isMermaidEngine(b)));
+        for (const asset of ordered) {
             const u = canonicalAssetUrl(asset);
             if (!u) {
                 allFilled = false;
@@ -908,13 +934,11 @@ function isCandidateImmutableSwUrl(url, relPath) {
     if (url.search === "") {
         return !relPath.includes("/") && /^[0-9a-f]{64}\.wasm$/.test(relPath);
     }
-    const keys = [...url.searchParams.keys()];
-    if (keys.length !== 1 || keys[0] !== "h") return false;
-    const values = url.searchParams.getAll("h");
-    if (values.length !== 1 || !HEX64_RE.test(values[0])) return false;
+    if (!/^\?h=[0-9a-f]{64}$/.test(url.search)) return false;
     return relPath === "browser-auth.js" ||
         relPath === "browser-auth.css" ||
         relPath === "kodex-web.js" ||
+        relPath === "kodex-mermaid.js" ||
         (relPath.startsWith("composeResources/") && relPath.endsWith(".ttf"));
 }
 
@@ -960,7 +984,7 @@ async function handleImmutableAssetFetch(event, request, canonicalUrl) {
         }
     }
 
-    const found = await findAssetInSnapshots(canonicalUrl);
+    const found = await findAssetInSnapshots(canonicalUrl).catch(() => null);
     if (!found) {
         // Never substitute across releases by logical name; pass straight to origin.
         // Recovery documents bypass potentially stale HTTP cache for keys unknown to this SW.

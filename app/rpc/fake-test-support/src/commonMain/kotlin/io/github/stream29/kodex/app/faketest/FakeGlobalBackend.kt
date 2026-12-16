@@ -104,7 +104,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -515,7 +514,7 @@ internal class FakeGlobalBackend(
             launchBase.isNotBlank() -> Path(Path(launchBase), raw)
             else -> return null
         }
-        return runCatching { SystemFileSystem.resolve(candidate) }.getOrElse { candidate }
+        return runCatching { fixtureDirectories.resolve(candidate) }.getOrElse { candidate }
     }
 
     internal fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
@@ -525,10 +524,10 @@ internal class FakeGlobalBackend(
         if (raw.isEmpty() || '\u0000' in raw) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         val path = resolvePath(raw, query.launchBaseDirectory)
             ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
-        if (SystemFileSystem.metadataOrNull(path)?.isDirectory == true) {
+        if (fixtureDirectories.isDirectory(path)) {
             return DirectoryValidationResult.Directory(path.toString())
         }
-        val parent = path.parent?.takeIf { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+        val parent = path.parent?.takeIf(fixtureDirectories::isDirectory)
         return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, parent?.toString())
     }
 
@@ -537,11 +536,10 @@ internal class FakeGlobalBackend(
         directoryFailure(envId)?.let { return DirectoryListResult.Failure(it) }
         val path = resolvePath(query.path.trim(), query.launchBaseDirectory)
             ?: return DirectoryListResult.Failure(DirectoryQueryFailure.InvalidPath)
-        if (SystemFileSystem.metadataOrNull(path)?.isDirectory != true) {
+        if (!fixtureDirectories.isDirectory(path)) {
             return DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory)
         }
-        val children = SystemFileSystem.list(path)
-            .filter { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+        val children = fixtureDirectories.listDirectories(path)
             .sortedBy { it.name }
             .map { BackendChildDirectory(it.toString(), it.name) }
         return DirectoryListResult.Directories(path.toString(), path.parent?.toString(), children)
