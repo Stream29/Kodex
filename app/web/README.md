@@ -21,6 +21,13 @@ Use the repository's verified JDK/Gradle Daemon and toolchain conventions:
 - When serving under a reverse-proxy path prefix, the prefix must end with a trailing `/` (for example `/gateway/kodex/`) so relative `./` module and Wasm URLs resolve cleanly.
 - Keep the asset tree intact; do not mix releases. Serve the packaged assets from the matching `kodex-cloud-backend` release.
 
+## Offline Mermaid diagrams
+
+The release manifest lists `kodex-mermaid.js?h=<sha256>` as `mermaid-engine` with policy `immutable-sw-startup`. Keep this file and the notices in `third-party/mermaid/` in the distribution. The service worker prefetches the engine during post-authentication warm-up even on pages without diagrams. Only the isolated renderer executes it, on demand. The enlarged viewer receives sanitized SVG and never loads the engine.
+
+- **Current page:** Once the verified engine is in the object cache, the open page can render diagrams from available Markdown offline, even before a service worker controls that page. The loader checks the byte count and SHA-256 before use. If it cannot recover a missing or corrupt engine, the source remains available.
+- **Offline navigation:** A staged engine alone does not make the shell available for navigation. `committed: true` means the worker has verified all startup assets and committed the release. This does not provide offline authentication or access to uncached workspace files.
+
 ## Trust and execution environments
 
 - Browser sessions authenticate directly against the same-origin `kodex-cloud-backend` using `HttpOnly; SameSite=Strict` cookies plus `Origin` and `X-Kodex-Protocol` CSRF verification.
@@ -31,7 +38,7 @@ Use the repository's verified JDK/Gradle Daemon and toolchain conventions:
 - Directory, Context, provider login and frontend error Hook availability follow backend connection state. Missing credentials, lack of a selected Session, cancellation and provider/filesystem failures remain legitimate business conditions.
 - Frontend disposal does not cancel an accepted backend exchange or frontend error Hook. Explicit user Cancel is bound to the original login operation. Streaming observations can recover on the same instance; one-shot writes and OAuth operations are not replayed.
 - Initial directory validation is not a filesystem sandbox or backend authorization boundary. Model/tool execution and storage still belong to the backend.
-- History prose and URLs are selectable plain text; images use safe references/placeholders rather than inline previews. This migration does not add a rich-media renderer.
+- Rendered Markdown in assistant replies, reasoning, expanded subagent prompts and workspace previews turns closed, nonempty `mermaid` fences into diagrams. Switch to Source to select or copy the diagram text, or Enlarge to zoom and pan. Raw mode preserves the original Markdown. Ordinary image references remain placeholders.
 - The [pinned Wasm UI binary](../../dependency-fix/compose-ui/README.md) repairs Compose popup-owner restoration, disabled AX mapping, stale click dispatch and explicit control role/state mapping. Normal builds resolve the immutable GitHub package, not a source composite; the official UI root and other variants remain unchanged. The original strict browser assertions remain enabled; this is not complete accessibility conformance or acceptance on untested platforms.
 
 ## Validation boundaries
