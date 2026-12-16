@@ -303,11 +303,11 @@ private class OAuthFixture(
         }
 }
 
-private class FixtureLogin : OpenAiLoginClient {
+internal class FixtureLogin(private val origin: String = "https://example.test") : OpenAiLoginClient {
     val exchanges = AtomicInteger()
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Device flow only")
     override suspend fun requestDeviceCode(): OpenAiLoginResult<OpenAiDeviceCodeChallenge> =
-        OpenAiResult.Success(OpenAiDeviceCodeChallenge("device", "user", "https://example.test/device", "https://example.test/callback", 1))
+        OpenAiResult.Success(OpenAiDeviceCodeChallenge("device", "user", "$origin/device", "$origin/callback", 1))
 
     override suspend fun pollDeviceCodeAuthorization(challenge: OpenAiDeviceCodeChallenge): OpenAiLoginResult<OpenAiDeviceCodePoll> =
         OpenAiResult.Success(OpenAiDeviceCodePoll.Authorized(OpenAiDeviceCodeAuthorization("code", "challenge", "verifier")))

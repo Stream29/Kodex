@@ -15,6 +15,8 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
+import io.github.stream29.kodex.cli.auth.DefaultChatGptAccountBaseUrl
+import io.github.stream29.kodex.cli.auth.DefaultChatGptBaseUrl
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.BackendSessionTitleService
@@ -85,6 +87,8 @@ public suspend fun <R> withBackendServicesWithPersistence(
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
+    defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
+    defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -107,6 +111,8 @@ public suspend fun <R> withBackendServicesWithPersistence(
     streamingContentReader = streamingContentReader,
     invocationVerifier = invocationVerifier,
     acpBridgeRegistry = acpBridgeRegistry,
+    defaultChatGptBaseUrl = defaultChatGptBaseUrl,
+    defaultChatGptAccountBaseUrl = defaultChatGptAccountBaseUrl,
     createPersistence = createPersistence,
     block = block,
 )
@@ -127,6 +133,8 @@ internal suspend fun <R> withBackendServicesCore(
     streamingContentReader: StreamingContentReader? = null,
     invocationVerifier: AgentInvocationVerifier? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
+    defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
+    defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
     createPersistence: suspend (
         owner: CoroutineScope,
         dependencies: KodexAgentDependencies,
@@ -151,6 +159,8 @@ internal suspend fun <R> withBackendServicesCore(
             settingsStore = store,
             loginClient = loginClient,
             openAiClient = api,
+            defaultChatGptBaseUrl = defaultChatGptBaseUrl,
+            defaultChatGptAccountBaseUrl = defaultChatGptAccountBaseUrl,
             clock = clock,
         ).also {
             providers = it
