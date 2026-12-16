@@ -256,6 +256,9 @@ jobs:
               }
             }
           } catch {
-            Write-Host "Application Error query: $($_.Exception.GetType().Name)"
+            if ($_.FullyQualifiedErrorId.Split(',')[0] -ne 'NoMatchingEventsFound') {
+              Write-Host "Application Error query failed: $($_.CategoryInfo.Category) ($($_.Exception.GetType().Name))"
+              return
+            }
           }
           if (!$found) { Write-Host 'No test.kexe fault recorded in the test interval.' }
