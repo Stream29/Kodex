@@ -29,7 +29,7 @@ Use the verified **target** all-in-one backend JAR, not the installed v9 JAR. Fr
 set -euo pipefail
 umask 077
 stage=$(mktemp -d "${MAINTENANCE_ROOT:?}/upgrade.XXXXXXXX")
-git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
+git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{watch-v11.py,export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
     agent-storage/postgres/src/main/resources/cloud-v11.sql | tar -xf - -C "$stage"
 export KODEX_MIGRATION_CLASSPATH="${VERIFIED_TARGET_JAR:?}" # absolute path, Java 25 via JAVA_HOME
 cd "$stage"
@@ -37,6 +37,36 @@ python3 scripts/maintenance/export-v9-migration-manifest.py --preflight-v11
 ```
 
 This standalone check reads the three SQL inputs and invokes both JVM bridges with synthetic input, without opening either store. It does not validate SQL semantics or the freeze. Rehearse the two transactions using the staged files and a restored, anonymized pair. Repeat preflight from the supervisor's actual execution context before closing ingress.
+
+### macOS takeover from outside Kodex Home
+
+Use a stable, absolute maintenance root, a logged-in GUI session that will remain open, and an external administrative terminal. `watch-v11.py` submits a single-use launchd job; it does not install a LaunchAgent. Supply **all** old GUI-domain writer labels with repeated `--writer` flags. The site driver must fence any other writers and prevent independent bootstrap, login or reboot during the window. `bootout --wait` removes KeepAlive jobs for this session; it is not a persistent disable.
+
+```bash
+# From the staged directory; use the digest from the independently verified release sums.
+window="$stage/window"
+python3 scripts/maintenance/watch-v11.py --work "$window" \
+    --jar "$VERIFIED_TARGET_JAR" --sha256 "${VERIFIED_TARGET_SHA256:?}" \
+    --driver "${SITE_DRIVER:?}" --writer "${OLD_WRITER_LABEL:?}" \
+    --timeout "${WINDOW_SECONDS:?}"
+cat "$window/status.json"
+```
+
+Submission is not takeover. Inspect `status.json` from the external terminal. Require `phase=await-takeover`, `exit=null`, the pinned digest and sufficient remaining time. Verify the unit and PID with `launchctl print "$unit"` using the emitted `gui/…/…` target. After the operator's last reply and handoff, write the observed freeze ID atomically **once**:
+
+```bash
+printf '%s\n' "${TAKEOVER_FREEZE_ID:?}" > "$window/proceed.tmp"
+mv "$window/proceed.tmp" "$window/proceed"
+```
+
+The driver is an absolute executable for the site's maintenance commands, with one phase argument, working directory `$window` and `FREEZE_ID` supplied by the supervisor. Pin it before submission. Only `PATH` and `JAVA_HOME` are copied from the submitter; use protected host-side configuration, not secrets in arguments or plists. Each invocation must finish synchronously, return nonzero on incomplete checks and never launch a detached writer. Do not substitute a successful no-op for an unavailable operation.
+
+1. `preflight`: verify target scope, prior JAR, restore tools, driver inputs and independent access. `drain`: close ingress, stop claiming and complete step 1 below. The supervisor unloads the listed writers and checks absence before every subsequent phase.
+2. `verify-frozen`: verify steps 2–3 below, including all other replicas. `backup`: produce the matched step 4 artifacts `pg.dump`, `redis.rdb`, `old.jar` and `pair.json` in the private window. The JSON object contains `freeze` (the supplied ID), `source_version` (9), `scope` (database/schema and Redis database/prefixes) and a lowercase SHA-256 under each exact filename. The supervisor checks each digest before restore verification and again before each migration.
+3. `verify-restore`: restore into isolated targets, verify the recorded scope and compare both stores as below. `export`: run section 2. `migrate-10`, `verify-10`, `migrate-11`, `verify-11`: execute sections 3–5, stopping before backend startup. Keep outputs between invocations in the private window. Use absolute paths back to the staged scripts.
+4. After successful comparisons in `verify-restore`, `verify-10` and `verify-11`, write `<phase>.json` with `freeze`, `pair_sha256` (digest of the exact `pair.json` bytes), and `version` (9, 10 or 11 respectively, read back from the corresponding database). Missing or inconsistent checkpoints stop progression.
+
+Read `history.jsonl` and the atomic `status.json` outside Kodex. Only `verified-11-writers-stopped` with exit 0 permits the separate startup checks below. A failed child preserves its code; timeout is 124, termination 143. If status is missing, stale, unfinished past the deadline or inconsistent with launchd, treat the outcome as unknown. Keep ingress closed; follow recovery rules below. Never resubmit the job to reconnect. After final exit remove only the supervisor with `launchctl bootout "$unit"` and retain the protected recovery pair until released. `private.log` can contain sensitive diagnostics; share only the phase and exit receipt.
 
 ## 1. Stop-Writer Freeze Sequence (Mandatory L1 Evidence Rules)
 
