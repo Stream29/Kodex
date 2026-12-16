@@ -4,6 +4,7 @@ import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
+import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
@@ -18,7 +19,6 @@ import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -87,25 +87,8 @@ internal object ClientConfigStore {
     ) {
         val normalizedUrl = parseCloudBackendUrl(backendUrl)
         val validatedToken = validateBackendTokenValue(token)
-        val existingYaml = if (fileSystem.exists(path)) fileSystem.readString(path) else null
-        val encoded = ClientAgentConfigStore.mergeClientAuth(
-            existingYaml = existingYaml,
-            backendUrl = normalizedUrl,
-            clientToken = validatedToken,
-            sourcePath = path,
-        )
-        writePrivateFileAtomically(fileSystem, path, encoded)
+        ClientAgentConfigStore.saveClientAuth(path, normalizedUrl, validatedToken, fileSystem)
     }
-}
-
-internal suspend fun writePrivateFileAtomically(
-    fileSystem: CoroutineFileSystem,
-    path: Path,
-    contents: String,
-) {
-    path.parent?.let { fileSystem.createDirectories(it) }
-    val normalizedContents = if (contents.endsWith("\n")) contents else "$contents\n"
-    fileSystem.writePrivateStringAtomically(path, normalizedContents)
 }
 
 internal suspend fun executeCliConfigCommand(
@@ -202,25 +185,8 @@ internal suspend fun executeCliConfigCommand(
             )
         }
         CliCommandId.ConfigLogout -> {
-            val existed = fileSystem.exists(configPath)
-            val removed = if (existed) {
-                val existingYaml = fileSystem.readString(configPath)
-                val updatedYaml = ClientAgentConfigStore.clearClientAuth(existingYaml, configPath)
-                if (updatedYaml == null) {
-                    fileSystem.delete(configPath, mustExist = false)
-                    true
-                } else {
-                    val hadClientToken = runCatching {
-                        ClientAgentConfigStore.decodeAuth(existingYaml, configPath).clientToken != null
-                    }.getOrDefault(false)
-                    if (hadClientToken) {
-                        writePrivateFileAtomically(fileSystem, configPath, updatedYaml)
-                    }
-                    hadClientToken
-                }
-            } else {
-                false
-            }
+            val removed = ClientAgentConfigStore.clearSavedClientAuth(configPath, fileSystem = fileSystem) ==
+                ClientAuthClearResult.Cleared
             writeStdout(
                 CliConfigReceiptJson.encodeToString(
                     CliConfigLogoutOutput.serializer(),

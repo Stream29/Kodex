@@ -9,6 +9,8 @@ import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliParseResult
+import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
+import io.github.stream29.kodex.clientagent.ClientAuthClearResult
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
@@ -52,31 +54,99 @@ private suspend fun runLocalCommand(
     stdin: String?,
     home: Path,
 ): Int = when (command.staticId) {
-    CliCommandId.Tui -> {
-        withStartupInterrupt { releaseInterrupt ->
-            val config = resolveTuiCloudBackendConfig(command.backend.asHttpTarget(), home, preflight = { url, token ->
-                retryTuiStartup { preflightCloudBackendSession(url, token) }
-            })
-            if (SystemCoroutineFileSystem.exists(home)) {
-                initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
-            }
-            retryTuiStartup { started ->
-                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
-                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
-                        started()
-                        releaseInterrupt()
-                        runTuiApplication(application)
-                    }
-                }
-            }
-        }
-        0
-    }
+    CliCommandId.Tui -> runLocalTui(command.backend.asHttpTarget(), home)
     CliCommandId.ConfigLogin, CliCommandId.ConfigStatus, CliCommandId.ConfigLogout ->
         executeCliConfigCommand(command, stdin, defaultHome = { home })
     CliCommandId.DaemonRegister, CliCommandId.DaemonRun -> executeCliDaemonCommand(command, stdin)
     CliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
     else -> error("Not a local CLI command: ${command.staticId}")
+}
+
+private suspend fun runLocalTui(target: CliBackendTarget?, home: Path): Int {
+    val login = CliCloudLogin()
+    val preflight: suspend (String, String) -> Unit = { url, token ->
+        retryTuiStartup { preflightCloudBackendSession(url, token) }
+    }
+    var relogin: Pair<String, Path>? = null
+    var loggingInitialized = false
+    while (true) {
+        val previous = relogin
+        var signingInAgain = previous != null
+        suspend fun launchTui(): Pair<String, Path>? = withStartupInterrupt { releaseInterrupt ->
+            val config = if (previous == null) {
+                resolveTuiCloudBackendConfig(target, home, preflight = preflight, login = login)
+            } else {
+                val renewed = signInAfterTuiSignOut(previous.first, previous.second, preflight, login)
+                    ?: return@withStartupInterrupt null
+                signingInAgain = false
+                if (renewed.credentialSource == CloudCredentialSource.Unsaved) {
+                    printCliMessage("The existing local configuration was preserved. This TUI uses the new login without saving it.", true)
+                }
+                renewed
+            }
+            if (!loggingInitialized && SystemCoroutineFileSystem.exists(home)) {
+                initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
+                loggingInitialized = true
+            }
+            val source = config.credentialSource
+            val result = retryTuiStartup { started ->
+                withCloudNativeBusinessClient(config.backendUrl, config.token) { http ->
+                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
+                        started()
+                        releaseInterrupt()
+                        runTuiApplication(
+                            application,
+                            localSignInNotice = when (source) {
+                                is CloudCredentialSource.File -> "This TUI uses the saved login shared with the CLI."
+                                CloudCredentialSource.Argument -> "This TUI uses --token. Remove it and restart to stop using this login."
+                                CloudCredentialSource.Environment ->
+                                    "This TUI uses $KodexBackendTokenEnvironmentVariable. Unset it and restart to stop using this login."
+                                CloudCredentialSource.Unsaved -> "This login was not saved. Close the TUI to stop using it."
+                            },
+                            signOut = if (source is CloudCredentialSource.File) {
+                                {
+                                    when (ClientAgentConfigStore.clearSavedClientAuth(source.path, config.backendUrl, config.token)) {
+                                        ClientAuthClearResult.Cleared -> TuiSignOutResult.Cleared
+                                        ClientAuthClearResult.AlreadyAbsent -> TuiSignOutResult.AlreadyAbsent
+                                        ClientAuthClearResult.Replaced -> TuiSignOutResult.Replaced
+                                    }
+                                }
+                            } else null,
+                        )
+                    }
+                }
+            }
+            if (result == null || source !is CloudCredentialSource.File) return@withStartupInterrupt null
+            printCliMessage(
+                when (result) {
+                    TuiSignOutResult.Cleared -> "Signed out. The saved local login was cleared."
+                    TuiSignOutResult.AlreadyAbsent -> "Signed out. The saved local login was already cleared."
+                    TuiSignOutResult.Replaced -> "Signed out of this workspace. The replacement local login was preserved."
+                },
+                true,
+            )
+            config.backendUrl to source.path
+        }
+        val signedOut = try {
+            launchTui()
+        } catch (interrupted: CliStartupInterrupted) {
+            if (!signingInAgain) throw interrupted
+            return 0
+        }
+        relogin = signedOut ?: return 0
+    }
+}
+
+private suspend fun signInAfterTuiSignOut(
+    url: String,
+    path: Path,
+    preflight: suspend (String, String) -> Unit,
+    login: CliCloudLogin,
+): CloudBackendConfig? = try {
+    val backendUrl = login.promptForBackendUrl(defaultUrl = url)
+    signInTui(backendUrl, path, preflight = preflight, login = login, onlyIfAbsent = true)
+} catch (_: CliLoginCancelled) {
+    null
 }
 
 /** Retries only before the TUI takes ownership of the terminal, not after it has started. */

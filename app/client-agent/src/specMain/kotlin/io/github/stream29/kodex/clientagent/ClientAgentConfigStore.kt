@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.io.files.Path
 
 /**
@@ -32,6 +34,8 @@ public data class KodexAuthSnapshot(
             ")"
 }
 
+public enum class ClientAuthClearResult { Cleared, AlreadyAbsent, Replaced }
+
 /**
  * Returns the default local YAML auth config file path ([KodexAuthConfigEnvironmentVariable] when set,
  * otherwise `~/.kodex/auth.yml`).
@@ -45,6 +49,26 @@ public expect fun defaultKodexAuthFile(
  * or logging credentials.
  */
 public expect object ClientAgentConfigStore {
+    /** Resolves an existing auth file to the path actually used, including directory and symlink aliases. */
+    public suspend fun resolveAuthPath(path: Path, fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem): Path
+
+    /** Returns the written path, or null if [onlyIfAbsent] preserved another login or a daemon on another backend. */
+    public suspend fun saveClientAuth(
+        path: Path,
+        backendUrl: String,
+        clientToken: String,
+        fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+        onlyIfAbsent: Boolean = false,
+    ): Path?
+
+    /** If supplied, both expected values must match the current login before it can be cleared. */
+    public suspend fun clearSavedClientAuth(
+        path: Path,
+        expectedBackendUrl: String? = null,
+        expectedClientToken: String? = null,
+        fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    ): ClientAuthClearResult
+
     /**
      * Reads and validates [ClientAgentConfig] from the `daemon` section of [path].
      */

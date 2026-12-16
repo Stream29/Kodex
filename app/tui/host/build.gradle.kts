@@ -19,6 +19,7 @@ kotlin {
         }
         named("mosaicMain").dependencies {
             implementation(project(":app-tui"))
+            implementation(project(":app-component-settings-view"))
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.core)

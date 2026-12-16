@@ -110,8 +110,30 @@ internal class AccessPagePresentation {
 }
 
 @Composable
+internal fun LocalClientSignOutContent(fields: SettingsRenderer, presentation: AccessPagePresentation) {
+    val action = LocalClientSignOutAction.current ?: return
+    val state = action.state?.collectAsState()?.value
+    fields.Section("Local sign-in") {
+        UiProse(action.notice, UiTextRole.Supporting)
+        state?.error?.let { UiProse(it, UiTextRole.Error) }
+        action.confirm?.let { confirm ->
+            fields.AccessAction(if (state?.pending == true) "Signing out…" else "Sign out", onClick = {
+                presentation.dialog = AccessDialog.Confirm(
+                    "Sign out of this device?",
+                    "This ends the current TUI workspace and clears its saved local login. " +
+                        "The CLI also needs to sign in again when using this configuration. " +
+                        "The daemon, running tasks, other clients, and server access are not affected.",
+                    "Sign out",
+                    confirm,
+                )
+            }, enabled = state?.pending != true)
+        }
+    }
+}
+
+@Composable
 internal fun AccessDialogHost(
-    viewModel: AccessSettingsViewModel,
+    viewModel: AccessSettingsViewModel?,
     root: SettingsRootRenderer,
     presentation: AccessPagePresentation,
     reveal: AccessTokenReveal?,
@@ -121,7 +143,7 @@ internal fun AccessDialogHost(
     val dismiss = { presentation.dialog = null }
     when (val dialog = presentation.dialog) {
         null -> Unit
-        AccessDialog.Password -> root.Modal(SettingsModalFrame.Access, "Change password", {
+        AccessDialog.Password -> if (viewModel != null) root.Modal(SettingsModalFrame.Access, "Change password", {
             if (!viewModel.state.value.busy) dismiss()
         }) {
             val state by viewModel.state.collectAsState()
@@ -166,7 +188,7 @@ internal fun AccessDialogHost(
             }
         }
     }
-    reveal?.let { issued ->
+    if (viewModel != null) reveal?.let { issued ->
         val close = viewModel::dismissTokenReveal
         root.Modal(SettingsModalFrame.Access, "Device token created", close) {
             UiText("This token is shown only once. Copy it now and keep it private.", UiTextRole.Supporting)

@@ -1,33 +1,78 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import com.jakewharton.mosaic.runMosaic
 import com.jakewharton.mosaic.terminal.MouseTracking
 import com.jakewharton.mosaic.terminal.TerminalScreen
+import io.github.stream29.kodex.cli.settings.LocalClientSignOut
+import io.github.stream29.kodex.cli.settings.LocalClientSignOutAction
+import io.github.stream29.kodex.cli.settings.LocalClientSignOutState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 
-public actual suspend fun runTuiApplication(application: KodexApplication): Unit = coroutineScope {
+public actual suspend fun runTuiApplication(
+    application: KodexApplication,
+    localSignInNotice: String?,
+    signOut: (suspend () -> TuiSignOutResult)?,
+): TuiSignOutResult? = coroutineScope {
     var renderFailure: Throwable? = null
+    var result: TuiSignOutResult? = null
+    lateinit var mosaic: Job
+    var signOutJob: Job? = null
+    val state = MutableStateFlow(LocalClientSignOutState())
+    val action = localSignInNotice?.let { notice ->
+        val confirm: (() -> Unit)? = signOut?.let { runSignOut ->
+            {
+                val previous = state.value
+                if (!previous.pending && state.compareAndSet(previous, LocalClientSignOutState(pending = true))) {
+                    signOutJob = launch {
+                        val completed = try {
+                            runSignOut()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            state.value = LocalClientSignOutState(
+                                error = "Could not clear the saved login. Check that the local configuration is valid and writable, then retry.",
+                            )
+                            return@launch
+                        }
+                        result = completed
+                        mosaic.cancel()
+                    }
+                }
+            }
+        }
+        LocalClientSignOut(notice, confirm, state)
+    }
     val expiry = launch {
         val reason = application.authenticationExpired.filterNotNull().first()
         error("Authentication expired. Run `kodex config login`, then restart this TUI.\n$reason")
     }
     try {
-        runMosaic(mouseTracking = MouseTracking.AnyEvents, screen = TerminalScreen.Alternate) {
-            val toasts by application.toasts.collectAsState()
-            SessionTreeCliScreen(
-                viewModel = application.viewModel,
-                newLineKey = application.newLineKey,
-                sidebarSettings = application.sidebarSettings,
-                onOperationFailure = application.reportUnhandledError,
-                toasts = toasts,
-                dismissToast = application::dismissToast,
-            )
+        mosaic = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            runMosaic(mouseTracking = MouseTracking.AnyEvents, screen = TerminalScreen.Alternate) {
+                val toasts by application.toasts.collectAsState()
+                CompositionLocalProvider(LocalClientSignOutAction provides action) {
+                    SessionTreeCliScreen(
+                        viewModel = application.viewModel,
+                        newLineKey = application.newLineKey,
+                        sidebarSettings = application.sidebarSettings,
+                        onOperationFailure = application.reportUnhandledError,
+                        toasts = toasts,
+                        dismissToast = application::dismissToast,
+                    )
+                }
+            }
         }
+        mosaic.join()
+        signOutJob?.join()
     } catch (failure: Throwable) {
         renderFailure = failure
         throw failure
@@ -40,4 +85,5 @@ public actual suspend fun runTuiApplication(application: KodexApplication): Unit
             if (primary !== cleanupFailure) primary.addSuppressed(cleanupFailure)
         }
     }
+    result
 }

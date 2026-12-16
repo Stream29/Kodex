@@ -23,6 +23,12 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -45,6 +51,9 @@ public actual fun defaultKodexAuthFile(
 }
 
 public actual object ClientAgentConfigStore {
+    public actual suspend fun resolveAuthPath(path: Path, fileSystem: CoroutineFileSystem): Path =
+        fileSystem.resolve(path)
+
     public actual suspend fun load(path: Path): ClientAgentConfig =
         loadFromFileSystem(path, SystemCoroutineFileSystem)
 
@@ -124,10 +133,18 @@ public actual object ClientAgentConfigStore {
         clientToken: String,
         sourcePath: Path?,
     ): String {
+        return encodeClientAuth(existingYaml?.let { decodeAuth(it, sourcePath) }, backendUrl, clientToken, sourcePath)
+    }
+
+    private fun encodeClientAuth(
+        existing: KodexAuthSnapshot?,
+        backendUrl: String,
+        clientToken: String,
+        sourcePath: Path?,
+    ): String {
         val cleanUrl = backendUrl.trim()
         require(cleanUrl.isNotEmpty()) { "Backend URL must not be blank." }
         val cleanToken = validateAuthTokenValue(clientToken)
-        val existing = existingYaml?.let { decodeAuth(it, sourcePath) }
         val preservedDaemon = existing?.daemon?.takeIf { daemon ->
             sameNormalizedEndpoint(daemon.backendUrl, cleanUrl, sourcePath)
         }
@@ -142,23 +159,71 @@ public actual object ClientAgentConfigStore {
 
     public actual fun clearClientAuth(existingYaml: String?, sourcePath: Path?): String? {
         if (existingYaml.isNullOrBlank()) return null
-        val existing = decodeAuth(existingYaml, sourcePath)
+        return encodeWithoutClientAuth(decodeAuth(existingYaml, sourcePath))
+    }
+
+    private fun encodeWithoutClientAuth(existing: KodexAuthSnapshot): String? {
         val daemon = existing.daemon ?: return null
-        return encodeAuth(
-            KodexAuthSnapshot(
-                backendUrl = existing.backendUrl ?: daemon.backendUrl,
-                clientToken = null,
-                daemon = daemon,
-            ),
-        )
+        return encodeAuth(existing.copy(clientToken = null))
+    }
+
+    public actual suspend fun saveClientAuth(
+        path: Path,
+        backendUrl: String,
+        clientToken: String,
+        fileSystem: CoroutineFileSystem,
+        onlyIfAbsent: Boolean,
+    ): Path? = withAuthTransaction(path, fileSystem, createParent = true) { target ->
+        val existing = loadAuthFromFileSystem(target, fileSystem)
+        if (onlyIfAbsent && (existing?.clientToken != null || existing?.daemon?.let {
+                !sameNormalizedEndpoint(it.backendUrl, backendUrl, target)
+            } == true)
+        ) return@withAuthTransaction null
+        fileSystem.writePrivateStringAtomically(target, encodeClientAuth(existing, backendUrl, clientToken, target))
+        target
+    }
+
+    public actual suspend fun clearSavedClientAuth(
+        path: Path,
+        expectedBackendUrl: String?,
+        expectedClientToken: String?,
+        fileSystem: CoroutineFileSystem,
+    ): ClientAuthClearResult {
+        require((expectedBackendUrl == null) == (expectedClientToken == null))
+        return withAuthTransaction(path, fileSystem, createParent = false) { target ->
+            val existing = loadAuthFromFileSystem(target, fileSystem)
+                ?: return@withAuthTransaction ClientAuthClearResult.AlreadyAbsent
+            val token = existing.clientToken
+            if (expectedBackendUrl != null) {
+                if (token == null) return@withAuthTransaction ClientAuthClearResult.AlreadyAbsent
+                if (token != expectedClientToken ||
+                    !sameNormalizedEndpoint(checkNotNull(existing.backendUrl), expectedBackendUrl, target)
+                ) return@withAuthTransaction ClientAuthClearResult.Replaced
+            }
+            if (token == null && existing.daemon != null) {
+                return@withAuthTransaction ClientAuthClearResult.AlreadyAbsent
+            }
+            val updated = encodeWithoutClientAuth(existing)
+            currentCoroutineContext().ensureActive()
+            // Once the last check succeeds, finish the short local publication even if the caller is cancelled.
+            withContext(NonCancellable) {
+                if (updated == null) fileSystem.delete(target, mustExist = false)
+                else fileSystem.writePrivateStringAtomically(target, updated)
+            }
+            ClientAuthClearResult.Cleared
+        } ?: ClientAuthClearResult.AlreadyAbsent
     }
 
     internal suspend fun loadAuthFromFileSystem(
         path: Path,
         fileSystem: CoroutineFileSystem,
     ): KodexAuthSnapshot? {
-        if (!fileSystem.exists(path)) return null
-        return decodeAuth(fileSystem.readString(path), path)
+        if (fileSystem.fingerprintOrNull(path) == null) return null
+        return decodeAuth(fileSystem.readString(path), path).also { snapshot ->
+            val url = snapshot.backendUrl
+            if (url != null) normalizeAuthEndpoint(url, path)
+            require(snapshot.clientToken == null || url != null) { "Missing 'backend_url' in $path." }
+        }
     }
 
     internal suspend fun loadFromFileSystem(
@@ -176,10 +241,20 @@ public actual object ClientAgentConfigStore {
         config: ClientAgentConfig,
         fileSystem: CoroutineFileSystem,
     ) {
-        val existing = loadAuthFromFileSystem(path, fileSystem)
+        updateDaemon(path, fileSystem) { config }
+    }
+
+    /** Resolve register defaults from the same snapshot that will be updated. */
+    internal suspend fun updateDaemon(
+        path: Path,
+        fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+        update: (ClientAgentConfig?) -> ClientAgentConfig,
+    ): ClientAgentConfig = checkNotNull(withAuthTransaction(path, fileSystem, createParent = true) { target ->
+        val existing = loadAuthFromFileSystem(target, fileSystem)
+        val config = update(existing?.daemon)
         val preservedClientToken = existing?.clientToken?.takeIf {
             val existingUrl = existing.backendUrl
-            existingUrl != null && sameNormalizedEndpoint(existingUrl, config.backendUrl, path)
+            existingUrl != null && sameNormalizedEndpoint(existingUrl, config.backendUrl, target)
         }
         val contents = encodeAuth(
             KodexAuthSnapshot(
@@ -188,9 +263,9 @@ public actual object ClientAgentConfigStore {
                 daemon = config,
             ),
         )
-        path.parent?.let { fileSystem.createDirectories(it, mustCreate = false) }
-        fileSystem.writePrivateStringAtomically(path, contents)
-    }
+        fileSystem.writePrivateStringAtomically(target, contents)
+        config
+    })
 
     internal suspend fun saveEnrolledToFileSystem(
         path: Path,
@@ -205,10 +280,64 @@ public actual object ClientAgentConfigStore {
                 daemon = config,
             ),
         )
-        path.parent?.let { fileSystem.createDirectories(it, mustCreate = false) }
-        fileSystem.writePrivateStringAtomically(path, contents)
+        withAuthTransaction(path, fileSystem, createParent = true) { target ->
+            // Enrollment explicitly supplies both credentials, but must not overwrite malformed YAML.
+            loadAuthFromFileSystem(target, fileSystem)
+            fileSystem.writePrivateStringAtomically(target, contents)
+        }
     }
 }
+
+private suspend fun <T> withAuthTransaction(
+    path: Path,
+    fileSystem: CoroutineFileSystem,
+    createParent: Boolean,
+    block: suspend (Path) -> T,
+): T? {
+    val parent = path.parent ?: Path(".")
+    if (createParent) fileSystem.createDirectories(parent)
+    else if (fileSystem.fingerprintOrNull(parent) == null) return null
+    val target = if (fileSystem.fingerprintOrNull(path) != null) {
+        try {
+            fileSystem.resolve(path)
+        } catch (failure: kotlinx.io.IOException) {
+            // A cooperating logout may have deleted the leaf since the probe.
+            if (fileSystem.fingerprintOrNull(path) != null) throw failure
+            Path(fileSystem.resolve(parent), path.name)
+        }
+    } else {
+        Path(fileSystem.resolve(parent), path.name)
+    }
+    // Never unlink the sidecar: waiters may already have opened the same inode.
+    val sidecar = Path(checkNotNull(target.parent), ".${target.name}.lock")
+    return if (fileSystem === SystemCoroutineFileSystem) {
+        withLocalAuthMutex(sidecar) { withAuthFileLock(sidecar) { block(target) } }
+    } else {
+        withLocalAuthMutex(sidecar) { block(target) }
+    }
+}
+
+// POSIX record locks are per process, so same-process writers need a coroutine mutex as well.
+private class AuthLockEntry(val mutex: Mutex = Mutex(), var users: Int = 0)
+private val authLockRegistryMutex = Mutex()
+private val authLockRegistry = mutableMapOf<Path, AuthLockEntry>()
+
+private suspend fun <T> withLocalAuthMutex(path: Path, block: suspend () -> T): T {
+    val entry = authLockRegistryMutex.withLock {
+        authLockRegistry.getOrPut(path) { AuthLockEntry() }.also { it.users++ }
+    }
+    try {
+        return entry.mutex.withLock { block() }
+    } finally {
+        withContext(NonCancellable) {
+            authLockRegistryMutex.withLock {
+                if (--entry.users == 0) authLockRegistry.remove(path)
+            }
+        }
+    }
+}
+
+internal expect suspend fun <T> withAuthFileLock(path: Path, block: suspend () -> T): T
 
 private fun validateAuthTokenValue(raw: String): String {
     val trimmed = raw.trim()

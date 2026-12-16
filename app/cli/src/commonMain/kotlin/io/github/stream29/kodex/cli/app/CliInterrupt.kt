@@ -4,6 +4,7 @@ import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_interrupt_begin
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_interrupt_end
 import io.github.stream29.kodex.cli.app.logininterop.kodex_cli_interrupt_requested
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
@@ -13,6 +14,8 @@ import kotlinx.coroutines.launch
 internal suspend fun withCliInterrupt(block: suspend () -> Int): Int =
     withStartupInterrupt { block() }
 
+internal class CliStartupInterrupted : CancellationException("Interrupted at the terminal.")
+
 @OptIn(ExperimentalForeignApi::class)
 internal suspend fun <T> withStartupInterrupt(block: suspend (release: () -> Unit) -> T): T = coroutineScope {
     check(kodex_cli_interrupt_begin() != 0) { "Could not register the CLI interrupt handler." }
@@ -20,7 +23,7 @@ internal suspend fun <T> withStartupInterrupt(block: suspend (release: () -> Uni
     val watcher = launch {
         // The native signal handler only sets a flag; coroutine cancellation is not signal-safe.
         while (kodex_cli_interrupt_requested() == 0) delay(50)
-        command.cancel()
+        command.cancel(CliStartupInterrupted())
     }
     var released = false
     fun release() {

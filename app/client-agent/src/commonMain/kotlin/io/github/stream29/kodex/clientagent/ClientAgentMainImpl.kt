@@ -31,31 +31,29 @@ public actual suspend fun executeClientAgentRegister(
 
         // Preserve existing daemon tuning options ONLY when normalized endpoint & environmentId match;
         // ignore a client-only auth.yml that has no `daemon` section yet.
-        val existingConfig = ClientAgentConfigStore.loadAuth(configPath)?.daemon
-
         val candidateBackendUrl = options.backendUrl
             ?: effectiveEnv("KODEX_AGENT_BACKEND_URL")?.trim()?.takeIf(String::isNotEmpty)
         val candidateEnvId = options.envId
             ?: effectiveEnv("KODEX_AGENT_ENV_ID")?.trim()?.takeIf(String::isNotEmpty)
 
-        val sameTargetBase = existingConfig?.takeIf {
-            candidateBackendUrl != null && candidateEnvId != null && it.matchesTarget(candidateBackendUrl, candidateEnvId)
+        val config = ClientAgentConfigStore.updateDaemon(configPath) { existingConfig ->
+            val sameTargetBase = existingConfig?.takeIf {
+                candidateBackendUrl != null && candidateEnvId != null && it.matchesTarget(candidateBackendUrl, candidateEnvId)
+            }
+            buildConfigFromOptions(
+                base = sameTargetBase,
+                backendUrl = options.backendUrl,
+                token = options.token,
+                envId = options.envId,
+                displayName = options.displayName,
+                expectedBackendInstanceId = options.expectedBackendInstanceId,
+                hostname = options.hostname,
+                allowInsecureLoopback = options.allowInsecureLocal || (sameTargetBase?.allowInsecureLoopback == true),
+                reconnectDelayMillis = options.reconnectDelayMillis ?: sameTargetBase?.reconnectDelayMillis ?: 1_000L,
+                agentConfigFile = configPath,
+                env = effectiveEnv,
+            )
         }
-
-        val config = buildConfigFromOptions(
-            base = sameTargetBase,
-            backendUrl = options.backendUrl,
-            token = options.token,
-            envId = options.envId,
-            displayName = options.displayName,
-            expectedBackendInstanceId = options.expectedBackendInstanceId,
-            hostname = options.hostname,
-            allowInsecureLoopback = options.allowInsecureLocal || (sameTargetBase?.allowInsecureLoopback == true),
-            reconnectDelayMillis = options.reconnectDelayMillis ?: sameTargetBase?.reconnectDelayMillis ?: 1_000L,
-            agentConfigFile = configPath,
-            env = effectiveEnv,
-        )
-        ClientAgentConfigStore.save(configPath, config)
         output(
             "Registered Client Agent environment '${config.environmentId}' (${config.displayName}) at $configPath",
             false,

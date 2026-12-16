@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ProvidableCompositionLocal
+import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
@@ -8,6 +10,19 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import kotlinx.coroutines.flow.StateFlow
+
+public data class LocalClientSignOut(
+    public val notice: String,
+    public val confirm: (() -> Unit)? = null,
+    public val state: StateFlow<LocalClientSignOutState>? = null,
+)
+
+public data class LocalClientSignOutState(public val pending: Boolean = false, public val error: String? = null)
+
+/** Optional local host action; unrelated to the server's Access management or browser logout. */
+public val LocalClientSignOutAction: ProvidableCompositionLocal<LocalClientSignOut?> =
+    staticCompositionLocalOf { null }
 
 public data class SettingsPageFields(
     public val preferences: SettingsRenderer,

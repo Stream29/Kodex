@@ -51,7 +51,7 @@ public actual fun SettingsContent(
         renderer.PreparePage(selectedPage)
         val fields = renderer.fields
         val access = viewModel.access?.takeIf { selectedPage == SettingsPage.Access }
-        val accessPresentation = access?.let { remember(it) { AccessPagePresentation() } }
+        val accessPresentation = if (selectedPage == SettingsPage.Access) remember { AccessPagePresentation() } else null
         val tokenReveal = access?.tokenReveal?.collectAsState()?.value
         if (access != null) DisposableEffect(access) { onDispose(access::dismissTokenReveal) }
         renderer.Frame(
@@ -77,9 +77,11 @@ public actual fun SettingsContent(
                     renderer = fields.providers,
                     loginAvailable = capabilities.providerLogin,
                 )
-                SettingsPage.Access -> if (access != null && accessPresentation != null) {
-                    AccessSettingsContent(access, renderer.access, accessPresentation, tokenReveal != null)
-                } else UiText("Access management is unavailable in this host.")
+                SettingsPage.Access -> if (accessPresentation != null) {
+                    LocalClientSignOutContent(renderer.access.fields, accessPresentation)
+                    if (access != null) AccessSettingsContent(access, renderer.access, accessPresentation, tokenReveal != null)
+                    else UiText("Access management is unavailable in this host.")
+                }
                 SettingsPage.Mcp -> McpSettingsPage(viewModel.global.mcpSettings, fields.preferences)
                 SettingsPage.Hooks -> {
                     fields.preferences.Section("Backend notifications") {
@@ -117,7 +119,7 @@ public actual fun SettingsContent(
                 )
                 renderer.Menus(SettingsFieldGroup.Providers)
             }
-            SettingsPage.Access -> if (access != null && accessPresentation != null) {
+            SettingsPage.Access -> if (accessPresentation != null) {
                 renderer.Menus(SettingsFieldGroup.Access)
                 AccessDialogHost(access, renderer, accessPresentation, tokenReveal)
             }

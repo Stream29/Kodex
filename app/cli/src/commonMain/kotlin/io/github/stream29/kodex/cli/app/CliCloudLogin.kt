@@ -8,6 +8,7 @@ import io.github.stream29.kodex.cli.app.logininterop.kodex_password_end
 import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
+import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
 import io.github.stream29.kodex.clientagent.requestCloudDeviceLogin
@@ -46,6 +47,8 @@ internal class CliLoginTerminal(
 )
 
 internal fun cliStdinIsTerminal(): Boolean = kodex_login_is_terminal() != 0
+
+internal class CliLoginCancelled : IllegalStateException("Sign-in cancelled.")
 
 internal suspend fun readRequestedCliStdin(spec: StdinSpec): String = withContext(CliLoginInput) {
     val tty = cliStdinIsTerminal()
@@ -89,12 +92,14 @@ internal class CliCloudLogin(
     private val passwordLogin: suspend (String, String, String, CloudDeviceLoginTarget, Boolean) -> String =
         ::loginCloudDeviceWithPassword,
 ) {
-    suspend fun promptForBackendUrl(options: CliDeviceLoginOptions? = null): String {
+    suspend fun promptForBackendUrl(options: CliDeviceLoginOptions? = null, defaultUrl: String? = null): String {
         check(options?.stdinPassword == null && terminal.isInteractive()) {
             "Missing cloud backend URL. Pass --backend-url or set $KodexBackendUrlEnvironmentVariable."
         }
-        val answer = terminal.prompt("Cloud backend URL:") ?: error("Sign-in cancelled.")
-        return parseCloudBackendUrl(answer)
+        val question = if (defaultUrl == null) "Cloud backend URL:" else "Cloud backend URL [$defaultUrl] (Enter to keep, q to quit):"
+        val answer = terminal.prompt(question)?.trim() ?: throw CliLoginCancelled()
+        if (defaultUrl != null && answer.equals("q", ignoreCase = true)) throw CliLoginCancelled()
+        return parseCloudBackendUrl(if (defaultUrl != null && answer.isEmpty()) defaultUrl else answer)
     }
 
     suspend fun login(
@@ -110,9 +115,9 @@ internal class CliCloudLogin(
         if (stdin == null) {
             check(terminal.isInteractive()) { "Hidden password input requires a terminal. Use --stdin or browser sign-in." }
         }
-        val username = options?.username ?: terminal.prompt("Username:")?.trim()
+        val username = options?.username ?: terminal.prompt("Username:")?.trim() ?: throw CliLoginCancelled()
         require(!username.isNullOrBlank()) { "Sign-in requires a username." }
-        val secret = stdin ?: terminal.readHiddenPassword()
+        val secret = stdin ?: terminal.readHiddenPassword() ?: throw CliLoginCancelled()
         require(!secret.isNullOrEmpty()) { "Sign-in requires a password." }
         return withCliCredentialDiagnostics("Password sign-in failed.", secret) {
             passwordLogin(backendUrl, username, secret, target, allowInsecureLoopback)
@@ -125,7 +130,7 @@ internal class CliCloudLogin(
     private suspend fun choosePassword(): Boolean {
         if (!terminal.isInteractive()) return false
         val choice = terminal.prompt("Sign in with a browser [Enter], or enter p for a terminal password:")
-            ?: error("Sign-in cancelled.")
+            ?: throw CliLoginCancelled()
         return when (choice.trim().lowercase()) {
             "", "b", "browser" -> false
             "p", "password" -> true
@@ -200,11 +205,24 @@ internal suspend fun resolveTuiCloudBackendConfig(
     val path = resolveClientConfigPath(env = env, defaultHome = { home })
     val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(target?.backendUrl, path, env, fileSystem)
         ?: login.promptForBackendUrl()
+    return signInTui(url, path, env, fileSystem, preflight, login)
+}
+
+/** Explicitly sign in rather than resolving any existing credential after local sign-out. */
+internal suspend fun signInTui(
+    url: String,
+    path: Path,
+    env: (String) -> String? = ::environmentVariable,
+    fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    preflight: suspend (String, String) -> Unit,
+    login: CliCloudLogin,
+    onlyIfAbsent: Boolean = false,
+): CloudBackendConfig {
     val token = login.login(
         url, CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"),
         allowInsecureLoopback = allowCliLoopback(env),
     )
     withLauncherPreflight(url) { preflight(url, token) }
-    ClientConfigStore.save(path, url, token, fileSystem)
-    return CloudBackendConfig(url, token)
+    val saved = ClientAgentConfigStore.saveClientAuth(path, url, validateBackendTokenValue(token), fileSystem, onlyIfAbsent)
+    return CloudBackendConfig(url, token, saved?.let { CloudCredentialSource.File(it) } ?: CloudCredentialSource.Unsaved)
 }
