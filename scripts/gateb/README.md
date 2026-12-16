@@ -26,6 +26,8 @@ uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
 1. 新根会话使用固定的标题 JSON 和 `read_media` 调用，读取本次工作目录生成的 1×1 PNG。检查标题写入、第二次请求同一 call ID 的调用与结果、图片 URL 和 `original`。
 2. 保留临时 PG 和 Redis 重启后端，再用 `agent config set` 切 Flash → Pro → Flash。等配置生效后用 `agent submit` 检查实际模型、图片与工具配对，历史中只允许一次 `tool_read_media`。
 3. `agent compact` 后等摘要落库。合成长文本使摘要有实际缩短空间，再返回 A4 的 400、摘要和缩短后的重投。普通 400 必须停止，不能走摘要。合成 usage 只供解析，不证明官方计费、模型行为或真实窗口上限。
+4. 用 `agent config set` 将同一会话切到本机 ACP 合成对端，写入长正文，再切到禁用摘要的 12,000 token CodexApi。目标首包须带宿主回读指引，不得携带长正文。再切回禁用摘要的 DeepSeek，重启后发送唯一标记，首发返回 A4，重投必须包含一次新标记。
+5. 两次目标回读均由本机合成对端以临时实例的 `agent sql --stdin` 执行实际指引中的查询，再按 `(commit_index, ordinal)` 读取原 `read_media` 的图片及 `detail`。恢复后再重启并继续，检查新标记各一次、旧正文和工具不重新装入，原工具记录一份、接手和续跑答复各一份。这证明只读入口和目标请求可用，不是外部模型自主调用工具的证据。
 
 ### 已有跨协议复现入口
 
@@ -33,7 +35,7 @@ uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
 
 - `agent-state/core/.../DeepSeekResponsesProjectionTest.kt:30,47,80,104,130`：明文/伪密文、消息图和工具图、旧轮配对、重启、普通超窗。`openai/client/.../DeepSeekResponsesTest.kt:76,169` 对照实际线缆、A4 与普通 400。
 - `agent-state/core/.../SwitchLlmTest.kt:53,95,140,391,505`：剪辑、可用摘要与回读、Steer 后首次明确超窗、离线 ACP 源、结算与漂移。第 140 行的长旧输入与新增输入可用于重现首发恢复。`app/cloud-backend/.../SwitchLlmEndToEndTest.kt:694,939` 已有队列 Patch/Target 和 ACP 互切入口。
-- 整链验收仍需在获准隔离实例中将临时 Agent 用 `agent config set --agent ID --provider P --model M` 或 `--acp-client C` 切至各目标并切回。每次等 `agent status` 后提交唯一标记，对照目标下一请求与 `agent sql` 中同一分支的 `(commit_index, ordinal)`。验证回读可取原请求和最后工具结果，重启后新增标记一次、旧调用零次重跑。预检超窗用长正文、禁用摘要且无可剪日志；首发超窗用已保存的新输入。禁止把配置回执当成实际接手。
+- 全流程使用临时本机 ACP 与 CodexApi，并非真实 agy、code4ai 或 OAuth 账户。`--synthetic` 不验证这些外部服务及真实计费。
 
 ## 官方请求子集（#12 待答复）
 

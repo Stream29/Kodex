@@ -2,6 +2,9 @@
 import base64
 import json
 import secrets
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
 
 from offline import catalog, completed, response, sse, stream
 from thinkpad import FLASH, PRO, SEARCH, message, require
@@ -11,6 +14,29 @@ READ = "Read gateb.png and report its colour."
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 SUMMARY = "Synthetic media inspected. Retain the result and continue."
 LONG = "synthetic material " * 4000
+SMALL = "gpt-5.2"
+
+
+def acp_peer():
+    """Fixed ACP response only. Never interpret a prompt as a local command."""
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if "id" not in frame:
+            continue
+        method = frame["method"]
+        reply = {}
+        if method == "initialize":
+            reply = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        elif method in ("session/new", "session/load", "session/resume"):
+            reply = {"sessionId": "gateb-peer"}
+        elif method == "session/prompt":
+            text = "\n".join(p.get("text", "") for p in frame["params"]["prompt"])
+            require("ACP old work" in text and "kodex agent sql --stdin" in text, "acp_history")
+            update = dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=LONG))
+            print(json.dumps(dict(jsonrpc="2.0", method="session/update",
+                                  params=dict(sessionId="gateb-peer", update=update))), flush=True)
+            reply = {"stopReason": "end_turn"}
+        print(json.dumps(dict(jsonrpc="2.0", id=frame["id"], result=reply)), flush=True)
 
 
 def local(case, ticket):
@@ -54,13 +80,48 @@ def verify_image(items):
 
 
 class Journey:
+    def catalog(self):
+        return json.dumps({"models": [dict(slug=SMALL, display_name="Small local model",
+                          default_reasoning_level="low", supported_reasoning_levels=[
+                              dict(effort="low", description="Low")], context_window=12000)]}).encode()
+
     def __init__(self, work):
         self.work = work
         self.seen = []
         self.next = "media"
+        self.ticket = "synthetic-" + secrets.token_hex(24)
 
     def reply(self, req):
         model, items = req["model"], req["input"]
+        if self.next in ("preflight", "handoff", "readback"):
+            step = self.next
+            marker = "Synthetic preflight" if step == "preflight" else "Synthetic handoff"
+            require(model == (SMALL if step == "preflight" else FLASH), "handoff_model")
+            texts = [p["text"] for item in items if item.get("type") == "message"
+                     for p in item["content"] if isinstance(p, dict) and "text" in p]
+            require(texts.count(marker) == 1 and LONG not in texts, "new_input_once")
+            self.seen.append(step)
+            if step == "handoff":
+                self.next = "readback"
+                return reject(True)
+            sql = [t for t in texts if "kodex agent sql --stdin <<'SQL'" in t]
+            require(len(sql) == 1 and not any(i.get("call_id") == "gateb_media" for i in items), "read_instruction")
+            query = sql[0].split("kodex agent sql --stdin <<'SQL'\n", 1)[1].split("\nSQL", 1)[0]
+            rows = self.cli("agent", "sql", "--stdin", data=query.encode())
+            require(not rows["truncated"] and any(r[2] == "user_message" and READ in r[3] for r in rows["rows"])
+                    and sum(r[2] == "tool_read_media" for r in rows["rows"]) == 1, "history_facts")
+            media = next(r for r in rows["rows"] if r[2] == "tool_read_media")
+            index, ordinal = (int(v["value"] if isinstance(v, dict) else v) for v in media[:2])
+            exact = self.cli("agent", "sql", "--stdin", data=(
+                "SELECT payload_json FROM agent_commits WHERE agent_id="
+                f"{self.agent} AND (commit_index,ordinal)=({index},{ordinal}) AND type='tool_read_media'"
+            ).encode())
+            require(not exact["truncated"] and len(exact["rows"]) == 1, "media_position")
+            payload = json.loads(exact["rows"][0][0])
+            require(payload["call_id"] == "gateb_media" and payload["result"]["output"] == {
+                "image_url": "data:image/png;base64," + PNG, "detail": "original"}, "history_media")
+            self.next = "idle"
+            return result(model, "GATEB_" + step)
         require(req["stream"] is True and not req.get("store") and "previous_response_id" not in req
                 and "conversation" not in req and isinstance(items, list), "full_request")
         if req.get("text", {}).get("format", {}).get("name") == "session_title":
@@ -88,6 +149,11 @@ class Journey:
             return result(model, tool=tool)
         if step in ("tool_result", "pro", "flash"):
             verify_image(items)
+        elif step == "resumed":
+            body = json.dumps(items)
+            require(body.count("Synthetic handoff") == 1 and body.count("Synthetic resumed") == 1
+                    and "GATEB_readback" in body and LONG not in body
+                    and not any(i.get("call_id") == "gateb_media" for i in items), "restart_history")
         elif step == "growth":
             require("manual" in self.seen, "manual_summary_missing")
         elif step == "overflow":
@@ -110,7 +176,7 @@ class Journey:
         self.seen.append(step)
         return result(model, LONG if step == "growth" else "GATEB_" + step)
 
-    def run(self, cmd, sql, provider, restart, until, report):
+    def run(self, cmd, sql, provider, restart, until, report, gateway):
         (self.work / "gateb.png").write_bytes(base64.b64decode(PNG, validate=True))
         report["loopback_requests"] = self.seen
         done = report["completed"]
@@ -122,6 +188,7 @@ class Journey:
                       "--request-user-input-mode", "no_question", "--cwd", "gateb:" + str(self.work),
                       "--message", READ)
         agent = int(receipt["root_agent_id"])
+        self.agent = agent
         require(agent > 1 and receipt["submitted"], "media_spawn")
         target = ("--agent", str(agent))
 
@@ -162,3 +229,44 @@ class Journey:
                     "AND type='summary_compaction';") == b"2", "automatic_checkpoint")
         done.append("automatic")
         submit("ordinary_400")
+        report["stage"] = "acp"
+        self.cli = cmd
+        cmd("acp", "client", "add", "--name", "Gate B fixture", "--id", "gateb-peer", "--env", "gateb",
+            "--command", sys.executable, "--arg", str(Path(__file__).resolve()))
+        cmd("agent", "config", "set", *target, "--acp-client", "gateb-peer")
+        until(lambda: cmd("agent", "status", *target).get("client_config_id") == "gateb-peer")
+        cmd("agent", "submit", *target, "--message", "ACP old work")
+        until(lambda: sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
+                          "AND type='assistant_message_final' AND length(payload_json)>70000;") == b"2")
+        done.append("deepseek_to_acp")
+        report["stage"] = "codex"
+        other = cmd("provider", "add-codex-api", "--label", "Gate B small", "--base-url", gateway + "/codex",
+                    "--compaction", "disabled",
+                    "--stdin", data=self.ticket.encode())
+        original, provider = provider, other["id"]
+        refresh = cmd("provider", "models", "refresh", provider)
+        require(refresh["status"]["source"] == "remote" and refresh["status"]["modelCount"] == 1, "small_catalog")
+        cmd("agent", "config", "set", *target, "--provider", provider, "--model", SMALL)
+        until(lambda: cmd("agent", "status", *target).get("model") == SMALL)
+        submit("preflight", model=SMALL)
+        done.append("acp_to_codex_sql")
+        provider = original
+        report["stage"] = "codex_to_deepseek"
+        cmd("provider", "update", provider, "--compaction", "disabled")
+        cmd("agent", "config", "set", *target, "--provider", provider, "--model", FLASH, "--reasoning-effort", "low")
+        until(lambda: cmd("agent", "status", *target).get("model") == FLASH)
+        restart()
+        submit("handoff", "readback")
+        restart()
+        submit("resumed")
+        require(sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
+                    "AND type='tool_read_media';") == b"1", "replayed_tool")
+        for answer in ("GATEB_preflight", "GATEB_readback", "GATEB_resumed"):
+            require(sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
+                        "AND type='assistant_message_final' "
+                        f"AND payload_json::jsonb #>> '{{content,0,text}}'='{answer}';") == b"1", "handoff_final")
+        done.extend(["codex_to_deepseek_sql", "single_media_execution"])
+
+
+if __name__ == "__main__":
+    acp_peer()

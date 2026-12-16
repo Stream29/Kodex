@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -339,6 +340,19 @@ class Handler(BaseHTTPRequestHandler):
     def exchange(self):
         relay = self.server
         relay.check()
+        if relay.stage == "journey" and relay.synthetic and self.path.startswith("/codex/"):
+            import gzip
+            require(self.headers.get_all("Authorization") == ["Bearer " + relay.journey.ticket], "codex_route")
+            if (self.command, self.path) == ("GET", "/codex/models"):
+                return relay.journey.catalog(), "application/json"
+            require((self.command, self.path) == ("POST", "/codex/responses"), "codex_endpoint")
+            size = int(self.headers["Content-Length"])
+            require(0 < size <= MAX_REPLY, "codex_size")
+            body = self.rfile.read(size)
+            if self.headers.get("Content-Encoding") == "gzip":
+                body = gzip.decompress(body)
+            self.status, mime, data = relay.journey.reply(json.loads(body, object_pairs_hook=unique))
+            return data, mime
         case = relay.case if relay.stage == "search" else relay.stage
         scope = "shared" if case == "journey" else route(case)
         ticket = relay.tickets[scope]
@@ -349,6 +363,12 @@ class Handler(BaseHTTPRequestHandler):
         require(self.headers.get_all("User-Agent") == ["Kodex"], "user_agent")
         method = (self.command, self.path)
         if relay.stage == "journey":
+            if method == ("GET", "/models") and relay.synthetic:
+                status, kind, data = relay.forward("catalog", ticket)
+                require(status == 200, "restart_catalog")
+                validate_catalog(data)
+                relay.journey.seen.append("catalog_refresh")
+                return data, kind
             require(method == ("POST", "/responses") and self.headers.get_content_type() == "application/json"
                     and len(self.headers.get_all("Content-Length", [])) == 1, "journey_endpoint")
             size = int(self.headers["Content-Length"])
@@ -472,8 +492,15 @@ def run(opts, stack):
             p.stdin.write(data)
             p.stdin.close()
             return p
+        if opts.synthetic:
+            kw["stderr"] = sp.PIPE
         result = sp.run(sandbox + args, input=data, stdout=sp.PIPE, timeout=65, **kw)
         check()
+        if opts.synthetic and result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            for value in (password, dbpass, redispass, *relay.tickets.values()):
+                detail = detail.replace(value, "<redacted>")
+            REPORT["diagnostic"] = detail[-450:]
         require(result.returncode == 0, "child_exit_" + str(result.returncode))
         return result.stdout
 
@@ -504,23 +531,42 @@ def run(opts, stack):
         f'dir "{root}"\ndaemonize no\n').encode(), daemon=True)
     until(lambda: ready(redis))
     REPORT["stage"] = "backend"
-    backend = [opts.java.resolve(strict=True), f"-Duser.home={root}", f"-Djava.io.tmpdir={root}", "-Duser.timezone=UTC",
+    backend = [opts.java.resolve(strict=True), "-Djava.net.preferIPv4Stack=true",
+               f"-Duser.home={root}", f"-Djava.io.tmpdir={root}", "-Duser.timezone=UTC",
                "-cp", opts.classpath, "io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt"]
     config = {"KODEX_PG_HOST": HOST, "KODEX_PG_PORT": str(pg), "KODEX_PG_DATABASE": "postgres",
               "KODEX_PG_USER": "gateb", "KODEX_PG_PASSWORD": dbpass, "KODEX_REDIS_PASSWORD": redispass,
               "KODEX_REDIS_URI": f"redis://{HOST}:{redis}"}
+    if opts.synthetic:
+        ropass = secrets.token_hex(24)
+        sql(f"CREATE ROLE gateb_ro LOGIN PASSWORD '{ropass}'; ALTER ROLE gateb_ro SET default_transaction_read_only = on;")
+        config.update(KODEX_PG_RO_USER="gateb_ro", KODEX_PG_RO_PASSWORD=ropass)
     login = (password + "\n").encode()
     call(backend + ["user", "init", "--username", "gateb", "--password-stdin"], login, config)
+    def backend_ready():
+        check()
+        conn = HTTPConnection(HOST, app, timeout=2)
+        try:
+            conn.request("GET", "/readyz")
+            return conn.getresponse().status == 200
+        except (OSError, HTTPException):
+            return False
+        finally:
+            conn.close()
+
     def start_backend():
         proc = call(backend + ["serve", "--insecure-http", "--host", HOST, "--port", str(app),
                               "--public-base-url", base, "--cli-release-base-url="], extra=config, daemon=True)
-        until(lambda: ready(app))
+        until(backend_ready)
         return proc
     server = start_backend()
     cli = [opts.cli.resolve(strict=True), "--backend-url", base]
 
     def cmd(*args, data=b""):
-        obj = json.loads(call(cli + list(args), data))
+        raw = call(cli + list(args), data)
+        if args[:2] == ("settings", "set") and not raw.strip():
+            return None
+        obj = json.loads(raw)
         if isinstance(obj, dict) and "ok" in obj:
             require(obj["ok"] is True, "cli_rejected")
             return obj["result"]
@@ -607,14 +653,15 @@ def run(opts, stack):
         relay.stage = "closed"
     if opts.synthetic and do_llm:
         def restart():
+            nonlocal server
             children.remove(server)
             stop(server)
-            start_backend()
+            server = start_backend()
             until(lambda: any(r["env_name"] == "gateb" and r["status"] == "online"
                               for r in cmd("environment", "list")))
 
         relay.stage = REPORT["stage"] = "journey"
-        relay.journey.run(cmd, sql, provider, restart, until, REPORT)
+        relay.journey.run(cmd, sql, provider, restart, until, REPORT, gateway)
         relay.stage = "closed"
     if "search" not in plan:
         return
@@ -689,6 +736,9 @@ def main():
         REPORT["stage"] = "finished"
     except BaseException as exc:
         REPORT["failure"] = str(exc) if isinstance(exc, Stop) else type(exc).__name__
+        if opts.synthetic:
+            import traceback
+            REPORT["location"] = [f"{Path(f.filename).name}:{f.lineno}" for f in traceback.extract_tb(exc.__traceback__)]
     if opts.synthetic:
         REPORT["simulated_reserve_fen"] = REPORT.pop("reserved_fen")
         for request in REPORT["requests"]:
