@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.conflate
@@ -39,19 +38,9 @@ internal class RuntimeStreams(
     private val turns: TurnStore,
     private val streaming: StreamingContentReader,
 ) {
-    @OptIn(ExperimentalCoroutinesApi::class)
     fun head(agentId: AgentId): Flow<TimelineHead> = flow {
         val storage = access.storage(agentId)
-        val refresh = flow {
-            while (true) {
-                emit(Unit)
-                // Also reconcile out-of-band PG writes (AskUser, lifecycle) and missed Redis signals.
-                delay(2.seconds)
-            }
-        }
-        emitAll(merge(turns.subscribeHead(agentId).map { Unit }, refresh).conflate()
-            .map { storage.currentHead() }
-            .distinctUntilChanged())
+        emitAll(turns.headInvalidations(agentId).durableHeads { storage.currentHead() })
     }
 
     fun turnState(agentId: AgentId) = observe(agentId) { turns.subscribeTurnState(agentId) }
@@ -63,4 +52,16 @@ internal class RuntimeStreams(
         access.record(agentId)
         emitAll(source())
     }
+}
+
+/** Subscription readiness, reconnects and writes invalidate the durable head, even with no Redis snapshot. */
+internal fun Flow<Unit>.durableHeads(read: suspend () -> TimelineHead): Flow<TimelineHead> {
+    val reconcile = flow {
+        while (true) {
+            // Repair missed publications and out-of-band writes.
+            delay(30.seconds)
+            emit(Unit)
+        }
+    }
+    return merge(this, reconcile).conflate().map { read() }.distinctUntilChanged()
 }

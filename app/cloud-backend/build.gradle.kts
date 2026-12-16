@@ -267,10 +267,11 @@ val nodeCommandProvider = providers.gradleProperty("kodex.nodeCommand").orElse("
 val webCompressibleExtensions = listOf("css", "html", "js", "json", "map", "svg", "ttf", "txt", "wasm")
 val webGzipCompressorVersion = "jdk-gzip:default:${Runtime.version()}:${System.getProperty("java.vm.version")}"
 
+val stableWebAssetPatterns = listOf("**/*.ttf", "kodex-mermaid.js")
 val webFontsStageDir = layout.buildDirectory.dir("generated/web-static-stage/fonts")
 val stageWebFonts = tasks.register<Sync>("stageWebFonts") {
     from(webDistribution) {
-        include("**/*.ttf")
+        include(stableWebAssetPatterns)
     }
     includeEmptyDirs = false
     into(webFontsStageDir)
@@ -279,7 +280,7 @@ val stageWebFonts = tasks.register<Sync>("stageWebFonts") {
 val webVolatileStageDir = layout.buildDirectory.dir("generated/web-static-stage/volatile")
 val stageWebVolatileAssets = tasks.register<Sync>("stageWebVolatileAssets") {
     from(webDistribution) {
-        exclude("**/*.ttf")
+        exclude(stableWebAssetPatterns)
     }
     includeEmptyDirs = false
     into(webVolatileStageDir)
@@ -330,7 +331,7 @@ val precompressWebVolatileAssets = tasks.register<PrecompressWebSliceTask>("prec
 
 val precompressedWebRootDir = layout.buildDirectory.dir("generated/web-static")
 val precompressWebResources = tasks.register<Sync>("precompressWebResources") {
-    description = "Merges precompressed immutable fonts and volatile web assets into static/web."
+    description = "Merges precompressed fonts, Mermaid engine and volatile web assets into static/web."
     duplicatesStrategy = DuplicatesStrategy.FAIL
     into(precompressedWebRootDir)
     into("static/web") {
@@ -350,6 +351,21 @@ val staticWebSuite = "*cloudStaticFontTest*"
 val staticStorageCase = "*serves pre-compressed Wasm*"
 val cloudStorageSuites = listOf(
     "*activeTextDomainTest*",
+    "*agentCliAuthenticationTest*",
+    "*cliCoreSecurityStorageTest*",
+    "*cliTerminalFollowHttpTest*",
+    "*cloudAgentCliCredentialStorageTest*",
+    "*CloudDiagnosticsRegressionTest.businessHttpAndStreamsKeepRootCauseAndRequestId*",
+    "*CloudDiagnosticsRegressionTest.cliRouteUnexpectedFailureRedactsCredentialsInErrorLog*",
+    "*cloudSubscriptionMultiplexerLiveTest*",
+    "*environmentCommandRelayTest*",
+    "*environmentReplicaProcessTest*",
+    "*environmentAcpBinaryTransportTest*",
+    "*fileTransferHubTest*",
+    "*globalProviderToolsHttpTest*",
+    "*redisBoundedByteStreamTest*",
+    "*remoteApplyPatchRoutingTest*",
+    "*workspaceFilesHttpTest*",
     "*cloudAcpNewSessionTest*",
     "*cloudBackendEndToEndTest*",
     "*cloudDeviceAuthTest*",
@@ -380,6 +396,7 @@ val cloudStorageSuites = listOf(
     "*globalBusinessLiveTest*",
     "*oauthDomainTest*",
     "*postgresProviderRepositoryTest*",
+    "*postgresMcpRefreshHttpTest*",
     "*postgresUnifiedSettingsPersistenceTest*",
 )
 
@@ -463,7 +480,11 @@ dependencies {
     implementation(project(":utils-shell-client"))
     implementation(project(":utils-shell-client-system"))
     implementation(project(":utils-zlib"))
-    implementation(libs.bcpkix.jdk18on)
+    // The 1.80 POM requests bcutil [1.80,1.81), forcing a metadata lookup on every cold CI runner.
+    implementation(libs.bcpkix.jdk18on) {
+        exclude(group = "org.bouncycastle", module = "bcutil-jdk18on")
+    }
+    implementation(libs.bcutil.jdk18on)
     implementation(libs.bcprov.jdk18on)
     implementation(libs.webauthn4j.core)
     implementation(libs.clikt.core)
@@ -507,6 +528,7 @@ dependencies {
     testImplementation(libs.ktor.client.websockets)
     testImplementation(libs.ktor.server.test.host)
     testImplementation(libs.opentelemetry.proto)
+    testImplementation("org.brotli:dec:0.1.2")
 }
 
 val cloudE2eEnvNames = listOf(
@@ -547,6 +569,13 @@ val cloudStorageSlots = providers.gradleProperty("kodexCloudSlots").orNull?.trim
 } ?: 1
 
 tasks.withType<Test>().configureEach {
+    val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/v10-to-v11.sql")
+    val postgres = rootProject.layout.projectDirectory.dir("agent-storage/postgres/src")
+    inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(postgres.file("main/resources/cloud-v11.sql")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(postgres.dir("test/resources").asFileTree.matching { include("V10ToV11*.sql") })
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    systemProperty("kodex.test.migration.v10-to-v11", migration.asFile.absolutePath)
     systemProperty("kodex.cloud.slots", cloudStorageSlots.toString())
     jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
         it.classpath.from(sourceSets.test.get().runtimeClasspath)

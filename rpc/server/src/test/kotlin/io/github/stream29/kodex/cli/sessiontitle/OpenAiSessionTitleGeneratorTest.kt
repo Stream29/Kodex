@@ -1,8 +1,13 @@
 package io.github.stream29.kodex.cli.sessiontitle
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.serialization.json.JsonPrimitive
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
 import io.github.stream29.kodex.openai.CodexResponsesRequestKind
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -17,6 +22,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertEquals
@@ -30,9 +36,37 @@ import kotlin.test.assertTrue
 val openAiSessionTitleGeneratorTest by testSuite {
     test("required target rejects before accessing the client") {
         val client = mockOpenAiClient { createResponse { error("Must not use fallback auth") } }
-        val result = OpenAiSessionTitleGenerator(client, requireTarget = true)
+        val result = OpenAiSessionTitleGenerator(client) { null }
             .generateTitle("Title this.", OpenAiModelId("test"), ReasoningEffort.Low)
         assertEquals(SessionTitleGenerationResult.Rejected("No title provider is configured."), result)
+    }
+
+    test("a stale title selection is skipped and an error terminates collection before a later completion") {
+        val model = OpenAiModelId("deepseek-flash")
+        val selection = AgentProviderSelection.Responses("ds", model, ReasoningEffort.High)
+        val target = ProviderTarget("https://gateway.invalid", "fixture", protocol = OpenAiResponsesProtocol.DeepSeekResponses)
+        var requests = 0
+        val client = mockOpenAiClient {
+            createResponseWithTarget { _, _, actual ->
+                assertEquals(target, actual)
+                requests++
+                flow {
+                    emit(ResponsesStreamEvent.Error(ResponseError(message = "title failed")))
+                    error("Title generation kept reading after a terminal error")
+                }
+            }
+        }
+        val generator = OpenAiSessionTitleGenerator(client) { SessionTitleTarget(target, selection) }
+        assertIs<SessionTitleGenerationResult.Rejected>(generator.generateTitle("Title", model, ReasoningEffort.Low))
+        assertIs<SessionTitleGenerationResult.Rejected>(
+            generator.generateTitle("Title", OpenAiModelId("deepseek-v4-pro"), ReasoningEffort.High),
+        )
+        assertEquals(0, requests)
+        assertEquals(
+            SessionTitleGenerationResult.Rejected("title failed"),
+            generator.generateTitle("Title", model, ReasoningEffort.High),
+        )
+        assertEquals(1, requests)
     }
 
     test("title requests explicitly encode medium and low effort") {
@@ -44,7 +78,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
                     flowOf(ResponsesStreamEvent.Completed(Response(id = "title")))
                 }
             }
-            OpenAiSessionTitleGenerator(client).generateTitle("Title this.", OpenAiModelId("test"), effort)
+            titleGenerator(client, OpenAiModelId("test"), effort).generateTitle("Title this.", OpenAiModelId("test"), effort)
             val encoded = io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
                 .encodeToJsonElement(ResponsesApiRequest.serializer(), captured)
             assertEquals(
@@ -64,14 +98,16 @@ val openAiSessionTitleGeneratorTest by testSuite {
                         itemId = "message_1",
                         outputIndex = 0,
                         contentIndex = 0,
-                        delta = "{\"title\":\"Add automatic session titles\"}",
+                        delta = "unfinished draft",
                     ),
-                    ResponsesStreamEvent.Completed(Response(id = "response_1")),
+                    ResponsesStreamEvent.Completed(
+                        Response(id = "response_1", outputText = "{\"title\":\"Add automatic session titles\"}"),
+                    ),
                 )
             }
         }
 
-        val result = OpenAiSessionTitleGenerator(client).generateTitle(
+        val result = titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.High).generateTitle(
             userText = "Please add automatic session titles.",
             model = OpenAiModelId("title-model"),
             reasoningEffort = ReasoningEffort.High,
@@ -115,7 +151,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         assertFalse("maxLength" in titleSchema)
         assertEquals("session_title", captured.text.format?.name)
         assertTrue(captured.instructions.contains("Write the title in the user's locale."))
-        OpenAiSessionTitleGenerator(client).generateTitle(
+        titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.High).generateTitle(
             "Another title", OpenAiModelId("title-model"), ReasoningEffort.High,
         )
         assertNotEquals(clientMetadata.threadId, captured.clientMetadata?.threadId)
@@ -136,7 +172,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         }
         val input = "😀".repeat(SessionTitleInputLimit + 1)
 
-        OpenAiSessionTitleGenerator(client).generateTitle(
+        titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
             input,
             OpenAiModelId("title-model"),
             ReasoningEffort.Low,
@@ -166,7 +202,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
 
         assertEquals(
             SessionTitleGenerationResult.Generated("Locate foo_bar creation"),
-            OpenAiSessionTitleGenerator(client).generateTitle(
+            titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
                 "Where is foo_bar?",
                 OpenAiModelId("title-model"),
                 ReasoningEffort.Low,
@@ -189,7 +225,7 @@ val openAiSessionTitleGeneratorTest by testSuite {
         }
 
         assertIs<SessionTitleGenerationResult.Rejected>(
-            OpenAiSessionTitleGenerator(client).generateTitle(
+            titleGenerator(client, OpenAiModelId("title-model"), ReasoningEffort.Low).generateTitle(
                 "Prompt",
                 OpenAiModelId("title-model"),
                 ReasoningEffort.Low,
@@ -211,3 +247,9 @@ val openAiSessionTitleGeneratorTest by testSuite {
         )
     }
 }
+
+private fun titleGenerator(client: OpenAiClient, model: OpenAiModelId, effort: ReasoningEffort.Known) =
+    OpenAiSessionTitleGenerator(client) {
+        SessionTitleTarget(ProviderTarget("https://example.invalid", "test"),
+            AgentProviderSelection.Responses("test", model, effort))
+    }

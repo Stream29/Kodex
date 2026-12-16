@@ -62,7 +62,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -640,6 +640,23 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         checkCompletion(agentContext(shellChild, command + listOf("--agent", "22")), AgentId(22), null)
         checkCompletion(agentContext(childHost, command), childHost.agentId, childHost.invocationId)
         checkCompletion(operatorContext(command, agentHeader = "21", invocationHeader = "claimed"), AgentId(21), "claimed")
+    }
+
+    test("DeepSeek add uses the protocol endpoint or a gateway and never prints the key") {
+        for (url in listOf(null, "https://gateway.invalid/base")) {
+            val backend = FakeCliCoreBackend()
+            val args = listOf("provider", "add-deepseek-responses", "--label", "ds", "--stdin", "--summary-model", "deepseek-v4-pro")
+            val result = assertIs<CliResult.Text>(createCliCoreEngine(backend).execute(operatorContext(
+                if (url == null) args else args + listOf("--base-url", url), stdin = "synthetic-key\n",
+            )))
+            assertEquals(0, result.exitCode, result.body)
+            assertFalse("synthetic-key" in result.body)
+            val provider = backend.listProviders().single { it.label == "ds" }
+            assertEquals(ProviderProtocol.DeepSeekResponses, provider.protocol)
+            assertEquals(url ?: "https://api.deepseek.com", provider.baseUrl)
+            assertEquals(setOf(ProviderCapability.Llm), provider.capabilities)
+            assertEquals(ProviderCompactionStrategy.LocalSummary(OpenAiModelId("deepseek-v4-pro")), provider.compactionStrategy)
+        }
     }
 
     test("acp, mcp non-oauth, provider non-oauth, settings, and hook commands execute end-to-end") {
@@ -1736,14 +1753,14 @@ internal class FakeCliCoreBackend : CliCoreBackend {
         ),
     )
 
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary {
+    override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary {
         val created = ProviderSummary(
             id = "prov-new",
             label = request.label,
-            protocol = ProviderProtocol.CodexApi,
+            protocol = request.protocol,
             capabilities = request.capabilities,
             compactionStrategy = request.compactionStrategy,
-            baseUrl = request.baseUrl,
+            baseUrl = request.resolvedBaseUrl,
             apiKeyMasked = "sk-***masked",
             imageModel = request.imageModel,
             extraModelIds = request.extraModelIds,

@@ -9,7 +9,6 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiTool
@@ -19,13 +18,12 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesDispatch
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesRequestMode
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.client.contract.withReadObservations
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.isObservedCodelessInvalidPreviousResponseId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.CancellationException
@@ -64,6 +62,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.Inflater
 import kotlin.test.assertEquals
+import kotlinx.coroutines.withContext
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -150,7 +149,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
         )
 
         // CodexApi and Unknown are locked to L0 even on DefaultCodexResponsesEndpoint or loopback override.
-        for (protocol in listOf(OpenAiResponsesProtocol.CodexApi, OpenAiResponsesProtocol.Unknown)) {
+        for (protocol in OpenAiResponsesProtocol.entries - OpenAiResponsesProtocol.ChatGptOAuth) {
             assertEquals(
                 WebSocketPolicyDecision.Disabled,
                 selectResponsesWebSocketPolicy(
@@ -270,9 +269,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 ),
             )
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(
-                    OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId),
-                ),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noWsRetry,
@@ -292,6 +288,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                     client.createResponse(
                         model = OpenAiModelId("gpt-6.2-sol"),
                         input = listOf(userMessage("direct-sse")),
+                        target = ProviderTarget(baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                     ).toList()
                 }
                 assertIs<ResponsesStreamEvent.Completed>(directEvents.last())
@@ -306,7 +303,8 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val round1Input = listOf<ResponseItem>(userMessage(firstPrompt))
 
                 // Round 1: initial full create over WS via proxy
-                val round1Observed = withTimeout(10.seconds) {
+                val trace1 = ResponsesRequestTrace("ws-test")
+                val round1Observed = withContext(trace1) { withTimeout(10.seconds) {
                     session.createResponse(
                         model = OpenAiModelId("gpt-6.2-sol"),
                         input = round1Input,
@@ -328,8 +326,18 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             OpenAiResponsesWireSelection.Full
                         },
                         onDispatch = { dispatches += it },
+                        target = ProviderTarget(baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                     ).withReadObservations().toList()
-                }
+                } }
+                val full = trace1.snapshot().single()
+                assertEquals(false, full.connectionReused)
+                assertEquals(1L, full.connectionGeneration)
+                assertNotNull(full.handshakeNs)
+                assertEquals("full", full.requestMode)
+                assertTrue(assertNotNull(full.enqueueNs) >= assertNotNull(full.submitNs))
+                assertTrue(assertNotNull(full.firstProgressNs) >= assertNotNull(full.firstInboundNs))
+                assertTrue(full.durationNs >= assertNotNull(full.responseEndNs))
+                assertFalse(full.toString().contains(SyntheticWsPromptDecoy))
 
                 assertEquals(1, server.wsHandshakes.size)
                 assertEquals(2, proxy.proxiedRequests.get())
@@ -378,7 +386,8 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                         output = FunctionCallOutputPayload.fromText("tool-ok"),
                     ),
                 )
-                val round2Events = withTimeout(10.seconds) {
+                val trace2 = ResponsesRequestTrace("ws-test")
+                val round2Events = withContext(trace2) { withTimeout(10.seconds) {
                     session.createResponse(
                         model = OpenAiModelId("gpt-6.2-sol"),
                         input = round1Input + delta2,
@@ -399,9 +408,17 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             OpenAiResponsesWireSelection.Incremental("resp_turn_1", delta2)
                         },
                         onDispatch = { dispatches += it },
+                        target = ProviderTarget(baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                     ).toList()
-                }
+                } }
                 assertIs<ResponsesStreamEvent.Completed>(round2Events.last())
+                val incremental = trace2.snapshot().single()
+                assertEquals(true, incremental.connectionReused)
+                assertEquals(full.connectionGeneration, incremental.connectionGeneration)
+                assertEquals("incremental", incremental.requestMode)
+                assertNull(incremental.handshakeNs)
+                assertTrue(assertNotNull(incremental.requestRawBytes) < assertNotNull(full.requestRawBytes))
+                assertTrue(incremental.consumeCount > 0)
                 assertEquals(1, server.wsHandshakes.size, "Round 2 must reuse existing WebSocket without re-handshaking")
 
                 val wire2 = server.wsFrames[1]
@@ -443,6 +460,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             assertTrue(ctx.connectionGeneration > 1L)
                             OpenAiResponsesWireSelection.Full
                         },
+                        target = ProviderTarget(baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                     ).toList()
                 }
                 assertIs<ResponsesStreamEvent.Completed>(round3Events.last())
@@ -496,7 +514,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
             val observer = WsRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = server.baseUrl,
                     retry = noWsRetry,
@@ -510,6 +527,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             model = OpenAiModelId("gpt-6.2-sol"),
                             input = listOf(userMessage("large-uncompressed ".repeat(150))),
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).toList()
                     }
                     assertIs<ResponsesStreamEvent.Completed>(events.last())
@@ -550,7 +568,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -563,6 +580,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(multiByteText)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals("resp_exact", assertIs<ResponsesStreamEvent.Completed>(events.last()).response.id)
@@ -585,7 +603,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 val observer = WsRecordingTransportObserver()
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -594,15 +611,27 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                     transportObserver = observer,
                 ).use { client ->
                     client.openResponsesTurnSession().use { session ->
-                        val events = withTimeout(10.seconds) {
+                        val fallback = ResponsesRequestTrace("ws-fallback")
+                        val events = withContext(fallback) { withTimeout(10.seconds) {
                             session.createResponse(
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(multiByteText)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
-                        }
+                        } }
                         assertIs<ResponsesStreamEvent.Completed>(events.last())
                         assertTrue(session.isWebSocketDisabledForTurn)
+                        val pair = fallback.snapshot()
+                        assertEquals(listOf("ws_v2", "http_sse"), pair.map { it.transport })
+                        assertEquals("message_too_large", pair.first().reason)
+                        assertEquals(exactUtf8Bytes, pair.first().requestFullRawBytes)
+                        assertNull(pair.first().requestRawBytes)
+                        assertNull(pair.first().submitNs)
+                        assertNull(pair.first().enqueueNs)
+                        assertEquals("Success", pair.last().outcome)
+                        assertNotNull(pair.last().requestEncodedBytes)
+                        assertEquals(listOf(1, 1), pair.map { it.providerInFlight })
                     }
                 }
                 assertEquals(1, server.wsHandshakes.size)
@@ -631,7 +660,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 val observer = WsRecordingTransportObserver()
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -645,6 +673,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("short")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertIs<ResponsesStreamEvent.Completed>(events.last())
@@ -672,7 +701,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -688,6 +716,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(multiByteText)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertIs<ResponsesStreamEvent.Completed>(events.last())
@@ -729,7 +758,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val observer = WsRecordingTransportObserver()
                 val compressiblePrompt = "fallback-zstd-body ".repeat(80)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         requestTimeoutMillis = case.requestTimeoutMillis,
@@ -746,6 +774,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(compressiblePrompt)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertIs<ResponsesStreamEvent.Completed>(r1.last())
@@ -763,6 +792,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage(compressiblePrompt)),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertIs<ResponsesStreamEvent.Completed>(r2.last())
@@ -782,6 +812,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("next-turn")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals("resp_next_turn", assertIs<ResponsesStreamEvent.Completed>(r3.last()).response.id)
@@ -801,7 +832,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(proxyDropServer.baseUrl)
             val observer = WsRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = proxyDropServer.baseUrl,
                     retry = noWsRetry,
@@ -819,6 +849,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             model = OpenAiModelId("gpt-6.2-sol"),
                             input = listOf(userMessage("proxy-drop")),
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(proxyDropServer.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).toList()
                     }
                     assertIs<ResponsesStreamEvent.Completed>(events.last())
@@ -849,7 +880,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = fastWsRetry,
@@ -862,6 +892,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("auth")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals(status, failure.status)
@@ -889,7 +920,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = fastWsRetry,
@@ -902,6 +932,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("quota")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals(429, failure.status)
@@ -930,7 +961,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 val observer = WsRecordingTransportObserver()
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = fastWsRetry,
@@ -945,6 +975,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             input = listOf(userMessage("rate-limit")),
                             onResponseHeaders = { reportedHeaders += it },
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).toList()
                         assertTrue(events.isEmpty())
                     }
@@ -980,7 +1011,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -993,6 +1023,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("redirect")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals(302, err.status)
@@ -1018,7 +1049,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -1031,6 +1061,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("policy")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals(OpenAiFailureReason.ContentPolicyViolation, err.failureDiagnostic?.reason)
@@ -1060,7 +1091,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -1073,6 +1103,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("stale")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         val errEvent = assertIs<ResponsesStreamEvent.Error>(errEvents.single())
@@ -1087,6 +1118,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 input = listOf(userMessage("wrapped-429")),
                                 onResponseHeaders = { wrappedHeaders += it },
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         val wrappedError = assertIs<ResponsesStreamEvent.Error>(wrappedEvents.single())
@@ -1099,6 +1131,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("failed")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         val failedEvent = assertIs<ResponsesStreamEvent.Failed>(failedEvents.single())
@@ -1109,6 +1142,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("incomplete")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         val incompleteEvent = assertIs<ResponsesStreamEvent.Incomplete>(incompleteEvents.single())
@@ -1120,6 +1154,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("full")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals("resp_recovered", assertIs<ResponsesStreamEvent.Completed>(recovered.last()).response.id)
@@ -1146,7 +1181,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = fastWsRetry,
@@ -1159,6 +1193,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("corrupt")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals(
@@ -1189,7 +1224,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = fastWsRetry,
@@ -1202,6 +1236,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("drop-after-send")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         assertEquals("resp_partial", failure.failureDiagnostic?.responseId)
@@ -1238,7 +1273,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -1254,6 +1288,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                     model = OpenAiModelId("gpt-6.2-sol"),
                                     input = listOf(userMessage("idle")),
                                     protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                    target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                                 ).toList()
                             }
                         }
@@ -1267,6 +1302,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("slow-consumer")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).onEach { delay(320L) }.toList()
                         }
                         assertEquals("resp_slow_ok", assertIs<ResponsesStreamEvent.Completed>(slowEvents.last()).response.id)
@@ -1303,7 +1339,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
                 val client = OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = server.baseUrl,
                         retry = noWsRetry,
@@ -1318,6 +1353,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             model = OpenAiModelId("gpt-6.2-sol"),
                             input = listOf(userMessage("cancel-me")),
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).take(1).toList()
                     }
                     assertIs<ResponsesStreamEvent.Created>(firstOnly.single())
@@ -1331,6 +1367,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             model = OpenAiModelId("gpt-6.2-sol"),
                             input = listOf(userMessage("late-frame")),
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).toList()
                     }
                     assertEquals("resp_with_late", assertIs<ResponsesStreamEvent.Completed>(r2.last()).response.id)
@@ -1341,6 +1378,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                             model = OpenAiModelId("gpt-6.2-sol"),
                             input = listOf(userMessage("after-late")),
                             protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                            target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                         ).toList()
                     }
                     assertEquals("resp_clean_3", assertIs<ResponsesStreamEvent.Completed>(r3.last()).response.id)
@@ -1362,7 +1400,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
         try {
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
             OpenAiClient(
-                authStore = null,
                 config = OpenAiClientConfig(
                     baseUrl = server.baseUrl,
                     retry = noWsRetry,
@@ -1405,7 +1442,6 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
         try {
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(server.baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(SyntheticWsToken, SyntheticWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = server.baseUrl,
                     requestTimeoutMillis = 10_000L,
@@ -1420,6 +1456,7 @@ val openAiResponsesWebSocketTest by testSuite(compartment = { TestCompartment.Re
                                 model = OpenAiModelId("gpt-6.2-sol"),
                                 input = listOf(userMessage("cancel-handshake")),
                                 protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+                                target = ProviderTarget(server.baseUrl, SyntheticWsToken, SyntheticWsAccountId),
                             ).toList()
                         }
                         withTimeout(5.seconds) { handshakeEntered.await() }

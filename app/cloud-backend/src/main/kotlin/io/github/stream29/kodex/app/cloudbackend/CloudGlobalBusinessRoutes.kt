@@ -35,7 +35,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.listWorkspaceEntries) { _, query -> daemon { global.listWorkspaceEntries(query) } }
     unary(G.readWorkspaceFile) { _, query -> daemon { global.readWorkspaceFile(query) } }
     unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
-    unary(G.evaluateContextPaths) { _, query -> global.evaluateContextPaths(query) }
 
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireCatalogOperator()
@@ -79,7 +78,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     // G88–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
     unary(G.listProviders) { _, _ -> global.listProviders() }
     stream(G.getProvidersFlow) { _, _ -> global.getProvidersFlow() }
-    unary(G.upsertCodexApiProvider) { _, b -> globalOutcome { global.upsertCodexApiProvider(b) } }
+    unary(G.upsertApiKeyProvider) { _, b -> globalOutcome { global.upsertApiKeyProvider(b) } }
     unary(G.updateProvider) { _, b -> globalOutcome { global.updateProvider(b) } }
     unary(G.deleteProvider) { _, b -> globalOutcome { global.deleteProvider(b.providerId) } }
     unary(G.testProviderConnection) { _, b -> globalOutcome { global.testProviderConnection(b.providerId) } }

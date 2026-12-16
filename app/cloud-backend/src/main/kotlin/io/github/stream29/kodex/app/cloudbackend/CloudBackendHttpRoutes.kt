@@ -4,12 +4,10 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
-import io.lettuce.core.api.StatefulRedisConnection
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.request.queryString
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -25,8 +23,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
@@ -34,13 +30,8 @@ import kotlin.time.Duration.Companion.seconds
 
 /** The shared client owns the connection and reconnect lifecycle. Keep the PING failure for /readyz. */
 internal class CloudRedisReadiness(private val client: SharedRedisClient) {
-    private val lock = Mutex()
-    @Volatile private var connection: StatefulRedisConnection<String, String>? = null
-
     suspend fun check(): Boolean {
-        val conn = connection?.takeIf { it.isOpen } ?: lock.withLock {
-            connection?.takeIf { it.isOpen } ?: client.connectStrings().also { connection = it }
-        }
+        val conn = client.connectStrings()
         check(conn.async().ping().awaitRedisCancellable().equals("PONG", ignoreCase = true)) {
             "Redis did not return PONG."
         }
@@ -78,6 +69,7 @@ internal suspend fun runReadinessChecks(
 internal fun Routing.installCloudHttpRoutes(
     protocolVersion: String,
     config: CloudBackendServerConfig,
+    sharedRedis: SharedRedisClient,
     trustedProxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
@@ -87,7 +79,7 @@ internal fun Routing.installCloudHttpRoutes(
     passkeyAuth: CloudPasskeyAuth,
     deviceAuth: CloudDeviceAuth,
     activeHub: EnvironmentConnectionHub,
-    oauthCallbackHub: CloudOAuthCallbackHub,
+    oauthAttempts: PostgresOAuthAttemptStore?,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
     checkRedisReady: suspend () -> Boolean,
     checkTurnWakeupWorkerReady: suspend () -> Boolean,
@@ -172,6 +164,7 @@ internal fun Routing.installCloudHttpRoutes(
         )
         installCloudPasskeyRoutes(
             protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.backendInstanceId,
+            sharedRedis,
         )
         installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
 
@@ -183,7 +176,7 @@ internal fun Routing.installCloudHttpRoutes(
                 call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
                 return@post
             }
-            if (agentCliRegistry.verify(token) != null) {
+            if (agentCliRegistry.isCliToken(token)) {
                 call.respond(
                     HttpStatusCode.Forbidden,
                     CloudErrorResponse("Token role ${TokenRole.AgentCli} is not permitted for browser login."),
@@ -233,20 +226,12 @@ internal fun Routing.installCloudHttpRoutes(
 
     installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
 
-    for ((callbackPath, target) in listOf(
-        CloudMcpOAuthCallbackPath to CloudOAuthCallbackTarget.Mcp,
-    )) {
-        route(callbackPath) {
+    if (oauthAttempts != null) {
+        route(CloudMcpOAuthCallbackPath) {
             install(NoStoreHeadersPlugin)
             get {
                 call.response.header("Referrer-Policy", "no-referrer")
-                val rawQuery = call.request.queryString()
-                val queryMap = call.request.queryParameters.toMap()
-                val accepted = oauthCallbackHub.handleCallback(
-                    target = target,
-                    query = queryMap,
-                    rawQuery = rawQuery,
-                )
+                val accepted = oauthAttempts.handleCallback(call.request.queryParameters.toMap())
                 val html = if (accepted) OAuthCallbackSuccessHtml else OAuthCallbackRejectedHtml
                 val status = if (accepted) HttpStatusCode.OK else HttpStatusCode.BadRequest
                 call.respondText(

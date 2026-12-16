@@ -7,6 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.models
+import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
@@ -41,6 +46,7 @@ internal fun resolveAgentCreation(
     acpConfig: AcpClientConfig?,
     responsesProviderId: String?,
     models: List<ModelInfo>,
+    catalog: ProviderCatalogEntry? = null,
 ): AgentCreation {
     val base = source?.cwd ?: (defaults.defaultEnvironmentId ?: soleOnlineEnvironment)
         ?.let { AgentCwd(it, "~") }
@@ -58,19 +64,27 @@ internal fun resolveAgentCreation(
         }
         is AgentProviderSelection.Responses -> {
             val id = responsesProviderId ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            val model = models.firstOrNull { it.slug == config.model }
-            val availableEfforts = model?.availableReasoningEfforts().orEmpty()
-            if (config.model.value.isBlank() ||
-                config.reasoningEffort !is ReasoningEffort.Known ||
-                (model == null && requestedProvider != null && models.isNotEmpty()) ||
-                (model != null && (
-                    (availableEfforts.isNotEmpty() && config.reasoningEffort !in availableEfforts) ||
-                        config.serviceTier !in model.availableServiceTiers()
-                    ))
-            ) {
-                return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            if (catalog?.provider?.protocol == ProviderProtocol.DeepSeekResponses) {
+                catalog.chooseResponses(
+                    model = config.model, reasoningEffort = config.reasoningEffort, serviceTier = config.serviceTier,
+                )?.bind(id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            } else {
+                val effort = catalog?.provider?.protocol?.responsesProtocol?.normalizeEffort(config.reasoningEffort)
+                    ?: config.reasoningEffort
+                val model = models.firstOrNull { it.slug == config.model }
+                val availableEfforts = model?.availableReasoningEfforts().orEmpty()
+                if (config.model.value.isBlank() ||
+                    effort !is ReasoningEffort.Known ||
+                    (model == null && requestedProvider != null && models.isNotEmpty()) ||
+                    (model != null && (
+                        (availableEfforts.isNotEmpty() && effort !in availableEfforts) ||
+                            config.serviceTier !in model.availableServiceTiers()
+                        ))
+                ) {
+                    return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+                }
+                config.copy(reasoningEffort = effort).bind(id)
             }
-            config.bind(id)
         }
     }
     val directoryPath = if (
@@ -125,6 +139,7 @@ internal fun isAbsoluteOrHome(path: String): Boolean =
 internal class AgentCreationResolver(
     private val defaults: () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
     private val resolveResponsesProvider: suspend (String?) -> String? = { it },
+    private val resolveCatalog: (suspend (String?) -> ProviderCatalogEntry?)? = null,
     private val acpService: AcpClientConfigService? = null,
     private val environments: suspend () -> List<EnvironmentDescriptor> = { emptyList() },
     private val validateDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? =
@@ -143,12 +158,16 @@ internal class AgentCreationResolver(
         } else null
         val config = selectProvider(source, defaults, provider)
         val acp = (config as? AgentProviderConfig.Acp)?.let { acpService?.getClientConfig(it.clientConfigId) }
-        val providerId = (config as? AgentProviderSelection.Responses)?.let {
-            if (it.providerId?.isBlank() == true) null else resolveResponsesProvider(it.providerId)
+        val responses = config as? AgentProviderSelection.Responses
+        val catalog = responses?.let { resolveCatalog?.invoke(it.providerId) }
+        val providerId = when {
+            responses == null || responses.providerId?.isBlank() == true -> null
+            resolveCatalog != null -> catalog?.provider?.id
+            else -> resolveResponsesProvider(responses.providerId)
         }
         val decision = resolveAgentCreation(
             source, defaults, cwd, provider, mode, fallbackEnvironment, acp,
-            providerId, providerId?.let(models).orEmpty(),
+            providerId, catalog?.models ?: providerId?.let(models).orEmpty(), catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
         val target = decision.settings.cwd

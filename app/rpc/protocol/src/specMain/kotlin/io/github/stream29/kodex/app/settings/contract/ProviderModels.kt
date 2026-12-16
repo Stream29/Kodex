@@ -5,6 +5,10 @@ package io.github.stream29.kodex.app.settings.contract
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.applyModelOverrides
@@ -20,6 +24,17 @@ import kotlin.time.Instant
 public enum class ProviderProtocol {
     @SerialName("chatgpt_oauth") ChatGptOAuth,
     @SerialName("codex_api") CodexApi,
+    @SerialName("deepseek_responses") DeepSeekResponses,
+    ;
+
+    public val isApiKey: Boolean get() = this != ChatGptOAuth
+    public val defaultBaseUrl: String? get() = if (this == DeepSeekResponses) "https://api.deepseek.com" else null
+    public val responsesProtocol: OpenAiResponsesProtocol
+        get() = when (this) {
+            ChatGptOAuth -> OpenAiResponsesProtocol.ChatGptOAuth
+            CodexApi -> OpenAiResponsesProtocol.CodexApi
+            DeepSeekResponses -> OpenAiResponsesProtocol.DeepSeekResponses
+        }
 }
 
 /** Capabilities that may be enabled on a provider within its protocol upper bound. */
@@ -42,7 +57,17 @@ public fun ProviderProtocol.maxCapabilities(): Set<ProviderCapability> =
             ProviderCapability.Llm,
             ProviderCapability.Image,
         )
+        ProviderProtocol.DeepSeekResponses -> setOf(ProviderCapability.Llm, ProviderCapability.WebSearch)
     }
+
+/** Validates a complete configuration, including a patch merged with its stored row. */
+public expect fun ProviderProtocol.validateConfiguration(
+    capabilities: Set<ProviderCapability>,
+    strategy: ProviderCompactionStrategy,
+    imageModel: String?,
+    extraModelIds: List<OpenAiModelId>,
+    modelOverrides: List<ProviderModelOverrideRule>,
+)
 
 /** Compaction strategy cohesive to one provider's `llm` capability. */
 @Serializable
@@ -94,17 +119,12 @@ public data class ProviderSummary(
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }
         require(label.isNotBlank()) { "Provider label must not be blank." }
-        require(capabilities.isNotEmpty()) { "Provider must enable at least one capability." }
-        require(capabilities.all { it in protocol.maxCapabilities() }) {
-            "Capabilities $capabilities exceed protocol $protocol upper bound ${protocol.maxCapabilities()}."
-        }
+        protocol.validateConfiguration(capabilities, compactionStrategy, imageModel, extraModelIds, modelOverrides)
         require(baseUrl == null || baseUrl.isNotBlank()) { "Provider baseUrl must be null or non-blank." }
         require(imageModel == null || imageModel.isNotBlank()) { "Provider imageModel must be null or non-blank." }
         require(accountId == null || accountId.isNotBlank()) { "Provider accountId must be null or non-blank." }
         require(email == null || email.isNotBlank()) { "Provider email must be null or non-blank." }
         require(generation >= 0L) { "Provider generation must be non-negative." }
-        validateExtraModelIds(extraModelIds)
-        validateModelOverrideRules(modelOverrides)
     }
 }
 
@@ -126,6 +146,18 @@ public val ProviderCatalogEntry.models: List<ModelInfo>
 /** Resolves [model] against [ProviderCatalogEntry.baseModels] and applies [ProviderSummary.modelOverrides] to the requested slug. */
 public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
     resolveModelInfo(baseModels, model, provider.modelOverrides)
+
+public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
+public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
+
+/** Returns null if an explicit choice is invalid or no valid default exists. Null patch fields are omitted. */
+public expect fun ProviderCatalogEntry.chooseResponses(
+    old: AgentProviderSelection.Responses? = null,
+    model: OpenAiModelId? = null,
+    reasoningEffort: ReasoningEffort? = null,
+    serviceTier: ServiceTier? = null,
+    forTitle: Boolean = false,
+): AgentProviderSelection.Responses?
 
 /** Global cloud tool routing configuration (`null` means disabled). */
 @Serializable
@@ -153,14 +185,15 @@ public data class ProviderImageModelPatch(
     }
 }
 
-/** Request to create or update a `CodexApi` relay provider. */
+/** G90 keeps the original route and defaults omitted protocol to CodexApi. */
 @Serializable
-public data class UpsertCodexApiProviderRequest(
+public data class UpsertApiKeyProviderRequest(
     public val id: String? = null,
     /** Required when updating an existing provider (`id != null`) for optimistic CAS concurrency. */
     public val expectedGeneration: Long? = null,
     public val label: String,
-    public val baseUrl: String,
+    public val protocol: ProviderProtocol = ProviderProtocol.CodexApi,
+    public val baseUrl: String? = null,
     /** Required when creating; optional (null/omitted) when updating to keep existing API key. */
     public val apiKey: String? = null,
     public val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.Llm),
@@ -175,20 +208,21 @@ public data class UpsertCodexApiProviderRequest(
             "Provider expectedGeneration must be non-negative."
         }
         require(id == null || expectedGeneration != null) {
-            "Updating an existing CodexApi provider requires expectedGeneration."
+            "Updating an existing API key provider requires expectedGeneration."
         }
         require(label.isNotBlank()) { "Provider label must not be blank." }
-        require(baseUrl.isNotBlank()) { "Provider baseUrl must not be blank." }
-        require(capabilities.isNotEmpty()) { "Provider must enable at least one capability." }
-        require(capabilities.all { it in ProviderProtocol.CodexApi.maxCapabilities() }) {
-            "CodexApi provider capabilities must be a subset of ${ProviderProtocol.CodexApi.maxCapabilities()}."
-        }
-        validateExtraModelIds(extraModelIds)
-        validateModelOverrideRules(modelOverrides)
+        require(protocol.isApiKey) { "An API key protocol is required." }
+        require(!(baseUrl ?: protocol.defaultBaseUrl).isNullOrBlank()) { "Provider baseUrl must not be blank." }
+        require(id != null || !apiKey.isNullOrBlank()) { "An API key is required on creation." }
+        require(apiKey == null || apiKey.isNotBlank()) { "API key must not be blank." }
+        protocol.validateConfiguration(capabilities, compactionStrategy, imageModel, extraModelIds, modelOverrides)
     }
+
+    public val resolvedBaseUrl: String get() = requireNotNull(baseUrl ?: protocol.defaultBaseUrl).trim()
+    override fun toString(): String = "UpsertApiKeyProviderRequest(id=$id, protocol=$protocol)"
 }
 
-/** Request to update mutable configuration of an existing provider (OAuth or CodexApi) with CAS. */
+/** Request to update mutable configuration of an existing provider with CAS. */
 @Serializable
 public data class UpdateProviderRequest(
     public val id: String,
@@ -208,9 +242,12 @@ public data class UpdateProviderRequest(
         require(label == null || label.isNotBlank()) { "Provider label must be null or non-blank." }
         require(baseUrl == null || baseUrl.isNotBlank()) { "Provider baseUrl must be null or non-blank." }
         require(capabilities == null || capabilities.isNotEmpty()) { "Provider capabilities must not be empty." }
+        require(apiKey == null || apiKey.isNotBlank()) { "API key must not be blank." }
         extraModelIds?.let(::validateExtraModelIds)
         modelOverrides?.let(::validateModelOverrideRules)
     }
+
+    override fun toString(): String = "UpdateProviderRequest(id=$id, expectedGeneration=$expectedGeneration)"
 }
 
 /** Result of testing a provider's `/models` endpoint connectivity. */

@@ -15,7 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
@@ -36,7 +36,7 @@ public const val ProviderGenerationConflictMessage: String = "Changed elsewhere,
 
 /**
  * Host-owned read sources and backend mutation ports for `Settings > Providers`,
- * unifying cloud providers (ChatGPT OAuth and Codex API Relay), ACP client profiles,
+ * unifying OAuth and API key providers, ACP client profiles,
  * per-provider model catalogs/usage, and global cloud tool routing.
  *
  * Closing the child releases its observations and in-flight UI waits only; it never closes
@@ -57,10 +57,10 @@ public interface ProvidersSettingsDataSource {
     /** Request opening the host OAuth / Device Code login overlay for [target]. */
     public fun openChatGptOAuthLogin(target: OpenAiOAuthTarget): Unit
 
-    /** Create or update a `CodexApi` relay provider. */
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary
+    /** Create or update an API key provider without changing its protocol. */
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
 
-    /** Update mutable settings of an existing provider (OAuth or CodexApi). */
+    /** Update mutable settings of an existing provider. */
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
 
     /** Delete a cloud provider by id. */
@@ -133,24 +133,39 @@ public enum class CompactionStrategyKind {
     Disabled,
 }
 
-/** Draft for creating a new Codex API relay provider. */
-public data class AddCodexApiDraft(
+public fun ProviderProtocol.displayLabel(): String = when (this) {
+    ProviderProtocol.ChatGptOAuth -> "ChatGPT OAuth"
+    ProviderProtocol.CodexApi -> "Codex API"
+    ProviderProtocol.DeepSeekResponses -> "DeepSeek Responses"
+}
+
+public fun ProviderProtocol.compactionKinds(): List<CompactionStrategyKind> =
+    if (this == ProviderProtocol.DeepSeekResponses) CompactionStrategyKind.entries - CompactionStrategyKind.RemoteV2
+    else CompactionStrategyKind.entries
+
+/** The opening action fixes the protocol for the lifetime of the dialog. */
+public data class AddApiKeyDraft(
+    public val protocol: ProviderProtocol,
     public val label: String = "",
-    public val baseUrl: String = "",
+    public val baseUrl: String = protocol.defaultBaseUrl.orEmpty(),
     public val apiKey: String = "",
     public val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.Llm),
     public val compactionKind: CompactionStrategyKind = CompactionStrategyKind.LocalSummary,
     public val summaryModel: String = "",
     public val imageModel: String = "",
-)
+) {
+    override fun toString(): String = "AddApiKeyDraft(protocol=$protocol)"
+}
 
-/** Draft for editing connection metadata (Codex API label/baseUrl/apiKey, or OAuth rename). */
+/** Draft for editing an API key connection or renaming an OAuth provider. */
 public data class ConnectionDraft(
     public val protocol: ProviderProtocol,
     public val label: String = "",
     public val baseUrl: String = "",
     public val apiKey: String = "",
-)
+) {
+    override fun toString(): String = "ConnectionDraft(protocol=$protocol)"
+}
 
 /** Draft for creating or editing a single provider model override rule. */
 public data class RuleDraft(
@@ -266,9 +281,9 @@ public sealed interface ProvidersRoute {
 public sealed interface ProvidersDialog {
     public data object Hidden : ProvidersDialog
 
-    public data class AddCodexApi(
+    public data class AddApiKey(
         public val token: Long,
-        public val draft: AddCodexApiDraft,
+        public val draft: AddApiKeyDraft,
         public val saving: Boolean = false,
         public val error: String? = null,
     ) : ProvidersDialog
@@ -431,14 +446,14 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Starts ChatGPT OAuth re-login flow for an existing [providerId], preserving [ProvidersRoute]. */
     public fun requestReloginProvider(providerId: String): Unit
 
-    /** Opens the Add Codex API provider modal. */
-    public fun openAddCodexApi(): Unit
+    /** Opens the API key provider modal for [protocol], ignoring OAuth. */
+    public fun openAddApiKey(protocol: ProviderProtocol): Unit
 
-    /** Updates the active Add Codex API modal draft matching [token]. */
-    public fun updateAddCodexApiDraft(token: Long, transform: (AddCodexApiDraft) -> AddCodexApiDraft): Unit
+    /** Updates the matching draft without allowing the selected protocol to change. */
+    public fun updateAddApiKeyDraft(token: Long, transform: (AddApiKeyDraft) -> AddApiKeyDraft): Unit
 
-    /** Validates and creates a Codex API provider for the modal matching [token]. */
-    public fun saveAddCodexApi(token: Long): Unit
+    /** Validates and creates an API key provider for the modal matching [token]. */
+    public fun saveAddApiKey(token: Long): Unit
 
     /** Opens the Edit Connection / Rename modal for [providerId]. */
     public fun openEditConnection(providerId: String): Unit

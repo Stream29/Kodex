@@ -77,7 +77,7 @@ val mcpStreamableHttpTest by testSuite {
 
     test("authorization retries one 401 with a forced refresh") {
         val requests = mutableListOf<String?>()
-        val forceRefreshValues = mutableListOf<Boolean>()
+        val rejectedTokens = mutableListOf<String?>()
         val base = HttpClient(
             MockEngine { request ->
                 val authorization = request.headers[HttpHeaders.Authorization]
@@ -93,15 +93,15 @@ val mcpStreamableHttpTest by testSuite {
                 )
             },
         )
-        val client = base.withMcpAuthorization { forceRefresh ->
-            forceRefreshValues += forceRefresh
-            if (forceRefresh) "fresh-token" else "expired-token"
+        val client = base.withMcpAuthorization { rejected ->
+            rejectedTokens += rejected
+            if (rejected != null) "fresh-token" else "expired-token"
         }
 
         val response = client.get("https://server.example.test/mcp")
 
         assertEquals(HttpStatusCode.OK, response.status)
-        assertEquals(listOf(false, true), forceRefreshValues)
+        assertEquals(listOf(null, "expired-token"), rejectedTokens)
         assertEquals(
             listOf<String?>("Bearer expired-token", "Bearer fresh-token"),
             requests,

@@ -46,7 +46,6 @@ import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
@@ -80,7 +79,6 @@ import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.utils.images.PromptImageMode
-import io.github.stream29.kodex.utils.images.PromptImages
 import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
 import io.github.stream29.kodex.utils.images.toPromptImage
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -137,9 +135,6 @@ public class CloudEnvironmentRuntimeBridge(
     internal val terminalRedis: SharedRedisClient? = sharedRedis
     @Volatile
     private var attachedDatabase: PostgresDatabase? = database
-    @Volatile
-    private var attachedTerminalStore: EnvironmentTerminalStore? = null
-    private val fallbackTerminalStore: EnvironmentTerminalStore? by lazy { sharedRedis?.let(::EnvironmentTerminalStore) }
     private val hubState = MutableStateFlow(initialHub?.let { MountedEnvironmentHub(it) })
     internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
     private val stdioSettingsLock = Any()
@@ -151,14 +146,7 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun currentDatabase(): PostgresDatabase? = attachedDatabase
 
-    internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
-        attachedTerminalStore = store
-    }
-
-    internal fun currentTerminalStore(): EnvironmentTerminalStore? =
-        attachedTerminalStore ?: currentHub()?.terminalStore ?: fallbackTerminalStore?.also { store ->
-            currentHub()?.let { if (it.terminalStore == null) it.attachTerminalStore(store) }
-        }
+    internal fun currentTerminalStore(): EnvironmentTerminalStore? = currentHub()?.terminalStore
 
     public fun attachHub(hub: EnvironmentConnectionHub): Unit = attachHub(hub) { "" }
 
@@ -198,7 +186,7 @@ public class CloudEnvironmentRuntimeBridge(
 
     public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         val hub = currentHub() ?: return emptyList()
-        return withContext(dispatcher) { hub.refreshEnvironments() }
+        return withContext(dispatcher) { hub.listEnvironments() }
     }
 
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
@@ -274,9 +262,10 @@ public class CloudEnvironmentRuntimeBridge(
                 ?: provideRemoteContext(agentId, cwd, sources)
         },
         registeredEnvironmentNames = {
-            currentHub()?.listEnvironments().orEmpty().associate { it.environmentId.value to it.displayName }
+            currentHub()?.environments?.value.orEmpty().associate { it.environmentId.value to it.displayName }
         },
         providerResolver = base.providerResolver,
+        resolveResponses = base.resolveResponses,
         modelResolver = base.modelResolver,
     )
 
@@ -354,12 +343,12 @@ public class CloudEnvironmentRuntimeBridge(
                 }
                 when (scan.workingDirectoryStatus) {
                     ContextWorkingDirectoryStatus.Available ->
-                        RemoteContextScan.Available(documents, qualifiedCwd)
+                        RemoteContextScan.Available(documents, qualifiedCwd, scan.truncated)
                     ContextWorkingDirectoryStatus.MissingOrNotDirectory -> {
                         check(documents.all { it.scope == "user" }) {
                             "Invalid context scan: project documents returned for an unavailable working directory."
                         }
-                        RemoteContextScan.WorkingDirectoryMissing(documents, qualifiedCwd)
+                        RemoteContextScan.WorkingDirectoryMissing(documents, qualifiedCwd, scan.truncated)
                     }
                 }
             }
@@ -373,14 +362,13 @@ public class CloudEnvironmentRuntimeBridge(
         }
     }
 
-    private fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
-        val hub = currentHub()
-        val environments = hub?.listEnvironments().orEmpty()
+    private suspend fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
+        val environments = currentHub()?.listEnvironments().orEmpty()
         val online = environments.groupBy(EnvironmentDescriptor::displayName).values
             .mapNotNull { it.singleOrNull() }
             .filter {
                 isCwdEnvironmentName(it.displayName) && it.status == EnvironmentStatus.Online &&
-                    it.connectionGeneration != null && hub?.activeGeneration(it.environmentId) == it.connectionGeneration
+                    it.connectionGeneration != null
             }
             .map(EnvironmentDescriptor::displayName)
             .sorted()
@@ -519,7 +507,7 @@ internal data class RemoteWorkspaceTarget(
 
 /** Retires only this Agent's running terminals on the previous environment. */
 internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
-    val store = terminalStore ?: return
+    val store = checkNotNull(terminalStore) { "Terminal storage is unavailable." }
     val operations = CloudTerminalOperations(this, store)
     for (terminal in store.list(environmentId, agentId)) {
         if (terminal.lifecycle != TerminalLifecycle.Running) continue
@@ -535,7 +523,7 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
 
 internal class RemoteSpawnTerminalClient(
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
-    private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
+    private val terminalStoreProvider: () -> EnvironmentTerminalStore?,
     private val clock: Clock = Clock.System,
     private val databaseProvider: () -> PostgresDatabase? = { null },
 ) : SpawnTerminalClient {
@@ -547,6 +535,9 @@ internal class RemoteSpawnTerminalClient(
 
     override val hasActiveResidencyClaim: Boolean
         get() = inFlightStarts.load() > 0
+
+    private fun terminalStore(): EnvironmentTerminalStore =
+        terminalStoreProvider() ?: throw SpawnTerminalToolException("Terminal storage is unavailable.")
 
     override suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
@@ -562,7 +553,7 @@ internal class RemoteSpawnTerminalClient(
     ): SpawnTerminalStart {
         inFlightStarts.incrementAndFetch()
         try {
-            val store = terminalStoreProvider() ?: throw SpawnTerminalToolException("Terminal storage is unavailable.")
+            val store = terminalStore()
             val db = databaseProvider()
             val deadlineMs = prepareDeadline?.toEpochMilliseconds() ?: when (val state = db?.readDynamicTerminalState(terminalId)) {
                 null -> null // Standalone clients have no PG preparation row.
@@ -605,7 +596,6 @@ internal class RemoteSpawnTerminalClient(
                     dispatchTicket = dispatchTicket,
                     prepareDeadlineEpochMs = deadlineMs,
                     environmentId = environmentId,
-                    environmentName = gateway.hub.resolveEnvironmentName(environmentId),
                     agentId = gateway.agentId,
                     rootAgentId = rootAgentId,
                     notifyOnExit = arguments.notifyOnExit,
@@ -738,7 +728,7 @@ internal class RemoteSpawnTerminalClient(
                 if (state.payload.dispatchTicket == dispatchTicket) BoundTerminalRecoveryResult.Running else unknown
             is DynamicTerminalEventState.Preparing -> {
                 if (state.payload.dispatchTicket == dispatchTicket &&
-                    terminalStoreProvider()?.freezePreparingTicket(terminalId, dispatchTicket) == true
+                    terminalStore().freezePreparingTicket(terminalId, dispatchTicket)
                 ) {
                     retireTerminalPreparingInPg(database, terminalId, dispatchTicket, "TERMINAL_RECOVERY_UNCLAIMED")
                 }
@@ -754,7 +744,7 @@ internal class RemoteSpawnTerminalClient(
         startedAt: Instant,
         timedOut: Boolean,
     ): SpawnTerminalOutput? {
-        val store = terminalStoreProvider() ?: return null
+        val store = terminalStore()
         val (record, slice) = store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk ?: return null
         val summary = record.summary
         val formatted = slice.renderedBytes().decodeToString().truncateSpawnTerminalOutputToTokenBudget(maxOutputTokens)
@@ -778,7 +768,7 @@ internal class RemoteSpawnTerminalClient(
     }
 
     override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {
-        terminalStoreProvider()?.disableExitNotification(terminalId)
+        terminalStore().disableExitNotification(terminalId)
     }
 
     override fun close() = Unit
@@ -821,9 +811,9 @@ internal class RemoteApplyPatchTool(
                 overrideWorkdir = pending.diff.workdir,
             )
         } else {
-            val matched = when (val resolved = resolveRequestedPatchEnvironment(boundGateway.hub, requestedEnvironment)) {
-                is PatchEnvironmentResolution.Failure -> return failedPatch(pending, resolved.message)
-                is PatchEnvironmentResolution.Matched -> resolved.descriptor
+            val matched = when (val resolved = boundGateway.hub.listEnvironments().resolveRequestedEnvironment(requestedEnvironment)) {
+                is RequestedEnvironmentResolution.Failure -> return failedPatch(pending, resolved.message)
+                is RequestedEnvironmentResolution.Matched -> resolved.descriptor
             }
             if (matched.environmentId == boundEnvironmentId) {
                 effectiveGateway = boundGateway
@@ -883,64 +873,6 @@ internal class RemoteApplyPatchTool(
         )
 }
 
-private sealed interface PatchEnvironmentResolution {
-    data class Matched(val descriptor: EnvironmentDescriptor) : PatchEnvironmentResolution
-    data class Failure(val message: String) : PatchEnvironmentResolution
-}
-
-private fun resolveRequestedPatchEnvironment(
-    hub: EnvironmentConnectionHub,
-    requested: String,
-): PatchEnvironmentResolution {
-    val query = normalizeOptionalEnvironmentDisplayName(requested)
-        ?: return PatchEnvironmentResolution.Failure(
-            "FAILED_NOT_DISPATCHED: Environment '$requested' is invalid; command was NOT dispatched and no side effects occurred.",
-        )
-    val all = hub.refreshEnvironments()
-    all.firstOrNull { it.environmentId.value == query }?.let { exact ->
-        return if (exact.status == EnvironmentStatus.Revoked) {
-            PatchEnvironmentResolution.Failure(
-                "FAILED_NOT_DISPATCHED: Environment '${exact.environmentId.value}' is revoked; command was NOT dispatched and no side effects occurred.",
-            )
-        } else {
-            PatchEnvironmentResolution.Matched(exact)
-        }
-    }
-    val active = all.filter { it.status != EnvironmentStatus.Revoked }
-    val byDisplayName = active.filter {
-        normalizeOptionalEnvironmentDisplayName(it.displayName)?.equals(query, ignoreCase = true) == true
-    }
-    if (byDisplayName.size == 1) return PatchEnvironmentResolution.Matched(byDisplayName.single())
-    if (byDisplayName.size > 1) {
-        return PatchEnvironmentResolution.Failure(
-            "FAILED_NOT_DISPATCHED: Environment name '$query' is ambiguous; specify an exact environment ID; " +
-                "command was NOT dispatched and no side effects occurred.",
-        )
-    }
-    val byHostname = active.filter {
-        normalizeOptionalEnvironmentDisplayName(it.hostname)?.equals(query, ignoreCase = true) == true
-    }
-    if (byHostname.size == 1) return PatchEnvironmentResolution.Matched(byHostname.single())
-    if (byHostname.size > 1) {
-        return PatchEnvironmentResolution.Failure(
-            "FAILED_NOT_DISPATCHED: Environment hostname '$query' is ambiguous; specify an exact environment ID; " +
-                "command was NOT dispatched and no side effects occurred.",
-        )
-    }
-    val revokedMatch = all.any {
-        it.status == EnvironmentStatus.Revoked && (
-            normalizeOptionalEnvironmentDisplayName(it.displayName)?.equals(query, ignoreCase = true) == true ||
-                normalizeOptionalEnvironmentDisplayName(it.hostname)?.equals(query, ignoreCase = true) == true
-            )
-    }
-    val reason = if (revokedMatch) {
-        "FAILED_NOT_DISPATCHED: Environment '$query' is revoked; command was NOT dispatched and no side effects occurred."
-    } else {
-        "FAILED_NOT_DISPATCHED: Unknown environment '$query'; command was NOT dispatched and no side effects occurred."
-    }
-    return PatchEnvironmentResolution.Failure(reason)
-}
-
 private fun Patch.firstNonAbsolutePath(platform: OsPlatform): String? {
     for (hunk in hunks) {
         if (!isAbsolutePathForPlatform(hunk.path, platform)) return hunk.path
@@ -951,6 +883,8 @@ private fun Patch.firstNonAbsolutePath(platform: OsPlatform): String? {
     }
     return null
 }
+
+private const val ReadMediaMaxBytes = 64L * 1024 * 1024
 
 internal fun createRemoteReadMediaTool(
     targetProvider: suspend () -> RemoteWorkspaceTarget,
@@ -977,7 +911,7 @@ internal fun createRemoteReadMediaTool(
     val result = gateway.readFileBytes(
         workingDirectory = workingDir,
         path = pending.arguments.path,
-        maxBytes = PromptImages.MaxInputBytes,
+        maxBytes = ReadMediaMaxBytes,
     )
     when (result) {
         is RemoteExecutionResult.Failure -> StableReadMedia(
@@ -990,7 +924,7 @@ internal fun createRemoteReadMediaTool(
             try {
                 val rawBytes = result.value.bytes ?: when (val outcome = result.value.outcome) {
                     is FileReadOutcome.TooLarge ->
-                        error("Media file '${outcome.stat.canonicalPath}' exceeds the ${PromptImages.MaxInputBytes}-byte limit.")
+                        error("Media file '${outcome.stat.canonicalPath}' exceeds the $ReadMediaMaxBytes-byte limit.")
                     is FileReadOutcome.RevisionMismatch ->
                         error("Remote media file changed before it could be read.")
                     is FileReadOutcome.Completed -> error("Remote media body is missing.")

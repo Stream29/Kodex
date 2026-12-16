@@ -35,6 +35,11 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectory
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -595,7 +600,18 @@ private class WorkspaceFaultHttpClient(
                 sessionTitle = SessionTitleSettings(),
                 mcpServers = emptyMap(),
             )
-            G.listProviders.id, G.getProviderCatalogs.id, G.getMcpServers.id -> emptyList<Nothing>()
+            G.listProviders.id, G.getMcpServers.id -> emptyList<Nothing>()
+            G.getProviderCatalogs.id -> listOf(ProviderCatalogEntry(
+                provider = ProviderSummary(
+                    id = "test-provider", label = "Test", protocol = ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(ProviderCapability.Llm), compactionStrategy = ProviderCompactionStrategy.RemoteV2,
+                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
+                ),
+                baseModels = io.github.stream29.kodex.openai.BuiltInModelCatalog,
+                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
+                    io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn, io.github.stream29.kodex.openai.BuiltInModelCatalog.size,
+                ),
+            ))
             G.listAcpClientConfigs.id -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
                 listOf(AcpClientConfig(
                     id = it.clientConfigId,

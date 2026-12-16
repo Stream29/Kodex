@@ -61,25 +61,7 @@ private class RpcNewSessionDefaultsDependencies(
             }
         }
     }
-    private fun <F> admitResponses(
-        expected: F,
-        select: (AgentProviderSelection.Responses) -> F,
-        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
-    ) = admit(
-        true to expected,
-        { value ->
-            val responses = value.providerConfig as? AgentProviderSelection.Responses
-            (responses != null) to responses?.let(select)
-        },
-        { it.copy(providerConfig = replace(it.providerConfig as AgentProviderSelection.Responses)) },
-    )
 
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
-        admitResponses(expected, { it.model }, { it.copy(model = requested) })
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
-        admitResponses(expected, { it.reasoningEffort }, { it.copy(reasoningEffort = requested) })
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
-        admitResponses(expected, { it.serviceTier }, { it.copy(serviceTier = requested) })
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit(expected, { it.requestUserInputMode }, { it.copy(requestUserInputMode = requested) })
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("New session defaults operation failed", failure) }

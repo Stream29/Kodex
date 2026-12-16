@@ -2,29 +2,9 @@ package io.github.stream29.kodex.app.contextsourcesettings
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import kotlinx.coroutines.flow.StateFlow
-
-/**
- * Suspending batch environment boundary, not filesystem validation or a duplicate-merge service.
- * Uses the actual backend Context environment and captured launch base; never the browser OS.
- * Accept absolute paths, ~ and ~/path; invalid syntax (blank, '$', other relative paths) has a null
- * lexical key. No user file is opened/scanned. Static built-in matches use the actual backend roots.
- * Saving retains trimmed user spelling, never the comparison key. The shared VM, not this port,
- * chooses whether to append or enable the first equivalent original entry.
- */
-public fun interface ContextSourcePathPolicy {
-    /**
-     * Evaluate one candidate and all original paths in the same captured environment snapshot.
-     * Evaluated.originalPaths must retain input order/cardinality, including invalid old entries.
-     * Returned keys do not impose case/symlink identity or require existing/readable directories.
-     * @throws kotlinx.coroutines.CancellationException when evaluation or its owner is cancelled.
-     * @throws Exception Unexpected environment/transport failure, not ordinary invalid input.
-     */
-    public suspend fun evaluate(candidate: String, originalPaths: List<String>): ContextPathEvaluation
-}
 
 /**
  * Typed field ports, invoked synchronously on the owner/UI dispatcher. sources is ordered and
@@ -38,12 +18,11 @@ public fun interface ContextSourcePathPolicy {
  */
 public interface ContextSourceSettingsDependencies {
     public val sources: StateFlow<AgentContextSourceSettings>
-    public val pathPolicy: ContextSourcePathPolicy
     /** @throws Exception Unexpected queue admission failure. */
     public fun setBuiltInEnabled(
         source: BuiltInContextSource, expected: Boolean, enabled: Boolean,
     ): SettingsWriteAdmission
-    /** Add appends or enables the first normalized duplicate in place, using this frozen list.
+    /** Add appends or enables the first matching spelling in place, using this frozen list.
      * @throws Exception Unexpected queue admission failure.
      */
     public suspend fun replaceCustomSources(
@@ -93,8 +72,7 @@ public data class ContextSourceSettingsState(
 )
 
 /**
- * Complete source list/add owner. Commands are dispatcher-confined; save starts owner-scoped
- * suspending evaluation and returns without waiting for its result. Unexpected dependency errors
+ * Commands are dispatcher-confined. Save submits a frozen list to the application queue. Errors
  * retain their diagnostic; rejection retains Add's draft/error and reports the specific rejection.
  * Cancellation propagates
  * unchanged, never reports failure or automatically retries. No optimistic sources publication.
@@ -110,15 +88,8 @@ public interface ContextSourceSettingsViewModel : AutoCloseable {
     /** Update matching dialog only; clears validation. */
     public fun updateDraft(token: ContextSourceDialogToken, path: String): Unit
     /**
-     * Freeze trimmed input, exact token and original custom list before batch evaluation.
-     * Exclude invalid input/static built-ins, append trimmed text or enable the first equivalent
-     * entry without rewriting text/order. After await recheck exact token, draft, owner and baseline;
-     * a changed baseline retains the draft for explicit retry, never silently rebases a stale result.
-     * Accepted consumes token exactly once; double/reentrant/stale callbacks cannot re-admit it.
-     * Invalid/rejected admission keeps the matching draft; never closes a replacement dialog.
-     * Hide/dismiss/close cancel only unaccepted evaluation; admitted application writes survive.
-     * Evaluation cancellation is not a reported failure and never retries automatically.
-     * @throws kotlinx.coroutines.CancellationException Synchronous queue admission was cancelled.
+     * Append the trimmed spelling or enable its first match. Only the daemon resolves paths.
+     * Rejection keeps the matching draft; a late result cannot close a replacement dialog.
      */
     public fun save(token: ContextSourceDialogToken): Unit
     /** @throws kotlinx.coroutines.CancellationException Queue admission was cancelled. */

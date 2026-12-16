@@ -964,6 +964,14 @@ public class AcpBridgeHandle(
                 pendingFallbackParts = initialPendingFallbackParts,
                 lastDeliveredRuntimeState = null,
             )
+            if (envProvider is AcpBridgeDirectory && active.invocationId != null) {
+                envProvider.publishAttachment(
+                    LiveAcpAttachment(
+                        checkNotNull(agentId), active.invocationId, clientConfig.environmentId,
+                        ready.generation, active.attachmentGeneration,
+                    ),
+                )
+            }
             val visible = synchronized(attachmentStateLock) {
                 if (retired) {
                     throw copyRetiredInterruption(retiredInterruption)

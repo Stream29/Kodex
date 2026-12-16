@@ -49,15 +49,7 @@ class FrontendResilienceTest {
             assertTrue(app.toasts.value.isEmpty())
             advanceTimeBy(5_001)
             runCurrent()
-            assertEquals(1, app.toasts.value.count { it.severity == FrontendToastSeverity.Warning })
-            val outage = app.toasts.value.single().message
-            assertContains(outage, "500 INTERNAL")
-            assertContains(outage, "Reconnecting automatically")
-            assertContains(outage, Global.getFrontendSettingsFlow.pathTemplate)
-            assertContains(outage, Global.getProviderCatalogsFlow.pathTemplate)
-            assertContains(outage, "requestId=preferences-1")
-            assertContains(outage, "requestId=models-1")
-            assertContains(outage, "fixture upstream cause")
+            assertTrue(app.toasts.value.isEmpty(), "Recoverable stream disconnects must stay silent without a warning toast.")
 
             background.launch { error("isolated runtime task") }
             runCurrent()
@@ -65,7 +57,7 @@ class FrontendResilienceTest {
             assertEquals(1, client.hookReports)
 
             advanceTimeBy(90_000)
-            assertTrue(app.toasts.value.isEmpty(), "Recovery silently withdraws the aggregate warning.")
+            assertTrue(app.toasts.value.isEmpty())
             assertTrue(client.preferenceAttempts > 5)
             assertTrue(client.modelAttempts > 5)
             assertEquals(NewLineKey.Enter, app.newLineKey.value)

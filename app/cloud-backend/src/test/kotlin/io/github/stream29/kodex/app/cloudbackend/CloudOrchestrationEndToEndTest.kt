@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -31,7 +32,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -69,7 +70,6 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
@@ -177,7 +177,6 @@ private suspend fun withLiveTlsCloudBackend(
         val cert = createLoopbackTlsCert(lease.tempDir)
         val database = lease.database
         val tokenStore = PostgresDeviceTokenStore(database)
-        val oauthHub = CloudOAuthCallbackHub()
         RedisTurnStore(
             lease.redis,
             keyPrefix = lease.turnKeyPrefix,
@@ -188,12 +187,10 @@ private suspend fun withLiveTlsCloudBackend(
                 streamKey = lease.wakeupStreamKey,
                 consumerGroup = lease.wakeupConsumerGroup,
             ).use { wakeups ->
-                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = lease.redis)
                 lateinit var acpBridges: AcpBridgeRegistry
                 withBackendServicesWithPersistence(
-                    home = Path(File(lease.tempDir, "home").absolutePath),
-                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(database, lease.redis, lease.commandAdmissionNamespace),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(
@@ -205,8 +202,8 @@ private suspend fun withLiveTlsCloudBackend(
                     } else {
                         InMemoryProviderRepository().apply {
                             assertIs<ProviderMutationResult.Success>(
-                                upsertCodexApi(
-                                    UpsertCodexApiProviderRequest(
+                                upsertApiKey(
+                                    UpsertApiKeyProviderRequest(
                                         label = "Loopback Responses",
                                         baseUrl = responsesBaseUrl,
                                         apiKey = "loopback-only",
@@ -218,14 +215,11 @@ private suspend fun withLiveTlsCloudBackend(
                     },
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turns,
-                    createClient = { auth ->
-                        if (responsesBaseUrl != null) OpenAiClient(auth)
+                    createClient = {
+                        if (responsesBaseUrl != null) OpenAiClient()
                         else mockOpenAiClient {
-                            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                         }
-                    },
-                    openOAuthListener = { scope, target, candidates ->
-                        oauthHub.openListener(scope, target, candidates)
                     },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(
@@ -247,7 +241,6 @@ private suspend fun withLiveTlsCloudBackend(
                         database = database,
                         tokenStore = tokenStore,
                         services = services,
-                        oauthCallbackHub = oauthHub,
                         checkRedisReady = { lease.redis.ping() },
                         environmentBridge = environmentBridge,
                         acpBridges = acpBridges,
@@ -1446,7 +1439,6 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                     termStore.createPendingRunning(
                         ref = alphaTermRef,
                         environmentId = envAlphaId,
-                        environmentName = "Alpha Node",
                         agentId = sessionId,
                         name = "Verify injected CLI env",
                         command = "verify-env",
@@ -1487,7 +1479,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                         assertEquals(sessionId.value.toString(), envMap["AGENT"])
                         assertEquals(alphaWork.canonicalPath, envMap["PWD"])
                         injectedCliToken = assertNotNull(envMap["TOKEN"])
-                        assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected injected in-memory AgentCli token, got: $injectedCliToken")
+                        assertTrue(injectedCliToken.startsWith("kdx_cli_"), "Expected an injected AgentCli token")
+                        assertNotNull(ctx.handle.environmentHub.agentCliRegistry.verify(injectedCliToken))
 
                         // The injected credential acts as the user only while its execution host remains live.
                         withTestBearerBusiness(ctx.baseHttps, injectedCliToken, ctx.certFile) { cliPorts ->
@@ -1513,8 +1506,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { CloudStorageConc
                         alphaSummary?.lifecycle,
                     )
                     assertNull(
-                        ctx.handle.agentCliRegistry?.verify(injectedCliToken),
-                        "In-memory AgentCli credential must be revoked immediately once remote terminal exits",
+                        ctx.handle.environmentHub.agentCliRegistry.verify(injectedCliToken),
+                        "AgentCli credential must be revoked immediately once remote terminal exits",
                     )
 
                     // One-shot command on env-beta runs strictly in betaWork.

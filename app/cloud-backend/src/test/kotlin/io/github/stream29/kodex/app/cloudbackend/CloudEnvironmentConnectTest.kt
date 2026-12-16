@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.businessProtocolVersion
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -25,7 +24,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
@@ -47,8 +46,9 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.net.URLClassLoader
@@ -288,23 +288,18 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
 
     test("issues connect command, redeems single-use token via Redis GETDEL, enforces replay/AgentCli limits, and connects daemon") {
         withTimeout(90.seconds) {
-            withIsolatedCloudStorage(
+            withCloudStorageAndTurns(
                 adminPool = adminPool(),
                 sharedRedis = sharedRedis(),
                 prefix = "cloud_connect",
                 enableReadOnlyPool = false,
-            ) { lease ->
+            ) { lease, turnStore ->
                 val database = lease.database
                 val sharedRedisClient = lease.redis
                 val tokenStore = PostgresDeviceTokenStore(database)
-                val registry = AgentCliCredentialRegistry()
-                val oauthHub = CloudOAuthCallbackHub()
-                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
-                val turnStore = InMemoryTurnStore()
+                val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedisClient)
                 withBackendServicesWithPersistence(
-                    home = Path(File(lease.tempDir, "home").absolutePath),
-                    codexHome = Path(File(lease.tempDir, "codex").absolutePath),
-                    agentsHome = Path(File(lease.tempDir, "agents").absolutePath),
+                    settingsPersistence = PostgresUnifiedSettingsPersistence(database, sharedRedisClient, lease.commandAdmissionNamespace),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
@@ -312,8 +307,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                     providerRepository = cloudTestProviderRepository(),
                     createLoginClient = { StubOpenAiLoginClient },
                     turnStore = turnStore,
-                    createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
-                    openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
+                    createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
                     createPersistence = { owner, deps, admission ->
                         createPostgresBackendPersistence(
                             owner = owner,
@@ -330,13 +324,12 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                         database = database,
                         tokenStore = tokenStore,
                         services = services,
-                        oauthCallbackHub = oauthHub,
-                        agentCliRegistry = registry,
+                        turnStore = turnStore,
                         checkRedisReady = { sharedRedisClient.ping() },
-                        checkTurnWakeupWorkerReady = { true },
                         environmentBridge = environmentBridge,
                         sharedRedis = sharedRedisClient,
                     ) { handle ->
+                        val registry = handle.environmentHub.agentCliRegistry
                         val baseUrl = "http://127.0.0.1:${handle.boundPort}"
                         val operatorToken = tokenStore.createToken("connect-op", TokenRole.FrontendClient).plaintextToken
                         val http = HttpClient(CIO) {
@@ -434,25 +427,25 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                     val connectLease = TurnLeaseId("connect-test-${rootId.value}")
                                     assertNotNull(turnStore.startTurn(rootId, connectLease))
                                     try {
-                                        val cliCred = registry.issue(
-                                            AgentCliHostKey(
-                                                rootId,
-                                                rootInv,
-                                                redeemed.environmentId,
-                                                checkNotNull(online.connectionGeneration),
-                                            ),
+                                        val cliHost = AgentCliHostKey(
+                                            rootId,
+                                            rootInv,
+                                            redeemed.environmentId,
+                                            checkNotNull(online.connectionGeneration),
                                         )
-                                        withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
-                                            val cliGlobal = httpGlobalBusiness(cliHttp, NoOpOAuthAttemptBusiness)
-                                            assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
-                                            val cliIssued = cliGlobal.createEnvironmentConnectCommand(
-                                                EnvironmentConnectRequest(displayName = "Agent Paired"),
-                                            )
-                                            assertEquals("Agent Paired", cliIssued.displayName)
-                                            assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                        registry.withTestCliToken(cliHost) { token ->
+                                            withBearerBusinessHttpClient(baseUrl, token, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
+                                                val cliGlobal = httpGlobalBusiness(cliHttp, NoOpOAuthAttemptBusiness)
+                                                assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
+                                                val cliIssued = cliGlobal.createEnvironmentConnectCommand(
+                                                    EnvironmentConnectRequest(displayName = "Agent Paired"),
+                                                )
+                                                assertEquals("Agent Paired", cliIssued.displayName)
+                                                assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                            }
                                         }
                                     } finally {
-                                        turnStore.releaseAndWake(rootId, connectLease)
+                                        withContext(NonCancellable) { turnStore.releaseAndWake(rootId, connectLease) }
                                     }
 
                                     val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")

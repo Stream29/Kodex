@@ -2,6 +2,12 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
@@ -70,6 +76,27 @@ val cliSessionSpawnRegressionTest by testSuite {
         }
     }
 
+    test("DeepSeek spawn chooses its own defaults and rejects OpenAI aliases and incompatible efforts") {
+        InMemoryTurnStore(nowMs = { 0L }).use { turns ->
+            val backend = SpawnQueueBackend(turns, protocol = ProviderProtocol.DeepSeekResponses)
+            val engine = createCliCoreEngine(backend)
+            val command = sessionSpawn + listOf("--provider", "prov-1")
+            for (effort in listOf("ultra", "persistent", "medium", "auto")) {
+                val response = assertIs<CliResult.Text>(
+                    engine.execute(operatorContext(command + listOf("--reasoning-effort", effort))),
+                )
+                assertEquals(1, response.exitCode, response.body)
+                assertTrue("invalid_configuration" in response.body, response.body)
+            }
+            val result = assertIs<CliResult.Text>(engine.execute(operatorContext(command)))
+            assertEquals(0, result.exitCode, result.body)
+            assertEquals(
+                AgentProviderSelection.Responses("prov-1", OpenAiModelId("deepseek-flash"), ReasoningEffort.High),
+                backend.createdProvider,
+            )
+        }
+    }
+
     test("session spawn and agent config set reject unsupported custom reasoning efforts while accepting auto and aliases") {
         val engine = createCliCoreEngine(FakeCliCoreBackend())
         for (command in listOf(
@@ -95,11 +122,21 @@ val cliSessionSpawnRegressionTest by testSuite {
 private class SpawnQueueBackend(
     private val turns: InMemoryTurnStore,
     private val submitFailure: Exception? = null,
+    private val protocol: ProviderProtocol = ProviderProtocol.CodexApi,
 ) : CliCoreBackend by FakeCliCoreBackend() {
     private var createdRoot: AgentId? = null
+    var createdProvider: AgentProviderSelection? = null
+
+    override suspend fun getProviderCatalogs() = FakeCliCoreBackend().getProviderCatalogs().map {
+        it.copy(
+            provider = it.provider.copy(protocol = protocol, capabilities = setOf(ProviderCapability.Llm)),
+            baseModels = protocol.responsesProtocol.builtInCatalog,
+        )
+    }
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
         check(createdRoot == null)
+        createdProvider = request.providerConfig
         createdRoot = newRoot
         return SessionSpawnResult.Created(newRoot, invocationId = "")
     }

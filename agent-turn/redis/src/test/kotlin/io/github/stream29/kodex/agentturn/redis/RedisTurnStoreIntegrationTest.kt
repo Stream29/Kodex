@@ -182,7 +182,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val ticket = AcpWaitTicket(big, big, "h")
         val next = AcpWaitTicket(big + 1, big + 1, "new-h")
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = clock::get).use { store ->
                     store.startTurn(agent, lease)
@@ -411,7 +411,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val keys = uniqueKeys()
         val fixture = redis()
         fixture.openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 suspend fun scriptCalls(section: String): Long =
                     Regex("""(?m)^cmdstat_${Regex.escape(section)}:calls=(\d+)""")
@@ -600,7 +600,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val agent = AgentId(96)
         val lease = TurnLeaseId("owner")
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 val turnKey = keys.turnKey(agent)
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get).use { store ->
@@ -632,7 +632,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val valid = TurnControl.Resume("valid", RevertClock(1))
         val malformed = """{"type":"compact","targetEpoch":"1"}"""
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 val controlsKey = keys.controlsKey(agent)
                 val versionKey = keys.controlsVersionKey(agent)
@@ -667,7 +667,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val command = TurnControl.Resume("same")
         val conflict = command.copy(targetEpoch = RevertClock(1))
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { peer ->
@@ -743,7 +743,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val keys = uniqueKeys()
         val agent = AgentId(93)
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = 600L).use { store ->
                     val lease = store.startTurn(agent, TurnLeaseId("ttl")).leaseId
@@ -772,7 +772,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val ttlMs = 600L
         val now = AtomicLong(1_000_000L)
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, claimTtlMs = ttlMs, nowMs = now::get).use { store ->
                     val command = TurnControl.Resume("waiting")
@@ -816,7 +816,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val keys = uniqueKeys()
         val now = AtomicLong(1_000_000L)
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = now::get).use { store ->
                     contract.testStoppedWatchdogClearPending(store, { now.addAndGet(it) }) {
                         connection.async().xlen(keys.wakeupStreamKey).awaitRedisCancellable()
@@ -830,7 +830,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val keys = uniqueKeys()
         val agent = AgentId(95)
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     RedisTurnWakeups(
@@ -883,7 +883,8 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 val second = CompletableDeferred<Unit>()
                 coroutineScope {
                     val a = launch { store.subscribeTurnState(AgentId(96)).collect { first.complete(Unit) } }
-                    val b = launch { store.subscribeTurnState(AgentId(97)).collect { second.complete(Unit) } }
+                    // No persisted Head exists yet. The first signal still follows the SUBSCRIBE ACK.
+                    val b = launch { store.headInvalidations(AgentId(97)).collect { second.complete(Unit) } }
                     withTimeout(5_000L) {
                         first.await()
                         second.await()
@@ -891,9 +892,16 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                         assertEquals(1, multiplexed.activePubSubConnectionCount)
                         assertEquals(2, multiplexed.activeSubscribedChannelCount)
                         assertEquals(2, multiplexed.activeLocalSubscriberCount)
-                        store.close()
-                        a.join()
-                        b.join()
+                        client.bus.withSubscription(keys.headChannel(AgentId(97))) { survivor ->
+                            assertEquals(3, client.bus.activeSubscriberCount)
+                            store.close()
+                            a.join()
+                            b.join()
+                            assertEquals(1, client.bus.activeSubscriberCount)
+                            client.connectStrings().async().publish(keys.headChannel(AgentId(97)), "dirty")
+                                .awaitRedisCancellable()
+                            survivor.receive()
+                        }
                     }
                 }
                 assertTrue(client.ping())
@@ -907,7 +915,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val legacyTtlMs = 1_200L
         val agents = listOf(AgentId(117), AgentId(118), AgentId(119), AgentId(120))
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, dedupTtlMs = 60_000L).use { store ->
                     try {
@@ -999,7 +1007,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val boundaryWrongType = """{"type":"resume","commandId":"wrong-type","from_completion":true}"""
 
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     try {
@@ -1148,7 +1156,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val lease2 = TurnLeaseId("lease-stream-2")
 
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 suspend fun scriptCalls(section: String): Long =
                     Regex("""(?m)^cmdstat_${Regex.escape(section)}:calls=(\d+)""")
@@ -1310,7 +1318,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val cmdBoundary = TurnControl.Resume("window-exact", RevertClock(1))
 
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = now::get).use { store ->
                     assertEquals(2_000_000L, store.currentTimeMs())
@@ -1368,7 +1376,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         val resumeTail = TurnControl.Resume("resume-tail", RevertClock(1))
 
         redis().openClient().use { client ->
-            client.connectStrings().use { connection ->
+            client.connectStrings().let { connection ->
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     store.startTurn(agent, lease)

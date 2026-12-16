@@ -244,8 +244,9 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 val cwdEnd = cwdLine.indexOf(']', cwdStart)
                 assertTrue(cwdEnd > cwdStart, draftSnapshot)
                 val cwdButton = cwdLine.substring(cwdStart, cwdEnd + 1)
-                // macOS can abbreviate the longer per-user temp path, but must retain its tail.
-                assertTrue(cwdButton.endsWith("${assertNotNull(singleton.settings.value.cwd).path.substringAfterLast('/')}]"), draftSnapshot)
+                // Long temporary paths may be abbreviated, but must retain the directory name.
+                val cwdName = Path(assertNotNull(singleton.settings.value.cwd).path).name
+                assertTrue(cwdButton.endsWith("$cwdName]"), draftSnapshot)
                 assertTrue(cwdStart >= 20, draftSnapshot)
                 assertTrue(
                     cwdLine.substring(0, cwdEnd + 1).terminalCellWidth() <= 99,

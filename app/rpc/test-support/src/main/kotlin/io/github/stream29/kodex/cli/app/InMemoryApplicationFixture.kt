@@ -1,17 +1,17 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.inMemoryBackendBusinessTransport
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -29,23 +29,19 @@ import kotlinx.serialization.json.Json
 public suspend fun <R> withKodexApplication(
     home: Path,
     workingDirectory: Path = Path("."),
-    codexDirectory: Path = Path(requireUserHomeDirectory(), ".codex"),
-    agentsDirectory: Path = Path(requireUserHomeDirectory(), ".agents"),
     applicationWidth: Int? = null,
-    createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
+    settingsPersistence: UnifiedSettingsPersistence = InMemorySettingsPersistence(),
+    createClient: () -> ModelClient = { OpenAiClient() },
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     onPhase: suspend (ApplicationStartupPhase) -> Unit = {},
     onNotificationHook: suspend (NotificationHook, String) -> Unit = { _, _ -> },
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R {
     SystemCoroutineFileSystem.createDirectories(home)
-    val resolvedHome = SystemCoroutineFileSystem.resolve(home)
     onPhase(ApplicationStartupPhase.HomePrepared)
     val cwd = SystemCoroutineFileSystem.resolve(workingDirectory)
     return withInMemoryBackendServices(
-        home = resolvedHome,
-        codexHome = resolveAllowingMissing(codexDirectory),
-        agentsHome = resolveAllowingMissing(agentsDirectory),
+        settingsPersistence = settingsPersistence,
         createClient = createClient,
         createLoginClient = createLoginClient,
         executeFrontendErrorHook = onNotificationHook,
@@ -84,10 +80,4 @@ public suspend fun <R> withKodexApplication(
             withContext(NonCancellable) { hooksOwner.coroutineContext.job.cancelAndJoin() }
         }
     }
-}
-
-private suspend fun resolveAllowingMissing(path: Path): Path {
-    if (SystemCoroutineFileSystem.metadataOrNull(path) != null) return SystemCoroutineFileSystem.resolve(path)
-    val parent = path.parent
-    return Path(if (parent == null) SystemCoroutineFileSystem.resolve(Path(".")) else resolveAllowingMissing(parent), path.name)
 }

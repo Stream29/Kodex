@@ -327,8 +327,6 @@ internal suspend fun PostgresDatabase.seedTurnTestAgent(
         if (parent == null) {
             SessionsTable.insert {
                 it[rootAgentId] = id.value
-                it[cwdEnvironment] = "watchdog-test"
-                it[cwdPath] = "."
             }
         }
     }

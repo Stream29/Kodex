@@ -22,7 +22,7 @@ if (config.mode === "production") {
 
     class KodexWasmAssetIdentityPlugin {
         apply(compiler) {
-            compiler.hooks.afterEmit.tap("KodexWasmAssetIdentityPlugin", (compilation) => {
+            compiler.hooks.afterEmit.tapPromise("KodexWasmAssetIdentityPlugin", async (compilation) => {
                 if (compilation.errors && compilation.errors.length > 0) return;
 
                 try {
@@ -33,6 +33,9 @@ if (config.mode === "production") {
 
                     const moduleSourceByEmitted = new Map();
                     for (const mod of compilation.modules || []) {
+                        if (mod.resource && path.basename(mod.resource.split("?")[0]) === "kodex-mermaid.js") {
+                            throw new Error("The Mermaid engine must stay outside the application module graph.");
+                        }
                         const emitted = mod?.buildInfo?.filename;
                         if (typeof emitted === "string" && emitted.endsWith(".wasm") && typeof mod.resource === "string") {
                             moduleSourceByEmitted.set(emitted, mod.resource);
@@ -95,6 +98,15 @@ if (config.mode === "production") {
                         throw new Error("Expected kodex-web.js in production Webpack output.");
                     }
                     const bundleText = fs.readFileSync(bundlePath, "utf8");
+                    // Also check imports explicitly left external by Webpack, without banning loader strings.
+                    const lexer = require("es-module-lexer");
+                    await lexer.init;
+                    const [imports] = lexer.parse(bundleText);
+                    for (const { n } of imports) {
+                        if (n && new URL(n, "https://kodex.invalid/").pathname.endsWith("/kodex-mermaid.js")) {
+                            throw new Error("The application must not import the standalone Mermaid engine.");
+                        }
+                    }
                     for (const entry of byRole.values()) {
                         if (!bundleText.includes(entry.path)) {
                             throw new Error(`kodex-web.js does not reference emitted ${entry.role} (${entry.path}).`);
@@ -119,6 +131,7 @@ if (config.mode === "production") {
                     fs.mkdirSync(path.dirname(metaFile), { recursive: true });
                     const payload = {
                         schema: 1,
+                        checkedBundleSha256: crypto.createHash("sha256").update(bundleText).digest("hex"),
                         assets: ["app-wasm", "skiko-wasm"].map((role) => byRole.get(role)),
                     };
                     fs.writeFileSync(metaFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");

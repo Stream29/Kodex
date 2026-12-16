@@ -61,6 +61,7 @@ public data class OpenAiSubscriptionTokenRefresh(
  * Interactive Device Code Flow challenge returned by the OpenAI device authorization endpoint.
  * Never expose [deviceAuthId] outside backend code.
  */
+@Serializable
 public data class OpenAiDeviceCodeChallenge(
     public val deviceAuthId: String,
     public val userCode: String,

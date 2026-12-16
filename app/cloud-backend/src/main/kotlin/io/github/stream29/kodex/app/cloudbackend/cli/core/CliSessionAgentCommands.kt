@@ -34,6 +34,8 @@ import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.resolveModel
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -46,7 +48,9 @@ import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
-import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.builtInCatalog
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -874,7 +878,11 @@ private fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
         } catch (_: IllegalArgumentException) {
             cliUsage("Invalid --reasoning-effort '$raw'.")
         }
-        decoded as? ReasoningEffort.Known ?: cliUsage("Invalid --reasoning-effort '$raw'.")
+        // Reject values unknown to every protocol, retaining the original spelling until selection.
+        if (OpenAiResponsesProtocol.entries.none { it.normalizeEffort(decoded) is ReasoningEffort.Known }) {
+            cliUsage("Invalid --reasoning-effort '$raw'.")
+        }
+        decoded
     }
     val tier = args.option("--service-tier")?.let { raw ->
         ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")
@@ -949,17 +957,14 @@ private suspend fun foldSpawnOptions(
         val inherited = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
         AgentProviderConfig.Acp(clientId, inherited + spawn.acpConfigOverrides.toMap())
     } else {
-        val base = if (spawn.providerId != null && spawn.model != null &&
-            spawn.reasoningEffort != null && spawn.serviceTier != null
-        ) null else baseProvider() as? AgentProviderSelection.Responses
+        val base = baseProvider() as? AgentProviderSelection.Responses
             ?: loadDefaults().providerConfig as? AgentProviderSelection.Responses
-            ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-        AgentProviderSelection.Responses(
-            providerId = spawn.providerId,
-            model = spawn.model ?: checkNotNull(base).model,
-            reasoningEffort = spawn.reasoningEffort ?: checkNotNull(base).reasoningEffort,
-            serviceTier = spawn.serviceTier ?: checkNotNull(base).serviceTier,
-        )
+        val providerId = spawn.providerId ?: base?.providerId
+        val entry = backend.getProviderCatalogs().firstOrNull {
+            (providerId == null || providerId == it.provider.id) && ProviderCapability.Llm in it.provider.capabilities
+        } ?: throw CliOperationRejected("provider_unavailable", "No matching Responses provider is available.")
+        entry.chooseResponses(base, spawn.model, spawn.reasoningEffort, spawn.serviceTier)
+            ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
     }
     return cwd to provider
 }
@@ -973,8 +978,10 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
             val catalogs = backend.getProviderCatalogs()
             val entry = catalogs.firstOrNull { it.provider.id == provider.providerId }
             val modelInfo = entry?.resolveModel(provider.model)
-                ?: resolveModelInfo(BuiltInModelCatalog, provider.model)
-            val effective = modelInfo.effectiveContextWindow()
+                ?: backend.listProviders().firstOrNull { it.id == provider.providerId }?.let {
+                    resolveModelInfo(it.protocol.responsesProtocol.builtInCatalog, provider.model, it.modelOverrides)
+                }
+            val effective = modelInfo?.effectiveContextWindow()
             if (effective != null && effective > 0L) {
                 val used = snapshot.tokenMeta?.totalTokens
                 val remaining = used?.let {

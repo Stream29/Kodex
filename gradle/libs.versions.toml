@@ -4,7 +4,7 @@ atomicfu = "0.33.0"
 kotlin = "2.4.20"
 kotlincrypto-sha2 = "0.8.0"
 compose-multiplatform = "1.11.1"
-compose-ui-wasm = "1.11.1-kodex.349392cfc1fe"
+compose-ui-wasm = "1.11.1-kodex.b4093f1e8807"
 compose-ui-text-wasm = "1.11.1-kodex.6e550fd2196e"
 navigation-event = "1.0.1"
 navigation-event-compose = "1.0.0"
@@ -35,6 +35,7 @@ hikaricp = "6.3.0"
 exposed = "1.6.1"
 slf4j = "2.0.17"
 bcpkix = "1.80"
+bc-runtime = "1.80.2"
 logback = "1.5.18"
 opentelemetry = "1.49.0"
 shadow = "9.6.1"
@@ -122,7 +123,8 @@ exposed-java-time = { module = "org.jetbrains.exposed:exposed-java-time", versio
 exposed-kotlin-datetime = { module = "org.jetbrains.exposed:exposed-kotlin-datetime", version.ref = "exposed" }
 slf4j-simple = { module = "org.slf4j:slf4j-simple", version.ref = "slf4j" }
 bcpkix-jdk18on = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bcpkix" }
-bcprov-jdk18on = { module = "org.bouncycastle:bcprov-jdk18on", version = "1.80.2" }
+bcprov-jdk18on = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bc-runtime" }
+bcutil-jdk18on = { module = "org.bouncycastle:bcutil-jdk18on", version.ref = "bc-runtime" }
 webauthn4j-core = { module = "com.webauthn4j:webauthn4j-core", version = "0.32.1.RELEASE" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
 opentelemetry-api = { module = "io.opentelemetry:opentelemetry-api", version.ref = "opentelemetry" }

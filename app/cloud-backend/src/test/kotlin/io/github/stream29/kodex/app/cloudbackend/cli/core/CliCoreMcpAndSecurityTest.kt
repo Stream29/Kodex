@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.cloudbackend.installCloudSessionCredentials
 import io.github.stream29.kodex.app.cloudbackend.installCloudJsonAndStatusPages
 import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
+import io.github.stream29.kodex.app.cloudbackend.withIsolatedRedisNamespaces
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliDynamicCommand
 import io.github.stream29.kodex.backend.http.CliWireProtocol
@@ -64,9 +65,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Instant
 
 val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("MCP text works offline, while inline images are saved to the selected daemon and never returned inline") {
@@ -245,10 +244,11 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             assertContains(result.body, "tool-ok")
         }
     }
+}
 
+val cliCoreSecurityStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("POST /cli route enforces 403 for OperatorCookie and EnvironmentAgent, and 401 for invalid/revoked credentials") {
-        val fixture = CliRouteSecurityFixture()
-        fixture.withCliRoute {
+        withCliRoute { fixture ->
             suspend fun postCli(
                 args: List<String>,
                 configure: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {},
@@ -310,8 +310,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("AgentCli forged KODEX_AGENT_ID and KODEX_INVOCATION_ID headers are unconditionally overridden by identity.host") {
-        val fixture = CliRouteSecurityFixture()
-        fixture.withCliRoute {
+        withCliRoute { fixture ->
             suspend fun postAgentCli(args: List<String>) = client.post(CliWireProtocol.Path) {
                 header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 contentType(ContentType.Application.Json)
@@ -396,9 +395,9 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("AgentCli and OperatorBearer have equal access to user CLI commands") {
-        val operator = CliRouteSecurityFixture()
-        val agent = CliRouteSecurityFixture()
-        val initial = operator.fake.settings
+        val operator = FakeCliCoreBackend()
+        val agent = FakeCliCoreBackend()
+        val initial = operator.settings
         val updatedRouting = initial.toolRouting.copy(webSearchProviderId = null)
         val settingsJson = CliJson.encodeToString(BackendSettings.serializer(), initial.copy(toolRouting = updatedRouting))
         val settingsSet = listOf("settings", "set", "--stdin")
@@ -425,14 +424,15 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         )
 
         // Use independent backend state so the first credential's writes cannot affect the second.
-        fun runCommands(fixture: CliRouteSecurityFixture, bearer: String): Map<List<String>, String> {
+        suspend fun runCommands(fake: FakeCliCoreBackend, bearer: (CliRouteSecurityFixture) -> String): Map<List<String>, String> {
             val bodies = mutableMapOf<List<String>, String>()
-            fixture.withCliRoute {
+            withCliRoute(fake) { fixture ->
+                val authorization = bearer(fixture)
                 for (args in commands) {
                     val response = client.post(CliWireProtocol.Path) {
                         header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         contentType(ContentType.Application.Json)
-                        header(HttpHeaders.Authorization, bearer)
+                        header(HttpHeaders.Authorization, authorization)
                         val stdin = settingsJson.takeIf { args == settingsSet }
                         setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = args, tty = false, stdin = stdin)))
                     }
@@ -443,20 +443,19 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
                     bodies[args] = body
                 }
             }
-            assertEquals(updatedRouting.copy(imageProviderId = "prov-1"), fixture.fake.settings.toolRouting)
+            assertEquals(updatedRouting.copy(imageProviderId = "prov-1"), fake.settings.toolRouting)
             return bodies
         }
 
-        val operatorBodies = runCommands(operator, "Bearer operator")
-        val agentBodies = runCommands(agent, agent.agentBearer)
+        val operatorBodies = runCommands(operator) { "Bearer operator" }
+        val agentBodies = runCommands(agent) { it.agentBearer }
         for (args in commands) {
             assertEquals(operatorBodies.getValue(args), agentBodies.getValue(args), "Response body for $args")
         }
     }
 
     test("account security, local-only and nonexistent commands stay outside the CLI route") {
-        val fixture = CliRouteSecurityFixture()
-        fixture.withCliRoute {
+        withCliRoute { fixture ->
             suspend fun postAs(bearer: String, args: List<String>) = client.post(CliWireProtocol.Path) {
                 header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 contentType(ContentType.Application.Json)
@@ -492,8 +491,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("POST /cli rejects invalid media type, invalid payload, unexpected input_files, and never leaks internal exception text") {
-        val fixture = CliRouteSecurityFixture()
-        fixture.withCliRoute {
+        withCliRoute { fixture ->
             val badMedia = client.post(CliWireProtocol.Path) {
                 header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Authorization, "Bearer operator")
@@ -536,7 +534,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("POST /cli checks the version before authentication or decoding and discovers only non-reserved MCP entries") {
-        CliRouteSecurityFixture().withCliRoute {
+        withCliRoute {
             for (version in listOf(null, "0.0.0")) {
                 val rejected = client.post(CliWireProtocol.Path) {
                     if (version != null) header(BusinessProtocolHeader, version)
@@ -558,19 +556,26 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     }
 }
 
-private class CliRouteSecurityFixture {
-    val fake = FakeCliCoreBackend()
-    val host: AgentCliHostKey = FakeCliCoreBackend.SampleHost
-    var now: Instant = FakeCliCoreBackend.FixedNow
+private suspend fun withCliRoute(
+    fake: FakeCliCoreBackend = FakeCliCoreBackend(),
+    block: suspend ApplicationTestBuilder.(CliRouteSecurityFixture) -> Unit,
+) {
+    withIsolatedRedisNamespaces(prefix = "cli-security") { redis, ns ->
+        val registry = AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId)
+        val issued = registry.issue(FakeCliCoreBackend.SampleHost, 5.minutes)
+        CliRouteSecurityFixture(fake, registry, issued.hostKey, "Bearer ${issued.plaintextToken}").serve(block)
+    }
+}
+
+private class CliRouteSecurityFixture(
+    val fake: FakeCliCoreBackend,
+    val registry: AgentCliCredentialRegistry,
+    val host: AgentCliHostKey,
+    val agentBearer: String,
+) {
     var agent: AgentCliHostAgent? = AgentCliHostAgent(completed = false, host.environmentId.value)
     var generation: ConnectionGeneration? = host.connectionGeneration
     var turn: TurnState = TurnState.Active(TurnLeaseId("turn-1"))
-
-    val registry = AgentCliCredentialRegistry(clock = object : Clock {
-        override fun now(): Instant = this@CliRouteSecurityFixture.now
-    })
-    val issued = registry.issue(host, 5.minutes)
-    val agentBearer = "Bearer ${issued.plaintextToken}"
 
     val liveness = AgentCliHostLiveness(
         readAgent = { agent },
@@ -580,7 +585,8 @@ private class CliRouteSecurityFixture {
         hasLiveTerminal = { false },
     )
 
-    fun withCliRoute(block: suspend ApplicationTestBuilder.() -> Unit) = testApplication {
+    fun serve(block: suspend ApplicationTestBuilder.(CliRouteSecurityFixture) -> Unit) = testApplication {
+        val now = FakeCliCoreBackend.FixedNow
         val config = CloudBackendServerConfig(insecureHttp = true, publicBaseUrl = "http://localhost")
         val operator = DeviceTokenRecord("operator-id", "Operator", createdAt = now)
         val environment = DeviceTokenRecord("env-id", "Env", TokenRole.EnvironmentAgent, host.environmentId, now)
@@ -616,6 +622,6 @@ private class CliRouteSecurityFixture {
                 installCloudCliRoute(auth, engine, TestBusinessProtocolVersion)
             }
         }
-        block()
+        block(this@CliRouteSecurityFixture)
     }
 }

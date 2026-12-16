@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
@@ -60,7 +63,7 @@ internal fun testResponsesProvider(
 ): ResponsesLlmProvider = ResponsesLlmProvider(
     client = client,
     toolSpecs = toolSpecs,
-    providerResolver = providerResolver,
+    providerResolver = providerResolver ?: { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
     contextBudgetTokens = contextBudgetTokens,
     prefixSource = prefixSource,
     clock = clock,
@@ -242,8 +245,8 @@ internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : 
 
     override suspend fun validateReplay(
         replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-    ): SwitchReplayRejection? = if (target.providerConfig is AgentProviderConfig.Acp) {
-        null
+    ): SwitchReplayDecision = if (target.providerConfig is AgentProviderConfig.Acp) {
+        SwitchReplaySelection(replay.incremental != null)
     } else {
         SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
     }

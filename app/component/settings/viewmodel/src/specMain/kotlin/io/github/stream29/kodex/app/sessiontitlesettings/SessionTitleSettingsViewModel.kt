@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessiontitlesettings
 
+import io.github.stream29.kodex.app.settings.contract.PendingResponsesChoice
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -9,28 +10,14 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Read-only independent sources for session title generation settings.
- * Each typed write captures its exact field baseline/payload synchronously into the shared queue
- * (returning true on queue admission, false on rejection), follows existing conflict rules and merges
- * unrelated fields. No title generation/renaming occurs here.
+ * Each write captures the complete title baseline and replacement synchronously. The host
+ * queue merges unrelated settings but never merges two different title bindings.
  */
 public interface SessionTitleSettingsDependencies {
     public val settings: StateFlow<SessionTitleSettings>
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
 
-    /**
-     * Null disables automatic session titles.
-     * @throws Exception Unexpected admission failure.
-     */
-    public fun setProviderId(expected: String?, providerId: String?)
-
-    /** @throws Exception Unexpected admission failure. */
-    public fun setModel(expected: OpenAiModelId, model: OpenAiModelId)
-
-    /** @throws Exception Unexpected admission failure. */
-    public fun setReasoningEffort(
-        expected: ReasoningEffort,
-        reasoningEffort: ReasoningEffort,
-    )
+    public fun setSettings(expected: SessionTitleSettings, requested: SessionTitleSettings): Unit
 
     public fun reportFailure(failure: Throwable): Unit
     public fun dismissFailure(): Unit
@@ -38,8 +25,7 @@ public interface SessionTitleSettingsDependencies {
 
 /**
  * Title generation controls: provider, model, and reasoning effort.
- * [modelOptions] dynamically reflects the selected provider's [ProviderCatalogEntry.models] plus [effectiveModel],
- * first-occurrence distinct; unavailable current models remain visible/selectable.
+ * Saved values are display-only if withdrawn. [pendingResponses] is never persisted without an effort.
  */
 public data class SessionTitleSettingsState(
     public val providerId: String? = null,
@@ -49,13 +35,9 @@ public data class SessionTitleSettingsState(
     public val modelOptions: List<OpenAiModelId>,
     public val reasoningEffort: ReasoningEffort,
     public val closed: Boolean = false,
-) {
-    public val reasoningOptions: List<ReasoningEffort>
-        get() = listOf(
-            ReasoningEffort.None, ReasoningEffort.Minimal, ReasoningEffort.Low,
-            ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh, ReasoningEffort.Max,
-        )
-}
+    public val reasoningOptions: List<ReasoningEffort> = emptyList(),
+    public val pendingResponses: PendingResponsesChoice? = null,
+)
 
 /**
  * Dispatcher-confined synchronous commands, no optimistic settings publication.
@@ -64,20 +46,19 @@ public interface SessionTitleSettingsViewModel : AutoCloseable {
     public val state: StateFlow<SessionTitleSettingsState>
 
     /**
-     * Null disables generation; switching to a provider whose catalog omits
-     * the current effective model also admits that provider's first catalog model.
+     * Null disables generation. A switch resolves the complete title binding once.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setProviderId(providerId: String?): Unit
 
     /**
-     * The selected model is retained even outside the catalog.
+     * Selects an exact catalog model and its default effort, or stages it for an explicit effort.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setModel(model: OpenAiModelId): Unit
 
     /**
-     * No catalog filtering.
+     * Completes a pending model choice or changes the effort of the current binding.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setReasoningEffort(reasoningEffort: ReasoningEffort): Unit

@@ -38,6 +38,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.workspace.matchEnvironment
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -55,6 +57,7 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -105,9 +108,8 @@ internal class CloudTerminalOperations(
             rejectBusiness(INVALID_REQUEST)
         }
         if (body.timeoutSeconds > 0L && database == null) rejectBusiness(UNAVAILABLE, "Terminal wait requires PostgreSQL.")
-        val descriptor = resolveEnvironmentDescriptor(hub, body.environmentName, host, requireOnline = true)
+        val descriptor = hub.listEnvironments().resolveEnvironmentDescriptor(body.environmentName, host, requireOnline = true)
         val resolvedShell = hub.resolveShell(descriptor.environmentId, body.shell)
-        val environmentName = hub.resolveEnvironmentName(descriptor.environmentId)
         val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
 
         val ref: EnvironmentTerminalRef
@@ -152,7 +154,6 @@ internal class CloudTerminalOperations(
                     dispatchTicket = ticket,
                     prepareDeadlineEpochMs = prepared.prepareDeadlineEpochMs,
                     environmentId = descriptor.environmentId,
-                    environmentName = environmentName,
                     agentId = host?.agentId,
                     rootAgentId = prepared.rootAgentId,
                     notifyOnExit = body.notifyOnExit,
@@ -201,7 +202,6 @@ internal class CloudTerminalOperations(
             initialSummary = terminalStore.createPendingRunning(
                 ref = ref,
                 environmentId = descriptor.environmentId,
-                environmentName = environmentName,
                 agentId = host?.agentId,
                 name = resolvedName,
                 command = body.command,
@@ -252,13 +252,13 @@ internal class CloudTerminalOperations(
 
     suspend fun list(environmentName: String?, agentId: AgentId? = null) =
         terminalStore.list(
-            environmentName?.let { resolveEnvironmentDescriptor(hub, it, null, requireOnline = false).environmentId },
+            environmentName?.let { hub.environments.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
             agentId,
         )
 
     fun observeList(environmentName: String?, agentId: AgentId?) =
         terminalStore.observeList(
-            environmentName?.let { resolveEnvironmentDescriptor(hub, it, null, requireOnline = false).environmentId },
+            environmentName?.let { hub.environments.value.resolveEnvironmentDescriptor(it, null, requireOnline = false).environmentId },
             agentId,
         )
 
@@ -322,24 +322,38 @@ internal class CloudTerminalOperations(
     suspend fun kill(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) {
         val summary = terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
         if (summary.lifecycle != TerminalLifecycle.Running) return
-        // Authoritatively write `killed` tombstone first (and revoke terminal CLI credentials).
-        // Even if the WS is currently offline, the next HTTP report receives 410 Gone and kills the process tree.
-        terminalStore.markKilled(ref)
-        val envId = EnvironmentId(summary.environmentId)
-        if (hub.activeGeneration(envId) != null) {
-            val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
-            val result = runCatching {
-                withTimeoutOrNull(BestEffortKillTimeout) {
-                    gateway.killTerminal(EnvironmentOperation.KillTerminal(ref))
-                }
-            }.getOrNull()
-            if (result is RemoteExecutionResult.Failure) {
-                terminalRoutesLogger.debug {
-                    "Best-effort KillTerminal RPC for ${ref.value} did not complete (410 Gone fence remains active): " +
-                        result.agentFacingMessage.singleLineDiagnostic()
-                }
+        // Once the tombstone commits, finish dispatch even if the initiating HTTP call disconnects.
+        withContext(NonCancellable) {
+            if (terminalStore.markKilled(ref)) {
+                hub.dispatchTerminalKill(EnvironmentId(summary.environmentId), ref, summary.agentId ?: host?.agentId, host?.invocationId)
             }
         }
+    }
+}
+
+private suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
+    environmentId: EnvironmentId,
+    ref: EnvironmentTerminalRef,
+    agentId: AgentId? = null,
+    invocationId: String? = null,
+) {
+    // The dispatcher owns generation selection and cross-replica routing. No local WS check here.
+    val diagnostic = try {
+        when (val result = withTimeoutOrNull(BestEffortKillTimeout) {
+            RemoteEnvironmentExecutionGateway(this@dispatchTerminalKill, environmentId, agentId, invocationId)
+                .killTerminal(EnvironmentOperation.KillTerminal(ref))
+        }) {
+            is RemoteExecutionResult.Success -> return
+            is RemoteExecutionResult.Failure -> result.agentFacingMessage.singleLineDiagnostic()
+            null -> "timed out"
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        failure.javaClass.simpleName
+    }
+    terminalRoutesLogger.warn {
+        "KillTerminal for ${ref.value} on ${environmentId.value} was not confirmed ($diagnostic); HTTP 410 fence remains active."
     }
 }
 
@@ -454,7 +468,7 @@ private suspend fun buildTerminalOutputResult(
     decision: TerminalLifecycle?,
 ): EnvironmentTerminalOutputResult {
     val snapshot = store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk
-    val summary = if (decision == null) snapshot?.record?.summary ?: fallback else fallback.copy(lifecycle = decision)
+    val summary = snapshot?.record?.summary ?: fallback
     val slice = snapshot?.slice
     val rawText = slice?.renderedBytes()?.decodeToString().orEmpty()
     val tokenBudget = maxOutputTokens?.toLong() ?: SpawnTerminalDefaultMaxOutputTokens
@@ -467,8 +481,8 @@ private suspend fun buildTerminalOutputResult(
     return EnvironmentTerminalOutputResult(
         ref = summary.ref,
         environmentId = summary.environmentId,
-        environmentName = summary.environmentName,
-        lifecycle = summary.lifecycle,
+        environmentName = store.environmentName(summary.environmentId),
+        lifecycle = decision ?: summary.lifecycle,
         output = formatted.text,
         nextOffset = slice?.nextOffset ?: totalBytes,
         totalByteCount = totalBytes,
@@ -478,30 +492,56 @@ private suspend fun buildTerminalOutputResult(
     )
 }
 
-private fun resolveEnvironmentDescriptor(
-    hub: EnvironmentConnectionHub,
+internal sealed interface RequestedEnvironmentResolution {
+    data class Matched(val descriptor: EnvironmentDescriptor) : RequestedEnvironmentResolution
+    data class Failure(val message: String) : RequestedEnvironmentResolution
+}
+
+/** CLI and tools accept an exact ID first, then a unique display name, then a unique hostname. */
+internal fun Iterable<EnvironmentDescriptor>.resolveRequestedEnvironment(requested: String): RequestedEnvironmentResolution {
+    fun failure(reason: String) = RequestedEnvironmentResolution.Failure(
+        "FAILED_NOT_DISPATCHED: $reason; command was NOT dispatched and no side effects occurred.",
+    )
+    val query = try {
+        normalizeOptionalEnvironmentDisplayName(requested)
+    } catch (_: IllegalArgumentException) {
+        null
+    } ?: return failure("Environment is invalid")
+    var revoked = false
+    fun EnvironmentDescriptor.alias(value: String): String? {
+        if (status != EnvironmentStatus.Revoked) return value.trim()
+        if (value.trim().equals(query, ignoreCase = true)) revoked = true
+        return null
+    }
+    val byName = matchEnvironment(query, id = { it.environmentId.value }, ignoreCase = true) { it.alias(it.displayName) }
+    val match = when (byName) {
+        is CwdEnvironmentMatch.Unique -> byName.environment
+        CwdEnvironmentMatch.Ambiguous -> return failure("Environment name '$query' is ambiguous; specify an exact environment ID")
+        CwdEnvironmentMatch.Unknown -> when (val host = matchEnvironment(query, ignoreCase = true) { it.alias(it.hostname) }) {
+            is CwdEnvironmentMatch.Unique -> host.environment
+            CwdEnvironmentMatch.Ambiguous -> return failure("Environment hostname '$query' is ambiguous; specify an exact environment ID")
+            CwdEnvironmentMatch.Unknown -> null
+        }
+    }
+    return when {
+        match == null && !revoked -> failure("Unknown environment '$query'")
+        match == null || match.status == EnvironmentStatus.Revoked -> failure("Environment '$query' is revoked")
+        else -> RequestedEnvironmentResolution.Matched(match)
+    }
+}
+
+private fun List<EnvironmentDescriptor>.resolveEnvironmentDescriptor(
     requestedName: String?,
     host: AgentCliHostKey?,
     requireOnline: Boolean,
 ): EnvironmentDescriptor {
-    val all = hub.refreshEnvironments()
-    if (requestedName != null) {
-        val query = normalizeOptionalEnvironmentDisplayName(requestedName) ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        val active = all.filter { it.status != EnvironmentStatus.Revoked }
-        val match = active.firstOrNull { it.environmentId.value == query }
-            ?: active.singleOrNull { normalizeOptionalEnvironmentDisplayName(it.displayName)?.equals(query, ignoreCase = true) == true }
-            ?: active.singleOrNull { normalizeOptionalEnvironmentDisplayName(it.hostname)?.equals(query, ignoreCase = true) == true }
-            ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        if (requireOnline && match.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
-        return match
-    }
-    host?.environmentId?.let { boundEnv ->
-        val bound = all.firstOrNull { it.environmentId == boundEnv && it.status != EnvironmentStatus.Revoked }
-            ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        if (requireOnline && bound.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
-        return bound
-    }
-    return all.singleOrNull { it.status == EnvironmentStatus.Online } ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+    val match = when {
+        requestedName != null -> (resolveRequestedEnvironment(requestedName) as? RequestedEnvironmentResolution.Matched)?.descriptor
+        host != null -> firstOrNull { it.environmentId == host.environmentId && it.status != EnvironmentStatus.Revoked }
+        else -> singleOrNull { it.status == EnvironmentStatus.Online }
+    } ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
+    if (requireOnline && match.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
+    return match
 }
 
 internal fun mapShellFailure(
@@ -558,29 +598,13 @@ internal fun startEnvironmentTerminalLeaseReaper(
     while (isActive) {
         delay(1.seconds)
         try {
-            if (database != null) {
-                terminalStore.reapExpiredTerminals(database)
-                terminalStore.scanExpiredPreparingTickets(database)
+            val due = terminalStore.reapHardDeadlines(clock.now())
+            coroutineScope {
+                for ((ref, env) in due) launch { hub.dispatchTerminalKill(env, ref) }
             }
-            for (summary in terminalStore.dueHardDeadlines(clock.now())) {
-                // Transition to `killed` tombstone first; best-effort KillTerminal RPC follows.
-                terminalStore.markKilled(summary.ref)
-                val envId = EnvironmentId(summary.environmentId)
-                if (hub.activeGeneration(envId) != null) {
-                    val result = runCatching {
-                        withTimeoutOrNull(BestEffortKillTimeout) {
-                            RemoteEnvironmentExecutionGateway(hub, envId).killTerminal(
-                                EnvironmentOperation.KillTerminal(summary.ref),
-                            )
-                        }
-                    }.getOrNull()
-                    if (result is RemoteExecutionResult.Failure) {
-                        terminalRoutesLogger.debug {
-                            "Best-effort lease KillTerminal for ${summary.ref.value} failed: " +
-                                result.agentFacingMessage.singleLineDiagnostic()
-                        }
-                    }
-                }
+            if (database != null) {
+                terminalStore.reapExpiredTerminals(database) { env, ref -> hub.dispatchTerminalKill(env, ref) }
+                terminalStore.scanExpiredPreparingTickets(database)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

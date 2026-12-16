@@ -88,7 +88,7 @@ public actual class DefaultMcpOAuthClient internal constructor(
         val verifier = generateNonceBlocking(CodeVerifierLength)
         val state = generateNonceBlocking(StateLength)
         return PreparedMcpOAuthLogin(
-            preparedConfiguration = oauth,
+            context = McpOAuthPendingContext(configuration.url, oauth, resolvedMetadata, verifier),
             state = state,
             authorizationUrl = authorizationUrl(
                 endpoint = resolvedMetadata.authorizationEndpoint,
@@ -96,9 +96,14 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 verifier = verifier,
                 state = state,
             ),
-            exchange = { code -> exchangeMcpAuthorizationCode(httpClient, oauth, resolvedMetadata, verifier, code) },
         )
     }
+
+    public actual suspend fun exchangeAuthorizationCode(
+        context: McpOAuthPendingContext,
+        code: String,
+    ): McpOAuthConfiguration.Initialized =
+        exchangeMcpAuthorizationCode(httpClient, context.oauth, context.resolvedMetadata, context.verifier, code)
 
     actual override suspend fun refresh(
         configuration: McpOAuthConfiguration.Initialized,
@@ -380,16 +385,6 @@ public actual fun CoroutineScope.DefaultMcpOAuthClient(): DefaultMcpOAuthClient 
         httpClientFactory = { McpStreamableHttpClient() },
     )
 
-/** Backend-private PKCE material remains in the exchange closure, never in RPC models. */
-public actual class PreparedMcpOAuthLogin actual constructor(
-    public actual val preparedConfiguration: McpOAuthConfiguration.Uninitialized,
-    public actual val state: String,
-    public actual val authorizationUrl: String,
-    private val exchange: suspend (String) -> McpOAuthConfiguration.Initialized,
-) {
-    public actual suspend fun exchangeCode(code: String): McpOAuthConfiguration.Initialized = exchange(code)
-}
-
 private suspend fun exchangeMcpAuthorizationCode(
     httpClient: HttpClient,
     oauth: McpOAuthConfiguration.Uninitialized,
@@ -432,17 +427,6 @@ private suspend fun exchangeMcpAuthorizationCode(
         },
     )
 }
-
-private data class ResolvedOAuthMetadata(
-    val authorizationEndpoint: String,
-    val tokenEndpoint: String,
-    val tokenEndpointAuthMethods: List<String>,
-    val registrationEndpoint: String?,
-    val resource: String,
-    val scopes: List<String>,
-    val tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod =
-        McpOAuthTokenEndpointAuthMethod.None,
-)
 
 private data class ProtectedResourceMetadata(
     val document: JsonObject,

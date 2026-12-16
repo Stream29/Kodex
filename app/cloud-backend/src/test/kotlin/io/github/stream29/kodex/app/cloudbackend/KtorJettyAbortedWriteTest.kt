@@ -252,7 +252,7 @@ private suspend fun withHistoryWriteServer(
                         CloudBusinessIdentity(BusinessCaller.OperatorBearer, null)
                     },
                     subscriptions = subscriptions,
-                    commandAdmission = CloudCommandAdmission(null, "local-history-write"),
+                    commandAdmission = { error("The history fixture is read-only") },
                     access = { error("The history fixture does not use access operations") },
                     observe = { event ->
                         if (event.operation == "A10" && event.stage == BusinessStage.End) probe.end.complete(event)

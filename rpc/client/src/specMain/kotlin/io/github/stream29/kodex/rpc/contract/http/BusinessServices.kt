@@ -5,7 +5,6 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -30,7 +29,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -78,7 +77,6 @@ public interface GlobalBusiness {
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
     public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult
-    public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation
     public suspend fun getFrontendSettings(): CliFrontendSettings
     public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
     public suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean
@@ -89,7 +87,7 @@ public interface GlobalBusiness {
     // --- Providers Registry, Per-Provider Catalog & Per-Provider Account Usage ---
     public suspend fun listProviders(): List<ProviderSummary>
     public fun getProvidersFlow(): Flow<List<ProviderSummary>>
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
     public suspend fun deleteProvider(providerId: String): Boolean
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult

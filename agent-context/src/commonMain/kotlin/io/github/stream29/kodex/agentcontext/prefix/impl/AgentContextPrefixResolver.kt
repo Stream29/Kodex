@@ -144,6 +144,7 @@ public actual class AgentContextPrefixResolver actual constructor(
             offlineContext = scan as? RemoteContextScan.Offline,
             qualifiedCwd = scan?.qualifiedCwd,
             workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,
+            contextScanTruncated = scan?.truncated == true,
             agentPath = agentPath,
             availableShells = availableShells,
         )

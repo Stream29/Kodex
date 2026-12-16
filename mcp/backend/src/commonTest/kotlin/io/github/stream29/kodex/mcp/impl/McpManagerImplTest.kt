@@ -90,7 +90,7 @@ val mcpManagerImplTest by testSuite {
         )
         try {
             val failure = assertFailsWith<IllegalStateException> {
-                manager.loginWithPreparedCallback("oauth") { error("No callback should be installed") }
+                manager.prepareLogin("oauth")
             }
             testScope.runCurrent()
             val authentication = assertIs<McpAuthenticationState.Failed>(manager.servers.value.single().authentication)
@@ -102,7 +102,7 @@ val mcpManagerImplTest by testSuite {
         }
     }
 
-    test("loginWithPreparedCallback persists dynamic registration commits credentials and logs out") {
+    test("prepareLogin persists dynamic registration, commitLogin installs credentials and logout clears them") {
         val uninitialized = McpOAuthConfiguration.Uninitialized(
             client = McpOAuthClient(),
         )
@@ -119,58 +119,36 @@ val mcpManagerImplTest by testSuite {
                 ),
             ),
         )
-        val codeGate = CompletableDeferred<String>()
-        var exchangedCode: String? = null
         val manager = testScope.backgroundScope.McpManagerImpl(
             store = store,
             service = TestMcpService(),
             loginPreparer = {
                 PreparedMcpOAuthLogin(
-                    preparedConfiguration = registered,
+                    context = pendingContext(registered),
                     state = "test-state",
                     authorizationUrl = "https://issuer.example.test/authorize?state=test-state",
-                    exchange = { code ->
-                        exchangedCode = code
-                        initializedOAuth().copy(
-                            client = registered.client,
-                            resource = registered.resource,
-                            scopes = registered.scopes,
-                        )
-                    },
                 )
             },
         )
         testScope.runCurrent()
 
-        var observedPrepared: PreparedMcpOAuthLogin? = null
-        val loginJob = launch {
-            manager.loginWithPreparedCallback(
-                serverName = "oauth",
-                expectedRedirectUri = uninitialized.client.redirectUri,
-            ) { prepared ->
-                observedPrepared = prepared
-                codeGate.await()
-            }
-        }
+        val observedPrepared = manager.prepareLogin("oauth", uninitialized.client.redirectUri)
         testScope.runCurrent()
 
-        assertEquals(registered, observedPrepared?.preparedConfiguration)
+        assertEquals(registered, observedPrepared.preparedConfiguration)
         assertEquals(
             registered,
             assertIs<McpServerConfiguration.StreamableHttp>(
                 store.configurations.value.getValue("oauth"),
             ).oauth,
         )
-        assertEquals(
-            McpAuthenticationState.Authorizing,
-            manager.servers.value.single().authentication,
-        )
-
-        codeGate.complete("accepted-code")
-        loginJob.join()
+        manager.commitLogin("oauth", observedPrepared.context, initializedOAuth().copy(
+            client = registered.client,
+            resource = registered.resource,
+            scopes = registered.scopes,
+        ))
         testScope.runCurrent()
 
-        assertEquals("accepted-code", exchangedCode)
         assertIs<McpOAuthConfiguration.Initialized>(
             assertIs<McpServerConfiguration.StreamableHttp>(
                 store.configurations.value.getValue("oauth"),
@@ -195,7 +173,7 @@ val mcpManagerImplTest by testSuite {
         manager.close()
     }
 
-    test("commitConfigurationChange rejects stale login commit after server is removed and recreated") {
+    test("commitLogin rejects a stale target when the replacement server has a different URL") {
         val uninitialized = initializedOAuth().toUninitialized()
         val initial = mapOf(
             "oauth" to McpServerConfiguration.StreamableHttp(
@@ -204,31 +182,20 @@ val mcpManagerImplTest by testSuite {
             ),
         )
         val store = TestMcpConfigurationStore(initial)
-        val waiting = CompletableDeferred<String>()
         val manager = testScope.backgroundScope.McpManagerImpl(
             store = store,
             service = TestMcpService(),
             loginPreparer = {
                 PreparedMcpOAuthLogin(
-                    preparedConfiguration = uninitialized,
+                    context = pendingContext(uninitialized),
                     state = "state",
                     authorizationUrl = "https://issuer.example.test/authorize?state=state",
-                    exchange = { initializedOAuth() },
                 )
             },
         )
         testScope.runCurrent()
 
-        var loginFailure: Throwable? = null
-        val loginJob = launch {
-            try {
-                manager.loginWithPreparedCallback("oauth") { waiting.await() }
-            } catch (failure: Throwable) {
-                loginFailure = failure
-            }
-        }
-        testScope.runCurrent()
-        assertTrue(loginJob.isActive)
+        val pending = manager.prepareLogin("oauth").context
 
         assertTrue(
             manager.commitConfigurationChange(initial, emptyMap()) {
@@ -239,18 +206,16 @@ val mcpManagerImplTest by testSuite {
         testScope.runCurrent()
         assertEquals(emptyList(), manager.servers.value)
 
-        // Recreate with identical config; the stale login must still be rejected.
+        val replacement = initial.mapValues { it.value.copy(url = "https://replacement.example.test/mcp") }
         assertTrue(
-            manager.commitConfigurationChange(emptyMap(), initial) {
-                store.configurations.value = initial
+            manager.commitConfigurationChange(emptyMap(), replacement) {
+                store.configurations.value = replacement
                 true
             },
         )
-        waiting.complete("accepted-code")
-        loginJob.join()
-        testScope.runCurrent()
-
-        assertIs<IllegalStateException>(loginFailure)
+        assertFailsWith<IllegalStateException> {
+            manager.commitLogin("oauth", pending, initializedOAuth())
+        }
         assertIs<McpOAuthConfiguration.Uninitialized>(
             assertIs<McpServerConfiguration.StreamableHttp>(
                 store.configurations.value.getValue("oauth"),

@@ -23,6 +23,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
@@ -99,7 +100,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
         if (observation.remaining(spec.wait) == Duration.ZERO) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
         lease.ensureActive()
         response.header("X-Accel-Buffering", "no")
-        observation.observeTransport(this@writeBusinessStream)
+        observation.observeTransport(this@writeBusinessStream, coroutineContext.job)
         respond(object : OutgoingContent.WriteChannelContent() {
             override val contentType: ContentType = ContentType.parse(BusinessSseContentType)
             override val status: HttpStatusCode = HttpStatusCode.OK

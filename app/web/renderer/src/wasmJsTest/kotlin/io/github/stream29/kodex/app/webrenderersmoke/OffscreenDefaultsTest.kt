@@ -30,11 +30,12 @@ val offscreenDefaultsTest by testSuite {
             assertTrue(scene.hasDescription("Model: catalog-a"))
             scene.clickDescription("Model: catalog-b")
             scene.settle { ports.admissions.size == 1 }
-            scene.clickDescription("Reasoning: provider-effort")
+            scene.clickDescription("Reasoning: medium")
             scene.settle { scene.hasDescription("Reasoning: max") }
-            for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")) {
+            for (effort in listOf("medium", "max")) {
                 assertTrue(scene.hasDescription("Reasoning: $effort"))
             }
+            assertFalse(scene.hasDescription("Reasoning: auto"))
             scene.clickDescription("Reasoning: max")
             scene.settle { ports.admissions.size == 2 }
             scene.clickDescription("Service tier: default")
@@ -46,11 +47,13 @@ val offscreenDefaultsTest by testSuite {
             scene.settle { scene.hasDescription("Questions: no question") }
             scene.clickDescription("Questions: no question")
             scene.settle { ports.admissions.size == 4 }
+            val initial = ports.defaults.value
+            val responses = initial.providerConfig as AgentProviderSelection.Responses
             assertEquals(listOf(
-                Triple("model", "orphan", "catalog-b"),
-                Triple("effort", "provider-effort", "max"),
-                Triple("tier", "Default", "Ultrafast"),
-                Triple("questions", "AskUser", "NoQuestion"),
+                initial.copy(providerConfig = responses.copy(model = OpenAiModelId("catalog-b"))),
+                initial.copy(providerConfig = responses.copy(reasoningEffort = ReasoningEffort.Max)),
+                initial.copy(providerConfig = responses.copy(serviceTier = ServiceTier.Ultrafast)),
+                initial.copy(requestUserInputMode = RequestUserInputMode.NoQuestion),
             ), ports.admissions)
             assertEquals(0L, child.state.value.revision)
             assertEquals("orphan", (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).model.value)
@@ -85,7 +88,8 @@ val offscreenDefaultsTest by testSuite {
             stale("catalog-b")
             assertTrue(ports.admissions.isEmpty())
             selections.getValue(DefaultsChoiceField.Model.name)("catalog-b")
-            assertEquals(listOf(Triple("model", "updated", "catalog-b")), ports.admissions)
+            val selected = ports.admissions.single().providerConfig as AgentProviderSelection.Responses
+            assertEquals(OpenAiModelId("catalog-b"), selected.model)
         } finally { scene.close() }
     } }
     test("closed defaults keep passive display but all controls are disabled") { defaultsScene { ports, child ->
@@ -134,7 +138,7 @@ internal class DefaultsPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(
         providerConfig = AgentProviderSelection.Responses(
             model = OpenAiModelId("orphan"),
-            reasoningEffort = ReasoningEffort.Custom("provider-effort"),
+            reasoningEffort = ReasoningEffort.Medium,
         ),
     ))
     override val providerCatalogs = MutableStateFlow(listOf(
@@ -147,27 +151,26 @@ internal class DefaultsPorts : NewSessionDefaultsDependencies {
                 compactionStrategy = ProviderCompactionStrategy.RemoteV2,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            baseModels = listOf(ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B")),
-            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 2),
+            baseModels = listOf("catalog-a", "catalog-b", "orphan").map { id ->
+                ModelInfo(OpenAiModelId(id), id, ReasoningEffort.Medium,
+                    listOf(ReasoningEffort.Medium, ReasoningEffort.Max).map { ReasoningEffortPreset(it, it.wireName) },
+                    listOf(ServiceTier.Fast, ServiceTier.Flex, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, "", "") })
+            },
+            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 3),
         ),
     ))
-    val admissions = mutableListOf<Triple<String, String, String>>()
+    val admissions = mutableListOf<KodexNewSessionSettings>()
     override fun admitExecutionDefaults(
         expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection,
     ) {
         assertEquals(expected, defaults.value)
-        defaults.value = expected.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig)
+        val next = expected.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig)
+        admissions += next
+        if (expected.providerConfig is AgentProviderConfig.Acp) defaults.value = next
     }
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
-        admit("model", expected.value, requested.value)
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
-        admit("effort", expected.wireName, requested.wireName)
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
-        admit("tier", expected.name, requested.name)
-    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
-        admit("questions", expected.name, requested.name)
-    private fun admit(field: String, expected: String, requested: String) {
-        admissions += Triple(field, expected, requested)
+    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) {
+        assertEquals(defaults.value.requestUserInputMode, expected)
+        admissions += defaults.value.copy(requestUserInputMode = requested)
     }
     override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected command failure", failure) }
     override fun dismissFailure() = Unit

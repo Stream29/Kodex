@@ -51,11 +51,11 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
     is StableAcpToolCall, is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall,
     is StableImageGenerationCall, is StableError,
     -> TrackKind.HState
-    is KodexAgentSettings, is StableContinuation, is StableContinuationInvalid -> TrackKind.HMeta
+    is KodexAgentSettings, is StableContinuation, is StableContinuationInvalid, is StableSwitchHandoff -> TrackKind.HMeta
     is UnstableSnapshot -> TrackKind.P
     is AskUserSnapshot -> TrackKind.A
     is LlmRequestMeta.Usage, is LlmRequestMeta.Initialization, is LlmRequestMeta.Compaction,
-    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit,
+    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit, is StableResponsesObservation,
     -> TrackKind.O
 }
 
@@ -463,6 +463,14 @@ internal class XaOracleModel {
             add(targetSettings)
             if (!reuse && activeCursor != null) {
                 add(StableContinuationInvalid("switch_llm"))
+            }
+            if (targetCfg is AgentProviderConfig.Responses) {
+                add(StableSwitchHandoff(if (reuse) SwitchMode.Continue else SwitchMode.Replay, MAX_RETRIES))
+            } else if (groups.flatMap { it.rows }.lastOrNull {
+                    it.commit is StableSwitchHandoff || it.commit is CompactionCheckpoint
+                }?.commit is StableSwitchHandoff
+            ) {
+                add(StableSwitchHandoff(SwitchMode.Replay, 0, accepted = true))
             }
         }
         appendGroup(commits)

@@ -62,13 +62,15 @@ private fun JdbcTransaction.checkpoint(agent: Int, index: Int, commit: Compactio
 val continuationMigrationTest by testSuite {
     test("v6 cutover backfills only active cursors and makes oversized image history safe to preview") {
         withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
-            val invalidators = AgentCommitType.CompactionCheckpointTypes + AgentCommitType.ContinuationInvalidatingTypes
+            // v6 predates switch_boundary and only accepts the original two checkpoint types.
+            val invalidators = setOf(AgentCommitType.CompactionReplay, AgentCommitType.SummaryCompaction) +
+                AgentCommitType.ContinuationInvalidatingTypes
             val blocked = (10..<(10 + invalidators.size)).zip(invalidators)
             db.transaction {
                 createV6Layout()
                 for (id in (1..5) + blocked.map { it.first }) {
                     insertTestAgent(id, path = if (id in setOf(2, 4)) "/acp" else "/responses")
-                    insertTestSession(id)
+                    insertLegacySession(id)
                 }
                 exec(
                     """

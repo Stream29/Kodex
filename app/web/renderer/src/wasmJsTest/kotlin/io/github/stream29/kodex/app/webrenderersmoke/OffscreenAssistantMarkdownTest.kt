@@ -1,14 +1,31 @@
+@file:OptIn(
+    androidx.compose.ui.ExperimentalComposeUiApi::class,
+    androidx.compose.ui.InternalComposeUiApi::class,
+    kotlin.js.ExperimentalWasmJsInterop::class,
+)
+
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.window.LocalActiveClipEventsTarget
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -26,6 +43,12 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
+import io.github.stream29.kodex.app.ui.compose.LocalAssistantMarkdownRaw
+import io.github.stream29.kodex.app.ui.compose.LocalEnlargeMermaid
+import io.github.stream29.kodex.app.ui.compose.LocalMermaidCache
+import io.github.stream29.kodex.app.ui.compose.MermaidCache
+import io.github.stream29.kodex.app.ui.compose.MermaidPng
+import io.github.stream29.kodex.app.ui.compose.MermaidRenderException
 import io.github.stream29.kodex.cli.history.HistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryMessageContent
 import io.github.stream29.kodex.cli.history.HistoryStreamingContent
@@ -33,6 +56,7 @@ import io.github.stream29.kodex.cli.history.HistoryTextStyle
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import kotlinx.browser.document
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -41,12 +65,145 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import org.w3c.dom.HTMLElement
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
 
 val offscreenAssistantMarkdownTest by testSuite {
+    test("assistant, reasoning and expanded prompts share the image but keep separate source controls") { offscreenTest {
+        val code = "graph LR\nA-->B"
+        val fence = "```mermaid\n$code\n```"
+        var raw by mutableStateOf(true)
+        var renders = 0
+        OffscreenScene.create(width = 480, height = 1000) {
+            val scope = rememberCoroutineScope()
+            val cache = remember {
+                MermaidCache(scope) { source, _, _ ->
+                    assertEquals(code, source)
+                    renders++
+                    MermaidPng(ImageBitmap(16, 8), 160f, 80f, true)
+                }
+            }
+            DisposableEffect(cache) { onDispose { cache.close() } }
+            CompositionLocalProvider(LocalMermaidCache provides cache, LocalAssistantMarkdownRaw provides raw) {
+                val renderer = rememberComposeHistoryContentRenderer()
+                renderer.AssistantText(fence)
+                renderer.ReasoningDetail(fence)
+                renderer.SubagentCard("Worker", false, fence, "worker", null, null)
+            }
+        }.use { scene ->
+            fun count(label: String) = scene.nodes().count { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == label } == true
+            }
+            scene.settle { count(fence) == 2 }
+            assertEquals(0, renders)
+            raw = false
+            scene.settle { count("Simplified labels") == 2 }
+            scene.clickDescription("Show prompt for Worker")
+            scene.settle { count("Simplified labels") == 3 }
+            scene.click("Source")
+            scene.settle { count(code) == 1 && count("Simplified labels") == 2 }
+            scene.click("Diagram")
+            scene.settle { count(code) == 0 && count("Simplified labels") == 3 }
+            assertEquals(1, renders)
+        }
+    } }
+    test("Mermaid errors keep source and copy, only recoverable failures offer retry and enlarge") { offscreenTest {
+        val errors = mapOf(
+            "SYNTAX" to "Invalid diagram",
+            "LIMIT" to "Diagram too large",
+            "POLICY" to "Diagram blocked by policy",
+        )
+        var code by mutableStateOf("SYNTAX")
+        val renders = mutableListOf<String>()
+        var enlarged: String? = null
+        OffscreenScene.create(width = 480, height = 480) {
+            val scope = rememberCoroutineScope()
+            val cache = remember {
+                MermaidCache(scope) { source, _, _ ->
+                    renders += source
+                    if (source != "RASTER" || renders.count { it == source } == 1) throw MermaidRenderException(source)
+                    MermaidPng(ImageBitmap(8, 8), 60f, 60f, false)
+                }
+            }
+            DisposableEffect(cache) { onDispose { cache.close() } }
+            CompositionLocalProvider(
+                LocalMermaidCache provides cache,
+                LocalEnlargeMermaid provides { source, _ -> enlarged = source },
+            ) {
+                rememberComposeHistoryContentRenderer().AssistantText("```mermaid\n$code\n```")
+            }
+        }.use { scene ->
+            for ((failure, message) in errors) {
+                code = failure
+                scene.settle { scene.hasText(message) && scene.hasText(failure) }
+                assertTrue(scene.hasText("Copy"))
+                scene.click("Source")
+                scene.advance()
+                assertTrue(scene.hasText(message))
+                assertFalse(scene.hasText("Diagram") || scene.hasText("Retry") || scene.hasText("Enlarge"))
+            }
+            code = "RASTER"
+            scene.settle { scene.hasText("Inline preview unavailable") && scene.hasText(code) }
+            scene.click("Enlarge")
+            assertEquals(code, enlarged)
+            scene.click("Retry")
+            scene.settle { scene.hasDescription("Mermaid diagram") }
+            assertFalse(scene.hasText("Retry") || scene.hasText("Inline preview unavailable"))
+            assertEquals(errors.keys.toList() + listOf("RASTER", "RASTER"), renders)
+        }
+    } }
+    test("drag selection crosses the toolbar and includes Mermaid source but no button text") { offscreenTest {
+        val code = "graph LR"
+        val clipboardTarget = document.createElement("div") as HTMLElement
+        OffscreenScene.create(width = 480, height = 480) {
+            val scope = rememberCoroutineScope()
+            val cache = remember { MermaidCache(scope) { _, _, _ -> MermaidPng(ImageBitmap(8, 8), 60f, 60f, false) } }
+            DisposableEffect(cache) { onDispose { cache.close() } }
+            CompositionLocalProvider(
+                LocalMermaidCache provides cache,
+                LocalActiveClipEventsTarget provides { clipboardTarget },
+            ) {
+                rememberComposeHistoryContentRenderer().AssistantText("Before\n\n```mermaid\n$code\n```\n\nAfter")
+            }
+        }.use { scene ->
+            scene.settle { scene.hasDescription("Mermaid diagram") }
+            scene.click("Source")
+            scene.settle("Source has focus before starting a selection") {
+                scene.hasText(code) && scene.overlayTextFocused("Source")
+            }
+            val before = scene.text("Before").boundsInWindow
+            val after = scene.text("After").boundsInWindow
+            val toolbar = scene.text("Source").boundsInWindow.center
+            val source = scene.text(code).boundsInWindow.center
+            val start = Offset(before.left + 0.5f, before.center.y)
+            val finish = Offset(after.right - 0.5f, after.center.y)
+            val held = PointerButtons(isPrimaryPressed = true)
+            // Move away from the clicked button before pressing, as the browser does.
+            scene.scene.sendPointerEvent(PointerEventType.Move, start, buttons = PointerButtons())
+            scene.scene.sendPointerEvent(
+                PointerEventType.Press, start, buttons = held, button = PointerButton.Primary,
+            )
+            scene.scene.sendPointerEvent(PointerEventType.Move, before.center, buttons = held)
+            assertTrue(scene.overlayTextFocused("Before"), "Markdown selection takes focus from Source")
+            scene.scene.sendPointerEvent(PointerEventType.Move, toolbar, buttons = held)
+            scene.scene.sendPointerEvent(PointerEventType.Move, source, buttons = held)
+            scene.scene.sendPointerEvent(PointerEventType.Move, finish, buttons = held)
+            scene.advance()
+            scene.scene.sendPointerEvent(
+                PointerEventType.Release, finish, buttons = PointerButtons(), button = PointerButton.Primary,
+            )
+            scene.settle("Markdown selection retains focus after release") { scene.overlayTextFocused("After") }
+            assertTrue(scene.hasText("Diagram") && scene.hasText("Source") && scene.hasText("Copy"))
+            scene.key(Key.C, ctrl = true)
+            val selected = assertNotNull(copyMarkdownSelection(clipboardTarget), "Compose did not handle the copy event")
+            // Compose may insert line breaks between independently laid out text nodes.
+            assertEquals("Before${code}After", selected.lines().joinToString(""), "Unexpected selection: <$selected>")
+        }
+    } }
     test("only assistant message text is rendered as Markdown with heading hierarchy and monospace code blocks") { offscreenTest {
         val source = "# Heading\n\nHello **bold**\n\n```kotlin\nval greeting = \"hello\"\n```"
         val assistant = StableAssistantMessage(listOf(
@@ -183,6 +340,13 @@ val offscreenAssistantMarkdownTest by testSuite {
         } finally { scene.close() }
     } }
 }
+
+private fun copyMarkdownSelection(target: HTMLElement): String? = js("""{
+    const clipboardData = new DataTransfer();
+    const event = new ClipboardEvent("copy", { clipboardData, cancelable: true });
+    target.dispatchEvent(event);
+    return event.defaultPrevented ? clipboardData.getData("text/plain") : null;
+}""")
 
 @androidx.compose.runtime.Composable
 private fun RenderedHistoryMessage(event: AgentCommit.Steerable, renderer: HistoryContentRenderer) {

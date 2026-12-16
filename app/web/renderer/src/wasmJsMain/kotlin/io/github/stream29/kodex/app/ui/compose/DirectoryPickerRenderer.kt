@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -141,7 +140,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                 .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(4.dp))
                                 .padding(horizontal = 8.dp, vertical = 5.dp),
                         ) {
-                            SelectionContainer {
+                            KodexSelectionContainer {
                                 UiText(presentation.directory, maximumLines = 1)
                             }
                         }

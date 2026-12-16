@@ -43,6 +43,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,6 +51,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -436,6 +438,7 @@ internal class LiveAgentSession(
     @Volatile var closed: Boolean = false,
 ) {
     @Volatile var disconnect: EnvironmentDisconnect? = null
+    fun owner(replicaId: String) = EnvironmentOwner(generation, replicaId, kodexHome)
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     // Accessed only under the hub state lock.
     val acpBridges: MutableMap<String, EnvironmentAcpTransport> = mutableMapOf()
@@ -541,10 +544,10 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                     )
                 }
             }
-            val revokedAfterUpsert = withContext(tokenStore.ioDispatcher) {
-                tokenStore.isEnvironmentRevoked(hello.environmentId)
+            val nextGeneration = withContext(tokenStore.ioDispatcher) {
+                tokenStore.nextConnectionGeneration(hello.environmentId)
             }
-            if (revokedAfterUpsert) {
+            if (nextGeneration == null) {
                 sendHandshakeRejection(
                     session = session,
                     code = HandshakeErrorCode.ENVIRONMENT_REVOKED,
@@ -553,9 +556,9 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 return@withLock null
             }
 
-            val nextGeneration = synchronized(stateLock) {
-                allocateNextGenerationLocked(hello.environmentId)
-            }
+            val previous = synchronized(stateLock) { liveSessions[hello.environmentId] }
+            if (previous != null) detachSession(previous, DisconnectReason.GenerationSuperseded)
+            if (!retirePreviousOwner(hello.environmentId, nextGeneration, tokenContext.tokenId)) return@withLock null
             val welcome = EnvironmentControlFrame.BackendWelcome(
                 protocolVersion = expectedProtocolVersion,
                 backendInstanceId = backendInstanceId,
@@ -577,7 +580,6 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
             }
 
             val nowMs = clock.now().toEpochMilliseconds()
-            markHeartbeatPersistedAt(hello.environmentId, nowMs)
             val created = LiveAgentSession(
                 environmentId = hello.environmentId,
                 tokenId = tokenContext.tokenId,
@@ -587,73 +589,39 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 lastActivityEpochMillis = nowMs,
                 sessionJob = loopJob,
             )
-            val previousSession = synchronized(stateLock) {
-                val prev = liveSessions[hello.environmentId]
+            // Install cleanup before issuing SET: a cancelled await can still have acquired the lease.
+            publishedSession = created
+            if (!owners.claim(hello.environmentId, created.owner(replicaId))) return@withLock null
+            if (!isCurrent(created)) return@withLock null
+            synchronized(stateLock) {
                 liveSessions[hello.environmentId] = created
-                publishedSession = created
                 stdioMcp.connectedLocked(created)
-                prev
             }
-            if (previousSession != null) {
-                detachSession(previousSession, DisconnectReason.GenerationSuperseded)
-            }
-            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            refreshEnvironments()
             created
         } ?: return
 
         withContext(loopJob) {
-            coroutineScope {
-                val writerJob = launch {
-                    try {
-                        while (true) {
-                            val outgoingItem = admittedSession.outgoing.nextItemOrNull() ?: break
-                            when (outgoingItem) {
-                                is OutboundWsItem.Control -> session.sendOutboundControlFrame(outgoingItem.frame)
-                                is OutboundWsItem.AcpData -> session.send(outgoingItem.frame)
-                                is OutboundWsItem.AcpCloseBarrier -> session.send(outgoingItem.frame)
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        if (!currentCoroutineContext().isActive) throw cancelled
-                        transportFailure = cancelled
-                        wsSessionLogger.warn(cancelled.forDiagnosticLog()) {
-                            "Outbound WebSocket write aborted for '${admittedSession.environmentId}' " +
-                                "generation=${admittedSession.generation.value}."
-                        }
-                        withContext(NonCancellable) {
-                            detachSession(
-                                admittedSession,
-                                DisconnectReason.SocketClosed,
-                                "Outbound WebSocket write aborted: ${cancelled.businessDiagnostic()}",
-                            )
-                        }
-                    } catch (failure: Exception) {
-                        transportFailure = failure
-                        wsSessionLogger.warn(failure.forDiagnosticLog()) {
-                            "Outbound WebSocket write failed for '${admittedSession.environmentId}' " +
-                                "generation=${admittedSession.generation.value}."
-                        }
-                        withContext(NonCancellable) {
-                            detachSession(
-                                admittedSession,
-                                DisconnectReason.SocketClosed,
-                                "Outbound WebSocket write failed: ${failure.businessDiagnostic()}",
-                            )
+            runEnvironmentSessionTasks(
+                {
+                    while (true) {
+                        val outgoingItem = admittedSession.outgoing.nextItemOrNull() ?: break
+                        when (outgoingItem) {
+                            is OutboundWsItem.Control -> session.sendOutboundControlFrame(outgoingItem.frame)
+                            is OutboundWsItem.AcpData -> session.send(outgoingItem.frame)
+                            is OutboundWsItem.AcpCloseBarrier -> session.send(outgoingItem.frame)
                         }
                     }
-                }
-                val watchdogJob = launchSessionHeartbeatWatchdog(this@runAgentWebSocketSession, admittedSession)
-                try {
-                    processIncomingAgentFrames(this@runAgentWebSocketSession, session, wsConverter, admittedSession)
-                } finally {
-                    writerJob.cancel()
-                    watchdogJob.cancel()
-                }
-            }
+                },
+                { sessionHeartbeatWatchdog(this@runAgentWebSocketSession, admittedSession) },
+                { maintainOwnership(admittedSession) },
+                { runEnvironmentCommands(admittedSession) },
+                { processIncomingAgentFrames(this@runAgentWebSocketSession, session, wsConverter, admittedSession) },
+            )
         }
     } catch (cancel: CancellationException) {
         val current = publishedSession
-        if (current?.closed == false) transportFailure = cancel.cause
+        if (current?.closed == false) transportFailure = cancel.cause ?: cancel
         if (current == null || !current.closed || !currentCoroutineContext().isActive) {
             throw cancel
         }
@@ -681,13 +649,60 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                     detachSession(current, disconnect.reason, disconnect.details)
                 }
                 try {
-                    withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+                    refreshEnvironments()
                 } catch (failure: Exception) {
                     wsSessionLogger.warn(failure.forDiagnosticLog()) { "Could not refresh environment inventory after disconnect." }
                 }
             }
         }
         loopJob.cancel()
+    }
+}
+
+/** A subscription timeout cancels only its own child. Observe every exit, including cancellation and EOF. */
+internal suspend fun runEnvironmentSessionTasks(vararg tasks: suspend CoroutineScope.() -> Unit) = coroutineScope {
+    val running = tasks.map { async(block = it) }
+    try {
+        select<Unit> {
+            for (task in running) task.onAwait { }
+        }
+    } finally {
+        running.forEach { it.cancel() }
+    }
+}
+
+private suspend fun EnvironmentConnectionHub.retirePreviousOwner(
+    id: EnvironmentId,
+    generation: ConnectionGeneration,
+    tokenId: String,
+): Boolean {
+    // PostgreSQL has already fenced older generations. Compare-delete only that exact lease:
+    // a crashed replica cannot acknowledge takeover within the daemon's handshake deadline.
+    val previous = owners.current(id)
+    if (previous != null) {
+        if (previous.generation >= generation) return false
+        owners.release(id, previous)
+    }
+    return withContext(tokenStore.ioDispatcher) {
+        tokenStore.isCurrentGeneration(id, generation) && tokenStore.isTokenActive(tokenId)
+    }
+}
+
+private suspend fun EnvironmentConnectionHub.isCurrent(live: LiveAgentSession): Boolean =
+    withContext(tokenStore.ioDispatcher) { tokenStore.isCurrentGeneration(live.environmentId, live.generation) }
+
+/** PG, never the notification payload, fences a superseded connection even when the hint was lost. */
+private suspend fun EnvironmentConnectionHub.maintainOwnership(live: LiveAgentSession) {
+    val id = live.environmentId
+    val owner = live.owner(replicaId)
+    bus.withSubscription(owners.takeover(id), capacity = 1) { signals ->
+        while (!live.closed) {
+            if (!isCurrent(live) || !owners.renew(id, owner)) {
+                detachSession(live, DisconnectReason.GenerationSuperseded)
+                return@withSubscription
+            }
+            withTimeoutOrNull(minOf(config.heartbeatIntervalMillis, 15_000L)) { signals.receive() }
+        }
     }
 }
 
@@ -713,10 +728,10 @@ internal fun describeEnvironmentFrameFailure(failure: Throwable): String =
             if (cause is SerializationException) "$type: ${cause.serializationDiagnostic()}" else type
         }.joinToString("; caused by ")
 
-private fun CoroutineScope.launchSessionHeartbeatWatchdog(
+private suspend fun CoroutineScope.sessionHeartbeatWatchdog(
     hub: EnvironmentConnectionHub,
     newSession: LiveAgentSession,
-): Job = launch {
+) {
     val checkPeriodMs = minOf(
         hub.config.heartbeatIntervalMillis,
         (hub.config.deadTimeoutMillis / 4L).coerceAtLeast(20L),
@@ -751,6 +766,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     wsConverter: WebsocketContentConverter,
     receivingSession: LiveAgentSession,
 ) {
+    var persistedAt = receivingSession.lastActivityEpochMillis
     val acpAssembler = AcpBinaryFragmentAssembler()
     var lastUnroutableLogMs = Long.MIN_VALUE
     var suppressedUnroutable = 0L
@@ -879,11 +895,17 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                         continue
                     }
                     hub.updateLiveHeartbeatInMemory(receivingSession.environmentId, receivingSession.generation, receivedAtMs)
-                    if (hub.shouldPersistEnvironmentHeartbeat(receivingSession.environmentId, receivedAtMs)) {
+                    if (receivedAtMs - persistedAt >= DbHeartbeatPersistMinIntervalMillis) {
+                        persistedAt = receivedAtMs
                         val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
                         launch(hub.tokenStore.ioDispatcher) {
                             try {
-                                hub.tokenStore.updateEnvironmentHeartbeat(receivingSession.environmentId, heartbeatInstant)
+                                if (!hub.tokenStore.updateEnvironmentHeartbeat(
+                                        receivingSession.environmentId, heartbeatInstant, receivingSession.generation,
+                                    )
+                                ) {
+                                    hub.detachSession(receivingSession, DisconnectReason.GenerationSuperseded)
+                                }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
@@ -971,7 +993,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     }
 }
 
-private fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCallState = when (outcome) {
+internal fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCallState = when (outcome) {
     is EnvironmentCallOutcome.Succeeded -> RemoteCallState.Succeeded(outcome.result)
     is EnvironmentCallOutcome.ToolError -> RemoteCallState.FailedToolError(
         outcome.message.protectEnvironmentDiagnostic(),

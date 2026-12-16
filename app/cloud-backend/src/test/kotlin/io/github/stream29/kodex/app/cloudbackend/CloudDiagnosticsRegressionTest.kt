@@ -101,9 +101,16 @@ class CloudDiagnosticsRegressionTest {
 
     @Test
     fun businessHttpAndStreamsKeepRootCauseAndRequestId() = runBlocking {
+        withIsolatedRedisNamespaces(prefix = "diagnostic-mux") { redis, ns ->
+            CloudSubscriptionMultiplexer(redis, ns.commandAdmissionNamespace).use { mux ->
+                verifyHttpAndStreamDiagnostics(mux)
+            }
+        }
+    }
+
+    private suspend fun verifyHttpAndStreamDiagnostics(mux: CloudSubscriptionMultiplexer) {
         val owner = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val subscriptions = CloudBusinessSubscriptions(owner, CloudBackendServerConfig())
-        val mux = CloudSubscriptionMultiplexer()
         val identity = CloudBusinessIdentity(BusinessCaller.OperatorBearer,
             BusinessCredential(BusinessCredentialKey.Device("fixture"), "fixture", null) { true })
         val unary = GlobalBusinessRoutes.getSettings
@@ -122,7 +129,8 @@ class CloudDiagnosticsRegressionTest {
             routing {
                 installCloudBusinessRoutes(
                     authentication = { identity }, subscriptions = subscriptions,
-                    commandAdmission = { }, access = { error("No access operations expected") }, observe = {},
+                    commandAdmission = { error("The diagnostic fixture is read-only") },
+                    access = { error("No access operations expected") }, observe = {},
                 ) {
                     unary(unary) { _, _ ->
                         throw BusinessRejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied,
@@ -223,13 +231,18 @@ class CloudDiagnosticsRegressionTest {
             capture.stop()
             server.stop(100, 1_000)
             subscriptions.stop()
-            mux.close()
             owner.cancel()
         }
     }
 
     @Test
-    fun cliRouteUnexpectedFailureRedactsCredentialsInErrorLog() = testApplication {
+    fun cliRouteUnexpectedFailureRedactsCredentialsInErrorLog() = runBlocking {
+        withIsolatedRedisNamespaces(prefix = "diagnostic-cli") { redis, ns ->
+            verifyCliDiagnostics(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
+        }
+    }
+
+    private fun verifyCliDiagnostics(registry: AgentCliCredentialRegistry) = testApplication {
         val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)
             .getLogger("io.github.stream29.kodex.app.cloudbackend.cli.core")
         val capture = ListAppender<ILoggingEvent>().apply { start() }
@@ -249,7 +262,7 @@ class CloudDiagnosticsRegressionTest {
                 protocolVersion = TestBusinessProtocolVersion,
                 config = config,
                 proxies = validateTransportConfig(config),
-                agentCli = AgentCliCredentialRegistry(),
+                agentCli = registry,
                 resolvePrincipal = {
                     AuthenticatedPrincipal(
                         tokenId = "op-token-id",

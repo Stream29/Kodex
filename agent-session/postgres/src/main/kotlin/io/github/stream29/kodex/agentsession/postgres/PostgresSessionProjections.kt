@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archi
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.unarchiveRootSession
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
@@ -74,41 +73,6 @@ internal class PostgresSessionProjections(
                 .single().toPostgresSessionCatalogRow()
         }
         return toEntry(row, runningAgents(listOf(rootAgentId)))
-    }
-
-    suspend fun listSessionGroups(): List<StoredSessionGroup> {
-        val running = runningAgents()
-        val heads = database.suspendTransaction(dispatcher) {
-            requireOpen()
-            readSessionGroupHeads(running)
-        }
-        return heads.map { row ->
-            StoredSessionGroup(
-                cwd = row.cwd,
-                latestUpdatedAt = row.latestUpdatedAt,
-                hasRunning = row.hasRunning,
-                hasUnarchived = row.hasUnarchived,
-                hasError = row.hasError,
-                partitions = row.partitions,
-            )
-        }
-    }
-
-    suspend fun groupFingerprint(cwd: AgentCwd): Pair<Long, Long> {
-        val running = runningAgents()
-        return database.suspendTransaction(dispatcher) {
-            requireOpen()
-            readSessionGroupFingerprint(cwd, running)
-        }
-    }
-
-    suspend fun listSessionsInGroup(cwd: AgentCwd, includeArchived: Boolean, limit: Int?): StoredSessionGroupPage {
-        val page = database.suspendTransaction(dispatcher) {
-            requireOpen()
-            readSessionGroupPage(cwd, includeArchived, limit)
-        }
-        val running = runningAgents()
-        return StoredSessionGroupPage(page.entries.map { toEntry(it, running) }, page.hiddenCount)
     }
 
     suspend fun runningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =

@@ -1,24 +1,26 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -46,10 +48,14 @@ import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import org.w3c.dom.HTMLElement
+import org.w3c.dom.events.Event
+import org.w3c.dom.events.KeyboardEvent
 import kotlin.math.ceil
 
 @Composable
@@ -68,6 +74,11 @@ public actual fun ComposeApplicationScreen(
         }
     }
 }
+
+internal fun Modifier.workspaceBackground(occluded: Boolean, focused: MutableState<Boolean>): Modifier =
+    onFocusChanged { focused.value = it.hasFocus }
+        .focusProperties { if (occluded) onEnter = { cancelFocusChange() } }
+        .focusGroup()
 
 @Composable
 private fun GraphicalApplication(
@@ -91,6 +102,7 @@ private fun GraphicalApplication(
     val previewFile = previewState as? WorkspacePreviewState.File
     val htmlBundle = (previewFile?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
     val htmlPlacement = remember { WorkspaceHtmlPlacement() }
+    val mermaidCache = rememberMermaidCache()
     val environments = if (workspaceAvailable) viewModel.newSession.environments.collectAsState().value else emptyList()
     val filesEnvironment = environments.firstOrNull { it.environmentId.value == filesState?.location?.environmentId }
     val previewEnvironment = environments.firstOrNull { it.environmentId.value == previewFile?.target?.environmentId }
@@ -178,9 +190,10 @@ private fun GraphicalApplication(
     val historySubagentNavigation = rememberApplicationHistorySubagentNavigation(viewModel, frame, onOperationFailure)
     val overlayBack = remember { InSceneOverlayBack() }
     val touchContextMenu = remember { TouchContextMenuCoordinator() }
-    var workspaceHasFocus by remember { mutableStateOf(false) }
+    val scene = LocalSceneFocusScope.current
     Surface(Modifier.fillMaxSize()) {
         CompositionLocalProvider(
+            LocalMermaidCache provides mermaidCache,
             LocalSidebarFocusRestoreAllowed provides {
                 overlays.menu == null && viewModel.popup.value == ApplicationPopupState.Closed
             },
@@ -191,8 +204,7 @@ private fun GraphicalApplication(
         ) {
         Box(Modifier.fillMaxSize().touchContextMenuRoot(touchContextMenu)) {
             Column(
-                Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent)
-                    .onFocusChanged { workspaceHasFocus = it.hasFocus }.focusGroup(),
+                Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent),
             ) {
                 WorkspaceTopBar({ openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } }) { tabMaximum ->
                     ApplicationTabBarContent(
@@ -257,6 +269,14 @@ private fun GraphicalApplication(
                     val previewShown = rightShown && rightTool == ToolWindowId.Preview
                     val htmlPreviewShown = previewShown && previewFile?.documentMode == DocumentPreviewMode.Render && htmlBundle != null
                     val enlargedHtml = htmlPreviewShown && previewFile.expandedInApp
+                    val tab = frame.navigation.selectedTab
+                    var mermaid by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
+                        mutableStateOf<EnlargedMermaid?>(null)
+                    }
+                    val activeEnlarged: EnlargedPreview? = if (enlargedHtml) EnlargedHtml else mermaid
+                    val hasEnlargedPreview = activeEnlarged != null
+                    val workspaceFocused = remember { mutableStateOf(false) }
+                    val pageFocused = remember { mutableStateOf(false) }
                     // The button is remounted at a different call site when the preview moves.
                     val previewFocusPending = remember(preview, previewFile?.target, htmlPreviewShown) {
                         mutableStateOf(false)
@@ -279,13 +299,14 @@ private fun GraphicalApplication(
                     val layout = allocateDockedSidebars(space, requests, layoutHistory.previous)
                     SideEffect { layoutHistory.previous = layout }
                     val overlaysUncovered = frame.popup == ApplicationPopupState.Closed && overlays.menu == null
-                    val resizeEnabled = overlaysUncovered && !enlargedHtml && !isUiEditorObscured()
+                    val resizeEnabled = overlaysUncovered && !hasEnlargedPreview && !isUiEditorObscured()
                     val leftPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val rightPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val leftPixels = leftPreview.value ?: layout.left
                     val rightPixels = rightPreview.value ?: layout.right
                     fun resizeAllowed(): Boolean =
-                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
+                        !hasEnlargedPreview && mermaid == null &&
+                            viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
                             sidebarSettings.requestedWidths.value == requests &&
                             sidebarSettings.state.value.let {
                                 it.activeLeft == configuration.activeLeft && it.activeRight == configuration.activeRight
@@ -316,6 +337,7 @@ private fun GraphicalApplication(
                         collapse(side)
                     }
                     fun togglePreviewExpansion() {
+                        if (mermaid != null) return
                         val model = preview ?: return
                         val current = model.state.value as? WorkspacePreviewState.File ?: return
                         if (current.target != previewFile?.target || current.expandedInApp != enlargedHtml ||
@@ -324,19 +346,71 @@ private fun GraphicalApplication(
                         model.toggleExpanded()
                         previewFocusPending.value = true
                     }
+                    val modalCovered = scene?.isTop == false
+                    fun stillCurrent(): Boolean = viewModel.navigation.value.selectedTab === tab &&
+                        viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null && scene?.isTop != false
+                    var restore by remember(GraphicalRootOwnerKey(tab), enlargedHtml) {
+                        mutableStateOf<Pair<EnlargedMermaid, HTMLElement>?>(null)
+                    }
+                    fun enlarge(source: String, requester: FocusRequester, fromPreview: Boolean) {
+                        if (!stillCurrent() || hasEnlargedPreview || mermaid != null) return
+                        val file = preview?.state?.value as? WorkspacePreviewState.File
+                        if (previewShown && file?.expandedInApp == true && file.documentMode == DocumentPreviewMode.Render &&
+                            file.htmlBundleState is WorkspaceHtmlBundleState.Loaded
+                        ) return
+                        val previewOrigin = if (fromPreview) {
+                            if (!previewShown || previewFile == null || preview == null || file == null) return
+                            if (file.target != previewFile.target || file.documentMode != DocumentPreviewMode.Render ||
+                                file.loadState !== previewFile.loadState) return
+                            MermaidPreviewOrigin(previewFile.target, preview.activationRequests.value)
+                        } else null
+                        restore = null
+                        mermaid = EnlargedMermaid(source, requester, previewOrigin)
+                    }
+                    fun closeViewer(viewer: EnlargedMermaid) {
+                        if (mermaid !== viewer || !stillCurrent()) return
+                        viewer.dismiss()
+                        mermaid = null
+                        restore = workspaceFocusHost()?.let { viewer to it }
+                    }
+                    LaunchedEffect(restore) {
+                        val pending = restore ?: return@LaunchedEffect
+                        withFrameNanos { }
+                        if (restore !== pending) return@LaunchedEffect
+                        restore = null
+                        // A new Compose target can own the very same canvas after the viewer detaches.
+                        val (returning, host) = pending
+                        if (!stillCurrent() || mermaid != null || scene?.hasFocus == true || workspaceFocusHost() !== host) {
+                            return@LaunchedEffect
+                        }
+                        val origin = returning.previewOrigin
+                        if (origin != null) {
+                            val file = preview?.state?.value as? WorkspacePreviewState.File
+                            if (!origin.isCurrent(file, preview?.activationRequests?.value)) return@LaunchedEffect
+                        }
+                        val focused = try { returning.origin.requestFocus() } catch (_: IllegalStateException) { false }
+                        if (!focused) {
+                            if (origin != null) focusRail(ToolWindowSide.Right, ToolWindowId.Preview)
+                            else if (!composerFocus.requestFocus()) focusRail(ToolWindowSide.Left)
+                        }
+                    }
                     val previewPanel: @Composable () -> Unit = {
                         if (preview != null) {
-                            WorkspacePreviewPane(
-                                previewState, preview, htmlPlacement, previewEnvironment?.displayName,
-                                onCollapse = {
-                                    if (enlargedHtml) togglePreviewExpansion()
-                                    else collapsePanel(ToolWindowSide.Right)
-                                },
-                                onToggleExpanded = ::togglePreviewExpansion,
-                                focusExpansionButton = overlaysUncovered &&
-                                    (previewFocusPending.value || enlargedHtml && !workspaceHasFocus),
-                                onExpansionButtonFocused = { previewFocusPending.value = false },
-                            )
+                            CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
+                                enlarge(source, requester, true)
+                            }) {
+                                WorkspacePreviewPane(
+                                    previewState, preview, htmlPlacement, previewEnvironment?.displayName,
+                                    onCollapse = {
+                                        if (enlargedHtml) togglePreviewExpansion()
+                                        else collapsePanel(ToolWindowSide.Right)
+                                    },
+                                    onToggleExpanded = ::togglePreviewExpansion,
+                                    focusExpansionButton = activeEnlarged !is EnlargedMermaid && overlaysUncovered && !modalCovered &&
+                                        (previewFocusPending.value || enlargedHtml && (workspaceFocused.value || scene?.hasFocus != true)),
+                                    onExpansionButtonFocused = { previewFocusPending.value = false },
+                                )
+                            }
                         } else {
                             WorkspacePaneMessage("Preview unavailable.")
                         }
@@ -482,6 +556,7 @@ private fun GraphicalApplication(
                             }
                         }
                     }
+                    Box(Modifier.fillMaxSize().workspaceBackground(hasEnlargedPreview, workspaceFocused)) {
                     Row(Modifier.fillMaxSize()) {
                         ComposeToolWindowRail(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
@@ -502,6 +577,7 @@ private fun GraphicalApplication(
                             }
                         }
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
+                            Box(Modifier.fillMaxSize().workspaceBackground(drawerSide != null, pageFocused)) {
                             ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
                                 newSession = { draft, submit ->
@@ -562,34 +638,39 @@ private fun GraphicalApplication(
                                                     Text(label, maxLines = 1)
                                                 }
                                             }
-                                        WithWorkspaceConversationPreview(viewModel, selected, agent, environments) {
-                                            AgentPageContent(
-                                                agent, currentNewLineKey, renderer,
-                                                {
-                                                    if (agent.coreSync.value == AgentCoreSyncState.Ready) {
-                                                        actions.browseAgentWorkingDirectory(pageTarget)
-                                                    }
-                                                },
-                                                { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
-                                            )
+                                        CompositionLocalProvider(LocalEnlargeMermaid provides { source, requester ->
+                                            enlarge(source, requester, false)
+                                        }) {
+                                            WithWorkspaceConversationPreview(viewModel, selected, agent, environments) {
+                                                AgentPageContent(
+                                                    agent, currentNewLineKey, renderer,
+                                                    {
+                                                        if (agent.coreSync.value == AgentCoreSyncState.Ready) {
+                                                            actions.browseAgentWorkingDirectory(pageTarget)
+                                                        }
+                                                    },
+                                                    { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
+                                                )
+                                            }
                                         }
                                         }
                                     }, status = { detail, onRetry ->
                                         val lifecycle = frame.navigation.selectedTab?.lifecycle?.collectAsState()?.value
                                         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
                                             if (lifecycle is PersistedSessionLifecycleState.Failed) {
-                                                SelectionContainer { Text(detail, color = MaterialTheme.colorScheme.error) }
+                                                KodexSelectionContainer { Text(detail, color = MaterialTheme.colorScheme.error) }
                                             } else {
                                                 Text(detail)
                                             }
                                             if (onRetry != null) {
                                                 val (focus, border) = kodexFocusBorder(tone = FocusRingTone.OnPrimary)
-                                                Button(onClick = onRetry, modifier = focus, border = border) { Text("Retry") }
+                                                Button(onClick = onRetry, modifier = focus.sceneFocusAnchor(), border = border) { Text("Retry") }
                                             }
                                         }
                                     })
                                 },
                             )
+                            }
                             if (drawerSide != null) {
                                 val isLeft = drawerSide == ToolWindowSide.Left
                                 val columns = if (isLeft) configuration.leftWidth else configuration.rightWidth
@@ -597,24 +678,30 @@ private fun GraphicalApplication(
                                 val drawerWidth = (columns * columnPixels)
                                     .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
                                 UiEditorOverlay {
-                                    val enabled = !isUiEditorObscured() && !enlargedHtml && overlaysUncovered
+                                    val enabled = !isUiEditorObscured() && !hasEnlargedPreview && overlaysUncovered
                                     overlayBack.Handler(
                                         enabled = enabled,
                                         onClose = { collapsePanel(drawerSide) },
                                     )
-                                    val dismissFocus = remember { FocusRequester() }
-                                    // A Canvas with no focused Compose child bypasses onKeyEvent.
-                                    LaunchedEffect(enabled, workspaceHasFocus) {
-                                        if (enabled && !workspaceHasFocus) {
+                                    val active = if (isLeft) configuration.activeLeft else configuration.activeRight
+                                    fun shouldTransfer() = enabled && restore == null && mermaid == null &&
+                                        stillCurrent() && (pageFocused.value || scene?.hasFocus != true)
+                                    val transfer = shouldTransfer()
+                                    LaunchedEffect(transfer, drawerSide, active) {
+                                        if (transfer) {
                                             withFrameNanos { }
-                                            dismissFocus.requestFocus()
+                                            if (shouldTransfer()) {
+                                                focusRail(drawerSide, active)
+                                            }
                                         }
                                     }
                                     Box(
                                         Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f))
-                                            .focusRequester(dismissFocus)
-                                            .clickable(onClickLabel = "Dismiss sidebar") { collapsePanel(drawerSide) }
-                                            .semantics { contentDescription = "Dismiss sidebar" },
+                                            .pointerInput(drawerSide) { detectTapGestures { collapsePanel(drawerSide) } }
+                                            .semantics {
+                                                contentDescription = "Dismiss sidebar"
+                                                onClick { collapsePanel(drawerSide); true }
+                                            },
                                     )
                                     Surface(
                                         Modifier.align(if (isLeft) Alignment.CenterStart else Alignment.CenterEnd)
@@ -662,19 +749,32 @@ private fun GraphicalApplication(
                     if (rightDocked) Splitter(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
-                    if (enlargedHtml && preview != null) {
+                    }
+                    if (activeEnlarged != null) {
                         // A Drawer introduced by a viewport resize still belongs below the preview.
                         key(drawerSide != null) {
                             UiEditorOverlay {
+                                val enabled = !isUiEditorObscured() && overlaysUncovered && !modalCovered
+                                val close: () -> Unit = {
+                                    when (activeEnlarged) {
+                                        EnlargedHtml -> togglePreviewExpansion()
+                                        is EnlargedMermaid -> closeViewer(activeEnlarged)
+                                    }
+                                }
                                 overlayBack.Handler(
-                                    enabled = !isUiEditorObscured() && overlaysUncovered,
-                                    onClose = ::togglePreviewExpansion,
+                                    enabled = enabled,
+                                    onClose = close,
                                 )
                                 Surface(
-                                    Modifier.matchParentSize().zIndex(2f)
-                                        .clickable(interactionSource = null, indication = null, onClick = {}),
+                                    // The non-clickable Material surface intercepts background hits.
+                                    Modifier.matchParentSize().zIndex(2f),
                                     color = MaterialTheme.colorScheme.surfaceContainer,
-                                ) { previewPanel() }
+                                ) {
+                                    when (activeEnlarged) {
+                                        EnlargedHtml -> previewPanel()
+                                        is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close)
+                                    }
+                                }
                             }
                         }
                     }
@@ -685,9 +785,15 @@ private fun GraphicalApplication(
                                 title = workspaceFileName(previewFile.target.path),
                                 placement = htmlPlacement,
                                 visible = rightShown && rightTool == ToolWindowId.Preview &&
+                                    activeEnlarged !is EnlargedMermaid &&
                                     previewFile.documentMode == DocumentPreviewMode.Render &&
                                     frame.popup == ApplicationPopupState.Closed && overlays.menu == null,
                             )
+                        }
+                    }
+                    if (activeEnlarged is EnlargedMermaid) {
+                        MermaidViewerFrame(activeEnlarged, htmlPlacement.workspaceOrigin, overlaysUncovered && !modalCovered) {
+                            closeViewer(activeEnlarged)
                         }
                     }
                 }
@@ -771,8 +877,21 @@ private class InSceneOverlayBack {
         )
         DisposableEffect(enabled) {
             val registration: () -> Unit = { latestClose() }
-            if (enabled) close = registration
-            onDispose { if (close === registration) close = null }
+            // Wasm's public KeyEvent omits repeat and IME flags. Suppress these before Canvas
+            // dispatch so holding Escape after leaving a focused iframe cannot also pop a drawer.
+            val filter: (Event) -> Unit = { event ->
+                if (event is KeyboardEvent && event.key == "Escape" &&
+                    (event.repeat || event.isComposing || event.keyCode == 229) && isWorkspaceCanvasKey(event)
+                ) event.stopPropagation()
+            }
+            if (enabled) {
+                close = registration
+                window.addEventListener("keydown", filter, true)
+            }
+            onDispose {
+                if (close === registration) close = null
+                if (enabled) window.removeEventListener("keydown", filter, true)
+            }
         }
     }
 

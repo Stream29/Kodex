@@ -1,26 +1,10 @@
 package io.github.stream29.kodex.agentcontext.contract
 
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
-import kotlinx.io.files.Path
 import kotlinx.serialization.Serializable
 
-/**
- * Minimal application-wide settings required to resolve Agent context.
- *
- * A frontend or backend settings model may implement this interface without
- * exposing its concrete type or unrelated settings to AgentState.
- *
- * @property agentsHome Root directory used for Agents-level AGENTS and skills.
- * @property kodexHome Kodex-owned application data directory used for its
- * AGENTS and skills. This is distinct from the external Codex data source.
- */
+/** Source selection is shared; the bound daemon resolves all directories. */
 public interface AgentContextSettings {
-    public val agentsHome: Path
-
-    public val kodexHome: Path
-
-    public val codexHome: Path
-
     public val sources: AgentContextSourceSettings
 }
 
@@ -58,20 +42,23 @@ public data class RemoteContextDocument(
     public val content: String,
 )
 
-/** Result of a fresh daemon context scan. Invalid paths and scan limits remain errors. */
+/** A bounded scan can omit files independently of the working directory's availability. */
 public sealed interface RemoteContextScan {
     /** Registered environment name and configured path, if displayable. */
     public val qualifiedCwd: QualifiedCwd?
+    public val truncated: Boolean get() = false
 
     public data class Available(
         public val documents: List<RemoteContextDocument>,
         override val qualifiedCwd: QualifiedCwd? = null,
+        override val truncated: Boolean = false,
     ) : RemoteContextScan
 
     /** The daemon is reachable, but the configured path is missing or is not a directory. */
     public data class WorkingDirectoryMissing(
         public val userDocuments: List<RemoteContextDocument>,
         override val qualifiedCwd: QualifiedCwd?,
+        override val truncated: Boolean = false,
     ) : RemoteContextScan
 
     public data class Offline(

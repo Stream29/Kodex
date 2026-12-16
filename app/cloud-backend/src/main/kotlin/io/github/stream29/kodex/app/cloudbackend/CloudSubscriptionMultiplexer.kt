@@ -23,7 +23,6 @@ import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
@@ -35,18 +34,17 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.RoutingCall
 import io.ktor.utils.io.ByteWriteChannel
 import io.lettuce.core.ScriptOutputType
-import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
@@ -57,8 +55,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -184,50 +180,18 @@ internal data class RedisDesiredSnapshot(
 )
 
 internal class CloudSubscriptionMultiplexer(
-    private val sharedRedis: SharedRedisClient? = null,
-    private val namespace: String = "default",
+    private val sharedRedis: SharedRedisClient,
+    private val namespace: String,
     private val streamTtlMs: Long = DefaultStreamRedisTtlMs,
     private val ttlRefreshInterval: Duration = DefaultStreamRedisRefreshInterval,
 ) : AutoCloseable {
-    private val closed = AtomicBoolean(false)
-    private val localSessions = ConcurrentHashMap<SubscriptionStreamRef, LocalMultiplexedSession>()
-    private val redisLock = Mutex()
-    private val resourceLock = Any()
-    @Volatile private var redisConn: StatefulRedisConnection<String, String>? = null
-    @Volatile private var pubSubBus: RedisPubSubBus? = null
+    private val stopped = Job()
 
     private fun streamKey(ref: SubscriptionStreamRef): String = "$SubscriptionMuxRedisRoot:$namespace:stream:${ref.value}"
     private fun wakeupChannel(ref: SubscriptionStreamRef): String = "$SubscriptionMuxRedisRoot:$namespace:wakeup:${ref.value}"
 
-    private suspend fun conn(): StatefulRedisConnection<String, String> {
-        check(!closed.get())
-        return redisConn?.takeIf { it.isOpen } ?: redisLock.withLock {
-            check(!closed.get())
-            redisConn?.takeIf { it.isOpen } ?: checkNotNull(sharedRedis).connectStrings().also { connection ->
-                synchronized(resourceLock) {
-                    if (closed.get()) {
-                        connection.closeAsync()
-                        error("Subscription multiplexer is closed")
-                    }
-                    redisConn = connection
-                }
-            }
-        }
-    }
-
-    private fun bus(): RedisPubSubBus = synchronized(resourceLock) {
-        check(!closed.get())
-        pubSubBus ?: RedisPubSubBus(checkNotNull(sharedRedis)).also { pubSubBus = it }
-    }
-
     override fun close() {
-        synchronized(resourceLock) {
-            if (!closed.compareAndSet(false, true)) return
-            pubSubBus?.let { runCatching { it.close() } }
-            pubSubBus = null
-            redisConn?.let { runCatching { it.closeAsync() } }
-            redisConn = null
-        }
+        stopped.complete()
     }
 
     suspend fun updateStream(
@@ -235,14 +199,8 @@ internal class CloudSubscriptionMultiplexer(
         ref: SubscriptionStreamRef,
         request: UpdateSubscriptionStreamRequest,
     ) {
-        if (closed.get()) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        if (!stopped.isActive) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         val callerCred = credentialDigest(checkNotNull(callerIdentity.credential).key)
-        if (sharedRedis == null) {
-            val local = localSessions[ref] ?: rejectBusiness(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
-            if (local.credentialDigest != callerCred) rejectBusiness(BusinessErrorCode.FORBIDDEN)
-            local.applyInMemoryUpdate(request)
-            return
-        }
 
         val argv = buildList {
             val unsubIds = request.unsubscribe.distinct()
@@ -261,7 +219,7 @@ internal class CloudSubscriptionMultiplexer(
 
         val code = try {
             withTimeoutOrNull(5.seconds) {
-                conn().evalLuaScript<String, String, Long>(
+                sharedRedis.connectStrings().evalLuaScript<String, String, Long>(
                     updateStreamLua,
                     ScriptOutputType.INTEGER,
                     arrayOf(streamKey(ref)),
@@ -275,7 +233,7 @@ internal class CloudSubscriptionMultiplexer(
         } ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Subscription state update returned no Redis receipt within 5s.")
 
         when (code) {
-            1L, 0L -> localSessions[ref]?.reconcileFromRedis { loadRedisDesired(ref) }
+            1L, 0L -> Unit
             -1L -> rejectBusiness(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
             -2L -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
             -3L -> rejectBusiness(BusinessErrorCode.BUSY)
@@ -297,7 +255,7 @@ internal class CloudSubscriptionMultiplexer(
         lookupStreamById: (String) -> RegisteredBusinessStream<*, *, *>?,
     ) = call.withClientDisconnectCancellation {
         coroutineScope {
-        if (closed.get()) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        if (!stopped.isActive) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         val idle = checkNotNull(spec.budget.streamIdleTimeout)
         val streamRef = nextSubscriptionStreamRef()
         val credDigest = credentialDigest(checkNotNull(context.identity.credential).key)
@@ -324,101 +282,93 @@ internal class CloudSubscriptionMultiplexer(
             context = context,
             lookupStreamById = lookupStreamById,
             sendFrame = { outbound.send(encodePacket(it)) },
-            onSubCompletedInRedis = if (sharedRedis != null) { subId ->
-                withContext(NonCancellable) {
-                    runCatching {
-                        withTimeoutOrNull(2.seconds) {
-                            conn().async().hdel(streamKey(streamRef), "sub:$subId").awaitRedisCancellable()
-                        }
+            onSubCompletedInRedis = { subId ->
+                try {
+                    val removed = withTimeoutOrNull(2.seconds) {
+                        sharedRedis.connectStrings().async().hdel(streamKey(streamRef), "sub:$subId").awaitRedisCancellable()
                     }
+                    if (removed == null) muxLogger.warn { "Removing a completed subscription timed out." }
+                } catch (failure: Exception) {
+                    muxLogger.warn(failure) { "Could not remove a completed subscription." }
                 }
-            } else null,
+            },
         )
 
         val openedFrame = reservePacket(encodePacket(SubscriptionStreamFrame.Opened(streamRef)))
-        localSessions[streamRef] = session
         var wakeupJob: Job? = null
         var ttlRefreshJob: Job? = null
         try {
-            if (sharedRedis != null) {
-                val maxInitialSub = initialRequest.subscriptions.maxOfOrNull { it.subId } ?: 0L
-                val createArgs = buildList {
-                    add(credDigest)
-                    add(maxInitialSub.toString())
-                    add(streamTtlMs.toString())
-                    for (item in initialRequest.subscriptions) {
-                        add(item.subId.toString())
-                        add(BusinessJson.encode(BusinessSubscriptionItem.serializer(), item))
-                    }
-                }.toTypedArray()
-                val created = try {
-                    withTimeoutOrNull(observation.remaining(spec.wait)) {
-                        conn().evalLuaScript<String, String, Long>(
-                            createStreamLua,
-                            ScriptOutputType.INTEGER,
-                            arrayOf(streamKey(streamRef)),
-                            createArgs,
-                        )
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Could not create subscription state in Redis.", failure)
+            val createArgs = buildList {
+                add(credDigest)
+                add((initialRequest.subscriptions.maxOfOrNull { it.subId } ?: 0L).toString())
+                add(streamTtlMs.toString())
+                for (item in initialRequest.subscriptions) {
+                    add(item.subId.toString())
+                    add(BusinessJson.encode(BusinessSubscriptionItem.serializer(), item))
                 }
-                if (created != 1L) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Redis did not confirm subscription state creation.")
+            }.toTypedArray()
+            val created = try {
+                withTimeoutOrNull(observation.remaining(spec.wait)) {
+                    sharedRedis.connectStrings().evalLuaScript<String, String, Long>(
+                        createStreamLua,
+                        ScriptOutputType.INTEGER,
+                        arrayOf(streamKey(streamRef)),
+                        createArgs,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Could not create subscription state in Redis.", failure)
+            }
+            if (created != 1L) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Redis did not confirm subscription state creation.")
 
-                val readyGate = CompletableDeferred<Boolean>()
-                wakeupJob = launch {
-                    bus().withSubscription(
-                        channelName = wakeupChannel(streamRef),
-                        capacity = 64,
-                        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-                    ) { events ->
-                        // Listen before loading so no update can fall between the snapshot and subscription.
-                        val ready = session.reconcileFromRedis { loadRedisDesired(streamRef) }
-                        readyGate.complete(ready)
-                        if (!ready) return@withSubscription
-                        for (ignored in events) {
-                            if (!session.reconcileFromRedis { loadRedisDesired(streamRef) }) {
-                                redisStreamMissing()
-                                break
-                            }
-                        }
-                    }
-                }
-                when (withTimeoutOrNull(observation.remaining(spec.wait)) { readyGate.await() }) {
-                    null -> throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
-                    false -> rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-                    true -> Unit
-                }
-                ttlRefreshJob = launch {
-                    while (isActive) {
-                        delay(ttlRefreshInterval)
-                        val refreshed = try {
-                            withTimeoutOrNull(2.seconds) {
-                                conn().async().pexpire(streamKey(streamRef), streamTtlMs).awaitRedisCancellable()
-                            }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            muxLogger.debug(failure) { "Subscription state TTL refresh failed." }
-                            null
-                        }
-                        // A lost receipt is not proof of expiry. An authoritative miss is.
-                        if (refreshed == false) {
+            val readyGate = CompletableDeferred<Boolean>()
+            wakeupJob = launch {
+                sharedRedis.bus.withSubscription(wakeupChannel(streamRef), capacity = 1, until = stopped) { events ->
+                    // Both local and remote writers publish a hint; only the hash defines the desired state.
+                    val ready = stopped.isActive && session.reconcileFromRedis { loadRedisDesired(streamRef) }
+                    readyGate.complete(ready)
+                    if (!ready) return@withSubscription
+                    for (ignored in events) {
+                        if (!session.reconcileFromRedis { loadRedisDesired(streamRef) }) {
                             redisStreamMissing()
                             break
                         }
                     }
+                    redisStateLost.complete(BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Subscription listener stopped."))
                 }
-            } else {
-                session.initializeInMemory(initialRequest.subscriptions)
+            }
+            when (withTimeoutOrNull(observation.remaining(spec.wait)) { readyGate.await() }) {
+                null -> throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+                false -> rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                true -> Unit
+            }
+            ttlRefreshJob = launch {
+                while (isActive) {
+                    delay(ttlRefreshInterval)
+                    val refreshed = try {
+                        withTimeoutOrNull(2.seconds) {
+                            sharedRedis.connectStrings().async().pexpire(streamKey(streamRef), streamTtlMs).awaitRedisCancellable()
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        muxLogger.debug(failure) { "Subscription state TTL refresh failed." }
+                        null
+                    }
+                    // A lost receipt is not proof of expiry. Reconcile lost hints on the same timer.
+                    if (refreshed == false || (refreshed == true && !session.reconcileFromRedis { loadRedisDesired(streamRef) })) {
+                        redisStreamMissing()
+                        break
+                    }
+                }
             }
 
             if (observation.remaining(spec.wait) == Duration.ZERO) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             lease.ensureActive()
             call.response.header("X-Accel-Buffering", "no")
-            observation.observeTransport(call)
+            observation.observeTransport(call, coroutineContext.job)
             var pendingOpened: BusinessFrame? = openedFrame
             call.respond(object : OutgoingContent.WriteChannelContent() {
                 override val contentType: ContentType = ContentType.parse(BusinessSseContentType)
@@ -521,18 +471,18 @@ internal class CloudSubscriptionMultiplexer(
             })
         } finally {
             withContext(NonCancellable) {
-                localSessions.remove(streamRef)
                 ttlRefreshJob?.cancel()
                 wakeupJob?.cancel()
                 session.closeAll()
                 outbound.cancel()
                 openedFrame.close()
-                if (sharedRedis != null) {
-                    runCatching {
-                        withTimeoutOrNull(2.seconds) {
-                            conn().async().unlink(streamKey(streamRef)).awaitRedisCancellable()
-                        }
+                try {
+                    val removed = withTimeoutOrNull(2.seconds) {
+                        sharedRedis.connectStrings().async().unlink(streamKey(streamRef)).awaitRedisCancellable()
                     }
+                    if (removed == null) muxLogger.warn { "Subscription cleanup timed out; Redis TTL will expire the stream." }
+                } catch (failure: Exception) {
+                    muxLogger.warn(failure) { "Subscription cleanup failed; Redis TTL will expire the stream." }
                 }
             }
         }
@@ -542,7 +492,7 @@ internal class CloudSubscriptionMultiplexer(
     private suspend fun loadRedisDesired(ref: SubscriptionStreamRef): RedisDesiredSnapshot? {
         val raw = try {
             withTimeoutOrNull(3.seconds) {
-                conn().async().hgetall(streamKey(ref)).awaitRedisCancellable()
+                sharedRedis.connectStrings().async().hgetall(streamKey(ref)).awaitRedisCancellable()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -580,50 +530,9 @@ internal class LocalMultiplexedSession(
     private val mutex = Mutex()
     private val desired = LinkedHashMap<Long, BusinessSubscriptionItem>()
     private val activeJobs = HashMap<Long, Job>()
-    private var lastRevision: Long = 0L
     private var appliedRedisRevision: Long = -1L
     private var maxSubscribedId: Long = 0L
     private var closed: Boolean = false
-
-    suspend fun initializeInMemory(initial: List<BusinessSubscriptionItem>) {
-        mutex.withLock {
-            if (closed) return
-            for (item in initial) {
-                desired[item.subId] = item
-                if (item.subId > maxSubscribedId) maxSubscribedId = item.subId
-            }
-            reconcileLocked()
-        }
-    }
-
-    suspend fun applyInMemoryUpdate(request: UpdateSubscriptionStreamRequest) {
-        mutex.withLock {
-            if (closed) rejectBusiness(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
-            if (request.revision <= lastRevision) return
-            val next = LinkedHashMap(desired)
-            for (unsubId in request.unsubscribe) {
-                next.remove(unsubId)
-            }
-            var nextMax = maxSubscribedId
-            for (item in request.subscribe) {
-                val existing = next[item.subId]
-                if (existing != null) {
-                    if (existing != item) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-                } else if (item.subId > maxSubscribedId) {
-                    next[item.subId] = item
-                }
-                if (item.subId > nextMax) nextMax = item.subId
-            }
-            if (next.size > BusinessSubscriptionMaxPerStream) {
-                rejectBusiness(BusinessErrorCode.BUSY)
-            }
-            desired.clear()
-            desired.putAll(next)
-            lastRevision = request.revision
-            maxSubscribedId = nextMax
-            reconcileLocked()
-        }
-    }
 
     suspend fun reconcileFromRedis(load: suspend () -> RedisDesiredSnapshot?): Boolean {
         val snapshot = load() ?: return false

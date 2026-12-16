@@ -4,14 +4,14 @@ package io.github.stream29.kodex.cli.auth
 
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.validateConfiguration
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -20,8 +20,6 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.validateExtraModelIds
-import io.github.stream29.kodex.openai.validateModelOverrideRules
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Instant
@@ -51,6 +49,8 @@ public data class StoredProvider(
     public val createdAt: Instant,
     public val updatedAt: Instant,
 ) {
+    override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol, generation=$generation)"
+
     /** Forgetting functor projection dropping all raw tokens and plaintext API keys. */
     public fun toSummary(): ProviderSummary = ProviderSummary(
         id = id,
@@ -91,10 +91,11 @@ public data class StoredProvider(
                     bearerToken = accessToken,
                     chatGptAccountId = resolvedAccountId,
                     accountBaseUrl = defaultChatGptAccountBaseUrl,
+                    protocol = protocol.responsesProtocol,
                 )
             }
         }
-        ProviderProtocol.CodexApi -> {
+        ProviderProtocol.CodexApi, ProviderProtocol.DeepSeekResponses -> {
             val url = baseUrl?.takeIf(String::isNotBlank) ?: return null
             val key = apiKey?.takeIf(String::isNotBlank) ?: return null
             ProviderTarget(
@@ -102,6 +103,7 @@ public data class StoredProvider(
                 bearerToken = key,
                 chatGptAccountId = null,
                 accountBaseUrl = null,
+                protocol = protocol.responsesProtocol,
             )
         }
     }
@@ -118,15 +120,11 @@ public data class StoredProvider(
             is ProviderCompactionStrategy.LocalSummary -> ResponsesCompactionMode.LocalSummary(strategy.summaryModel)
             ProviderCompactionStrategy.Disabled -> ResponsesCompactionMode.Disabled
         }
-        val executionProtocol = when (protocol) {
-            ProviderProtocol.ChatGptOAuth -> ResponsesProviderProtocol.ChatGptOAuth
-            ProviderProtocol.CodexApi -> ResponsesProviderProtocol.CodexApi
-        }
         return ProviderExecutionTarget(
             providerId = id,
             target = target,
             compactionMode = mode,
-            protocol = executionProtocol,
+            modelOverrides = modelOverrides,
         )
     }
 
@@ -157,7 +155,7 @@ public data class StoredProvider(
 
 internal fun maskApiKey(key: String): String {
     val trimmed = key.trim()
-    if (trimmed.length <= 8) return "****"
+    if (trimmed.length <= 10) return "****"
     val prefix = if (trimmed.startsWith("sk-")) trimmed.take(6) else trimmed.take(3)
     return "$prefix…${trimmed.takeLast(4)}"
 }
@@ -171,7 +169,7 @@ public sealed interface ProviderMutationResult {
 }
 
 /**
- * Persistence contract for `cloud_providers` supporting both `ChatGptOAuth` and `CodexApi`
+ * Persistence contract for `cloud_providers` supporting OAuth and API key
  * providers with capability upper-bound enforcement, atomic `generation` CAS, and unique labels.
  */
 public interface ProviderRepository {
@@ -206,8 +204,8 @@ public interface ProviderRepository {
         failedAt: Instant,
     ): StoredProvider?
 
-    public suspend fun upsertCodexApi(
-        request: UpsertCodexApiProviderRequest,
+    public suspend fun upsertApiKey(
+        request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult
 
@@ -219,17 +217,21 @@ public interface ProviderRepository {
     public suspend fun delete(id: String): Boolean
 }
 
-public fun validateProviderCapabilities(
-    protocol: ProviderProtocol,
-    capabilities: Set<ProviderCapability>,
-): String? {
-    if (capabilities.isEmpty()) return "Provider must enable at least one capability."
-    val allowed = protocol.maxCapabilities()
-    val disallowed = capabilities - allowed
-    if (disallowed.isNotEmpty()) {
-        return "Capabilities $disallowed are not supported by protocol $protocol."
+/** Shared post-merge validation for both persistence engines. */
+public fun StoredProvider.validatePatch(request: UpdateProviderRequest): ProviderMutationResult.Invalid? {
+    val caps = request.capabilities ?: capabilities
+    return try {
+        protocol.validateConfiguration(
+            caps,
+            request.compactionStrategy ?: compactionStrategy,
+            if (request.imageModel == null) imageModel else request.imageModel?.value,
+            request.extraModelIds ?: extraModelIds,
+            request.modelOverrides ?: modelOverrides,
+        )
+        null
+    } catch (invalid: IllegalArgumentException) {
+        ProviderMutationResult.Invalid(invalid.message ?: "Invalid provider configuration.")
     }
-    return null
 }
 
 /** In-memory [ProviderRepository] enforcing identical capability, CAS, and label invariants. */
@@ -349,23 +351,17 @@ public class InMemoryProviderRepository : ProviderRepository {
         updated
     }
 
-    override suspend fun upsertCodexApi(
-        request: UpsertCodexApiProviderRequest,
+    override suspend fun upsertApiKey(
+        request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult = mutex.withLock {
-        validateProviderCapabilities(ProviderProtocol.CodexApi, request.capabilities)?.let {
-            return@withLock ProviderMutationResult.Invalid(it)
-        }
-        validateProviderModelConfig(request.extraModelIds, request.modelOverrides)?.let {
-            return@withLock ProviderMutationResult.Invalid(it)
-        }
         val trimmedLabel = request.label.trim()
-        val trimmedBaseUrl = request.baseUrl.trim()
+        val trimmedBaseUrl = request.resolvedBaseUrl
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)
         if (existingId != null) {
             val existing = rows[existingId] ?: return@withLock ProviderMutationResult.NotFound
-            if (existing.protocol != ProviderProtocol.CodexApi) {
-                return@withLock ProviderMutationResult.Invalid("Provider '$existingId' is not a CodexApi provider.")
+            if (existing.protocol != request.protocol) {
+                return@withLock ProviderMutationResult.Invalid("Provider protocol cannot be changed.")
             }
             val expectedGeneration = request.expectedGeneration
                 ?: return@withLock ProviderMutationResult.Invalid("Updating an existing provider requires expectedGeneration.")
@@ -395,7 +391,7 @@ public class InMemoryProviderRepository : ProviderRepository {
             ProviderMutationResult.Success(updated)
         } else {
             val apiKey = request.apiKey?.trim()?.takeIf(String::isNotBlank)
-                ?: return@withLock ProviderMutationResult.Invalid("API key is required when creating a CodexApi provider.")
+                ?: return@withLock ProviderMutationResult.Invalid("API key is required on creation.")
             if (rows.values.any { it.label == trimmedLabel }) {
                 return@withLock ProviderMutationResult.LabelConflict
             }
@@ -403,7 +399,7 @@ public class InMemoryProviderRepository : ProviderRepository {
             val created = StoredProvider(
                 id = newId,
                 label = trimmedLabel,
-                protocol = ProviderProtocol.CodexApi,
+                protocol = request.protocol,
                 capabilities = request.capabilities,
                 compactionStrategy = request.compactionStrategy,
                 baseUrl = trimmedBaseUrl,
@@ -437,14 +433,9 @@ public class InMemoryProviderRepository : ProviderRepository {
             return@withLock ProviderMutationResult.GenerationConflict
         }
         val nextCaps = request.capabilities ?: existing.capabilities
-        validateProviderCapabilities(existing.protocol, nextCaps)?.let {
-            return@withLock ProviderMutationResult.Invalid(it)
-        }
+        existing.validatePatch(request)?.let { return@withLock it }
         val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
         val nextModelOverrides = request.modelOverrides ?: existing.modelOverrides
-        validateProviderModelConfig(nextExtraModelIds, nextModelOverrides)?.let {
-            return@withLock ProviderMutationResult.Invalid(it)
-        }
         val nextLabel = request.label?.trim() ?: existing.label
         if (nextLabel.isBlank()) return@withLock ProviderMutationResult.Invalid("Provider label must not be blank.")
         if (rows.values.any { it.id != existing.id && it.label == nextLabel }) {
@@ -488,11 +479,3 @@ public class InMemoryProviderRepository : ProviderRepository {
         rows.remove(id) != null
     }
 }
-
-public fun validateProviderModelConfig(
-    extraModelIds: List<OpenAiModelId>,
-    modelOverrides: List<ProviderModelOverrideRule>,
-): String? = runCatching {
-    validateExtraModelIds(extraModelIds)
-    validateModelOverrideRules(modelOverrides)
-}.exceptionOrNull()?.message

@@ -87,6 +87,7 @@ val newSessionViewModelTest by testSuite {
                 val child = draft.runtimeConfiguration
                 assertSame(child, draft.runtimeConfiguration)
                 assertSame(global.models, draft.models)
+                page.state.first { it.modelOptions.any { it.value == "selected" } }
                 child.updateModelConfiguration(null, OpenAiModelId("selected"), ReasoningEffort.Max, ServiceTier.Fast)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
                 val changed = page.state.first {
@@ -130,6 +131,7 @@ val newSessionViewModelTest by testSuite {
             try {
                 val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(tmpDir)
+                draft.runtimeConfiguration.state.first { it.providerOptions.any { provider -> provider.models.any { it.model.value == "shared-model" } } }
                 draft.updateModel(OpenAiModelId("shared-model"))
                 global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")

@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentUsagePort
 import io.github.stream29.kodex.acp.backend.AcpShellCommandResult
 import io.github.stream29.kodex.acp.backend.AcpShellExecutionResult
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flatMapLatest
@@ -21,20 +19,14 @@ internal class HubAcpEnvironmentUsagePort(
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeEnvironments() = runtimeBridge.hubs.flatMapLatest { hub ->
         hub?.environments?.map { environments ->
-            environments.map { env ->
-                val generation = hub.activeGeneration(env.environmentId)
-                AcpEnvironmentDescriptor(
-                    env.environmentId.value,
-                    env.displayName,
-                    env.status == EnvironmentStatus.Online && generation != null && generation == env.connectionGeneration,
-                    generation?.value,
-                )
-            }
+            environments.map { it.acpDescriptor() }
         } ?: flowOf(emptyList())
     }
 
     override fun isOnline(environmentId: String): Boolean =
-        runtimeBridge.currentHub()?.activeGeneration(EnvironmentId(environmentId)) != null
+        runtimeBridge.currentHub()?.environments?.value?.any {
+            it.environmentId.value == environmentId && it.connectionGeneration != null
+        } == true
 
     override suspend fun runExecutable(
         environmentId: String,
@@ -45,8 +37,7 @@ internal class HubAcpEnvironmentUsagePort(
         val id = EnvironmentId(environmentId)
         val hub = runtimeBridge.currentHub()
             ?: return AcpShellExecutionResult.EnvironmentOffline("Environment '$environmentId' is offline.")
-        val environment = hub.listEnvironments().firstOrNull { it.environmentId == id }
-        if (environment == null || hub.activeGeneration(id) == null) {
+        if (hub.activeGeneration(id) == null) {
             return AcpShellExecutionResult.EnvironmentOffline("Environment '$environmentId' is offline.")
         }
         val words = listOf(executable) + arguments

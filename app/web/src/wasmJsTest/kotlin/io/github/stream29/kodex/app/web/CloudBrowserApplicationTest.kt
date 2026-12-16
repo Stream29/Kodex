@@ -138,21 +138,17 @@ internal val cloudBrowserApplicationTest by testSuite {
                 // Lose the established body, then reject four consecutive physical G82 opens.
                 // Agent and global observers can retry at different speeds after the tear.
                 disconnectSubscriptionFixture(wire)
-                awaitFixture("show the A54 reconnect warning after the shared G82 tear", 25_000) {
+                awaitFixture("enter Reconnecting without showing a reconnect toast after the shared G82 tear", 25_000) {
                     assertWorkspaceMounted()
                     assertDraftPreserved()
-                    agent.coreSync.value == AgentCoreSyncState.Reconnecting &&
-                        app.toasts.value.any {
-                            "Reconnecting automatically" in it.message && "A54" in it.message &&
-                                "G82" in it.message && "ERR_NETWORK_CHANGED" in it.message
-                        }
+                    agent.coreSync.value == AgentCoreSyncState.Reconnecting
                 }
-                assertFalse(app.toasts.value.any { it.message.contains("Business call failed", ignoreCase = true) })
+                assertTrue(app.toasts.value.isEmpty(), "Recoverable stream disconnects must not show a toast: ${app.toasts.value}")
                 awaitFixture("receive recovered preferences and resubscribe to turn errors", 35_000) {
                     assertWorkspaceMounted()
                     assertDraftPreserved()
                     app.newLineKey.value != CliFixtureInitialKey &&
-                        app.toasts.value.none { "Reconnecting automatically" in it.message } &&
+                        app.toasts.value.isEmpty() &&
                         agent.coreSync.value == AgentCoreSyncState.Ready &&
                         subscriptionFixtureCount(wire, "turnErrors") > 1
                 }

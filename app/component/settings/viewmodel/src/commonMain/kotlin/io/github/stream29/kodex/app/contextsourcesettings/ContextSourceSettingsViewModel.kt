@@ -2,8 +2,6 @@ package io.github.stream29.kodex.app.contextsourcesettings
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluationFailure
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
@@ -11,8 +9,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,8 +28,6 @@ private class DefaultContextSourceSettingsViewModel(
         sources = dependencies.sources.value,
     ))
     override val state: StateFlow<ContextSourceSettingsState> = mutable.asStateFlow()
-    private var pending: PendingEvaluation? = null
-    private var submitting: PendingEvaluation? = null
     private val active: Boolean get() = owner.isActive && !mutable.value.closed
 
     init {
@@ -46,7 +40,6 @@ private class DefaultContextSourceSettingsViewModel(
 
     override fun add() {
         if (!active) return
-        cancelEvaluation()
         mutable.value = mutable.value.copy(
             dialog = ContextSourceSettingsDialog.Adding(ContextSourceDialogToken()),
         )
@@ -58,91 +51,39 @@ private class DefaultContextSourceSettingsViewModel(
 
     override fun updateDraft(token: ContextSourceDialogToken, path: String) {
         val current = adding(token) ?: return
-        if (submitting?.token === token) return
-        cancelEvaluation()
+        if (current.submitting) return
         mutable.value = mutable.value.copy(dialog = current.copy(draft = path, error = null))
     }
 
     override fun save(token: ContextSourceDialogToken) {
         val current = adding(token) ?: return
-        if (submitting != null || pending != null) return
-        val request = PendingEvaluation(
-            token, current.draft, current.draft.trim(), dependencies.sources.value.customSources.toList(),
-        )
-        pending = request
+        if (current.submitting) return
+        val path = current.draft.trim()
+        if (!path.isContextRootSpelling()) {
+            error(token, "Enter an absolute path, ~, or ~/path.")
+            return
+        }
+        if (path.trimEnd('/') in setOf("~/.agents", "~/.kodex", "~/.codex")) {
+            error(token, "This path is already a built-in context source.")
+            return
+        }
+        val original = dependencies.sources.value.customSources.toList()
+        val duplicate = original.indexOfFirst { it.path.trim() == path }
+        val updated = if (duplicate < 0) original + AgentContextCustomSource(path)
+        else original.mapIndexed { index, source -> if (index == duplicate) source.copy(enabled = true) else source }
         mutable.value = mutable.value.copy(dialog = current.copy(submitting = true, error = null))
-        request.job = scope.launch(start = CoroutineStart.LAZY) { evaluate(request) }
-        request.job?.start()
-    }
-
-    private suspend fun evaluate(request: PendingEvaluation) {
-        val token = request.token
-        try {
-            val result = dependencies.pathPolicy.evaluate(request.input, request.original.map { it.path })
-            currentCoroutineContext().ensureActive()
-            if (!current(request)) return
-            if (!unchangedBaseline(request)) return
-            val evaluated = when (result) {
-                is ContextPathEvaluation.Evaluated -> result
-                is ContextPathEvaluation.Failure -> {
-                    val reason = when (result.reason) {
-                        ContextPathEvaluationFailure.InvalidLaunchBase -> "the backend launch directory is invalid"
-                        ContextPathEvaluationFailure.EnvironmentUnavailable -> "the backend environment is unavailable"
-                        ContextPathEvaluationFailure.LimitExceeded -> "the path evaluation limit was exceeded"
-                    }
-                    error(token, "Could not evaluate '${request.input}': $reason.")
-                    return
-                }
-            }
-            check(evaluated.originalPaths.size == request.original.size) {
-                "Context path evaluation returned a different number of original paths."
-            }
-            val normalized = evaluated.candidate.lexicalKey
-            if (normalized == null) {
-                error(token, "Enter an absolute path, ~, or ~/path.")
-                return
-            }
-            if (evaluated.candidate.matchesBuiltIn) {
-                error(token, "This path is already a built-in context source.")
-                return
-            }
-            val duplicate = evaluated.originalPaths.indexOfFirst { it.lexicalKey == normalized }
-            val updated = if (duplicate < 0) request.original + AgentContextCustomSource(request.input)
-            else request.original.mapIndexed { index, source ->
-                if (index == duplicate) source.copy(enabled = true) else source
-            }
-            submitting = request
-            dependencies.replaceCustomSources(request.original, updated.toList())
-            if (current(request)) dismiss(token)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            if (current(request)) {
-                val operation = if (submitting === request) "Could not add" else "Could not evaluate"
-                error(token, failure.settingsDiagnostic("$operation '${request.input}'"))
-            }
-        } finally {
-            if (pending === request) {
-                pending = null
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                dependencies.replaceCustomSources(original, updated)
+                dismiss(token)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error(token, failure.settingsDiagnostic("Could not add '$path'"))
+            } finally {
                 adding(token)?.let { mutable.value = mutable.value.copy(dialog = it.copy(submitting = false)) }
             }
-            if (submitting === request) submitting = null
         }
-    }
-
-    private fun current(request: PendingEvaluation): Boolean =
-        pending === request && adding(request.token)?.draft == request.draft
-
-    private fun unchangedBaseline(request: PendingEvaluation): Boolean {
-        if (dependencies.sources.value.customSources == request.original) return true
-        error(request.token, "Context sources changed. Try adding this path again.")
-        return false
-    }
-
-    private fun cancelEvaluation() {
-        val request = pending ?: return
-        pending = null
-        if (submitting !== request) request.job?.cancel()
     }
 
     private fun error(token: ContextSourceDialogToken, message: String) {
@@ -183,31 +124,23 @@ private class DefaultContextSourceSettingsViewModel(
 
     override fun dismiss(token: ContextSourceDialogToken) {
         if (adding(token) == null) return
-        cancelEvaluation()
         mutable.value = mutable.value.copy(dialog = ContextSourceSettingsDialog.Hidden)
     }
     override fun hidePage() {
         if (!active) return
-        cancelEvaluation()
         mutable.value = mutable.value.copy(dialog = ContextSourceSettingsDialog.Hidden)
     }
     override fun dismissFailure() { if (active) dependencies.dismissFailure() }
     override fun close() {
         if (mutable.value.closed) return
         mutable.value = mutable.value.copy(dialog = ContextSourceSettingsDialog.Hidden, closed = true)
-        cancelEvaluation()
         owner.cancel()
     }
 }
 
-private class PendingEvaluation(
-    val token: ContextSourceDialogToken,
-    val draft: String,
-    val input: String,
-    val original: List<AgentContextCustomSource>,
-) {
-    var job: Job? = null
-}
+private fun String.isContextRootSpelling(): Boolean =
+    '\u0000' !in this && (this == "~" || startsWith("~/") || startsWith('/') || startsWith("\\\\") ||
+        (length >= 3 && this[0].lowercaseChar() in 'a'..'z' && this[1] == ':' && this[2] in "/\\"))
 
 private fun AgentContextSourceSettings.enabled(source: BuiltInContextSource): Boolean = when (source) {
     BuiltInContextSource.AgentsHome -> agentsHomeEnabled

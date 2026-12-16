@@ -6,6 +6,17 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -14,8 +25,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.mock.MockEngine
@@ -68,6 +77,56 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
+
+val cloudAgentCliCredentialStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    suspend fun verifyCredentials(registry: AgentCliCredentialRegistry) {
+        withTimeout(10.seconds) {
+            val revokedEvents = mutableListOf<Set<String>>()
+            registry.setRevocationListener { revokedEvents.add(it) }
+
+            val key1 = AgentCliHostKey(
+                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
+                invocationId = "inv-1",
+                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
+                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
+            )
+            val issued1 = registry.issue(key1, ttl = 10.seconds)
+            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
+            assertFalse(issued1.toString().contains(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
+
+            // Rotation revokes old credential for the same host key and issues a new one.
+            val rotated = registry.rotate(key1, ttl = 10.seconds)
+            assertNull(registry.verify(issued1.plaintextToken))
+            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
+            assertTrue(revokedEvents.any { issued1.credentialId in it })
+
+            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
+            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
+            val ttl = 2.seconds
+            val issuedGen2 = registry.issue(keyGen2, ttl = ttl)
+            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
+            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
+            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
+            assertNull(registry.verify(rotated.plaintextToken))
+            assertNotNull(registry.verify(issuedGen2.plaintextToken))
+            assertNotNull(registry.verify(issuedTerm.plaintextToken))
+            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
+            assertNull(registry.verify(issuedTerm.plaintextToken))
+
+            // Redis sets the deadline from its own clock; wait past it without changing JVM time.
+            delay(ttl + 1.milliseconds)
+            assertNull(registry.verify(issuedGen2.plaintextToken))
+        }
+    }
+
+    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
+        withIsolatedRedisNamespaces(prefix = "cli-host") { redis, ns ->
+            verifyCredentials(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
+        }
+    }
+}
 
 val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("PEM TLS loader loads RSA PKCS#8, EC PKCS#8, and RSA PKCS#1 private keys into PKCS12 KeyStore") {
@@ -247,171 +306,6 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         assertFalse(originsMatch("https://kodex.example.com:8443", "https://kodex.example.com:8444"))
         assertFalse(originsMatch("https://kodex.example.com/path", "https://kodex.example.com"))
         assertFalse(originsMatch("null", "https://kodex.example.com"))
-    }
-
-    test("CloudOAuthCallbackHub enforces atomic admission, structural validation, and single-use win") {
-        withTimeout(10.seconds) {
-            coroutineScope {
-                val hub = CloudOAuthCallbackHub()
-                val mcpCandidates = hub.candidateRedirectUris("https://kodex.example.com/", OAuthTarget.Mcp("linear"))
-                assertEquals(listOf("https://kodex.example.com/oauth/mcp/callback"), mcpCandidates)
-                val openAiCandidates = hub.candidateRedirectUris(
-                    "https://kodex.example.com",
-                    OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew()),
-                )
-                assertEquals(emptyList(), openAiCandidates)
-
-                val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), mcpCandidates)
-                try {
-                    // Before arming -> rejected
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("abc")),
-                            "state=st-1&code=abc",
-                        ),
-                    )
-
-                    var admitCalls = 0
-                    listener.armStateWithAdmission("st-1") {
-                        admitCalls++
-                        admitCalls >= 2 // First admission rejects without consuming; second admits!
-                    }
-
-                    // Structural rejections (do not invoke admit)
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("   ")),
-                            "state=st-1&code=+++",
-                        ),
-                    )
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("a", "b")),
-                            "state=st-1&code=a&code=b",
-                        ),
-                    )
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("a"), "error" to listOf("denied")),
-                            "state=st-1&code=a&error=denied",
-                        ),
-                    )
-                    assertEquals(0, admitCalls)
-
-                    // First structurally valid callback -> admit returns false -> rejected without consuming!
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("first-try")),
-                            "state=st-1&code=first-try",
-                        ),
-                    )
-                    assertEquals(1, admitCalls)
-
-                    // Second structurally valid callback -> admit returns true -> wins atomically!
-                    val waiter = async { listener.awaitCallback() }
-                    assertTrue(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("winning-code")),
-                            "state=st-1&code=winning-code",
-                        ),
-                    )
-                    assertEquals(
-                        "https://kodex.example.com/oauth/mcp/callback?state=st-1&code=winning-code",
-                        waiter.await(),
-                    )
-                    assertEquals(2, admitCalls)
-
-                    // Third callback with same state -> rejected (single-use)
-                    assertFalse(
-                        hub.handleCallback(
-                            "/oauth/mcp/callback",
-                            mapOf("state" to listOf("st-1"), "code" to listOf("replay-code")),
-                            "state=st-1&code=replay-code",
-                        ),
-                    )
-                } finally {
-                    listener.closeAndJoin()
-                }
-            }
-        }
-    }
-
-    test("AgentCliCredentialRegistry supports host-bound issue, rotate, expiry, and immediate revocation") {
-        withTimeout(10.seconds) {
-            var now = kotlin.time.Instant.parse("2026-12-03T00:00:00Z")
-            val testClock = object : Clock {
-                override fun now(): kotlin.time.Instant = now
-            }
-            val registry = AgentCliCredentialRegistry(clock = testClock)
-            val revokedEvents = mutableListOf<Set<String>>()
-            registry.setRevocationListener { revokedEvents.add(it) }
-
-            val key1 = AgentCliHostKey(
-                agentId = io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(7),
-                invocationId = "inv-1",
-                environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("env-alpha"),
-                connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(1L),
-            )
-            val issued1 = registry.issue(key1, ttl = 10.seconds)
-            assertTrue(issued1.plaintextToken.startsWith("kdx_cli_"))
-            assertFalse(issued1.toString().contains(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(issued1.plaintextToken)?.hostKey)
-
-            // Rotation revokes old credential for the same host key and issues a new one.
-            val rotated = registry.rotate(key1, ttl = 10.seconds)
-            assertNull(registry.verify(issued1.plaintextToken))
-            assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
-            assertTrue(revokedEvents.any { issued1.credentialId in it })
-
-            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
-            val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
-            val issuedGen2 = registry.issue(keyGen2, ttl = 10.seconds)
-            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
-            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
-            registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
-            assertNull(registry.verify(rotated.plaintextToken))
-            assertNotNull(registry.verify(issuedGen2.plaintextToken))
-            assertNotNull(registry.verify(issuedTerm.plaintextToken))
-            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
-            assertNull(registry.verify(issuedTerm.plaintextToken))
-
-            // Expiry invalidates credentials without DB churn.
-            now = kotlin.time.Instant.parse("2026-12-03T00:00:11Z")
-            assertNull(registry.verify(issuedGen2.plaintextToken))
-        }
-    }
-
-    test("CloudOAuthCallbackHub matches reverse-proxy path-prefixed redirect URIs by internal callback target") {
-        withTimeout(10.seconds) {
-            val hub = CloudOAuthCallbackHub()
-            val candidates = hub.candidateRedirectUris("https://proxy.example.com/kodex", OAuthTarget.Mcp("linear"))
-            assertEquals(listOf("https://proxy.example.com/kodex/oauth/mcp/callback"), candidates)
-
-            val listener = hub.openListener(this, OAuthTarget.Mcp("linear"), candidates)
-            try {
-                listener.armStateWithAdmission("prefixed-state") { true }
-                val accepted = hub.handleCallback(
-                    target = CloudOAuthCallbackTarget.Mcp,
-                    query = mapOf("state" to listOf("prefixed-state"), "code" to listOf("auth-code-123")),
-                    rawQuery = "state=prefixed-state&code=auth-code-123",
-                )
-                assertTrue(accepted)
-                val callbackUrl = listener.awaitCallback()
-                assertEquals(
-                    "https://proxy.example.com/kodex/oauth/mcp/callback?state=prefixed-state&code=auth-code-123",
-                    callbackUrl,
-                )
-            } finally {
-                listener.closeAndJoin()
-            }
-        }
     }
 
     test("CLI command tree, SSL mode parsing, and IssuedDeviceToken redaction work cleanly") {
@@ -682,15 +576,47 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("CloudExecutionTargetValidator rejects non-Known custom reasoning efforts and accepts Auto and Known efforts") {
+    test("execution validation retains explicit values and clears private options only on a changed binding") {
+        fun catalog(id: String, protocol: ProviderProtocol): ProviderCatalogEntry {
+            val models = protocol.responsesProtocol.builtInCatalog
+            return ProviderCatalogEntry(
+                ProviderSummary(
+                    id, id, protocol, setOf(ProviderCapability.Llm), ProviderCompactionStrategy.LocalSummary(),
+                    updatedAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+                ),
+                models,
+                ModelCatalogStatus(source = ModelCatalogSource.Remote, modelCount = models.size),
+            )
+        }
+        val catalogs = listOf(
+            catalog("p-openai", ProviderProtocol.CodexApi),
+            catalog("ds", ProviderProtocol.DeepSeekResponses),
+        ).associateBy { it.provider.id }
         val validator = CloudExecutionTargetValidator(
             bridge = CloudEnvironmentRuntimeBridge(),
             findAcpClient = { null },
-            providerAvailable = { it == "p-openai" },
+            resolveResponses = { old, patch ->
+                val id = patch.providerId ?: old?.providerId ?: "ds"
+                catalogs[id]?.chooseResponses(old?.toSelection(), patch.model, patch.reasoningEffort, patch.serviceTier)?.bind(id)
+            },
         )
         val cwd = AgentCwd("local", "/workspace")
         val base = AgentProviderConfig.Responses("p-openai", OpenAiModelId("gpt-6.3-astra"), ReasoningEffort.Medium)
         val previous = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(base))
+        val old = previous.runner as AgentRunnerSettings.Responses
+        val options = ResponsesExecutionOptions(
+            old.reasoningSummary, old.reasoningContext, old.toolChoice, true, old.include, old.text, "private",
+        )
+        val providerOnly = ResponsesExplicitFields(providerId = true, model = false, reasoningEffort = false, serviceTier = false)
+        val switched = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
+            validator.validate(previous, cwd, base.copy(providerId = "ds"), providerOnly, options),
+        )
+        val deepSeek = AgentProviderConfig.Responses("ds", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
+        assertEquals(deepSeek, switched.normalizedConfig)
+        assertEquals(options.copy(parallelToolCalls = false, promptCacheKey = null), switched.normalizedResponsesOptions)
+        assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
+            validator.validate(previous, cwd, deepSeek.copy(reasoningEffort = ReasoningEffort.Medium)),
+        )
 
         val rejected = assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
             validator.validate(previous, cwd, base.copy(reasoningEffort = ReasoningEffort.Custom("future-mode"))),
@@ -700,9 +626,10 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
 
         for (effort in listOf(ReasoningEffort.Max, ReasoningEffort.Auto)) {
             val accepted = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
-                validator.validate(previous, cwd, base.copy(reasoningEffort = effort)),
+                validator.validate(previous, cwd, base.copy(reasoningEffort = effort), responsesOptions = options),
             )
             assertEquals(base.copy(reasoningEffort = effort), accepted.normalizedConfig)
+            assertEquals(options, accepted.normalizedResponsesOptions)
         }
     }
 }

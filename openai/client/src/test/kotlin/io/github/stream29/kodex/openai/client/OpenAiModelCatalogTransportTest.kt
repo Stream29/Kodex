@@ -2,13 +2,13 @@ package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -71,29 +71,49 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
 
         try {
             val port = server.engine.resolvedConnectors().single().port
-            val authStore = object : OpenAiAuthStore {
-                override val state = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.CredentialsNotFound)
-            }
             val config = OpenAiClientConfig(
                 baseUrl = "http://127.0.0.1:$port",
                 requestTimeoutMillis = 500,
                 retry = noRetry,
             )
-            OpenAiClient(authStore = authStore, config = config).use { client ->
-                // 1. Auth unavailable does not hit HTTP
-                assertEquals(OpenAiModelCatalogFetchResult.AuthUnavailable, client.fetchModelCatalog())
-                assertEquals(0, hitCount.value)
-
-                // Authenticate for subsequent requests
-                authStore.state.value = OpenAiAuthState.Authenticated(
-                    OpenAiSubscriptionAuthState(accessToken = "tok-models-1", accountId = "acct-42"),
+            OpenAiClient(config = config).use { client ->
+                val ds = ProviderTarget(config.baseUrl, "synthetic", protocol = OpenAiResponsesProtocol.DeepSeekResponses)
+                nextResponse.value = FakeModelsHttpResponse(body = """
+                    {"data":[
+                        {"id":"deepseek-flash","name":"DeepSeek-V4.1-Flash","context_window":1048576,
+                         "max_output_tokens":393216,"effort":{"default_level":"high",
+                         "supported_levels":["low","high","low","max","ultra","none","auto"]}},
+                        {"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}
+                    ]}
+                """.trimIndent())
+                val dsCatalog = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ds)).response
+                assertNull(lastClientVersion)
+                assertNull(lastOriginator)
+                assertNull(lastAccountId)
+                assertEquals("Bearer synthetic", lastAuthorization)
+                val flash = dsCatalog.models.first()
+                assertEquals(2, dsCatalog.models.size)
+                assertEquals("DeepSeek-V4.1-Flash", flash.displayName)
+                assertEquals(1_048_576L, flash.contextWindow)
+                assertEquals(393_216L, flash.maxOutputTokens)
+                assertEquals(ReasoningEffort.High, flash.defaultReasoningLevel)
+                assertEquals(
+                    listOf(ReasoningEffort.Low, ReasoningEffort.High, ReasoningEffort.Max),
+                    flash.availableReasoningEfforts(ds.protocol),
                 )
+                assertNull(dsCatalog.models.last().defaultReasoningLevel)
+                nextResponse.value = FakeModelsHttpResponse(body = """{"data":[]}""")
+                assertTrue(assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(ds)).response.models.isEmpty())
+                nextResponse.value = FakeModelsHttpResponse(body = """{"data":[{"name":"bad"}]}""")
+                assertEquals(OpenAiModelCatalogFetchResult.DecodeFailure, client.fetchModelCatalog(ds))
+                hitCount.value = 0
 
+                val target = ProviderTarget(config.baseUrl, "tok-models-1", "acct-42")
                 // 2. Valid 200 catalog with models
                 nextResponse.value = FakeModelsHttpResponse(
                     body = """{"models":[{"slug":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","context_window":500000,"max_context_window":872000}]}""",
                 )
-                val ok = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog())
+                val ok = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(target))
                 assertEquals(listOf(OpenAiModelId("gpt-6.1-terra")), ok.response.models.map { it.slug })
                 assertEquals(KodexCompatibleApiClientVersion, lastClientVersion)
                 assertEquals("Bearer tok-models-1", lastAuthorization)
@@ -103,7 +123,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
 
                 // 3. Explicit empty models array is a valid remote catalog
                 nextResponse.value = FakeModelsHttpResponse(body = """{"models":[]}""")
-                val emptyOk = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog())
+                val emptyOk = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(target))
                 assertTrue(emptyOk.response.models.isEmpty())
 
                 // 4. 200 missing models field / null / wrong type / HTML / blank -> DecodeFailure
@@ -113,7 +133,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                         contentType = ContentType.Text.Html,
                         body = badBody,
                     )
-                    assertEquals(OpenAiModelCatalogFetchResult.DecodeFailure, client.fetchModelCatalog(), "Body: $badBody")
+                    assertEquals(OpenAiModelCatalogFetchResult.DecodeFailure, client.fetchModelCatalog(target), "Body: $badBody")
                 }
 
                 // 5. Non-2xx with HTML or empty body preserves HTTP status, never misclassified as DecodeFailure
@@ -122,7 +142,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                     contentType = ContentType.Text.Html,
                     body = "<html><body>403 Forbidden</body></html>",
                 )
-                val forbidden = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog())
+                val forbidden = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(target))
                 assertEquals(403, forbidden.statusCode)
                 assertNull(forbidden.retryAfter)
 
@@ -131,7 +151,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                     contentType = ContentType.Text.Plain,
                     body = "",
                 )
-                val badGateway = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog())
+                val badGateway = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(target))
                 assertEquals(502, badGateway.statusCode)
                 assertNull(badGateway.retryAfter)
 
@@ -142,7 +162,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                     body = "<html>Rate limited</html>",
                     retryAfter = "120",
                 )
-                val rateLimitedSec = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog())
+                val rateLimitedSec = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(target))
                 assertEquals(429, rateLimitedSec.statusCode)
                 assertEquals(OpenAiRetryAfter.Delay(120.seconds), rateLimitedSec.retryAfter)
 
@@ -152,7 +172,7 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                     body = "",
                     retryAfter = "Mon, 07 Dec 2026 06:00:00 GMT",
                 )
-                val rateLimitedDate = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog())
+                val rateLimitedDate = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(target))
                 assertEquals(429, rateLimitedDate.statusCode)
                 assertEquals(
                     OpenAiRetryAfter.Until(Instant.parse("2026-12-07T06:00:00Z")),
@@ -165,13 +185,13 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                     body = "",
                     retryAfter = "not-a-valid-header",
                 )
-                val rateLimitedBadHeader = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog())
+                val rateLimitedBadHeader = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(client.fetchModelCatalog(target))
                 assertEquals(429, rateLimitedBadHeader.statusCode)
                 assertNull(rateLimitedBadHeader.retryAfter)
 
                 // 7. Request timeout classified as TransportFailure(timedOut = true)
                 nextResponse.value = FakeModelsHttpResponse(delayMillis = 1_500)
-                val timedOut = assertIs<OpenAiModelCatalogFetchResult.TransportFailure>(client.fetchModelCatalog())
+                val timedOut = assertIs<OpenAiModelCatalogFetchResult.TransportFailure>(client.fetchModelCatalog(target))
                 assertTrue(timedOut.timedOut)
             }
 
@@ -184,13 +204,12 @@ val openAiModelCatalogTransportTest by testSuite(compartment = { TestCompartment
                 retryAfter = "90",
             )
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("tok-retry", accountId = "acct-1")),
                 config = OpenAiClientConfig(
                     baseUrl = "http://127.0.0.1:$port",
                     retry = OpenAiClientRetryConfig(maxRetries = 3, baseDelayMillis = 10, maxDelayMillis = 20, randomizationMillis = 0),
                 ),
             ).use { retryingClient ->
-                val result = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(retryingClient.fetchModelCatalog())
+                val result = assertIs<OpenAiModelCatalogFetchResult.HttpFailure>(retryingClient.fetchModelCatalog(ProviderTarget(config.baseUrl, "tok-retry", "acct-1")))
                 assertEquals(429, result.statusCode)
                 assertEquals(OpenAiRetryAfter.Delay(90.seconds), result.retryAfter)
                 assertEquals(hitsBeforeRetryCheck + 1, hitCount.value)

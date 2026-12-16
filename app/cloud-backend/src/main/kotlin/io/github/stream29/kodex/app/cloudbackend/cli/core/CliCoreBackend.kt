@@ -30,7 +30,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -233,7 +233,7 @@ internal interface CliCoreBackend {
     // --- Providers (non-OAuth; masked summaries only) ---
     suspend fun listProviders(): List<ProviderSummary>
     suspend fun getProviderCatalogs(): List<ProviderCatalogEntry>
-    suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary
+    suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
     suspend fun deleteProvider(providerId: String): Boolean
     suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult

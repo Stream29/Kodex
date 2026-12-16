@@ -1,5 +1,13 @@
 package io.github.stream29.kodex.openai
 
+/** Explicit wire protocol. Only ChatGPT OAuth supports a WebSocket session. */
+public enum class OpenAiResponsesProtocol {
+    ChatGptOAuth,
+    CodexApi,
+    DeepSeekResponses,
+    Unknown,
+}
+
 /**
  * Per-request upstream target describing the endpoint base URL and bearer
  * credentials used by an OpenAI transport client.
@@ -23,7 +31,10 @@ public data class ProviderTarget(
     public val bearerToken: String,
     public val chatGptAccountId: String? = null,
     public val accountBaseUrl: String? = null,
+    public val protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
 ) {
+    override fun toString(): String = "ProviderTarget(protocol=$protocol)"
+
     init {
         require(baseUrl.isNotBlank()) { "ProviderTarget baseUrl must not be blank." }
         require(bearerToken.isNotBlank()) { "ProviderTarget bearerToken must not be blank." }

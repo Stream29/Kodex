@@ -50,7 +50,7 @@ internal class CloudBusinessAuthentication(
         activeHub: EnvironmentConnectionHub,
         turnStore: TurnStore?,
         acpBridges: AcpBridgeRegistry?,
-        terminalStore: EnvironmentTerminalStore?,
+        terminalStore: EnvironmentTerminalStore,
     ) : this(
         protocolVersion, config, proxies, database, tokens, agentCli,
         AgentCliHostLiveness(database, activeHub, turnStore, acpBridges, terminalStore)::isLiveHost,
@@ -121,7 +121,7 @@ internal class CloudBusinessAuthentication(
                 },
             )
             principal.role == TokenRole.EnvironmentAgent -> CallerIdentity.EnvironmentAgent
-            // Durable legacy AgentCli rows are not proof of a current in-memory execution host.
+            // A durable AgentCli row alone cannot establish a live execution host.
             else -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }
     }

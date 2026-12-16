@@ -8,7 +8,6 @@ import io.github.stream29.kodex.acp.backend.AcpClientNotFoundException
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -16,10 +15,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -32,7 +28,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -49,10 +45,8 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
-import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.rpc.models.ContextPathQuery
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -63,9 +57,6 @@ import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
-import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
-import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -78,7 +69,6 @@ import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -106,21 +96,11 @@ public class BackendGlobalService internal constructor(
     private val settings: BackendGlobalState,
     private val account: BackendAccountState,
     private val effects: BackendFrontendEffects,
-    private val oauthAttempts: OAuthAttemptOwner,
     private val sessions: BackendSessionManagement,
     private val persistence: BackendPersistence,
     private val client: OpenAiClient,
 ) : GlobalProviderTools {
     private val operations: CoroutineScope = scope.supervisorChildScope()
-    private val contextPaths by lazy {
-        val roots = settings.contextSettings.value
-        BackendContextPathEvaluator(
-            userHomeDirectory(),
-            roots.agentsHome,
-            roots.kodexHome,
-            roots.codexHome,
-        )
-    }
 
     private fun ensureAdmission() {
         scope.ensureActive()
@@ -180,11 +160,6 @@ public class BackendGlobalService internal constructor(
     private fun workspaceFiles(): BackendWorkspaceFiles = persistence.workspaceFiles
         ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Workspace environments are unavailable.")
 
-    public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation {
-        ensureAdmission()
-        return contextPaths.evaluate(query)
-    }
-
     // --- Settings ---
 
     public suspend fun getFrontendSettings(): CliFrontendSettings = observation { settings.unified.current.frontend }
@@ -202,9 +177,10 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
         inBackend {
-            if (settings.settings.value != expect) return@inBackend false
-            account.providerStore.validateNewSessionProvider(update, persistence.acpClientConfigService)
-            settings.compareAndSetSettings(expect, update)
+            val snapshot = settings.unified.current
+            if (snapshot.backend != expect) return@inBackend false
+            val normalized = account.providerStore.validateSettingsChange(expect, update, persistence.acpClientConfigService)
+            settings.compareAndSetSettings(snapshot, normalized)
         }
 
     // --- Models, Authentication & Default Usage ---
@@ -237,8 +213,8 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
     public fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-        inBackend { account.upsertCodexApiProvider(request) }
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+        inBackend { account.upsertApiKeyProvider(request) }
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
         inBackend { account.updateProvider(request) }
     public suspend fun deleteProvider(providerId: String): Boolean =
@@ -266,17 +242,12 @@ public class BackendGlobalService internal constructor(
     // --- Global Provider Tools ---
 
     override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
-        val target = account.providerStore.resolveWebSearchTarget()
+        val route = account.providerStore.resolveWebSearchTarget { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
             ?: throw globalRejection(
                 BusinessErrorCode.UNAVAILABLE,
                 "No Web Search provider is configured in Settings > Providers > Tool routing.",
             )
-        client.searchForCli(
-            commands = commands,
-            sessionId = "global",
-            model = DefaultWebSearchModel,
-            target = target,
-        )
+        client.searchForCli(commands, sessionId = "global", route = route)
     }
 
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {
@@ -292,30 +263,7 @@ public class BackendGlobalService internal constructor(
         )
     }
 
-    // --- OAuth & Frontend Errors ---
-
-    public fun startOAuthLogin(target: OAuthTarget): Flow<OAuthLoginEvent> = flow {
-        ensureAdmission()
-        emitAll(effects.startOAuth(target))
-    }
-
-    public suspend fun cancelOAuthLogin(attemptId: Long): Unit =
-        inBackend { effects.cancelOAuth(attemptId) }
-
-    public suspend fun startOAuthAttempt(
-        target: OAuthTarget,
-        sink: OAuthAttemptProjectionSink,
-    ): OAuthAttemptStarted = inBackend { oauthAttempts.start(target, sink) }
-
-    public suspend fun releasePendingOAuthAttempt(
-        ref: AttemptRef,
-        sink: OAuthAttemptProjectionSink,
-    ): Unit = inBackend { oauthAttempts.releasePending(ref, sink) }
-
-    public suspend fun cancelOAuthAttempt(
-        ref: AttemptRef,
-        sink: OAuthAttemptProjectionSink,
-    ): Unit = inBackend { oauthAttempts.cancel(ref, sink) }
+    // --- Frontend Errors ---
 
     public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
         inBackend { effects.reportFrontendError(message) }
@@ -543,46 +491,6 @@ public class BackendGlobalService internal constructor(
 
     private fun requireIdleLimit(limit: Int?) {
         if (limit != null && limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Idle limit must not be negative.")
-    }
-
-    public suspend fun listSessionGroups(): List<SessionGroupSummary> {
-        ensureAdmission()
-        return persistence.listSessionGroups().map {
-            SessionGroupSummary(
-                cwd = it.cwd,
-                latestUpdatedAt = it.latestUpdatedAt,
-                hasRunning = it.hasRunning,
-                hasUnarchived = it.hasUnarchived,
-            )
-        }
-    }
-
-    public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long> = flow {
-        ensureAdmission()
-        emitAll(persistence.sessionGroupNonce(sessionGroupCwd(cwd, environmentId)))
-    }
-
-    public suspend fun listSessionsInGroup(
-        cwd: String?,
-        includeArchived: Boolean,
-        limit: Int? = null,
-        environmentId: String = "",
-    ): SessionGroupPage {
-        ensureAdmission()
-        val group = sessionGroupCwd(cwd, environmentId)
-        val page = persistence.listSessionsInGroup(group, includeArchived, limit)
-        return SessionGroupPage(
-            cwd = group,
-            entries = page.entries.map { it.toCatalogEntry() },
-            hiddenCount = page.hiddenCount,
-        )
-    }
-
-    private fun sessionGroupCwd(cwd: String?, environmentId: String): AgentCwd {
-        if (cwd.isNullOrBlank() || environmentId.isBlank()) {
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
-        }
-        return AgentCwd(environmentId.trim(), cwd)
     }
 
     public suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)

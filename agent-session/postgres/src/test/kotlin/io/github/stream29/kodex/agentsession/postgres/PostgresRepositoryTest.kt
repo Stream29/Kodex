@@ -334,7 +334,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("workspace switch commits settings, binding and both group invalidations without replacing the owner") {
+    test("workspace switch updates the catalog and binding without replacing the owner or moving children") {
         shared().pgFixture { db ->
             withPgDependencies { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
@@ -353,12 +353,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     repo.renameSession(id, "renamed")
 
                     coroutineScope {
-                        val oldChanges = repo.sessionGroupNonce(previous).produceIn(this)
-                        val newChanges = repo.sessionGroupNonce(target).produceIn(this)
+                        val changes = repo.sessionCatalogNonce.produceIn(this)
                         try {
-                            val (oldBaseline, newBaseline) = withTimeout(5_000) {
-                                oldChanges.receive() to newChanges.receive()
-                            }
+                            val baseline = withTimeout(5_000) { changes.receive() }
                             val epoch = storage.currentHead().revertClock
                             repo.runControl(owner, TurnControl.ReconfigureExecution(
                                 "move-root", epoch, ExecutionConfigurationIntent.Patch.Workspace(target),
@@ -366,8 +363,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             assertEquals(target, storage.getWorkspace())
                             val index = storage.latestIndex()
                             withTimeout(5_000) {
-                                assertTrue(oldChanges.receive() > oldBaseline)
-                                assertTrue(newChanges.receive() > newBaseline)
+                                assertTrue(changes.receive() > baseline)
                             }
                             repo.resync()
                             assertEquals(index, owner.storage.latestIndexFlow.value)
@@ -378,7 +374,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             assertEquals(index, storage.latestIndex())
                             assertEquals(target, repo.getEntry(id).cwd)
                             assertEquals("renamed", repo.getEntry(id).name)
-                            assertEquals(listOf(target), repo.listSessionGroups().map { it.cwd })
+                            assertEquals(listOf(target), repo.listEntries().map { it.cwd })
                             assertSame(owner, repo.open(id))
                             assertSame(childOwner, repo.openAgent(child.agentId))
                             assertEquals(child, repo.getAgentRecord(child.agentId))
@@ -396,8 +392,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             childStorage.stopTurn(revertFrontier.turnClock, revertLease)
                             assertEquals(childCwd, repo.getAgentCwd(child.agentId))
                         } finally {
-                            oldChanges.cancel()
-                            newChanges.cancel()
+                            changes.cancel()
                         }
                     }
                 }
@@ -405,13 +400,14 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("catalog writes explicitly invalidate only affected groups after commit") {
+    test("catalog writes notify after commit and the projection follows root workspace changes") {
         shared().pgFixture { db ->
             withPgDependencies { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
-                    assertEquals(0L, repo.sessionGroupsNonce.first())
+                    val changes = repo.sessionCatalogNonce
+                    assertEquals(0L, changes.first())
                     val id = repo.createFixture()
-                    assertEquals(listOf(AgentCwd(TestDaemonId, ".")), repo.listSessionGroups().map { it.cwd })
+                    assertEquals(AgentCwd(TestDaemonId, "."), repo.getEntry(id).cwd)
                     val storage = repo.fixtureStorage(id)
                     val first = settings("original", AgentCwd(TestDaemonId, "/first"))
                     storage.commitInitial(
@@ -419,61 +415,49 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         listOf(first, LlmRequestMeta.Initialization(0L)),
                         Instant.fromEpochSeconds(1),
                     )
-                    assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd.path })
+                    assertEquals(first.cwd, repo.getEntry(id).cwd)
                     val second = first.copy(cwd = first.cwd.copy(path = "/second"))
-                    val secondGroup = repo.sessionGroupNonce(second.cwd)
-                    assertNotNull(secondGroup.nextCatalogChangeAfter {
+                    assertNotNull(changes.nextCatalogChangeAfter {
                         storage.appendFixture(Instant.fromEpochSeconds(1, 1_000), second)
                     })
-                    assertEquals(listOf("/second"), repo.listSessionGroups().map { it.cwd.path })
-                    val page = repo.listSessionsInGroup(second.cwd, false, 5)
-                    assertEquals(listOf(id), page.entries.map { it.rootAgentId })
-                    assertNotNull(secondGroup.nextCatalogChangeAfter { repo.renameSession(id, "renamed") })
+                    assertEquals(second.cwd, repo.getEntry(id).cwd)
+                    assertNotNull(changes.nextCatalogChangeAfter { repo.renameSession(id, "renamed") })
                     assertEquals("renamed", repo.getEntry(id).name)
 
                     val childCwd = AgentCwd("child-daemon", "/child")
-                    assertNull(
-                        secondGroup.nextCatalogChangeAfter(timeoutMs = 250) {
-                            val child = repo.createChild(id, childCwd, Provider)
-                            val childStorage = repo.fixtureStorage(child.agentId)
-                            childStorage.commitInitial(
-                                childStorage.currentHead().revertClock,
-                                listOf(settings("child", childCwd), LlmRequestMeta.Initialization(0L)),
-                                Instant.fromEpochSeconds(2),
-                            )
-                        },
-                        "Child writes must not invalidate the root's group.",
+                    val child = repo.createChild(id, childCwd, Provider)
+                    val childStorage = repo.fixtureStorage(child.agentId)
+                    childStorage.commitInitial(
+                        childStorage.currentHead().revertClock,
+                        listOf(settings("child", childCwd), LlmRequestMeta.Initialization(0L)),
+                        Instant.fromEpochSeconds(2),
                     )
-                    assertEquals(listOf("/second"), repo.listSessionGroups().map { it.cwd.path })
-
-                    assertNull(
-                        secondGroup.nextCatalogChangeAfter(timeoutMs = 250) { storage.revertThrough(1) },
-                        "No-op revert must not invalidate groups.",
-                    )
-                    val firstGroup = repo.sessionGroupNonce(first.cwd)
-                    assertNotNull(firstGroup.nextCatalogChangeAfter { storage.revertThrough(0) })
-                    assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd.path })
+                    assertEquals(childCwd, repo.getAgentCwd(child.agentId))
+                    assertEquals(second.cwd, repo.listEntries().single().cwd)
+                    storage.revertThrough(1)
+                    assertEquals(second.cwd, repo.getEntry(id).cwd)
+                    assertNotNull(changes.nextCatalogChangeAfter { storage.revertThrough(0) })
+                    assertEquals(first.cwd, repo.getEntry(id).cwd)
                     assertEquals("renamed", repo.getEntry(id).name)
                     var forkId: AgentId? = null
-                    assertNotNull(firstGroup.nextCatalogChangeAfter {
+                    assertNotNull(changes.nextCatalogChangeAfter {
                         forkId = checkNotNull(repo.createAgentFork(id, untilExclusive = null)).rootAgentId
                     })
                     val fork = checkNotNull(forkId)
-                    assertEquals(2, repo.listSessionsInGroup(first.cwd, false, 5).entries.size)
+                    assertEquals(listOf(first.cwd, first.cwd), repo.listEntries().map { it.cwd })
                     repo.getEntry(fork).archive()
                     repo.getEntry(id).archive()
                     assertNull(
-                        repo.sessionGroupsNonce.nextCatalogChangeAfter(timeoutMs = 250) { repo.getEntry(id).archive() },
+                        changes.nextCatalogChangeAfter(timeoutMs = 250) { repo.getEntry(id).archive() },
                         "No-op archive must not invalidate groups.",
                     )
-                    assertTrue(repo.listSessionsInGroup(first.cwd, false, 5).entries.isEmpty())
-                    assertEquals(2, repo.listSessionsInGroup(first.cwd, true, 5).entries.size)
+                    assertTrue(repo.listEntries(includeArchived = false).isEmpty())
+                    assertEquals(2, repo.listEntries(includeArchived = true).size)
                     repo.getEntry(id).unarchive()
-                    assertEquals(listOf(id), repo.listSessionsInGroup(first.cwd, false, 5).entries.map { it.rootAgentId })
+                    assertEquals(id, repo.listEntries(includeArchived = false).single().rootAgentId)
                     repo.delete(fork)
                     repo.delete(id)
-                    assertTrue(repo.listSessionGroups().isEmpty())
-                    assertTrue(repo.listSessionsInGroup(first.cwd, true, 5).entries.isEmpty())
+                    assertTrue(repo.listEntries(includeArchived = true).isEmpty())
                 }
             }
         }
@@ -581,8 +565,6 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                 }
                 SessionsTable.insert {
                     it[rootAgentId] = 0
-                    it[cwdEnvironment] = TestDaemonId
-                    it[cwdPath] = "."
                 }
             }
             withPgDependencies { dependencies ->
@@ -773,7 +755,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("identical cwd on distinct environments produces separate StoredSessionGroup rows and isolated pages") {
+    test("catalog preserves environment identity for roots with identical paths") {
         shared().pgFixture { db ->
             withPgDependencies { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
@@ -786,21 +768,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val rootEnvB = repo.create(cwdB, Provider)
                     repo.fixtureStorage(rootEnvB).initialize(settings("beta", cwdB))
 
-                    val groups = repo.listSessionGroups()
-                    assertEquals(2, groups.size)
                     assertEquals(
-                        setOf(cwdA, cwdB),
-                        groups.map { it.cwd }.toSet(),
+                        mapOf(rootEnvA to cwdA, rootEnvB to cwdB),
+                        repo.listEntries().associate { it.rootAgentId to it.cwd },
                     )
-
-                    val pageA = repo.listSessionsInGroup(cwdA, includeArchived = true, limit = 10)
-                    val pageB = repo.listSessionsInGroup(cwdB, includeArchived = true, limit = 10)
-                    val pageOther = repo.listSessionsInGroup(AgentCwd(TestDaemonId, sharedPath), includeArchived = true, limit = 10)
-
-                    assertEquals(listOf(rootEnvA), pageA.entries.map { it.rootAgentId })
-                    assertEquals(listOf(rootEnvB), pageB.entries.map { it.rootAgentId })
-                    assertTrue(pageOther.entries.isEmpty())
-                    assertEquals(0, pageOther.hiddenCount)
                 }
             }
         }
@@ -961,7 +932,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         // First Accepted admission unarchives root in one single-connection transaction and publishes catalog change after commit.
                         var accepted: InteractiveControlAdmissionResult? = null
                         assertNotNull(
-                            repo.sessionGroupsNonce.nextCatalogChangeAfter {
+                            repo.sessionCatalogNonce.nextCatalogChangeAfter {
                                 accepted = repo.admitInteractiveControl(root) { ControlAdmission.Accepted }
                             },
                         )

@@ -34,7 +34,6 @@ public actual class RpcGlobalEditor actual constructor(
     private val global: RpcGlobalSettings,
     private val rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
-    launchBaseDirectory: String,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)?,
 ) : GlobalSettingsViewModel {
     private val loginStarter: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt =
@@ -90,7 +89,6 @@ public actual class RpcGlobalEditor actual constructor(
             global,
             global.settings.projectState { it.contextSources },
             writes,
-            RpcContextSourcePathPolicy(rpc, launchBaseDirectory),
             ::write,
         ),
         scope,
@@ -114,8 +112,8 @@ public actual class RpcGlobalEditor actual constructor(
                 scope.launch { effectsChannel.send(GlobalSettingsEffect.OpenLogin(target)) }
             }
 
-            override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-                rpc.upsertCodexApiProvider(request)
+            override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
+                rpc.upsertApiKeyProvider(request)
 
             override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
                 rpc.updateProvider(request)

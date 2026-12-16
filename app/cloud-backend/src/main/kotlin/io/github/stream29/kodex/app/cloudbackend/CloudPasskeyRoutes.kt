@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
@@ -13,6 +14,7 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlin.time.Duration.Companion.minutes
 
 @Serializable
 internal data class PasskeyLabelRequest(val label: String)
@@ -39,8 +41,9 @@ internal fun Route.installCloudPasskeyRoutes(
     registry: AgentCliCredentialRegistry,
     auth: CloudPasskeyAuth,
     backendId: BackendInstanceId,
+    redis: SharedRedisClient,
 ) {
-    val optionsLimiter = PasswordAttemptLimiter(maxAttempts = 60)
+    val optionsLimiter = CloudIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-options", 60, 5.minutes)
 
     suspend fun ApplicationCall.relyingParty(requireOperator: Boolean): PasskeyRelyingParty? {
         val origin = resolveEffectiveOrigin(this, config, proxies)
@@ -69,7 +72,7 @@ internal fun Route.installCloudPasskeyRoutes(
     post("/auth/passkey/login/options") {
         val rp = call.relyingParty(requireOperator = false) ?: return@post
         if (!call.optionsAllowed()) return@post
-        val options = auth.loginOptions(rp)
+        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey login") { auth.loginOptions(rp) } }
         if (options == null) {
             call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many active passkey requests."))
         } else {

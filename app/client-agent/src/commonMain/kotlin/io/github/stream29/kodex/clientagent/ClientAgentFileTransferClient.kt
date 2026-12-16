@@ -24,6 +24,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.io.Buffer
 import kotlinx.io.files.Path
+import kotlinx.io.readTo
 import org.kotlincrypto.hash.sha2.SHA256
 
 internal data class FileTransferDigest(val bytes: Long, val sha256: String)
@@ -148,7 +149,8 @@ private suspend fun CoroutineRawSource.consumeFileBytes(
             break
         }
         if (count == 0L) continue
-        buffer.readAtMostTo(bytes, 0, count.toInt())
+        // One file read can span several Buffer segments. Consume all of them before hashing or sending.
+        buffer.readTo(bytes, 0, count.toInt())
         consume(bytes, count.toInt())
         remaining = remaining?.minus(count)
     }

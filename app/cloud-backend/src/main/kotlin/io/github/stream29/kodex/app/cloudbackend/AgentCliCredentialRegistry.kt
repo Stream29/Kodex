@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -11,25 +12,20 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.utils.redis.RedisLuaScript
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.ScriptOutputType
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
-/**
- * Execution-host binding key for an in-memory [AgentCliCredentialRegistry] entry.
- *
- * Remote terminal credentials bind to [terminalId] (with [connectionGeneration] = `null`) so they
- * survive short WebSocket disconnects and are revoked on terminal exit/kill/rollback/environment
- * revocation/TTL. ACP bridge credentials bind to [connectionGeneration] (with [terminalId] = `null`).
- */
+/** Terminals survive WS replacement. A process without a terminal is bound to one WS generation. */
 public data class AgentCliHostKey(
     public val agentId: AgentId,
     public val invocationId: String,
@@ -38,12 +34,12 @@ public data class AgentCliHostKey(
     public val terminalId: EnvironmentTerminalRef? = null,
 )
 
-internal data class AgentCliHostAgent(val completed: Boolean, val environmentId: String)
+internal data class AgentCliHostAgent(val completed: Boolean, val environmentId: String, val acp: Boolean = false)
 
 /** Reads current host state without loading the Agent or acquiring an execution lease. */
 internal class AgentCliHostLiveness(
     private val readAgent: suspend (AgentId) -> AgentCliHostAgent?,
-    private val activeGeneration: (EnvironmentId) -> ConnectionGeneration?,
+    private val activeGeneration: suspend (EnvironmentId) -> ConnectionGeneration?,
     private val readTurnState: suspend (AgentId) -> TurnState,
     private val hasLiveBridge: suspend (AgentCliHostKey) -> Boolean,
     private val hasLiveTerminal: suspend (AgentCliHostKey) -> Boolean,
@@ -57,13 +53,19 @@ internal class AgentCliHostLiveness(
     ) : this(
         readAgent = { agentId ->
             database.suspendTransaction {
-                AgentsTable.select(AgentsTable.completionStatus, AgentsTable.cwdEnvironment)
+                AgentsTable.select(AgentsTable.completionStatus, AgentsTable.cwdEnvironment, AgentsTable.providerConfig)
                     .where { AgentsTable.agentId eq agentId.value }
                     .singleOrNull()
-                    ?.let { AgentCliHostAgent(it[AgentsTable.completionStatus] != null, it[AgentsTable.cwdEnvironment]) }
+                    ?.let {
+                        AgentCliHostAgent(
+                            it[AgentsTable.completionStatus] != null,
+                            it[AgentsTable.cwdEnvironment],
+                            it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
+                        )
+                    }
             }
         },
-        activeGeneration = activeHub::activeGeneration,
+        activeGeneration = { activeHub.activeGeneration(it) },
         readTurnState = { agentId -> turnStore?.getTurnState(agentId) ?: TurnState.NotActive },
         hasLiveBridge = { host ->
             val gen = host.connectionGeneration
@@ -78,31 +80,23 @@ internal class AgentCliHostLiveness(
     )
 
     suspend fun isLiveHost(host: AgentCliHostKey): Boolean {
-        if (host.terminalId != null) {
-            val agent = readAgent(host.agentId) ?: return false
-            if (agent.environmentId != host.environmentId.value) return false
-            return hasLiveTerminal(host)
+        val generation = host.connectionGeneration
+        if (host.terminalId == null && (generation == null || activeGeneration(host.environmentId) != generation)) {
+            return false
         }
-        if (!hasCurrentGeneration(host)) return false
         val agent = readAgent(host.agentId) ?: return false
         if (agent.environmentId != host.environmentId.value) return false
-        val hasExecutionHost = readTurnState(host.agentId) is TurnState.Active ||
-            hasLiveBridge(host)
-        // A disconnect or replacement can occur while any of the source reads is suspended.
-        return hasExecutionHost && hasCurrentGeneration(host)
-    }
-
-    private fun hasCurrentGeneration(host: AgentCliHostKey): Boolean {
-        val gen = host.connectionGeneration ?: return false
-        return activeGeneration(host.environmentId) == gen
+        if (host.terminalId != null) return hasLiveTerminal(host)
+        // Another ACP invocation can hold a valid turn lease for this same Agent.
+        val live = if (agent.acp) hasLiveBridge(host) else readTurnState(host.agentId) is TurnState.Active
+        return live && activeGeneration(host.environmentId) == generation
     }
 }
 
-/** Verified in-memory `AgentCli` credential bound to one active execution host. */
+/** Verified `AgentCli` credential bound to one execution host. */
 public data class ActiveAgentCliCredential(
     public val credentialId: String,
     public val hostKey: AgentCliHostKey,
-    public val issuedAt: Instant,
     public val expiresAt: Instant,
 )
 
@@ -117,254 +111,225 @@ public data class IssuedAgentCliCredential(
         "IssuedAgentCliCredential(credentialId=$credentialId, hostKey=$hostKey, expiresAt=$expiresAt, plaintextToken=<redacted>)"
 }
 
-/**
- * Process-local in-memory registry for host-bound `AgentCli` credentials.
- *
- * Replaces PG token row churn on every `spawn_terminal` with zero-DB-write issuance, expiry/rotation,
- * and immediate revocation on host/session close, session delete, environment revocation, or remote
- * connection generation supersession.
- */
+/** Only the digest crosses the Redis boundary. Deletion revokes an immutable, never-reused ID. */
 public class AgentCliCredentialRegistry(
-    private val clock: Clock = Clock.System,
+    private val redis: SharedRedisClient,
+    namespace: String,
+    internal val replicaId: String,
 ) {
-    private data class StoredEntry(
-        val credentialId: String,
-        val tokenHash: String,
-        val hostKey: AgentCliHostKey,
-        val issuedAt: Instant,
-        val expiresAt: Instant,
-        @Volatile var revoked: Boolean = false,
-    )
-
+    private val root = "${namespace.trimEnd(':')}:agent-cli:"
+    private val revocations = authRevocationChannel(namespace)
     private val secureRandom = SecureRandom()
-    private val lock = Any()
-    private val byHash = ConcurrentHashMap<String, StoredEntry>()
-    private val byId = ConcurrentHashMap<String, StoredEntry>()
-    private val revocationListener = AtomicReference<((Set<String>) -> Unit)?>(null)
+
+    @Volatile
+    private var revocationListener: ((Set<String>) -> Unit)? = null
+
+    init {
+        require(namespace.trimEnd(':').isNotBlank() && replicaId.isNotBlank())
+    }
+
+    public fun setRevocationListener(listener: ((Set<String>) -> Unit)?) {
+        revocationListener = listener
+    }
+
+    internal fun isCliToken(rawToken: String): Boolean = rawToken.trim().startsWith(TokenPrefix)
+
+    public suspend fun issue(hostKey: AgentCliHostKey, ttl: Duration = 15.minutes): IssuedAgentCliCredential =
+        issue(hostKey, ttl, rotate = false)
+
+    public suspend fun rotate(hostKey: AgentCliHostKey, ttl: Duration = 15.minutes): IssuedAgentCliCredential =
+        issue(hostKey, ttl, rotate = true)
+
+    private suspend fun issue(host: AgentCliHostKey, ttl: Duration, rotate: Boolean): IssuedAgentCliCredential {
+        require(ttl.isPositive() && ttl.isFinite()) { "AgentCli credential TTL must be positive and finite." }
+        require((host.connectionGeneration == null) != (host.terminalId == null)) {
+            "AgentCli needs exactly one terminal or connection generation."
+        }
+        val bytes = ByteArray(32).also(secureRandom::nextBytes)
+        val token = TokenPrefix + Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        val id = "acli_${UUID.randomUUID()}"
+        val result = execute(
+            Issue, sha256Hex(token), id, host.agentId.value.toString(), host.invocationId, host.environmentId.value,
+            host.connectionGeneration?.value?.toString().orEmpty(), host.terminalId?.value.orEmpty(), replicaId,
+            ttl.inWholeMilliseconds.coerceAtLeast(1L).toString(), rotate.toString(),
+        )
+        notifyRevoked(result.drop(1))
+        return IssuedAgentCliCredential(id, host, token, Instant.fromEpochMilliseconds(result.first().toLong()))
+    }
+
+    public suspend fun verify(rawToken: String): ActiveAgentCliCredential? {
+        if (!isCliToken(rawToken)) return null
+        return execute(Read, sha256Hex(rawToken.trim())).takeIf { it.isNotEmpty() }?.let(::credential)
+    }
+
+    public suspend fun isActive(credentialId: String): Boolean = execute(Check, credentialId).isNotEmpty()
+
+    /** A host read can suspend past revocation or expiry, so check on both sides. */
+    internal suspend fun isAuthorized(
+        credential: ActiveAgentCliCredential,
+        isLiveHost: suspend (AgentCliHostKey) -> Boolean,
+    ): Boolean = isActive(credential.credentialId) && isLiveHost(credential.hostKey) && isActive(credential.credentialId)
 
     internal suspend fun hasLiveInvocation(
         agentId: AgentId,
         invocationId: String,
         isLiveHost: suspend (AgentCliHostKey) -> Boolean,
     ): Boolean {
-        for (entry in byId.values) {
-            val host = entry.hostKey
-            if (host.agentId != agentId || host.invocationId != invocationId) continue
-            if (entry.revoked || entry.expiresAt <= clock.now()) continue
-            if (isLiveHost(host) && byId[entry.credentialId] === entry &&
-                !entry.revoked && entry.expiresAt > clock.now()
-            ) return true
+        // Read the indexed candidates in one snapshot; only positive host reads need a second lookup.
+        val rows = execute(Invocation, agentId.value.toString(), invocationId)
+        return rows.asSequence().chunked(7).any { fields ->
+            val entry = credential(fields)
+            isLiveHost(entry.hostKey) && isActive(entry.credentialId)
         }
-        return false
     }
 
-    /** Registers a callback invoked whenever one or more credential IDs are revoked. */
-    public fun setRevocationListener(listener: ((Set<String>) -> Unit)?) {
-        revocationListener.set(listener)
-    }
+    private fun credential(row: List<String>) = ActiveAgentCliCredential(
+        credentialId = row[0],
+        hostKey = AgentCliHostKey(
+            AgentId(row[1].toInt()), row[2], EnvironmentId(row[3]),
+            row[4].takeIf(String::isNotEmpty)?.let { ConnectionGeneration(it.toLong()) },
+            row[5].takeIf(String::isNotEmpty)?.let(::EnvironmentTerminalRef),
+        ),
+        expiresAt = Instant.fromEpochMilliseconds(row[6].toLong()),
+    )
 
-    /**
-     * Issues a fresh in-memory credential bound to [hostKey] with [ttl].
-     *
-     * Opportunistically prunes expired entries; callers may rotate credentials by issuing a new
-     * credential and revoking the previous ID (or revoking by [hostKey]).
-     */
-    public fun issue(
-        hostKey: AgentCliHostKey,
-        ttl: Duration = 15.minutes,
-    ): IssuedAgentCliCredential {
-        require(ttl.isPositive()) { "AgentCli credential TTL must be positive: $ttl" }
-        val now = clock.now()
-        val expiresAt = now + ttl
-        val randomBytes = ByteArray(32)
-        secureRandom.nextBytes(randomBytes)
-        val plaintext = "kdx_cli_" + Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes)
-        val hash = sha256Hex(plaintext)
-        val credentialId = "acli_${UUID.randomUUID()}"
-        val entry = StoredEntry(
-            credentialId = credentialId,
-            tokenHash = hash,
-            hostKey = hostKey,
-            issuedAt = now,
-            expiresAt = expiresAt,
-        )
-        synchronized(lock) {
-            pruneExpiredLocked(now)
-            byHash[hash] = entry
-            byId[credentialId] = entry
-        }
-        return IssuedAgentCliCredential(
-            credentialId = credentialId,
-            hostKey = hostKey,
-            plaintextToken = plaintext,
-            expiresAt = expiresAt,
-        )
-    }
+    public suspend fun revokeByCredentialId(credentialId: String): Boolean =
+        notifyRevoked(execute(RevokeId, credentialId)).isNotEmpty()
 
-    /**
-     * Rotates the credential for [hostKey], revoking any prior credentials for that exact [hostKey]
-     * and returning a newly issued credential.
-     */
-    public fun rotate(
-        hostKey: AgentCliHostKey,
-        ttl: Duration = 15.minutes,
-    ): IssuedAgentCliCredential {
-        val revokedIds = mutableSetOf<String>()
-        synchronized(lock) {
-            for (entry in byId.values.toList()) {
-                if (entry.hostKey == hostKey) {
-                    removeEntryLocked(entry)
-                    revokedIds.add(entry.credentialId)
-                }
-            }
-        }
-        if (revokedIds.isNotEmpty()) {
-            notifyRevoked(revokedIds)
-        }
-        return issue(hostKey, ttl)
-    }
+    public suspend fun revokeByAgent(agentId: AgentId, invocationId: String? = null): Set<String> =
+        revoke(if (invocationId == null) "agent:${agentId.value}" else "inv:${agentId.value}:$invocationId")
 
-    /** Verifies [rawToken], returning its [ActiveAgentCliCredential] if present, unrevoked, and unexpired. */
-    public fun verify(rawToken: String): ActiveAgentCliCredential? {
-        val trimmed = rawToken.trim()
-        if (!trimmed.startsWith("kdx_cli_")) return null
-        val entry = byHash[sha256Hex(trimmed)] ?: return null
-        val now = clock.now()
-        if (entry.revoked || now >= entry.expiresAt) {
-            synchronized(lock) {
-                removeEntryLocked(entry)
-            }
-            return null
-        }
-        return ActiveAgentCliCredential(
-            credentialId = entry.credentialId,
-            hostKey = entry.hostKey,
-            issuedAt = entry.issuedAt,
-            expiresAt = entry.expiresAt,
-        )
-    }
+    public suspend fun revokeByTerminal(terminalId: EnvironmentTerminalRef): Set<String> =
+        revoke("term:${terminalId.value}")
 
-    /** Returns `true` if [credentialId] is currently active and unexpired. */
-    public fun isActive(credentialId: String): Boolean {
-        val entry = byId[credentialId] ?: return false
-        return !entry.revoked && clock.now() < entry.expiresAt
-    }
-
-    /** A host read can suspend past revocation or expiry, so check the credential on both sides. */
-    internal suspend fun isAuthorized(
-        credential: ActiveAgentCliCredential,
-        isLiveHost: suspend (AgentCliHostKey) -> Boolean,
-    ): Boolean {
-        val id = credential.credentialId
-        return isActive(id) && isLiveHost(credential.hostKey) && isActive(id)
-    }
-
-    /** Immediately revokes one credential by [credentialId]. */
-    public fun revokeByCredentialId(credentialId: String): Boolean {
-        val removed = synchronized(lock) {
-            val entry = byId[credentialId] ?: return@synchronized false
-            removeEntryLocked(entry)
-            true
-        }
-        if (removed) notifyRevoked(setOf(credentialId))
-        return removed
-    }
-
-    /** Immediately revokes all credentials bound to [agentId] (and optional [invocationId]). */
-    public fun revokeByAgent(agentId: AgentId, invocationId: String? = null): Set<String> {
-        val revoked = mutableSetOf<String>()
-        synchronized(lock) {
-            for (entry in byId.values.toList()) {
-                if (entry.hostKey.agentId == agentId &&
-                    (invocationId == null || entry.hostKey.invocationId == invocationId)
-                ) {
-                    removeEntryLocked(entry)
-                    revoked.add(entry.credentialId)
-                }
-            }
-        }
-        if (revoked.isNotEmpty()) notifyRevoked(revoked)
-        return revoked
-    }
-
-    /** Immediately revokes all credentials bound to [terminalId]. */
-    public fun revokeByTerminal(terminalId: EnvironmentTerminalRef): Set<String> {
-        val revoked = mutableSetOf<String>()
-        synchronized(lock) {
-            for (entry in byId.values.toList()) {
-                if (entry.hostKey.terminalId == terminalId) {
-                    removeEntryLocked(entry)
-                    revoked.add(entry.credentialId)
-                }
-            }
-        }
-        if (revoked.isNotEmpty()) notifyRevoked(revoked)
-        return revoked
-    }
-
-    /**
-     * Immediately revokes all credentials bound to [environmentId].
-     *
-     * When [generation] is non-null (WS disconnect / supersession), only credentials pinned to
-     * that exact [generation] are revoked; terminal-bound credentials (`connectionGeneration == null`)
-     * survive short WebSocket disconnects. When [generation] is null (environment revocation),
-     * every credential for [environmentId] is revoked.
-     */
-    public fun revokeByEnvironment(
+    /** Generation supersession must leave terminal-bound credentials alone. */
+    public suspend fun revokeByEnvironment(
         environmentId: EnvironmentId,
         generation: ConnectionGeneration? = null,
-    ): Set<String> {
-        val revoked = mutableSetOf<String>()
-        synchronized(lock) {
-            for (entry in byId.values.toList()) {
-                if (entry.hostKey.environmentId == environmentId &&
-                    (generation == null || entry.hostKey.connectionGeneration == generation)
-                ) {
-                    removeEntryLocked(entry)
-                    revoked.add(entry.credentialId)
+    ): Set<String> = revoke("env:${environmentId.value}", generation)
+
+    public suspend fun revokeOwnedEphemeral(replicaId: String): Set<String> {
+        require(replicaId == this.replicaId) { "Cannot shut down another replica's credentials." }
+        return revoke("owner:$replicaId")
+    }
+
+    public suspend fun activeCount(): Int = execute(Count).single().toInt()
+
+    private suspend fun revoke(index: String, generation: ConnectionGeneration? = null) =
+        notifyRevoked(execute(RevokeIndex, index, generation?.value?.toString().orEmpty()))
+
+    private fun notifyRevoked(ids: List<String>): Set<String> =
+        ids.toSet().also { if (it.isNotEmpty()) revocationListener?.invoke(it) }
+
+    private suspend fun execute(script: RedisLuaScript, vararg args: String): List<String> =
+        checkNotNull(
+            redis.connectStrings().evalLuaScript<String, String, List<String>>(
+                script, ScriptOutputType.MULTI, arrayOf(root, revocations), arrayOf(*args),
+            ),
+        )
+
+    private companion object {
+        const val TokenPrefix = "kdx_cli_"
+
+        // Keep generation as a decimal string: a PG bigint need not fit a Lua double.
+        const val Lookup = """
+            local root = KEYS[1]
+            local function read(digest)
+                if not digest then return nil end
+                local key = root .. 'token:' .. digest
+                local row = redis.call('HMGET', key, 'id', 'agent', 'invocation', 'env', 'gen', 'term', 'expires', 'owner')
+                if not row[1] or redis.call('GET', root .. 'id:' .. row[1]) ~= digest then return nil end
+                return row
+            end
+            local function byId(id)
+                return read(redis.call('GET', root .. 'id:' .. id))
+            end
+        """
+        val Read = RedisLuaScript(Lookup + """
+            local row = read(ARGV[1])
+            if not row then return {} end
+            return {unpack(row, 1, 7)}
+        """)
+        val Check = RedisLuaScript(Lookup + """
+            return byId(ARGV[1]) and {ARGV[1]} or {}
+        """)
+        val Invocation = RedisLuaScript(Lookup + """
+            local result = {}
+            local index = root .. 'inv:' .. ARGV[1] .. ':' .. ARGV[2]
+            for _, id in ipairs(redis.call('ZRANGE', index, 0, -1)) do
+                local row = byId(id)
+                if row and row[2] == ARGV[1] and row[3] == ARGV[2] then
+                    for i = 1, 7 do result[#result+1] = row[i] end
+                end
+            end
+            return result
+        """)
+        const val Clock = """
+            local time = redis.call('TIME')
+            local now = time[1] * 1000 + math.floor(time[2] / 1000)
+        """
+        val Count = RedisLuaScript(Clock + """
+            return {tostring(redis.call('ZCOUNT', KEYS[1] .. 'all', '(' .. now, '+inf'))}
+        """)
+
+        // ZSET scores are absolute Redis deadlines. Expire cold indexes at their last member,
+        // and prune hot indexes as new credentials arrive. Terminals never join the owner index.
+        const val Mutation = Lookup + """
+            local function indexes(row)
+                local id, agent, invocation, env, gen, term, expires, owner = unpack(row)
+                return {
+                    root .. 'all', root .. 'agent:' .. agent, root .. 'inv:' .. agent .. ':' .. invocation,
+                    root .. 'env:' .. env, term ~= '' and root .. 'term:' .. term or root .. 'owner:' .. owner
                 }
-            }
-        }
-        if (revoked.isNotEmpty()) notifyRevoked(revoked)
-        return revoked
-    }
-
-    /** Immediately revokes every credential in this registry (used on server shutdown). */
-    public fun revokeAll(): Set<String> {
-        val revoked = mutableSetOf<String>()
-        synchronized(lock) {
-            for (entry in byId.values.toList()) {
-                removeEntryLocked(entry)
-                revoked.add(entry.credentialId)
-            }
-        }
-        if (revoked.isNotEmpty()) notifyRevoked(revoked)
-        return revoked
-    }
-
-    public fun activeCount(): Int {
-        val now = clock.now()
-        return synchronized(lock) {
-            pruneExpiredLocked(now)
-            byId.size
-        }
-    }
-
-    private fun pruneExpiredLocked(now: Instant) {
-        for (entry in byId.values.toList()) {
-            if (entry.revoked || now >= entry.expiresAt) {
-                removeEntryLocked(entry)
-            }
-        }
-    }
-
-    private fun removeEntryLocked(entry: StoredEntry) {
-        entry.revoked = true
-        byHash.remove(entry.tokenHash, entry)
-        byId.remove(entry.credentialId, entry)
-    }
-
-    private fun notifyRevoked(ids: Set<String>) {
-        revocationListener.get()?.invoke(ids)
+            end
+            local revoked = {}
+            local function revoke(id, row)
+                if not row then return end
+                local reverse = root .. 'id:' .. id
+                redis.call('DEL', root .. 'token:' .. redis.call('GET', reverse), reverse)
+                for _, key in ipairs(indexes(row)) do redis.call('ZREM', key, id) end
+                revoked[#revoked+1] = id
+            end
+            local function publish()
+                if #revoked > 0 then redis.call('PUBLISH', KEYS[2], 'cli') end
+                return revoked
+            end
+        """
+        val RevokeId = RedisLuaScript(Mutation + """
+            revoke(ARGV[1], byId(ARGV[1]))
+            return publish()
+        """)
+        val RevokeIndex = RedisLuaScript(Mutation + """
+            for _, id in ipairs(redis.call('ZRANGE', root .. ARGV[1], 0, -1)) do
+                local row = byId(id)
+                if row and (ARGV[2] == '' or row[5] == ARGV[2]) then revoke(id, row) end
+            end
+            return publish()
+        """)
+        val Issue = RedisLuaScript(Mutation + Clock + """
+            local digest, id, agent, invocation, env, gen, term, owner, ttl, rotate = unpack(ARGV)
+            local expires = string.format('%.0f', now + tonumber(ttl))
+            local row = {id, agent, invocation, env, gen, term, expires, owner}
+            if rotate == 'true' then
+                local index = root .. 'inv:' .. agent .. ':' .. invocation
+                for _, oldId in ipairs(redis.call('ZRANGE', index, 0, -1)) do
+                    local old = byId(oldId)
+                    if old and old[4] == env and old[5] == gen and old[6] == term then revoke(oldId, old) end
+                end
+            end
+            local key = root .. 'token:' .. digest
+            redis.call('HSET', key, 'id', id, 'agent', agent, 'invocation', invocation, 'env', env,
+                'gen', gen, 'term', term, 'owner', owner, 'expires', expires)
+            redis.call('PEXPIREAT', key, expires)
+            redis.call('SET', root .. 'id:' .. id, digest, 'PXAT', expires)
+            for _, idx in ipairs(indexes(row)) do
+                redis.call('ZREMRANGEBYSCORE', idx, '-inf', now)
+                redis.call('ZADD', idx, expires, id)
+                redis.call('PEXPIREAT', idx, redis.call('ZRANGE', idx, -1, -1, 'WITHSCORES')[2])
+            end
+            publish()
+            table.insert(revoked, 1, expires)
+            return revoked
+        """)
     }
 }

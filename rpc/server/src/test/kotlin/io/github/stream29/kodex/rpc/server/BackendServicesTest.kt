@@ -13,7 +13,6 @@ import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpTransport
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.DynamicEventId
@@ -31,11 +30,10 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
-import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -46,6 +44,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.*
@@ -101,9 +100,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("single-instance settings reload, groups and in-process notifications work without MQ broker") {
-        withServices { services, _ ->
-            val home = services.settings.contextSettings.value.kodexHome
+    test("external settings revisions, groups and in-process notifications work without MQ broker") {
+        val persistence = InMemoryUnifiedSettingsPersistence()
+        withServices(settingsPersistence = persistence) { services, _ ->
             val old = services.global.getSettings()
             val updated = old.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High))
             assertTrue(services.global.compareAndSetSettings(old, old))
@@ -116,10 +115,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(services.global.compareAndSetFrontendSettings(frontend, nextFrontend))
             services.global.getFrontendSettingsFlow().first { it == nextFrontend }
 
-            val disk = UnifiedSettingsStore.open(home, old)
-            val reloaded = disk.backendStore.update { it.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-reloaded")) }
-            assertTrue(disk.compareAndSetFrontend(nextFrontend, frontend))
-            services.settings.reloadSettings()
+            val other = UnifiedSettingsStore.open(persistence, old)
+            val reloaded = other.backendStore.update { it.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-reloaded")) }
+            assertTrue(other.compareAndSetFrontend(nextFrontend, frontend))
             services.global.getSettingsFlow().first { it == reloaded }
             services.global.getFrontendSettingsFlow().first { it == frontend }
 
@@ -253,16 +251,15 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("directory queries require a daemon and keep config paths lexical without acquiring a Session") {
+    test("directory queries require a daemon without acquiring a Session") {
         withServices { services, _ ->
-            val roots = services.settings.contextSettings.value
-            val base = Path(roots.kodexHome, "captured-base")
+            val base = Path(home, "captured-base")
             SystemCoroutineFileSystem.createDirectories(Path(base, "B"))
             SystemCoroutineFileSystem.createDirectories(Path(base, "a"))
             SystemCoroutineFileSystem.writeString(Path(base, "not-a-directory"), "private fixture contents")
-            val database = Path(roots.kodexHome, "kodex.db")
+            val database = Path(home, "kodex.db")
             assertNull(SystemCoroutineFileSystem.metadataOrNull(database))
-            val repository = Path(roots.kodexHome, "sessions")
+            val repository = Path(home, "sessions")
             assertNull(SystemCoroutineFileSystem.metadataOrNull(repository))
             val global = services.global
             assertEquals(
@@ -291,18 +288,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 global.listDirectories(DirectoryQuery(".", "relative-base", FixtureDaemonId)),
             )
             assertEquals(DirectoryQueryFailure.InvalidLaunchBase, invalidBase.reason)
-            val evaluation = assertIs<ContextPathEvaluation.Evaluated>(
-                global.evaluateContextPaths(
-                    ContextPathQuery(
-                        roots.agentsHome.toString(),
-                        listOf(roots.agentsHome.toString(), "relative", "\$HOME"),
-                        base.toString(),
-                    ),
-                ),
-            )
-            assertTrue(evaluation.candidate.matchesBuiltIn)
-            assertEquals(roots.agentsHome.toString(), evaluation.candidate.lexicalKey)
-            assertEquals(listOf(roots.agentsHome.toString(), null, null), evaluation.originalPaths.map { it.lexicalKey })
             assertNull(SystemCoroutineFileSystem.metadataOrNull(database))
             assertNull(
                 SystemCoroutineFileSystem.metadataOrNull(repository),
@@ -318,8 +303,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(unavailable, services.global.spawnSession(SessionSpawnRequest(cwd)))
             assertTrue(services.global.getSessionCatalog(includeArchived = true).isEmpty())
 
-            suspend fun register(label: String) = services.providerStore.upsertCodexApiProvider(
-                UpsertCodexApiProviderRequest(
+            suspend fun register(label: String) = services.providerStore.upsertApiKeyProvider(
+                UpsertApiKeyProviderRequest(
                     label = label,
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",
@@ -362,7 +347,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val defaults = KodexNewSessionSettings(
                 providerConfig = AgentProviderSelection.Responses(
                     providerId = original.runner.providerConfig.let { assertIs<AgentProviderConfig.Responses>(it).providerId },
-                    model = OpenAiModelId("backend-only-model"),
+                    model = OpenAiModelId("gpt-6.2-astra"),
                     reasoningEffort = ReasoningEffort.High,
                     serviceTier = ServiceTier.Ultrafast,
                 ),
@@ -407,12 +392,13 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
 
     test("an existing service handle cannot create or write after business admission closes") {
         var admitted = true
-        var rejected = 0
+        val stopping = "Backend is stopping."
+        suspend fun assertRejected(operation: suspend () -> Unit) {
+            val failure = assertFailsWith<IllegalStateException> { operation() }
+            assertEquals(stopping, failure.message)
+        }
         withServices(checkAdmission = {
-            if (!admitted) {
-                rejected++
-                error("Backend is stopping.")
-            }
+            check(admitted) { stopping }
         }) { services, _ ->
             val global = services.global
             val before = global.getSettings()
@@ -420,23 +406,15 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val index = global.spawnTestSession()
             admitted = false
             assertTrue(coroutineContext[Job]!!.isActive)
-            assertTrue(runCatching { global.spawnTestSession() }.isFailure)
-            assertTrue(runCatching { services.agent.completeAgent(index, BusinessRequests.CompleteAgent()) }.isFailure)
-            assertTrue(
-                runCatching {
-                    global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)))
-                }.isFailure,
-            )
-            assertTrue(
-                runCatching {
-                    global.compareAndSetFrontendSettings(front, front.copy(newLineKey = NewLineKey.Enter))
-                }.isFailure,
-            )
-            assertTrue(runCatching { global.validateDirectory(DirectoryQuery(".", ".")) }.isFailure)
-            assertTrue(runCatching { global.listDirectories(DirectoryQuery(".", ".")) }.isFailure)
-            assertTrue(runCatching { global.evaluateContextPaths(ContextPathQuery("/", emptyList(), ".")) }.isFailure)
-            assertTrue(runCatching { global.startOAuthLogin(OAuthTarget.OpenAi()).first() }.isFailure)
-            assertEquals(8, rejected)
+            assertRejected { global.spawnTestSession() }
+            assertRejected { services.agent.completeAgent(index, BusinessRequests.CompleteAgent()) }
+            assertRejected {
+                global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)))
+            }
+            assertRejected { global.compareAndSetFrontendSettings(front, front.copy(newLineKey = NewLineKey.Enter)) }
+            assertRejected { global.validateDirectory(DirectoryQuery(".", ".")) }
+            assertRejected { global.listDirectories(DirectoryQuery(".", ".")) }
+            assertRejected { global.logoutMcpServer("missing") }
             assertEquals(before, services.settings.unified.current.backend)
             assertEquals(front, services.settings.unified.current.frontend)
         }
@@ -491,17 +469,18 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("session mutations persist through BackendPersistence without creating sessions directory while settings stay in settings.yml") {
-        withServices { services, _ ->
-            val home = services.settings.contextSettings.value.kodexHome
+    test("session mutations use BackendPersistence without creating directories or rewriting settings") {
+        val persistence = InMemoryUnifiedSettingsPersistence()
+        withServices(settingsPersistence = persistence) { services, _ ->
             val fs = SystemCoroutineFileSystem
             val global = services.global
             val agent = services.agent
+            val search = services.registerDeepSeekSearchProvider()
             val before = global.getSettings()
-            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-updated"))
+            val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = search.id))
             assertTrue(global.compareAndSetSettings(before, updatedSettings))
-            val settingsFile = Path(home, "settings.yml")
-            assertTrue(fs.readString(settingsFile).contains("cred-updated"))
+            val saved = assertNotNull(persistence.current)
+            assertEquals(updatedSettings, saved.backend)
             val agentId = global.spawnTestSession()
             agent.submit(agentId, TurnControlRequests.Submit("cmd-1", listOf(ContentItem.InputText("Persistence mutation"))))
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
@@ -517,8 +496,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(global.deleteSession(agentId))
             assertTrue(global.getSessionCatalog(true).isEmpty())
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
-            assertEquals("cred-updated", global.getSettings().toolRouting.webSearchProviderId)
-            assertTrue(fs.readString(settingsFile).contains("cred-updated"))
+            assertEquals(search.id, global.getSettings().toolRouting.webSearchProviderId)
+            assertEquals(saved, persistence.current)
         }
     }
 
@@ -736,9 +715,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val edited = global.upsertAcpClientConfig("acp-1", "Codex v2", "env-1", "codex-acp", listOf("--v2"), mapOf("model" to "m2"))
                 assertEquals(listOf("--v2"), edited.args)
 
-                fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
-                    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
-
                 // Cross-environment move (known or unknown target) maps to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
                 for (targetEnv in listOf("env-2", "unknown-env")) {
                     val failure = assertFailsWith<IllegalArgumentException> {
@@ -796,17 +772,20 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
     }
 }
 
+internal class ServicesTestScope(scope: CoroutineScope, val home: Path) : CoroutineScope by scope
+
+internal fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
+    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
+
 internal suspend fun withServices(
+    settingsPersistence: InMemoryUnifiedSettingsPersistence = InMemoryUnifiedSettingsPersistence(),
     titleGenerator: SessionTitleGenerator? = null,
     checkAdmission: () -> Unit = {},
-    openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener = { _, _, _ ->
-        error("OAuth listener not configured in test.")
-    },
     seedDefaultProvider: Boolean = true,
     acpClientConfigService: AcpClientConfigService? = null,
     invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true },
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
-    block: suspend CoroutineScope.(BackendServices, ServicesTestLogin) -> Unit,
+    block: suspend ServicesTestScope.(BackendServices, ServicesTestLogin) -> Unit,
 ) = withTimeout(30.seconds) {
     val tempDir = if (SystemTemporaryDirectory.isAbsolute) {
         SystemTemporaryDirectory
@@ -818,10 +797,10 @@ internal suspend fun withServices(
     val login = ServicesTestLogin()
     var clientClosed = false
     val mock = mockOpenAiClient {
-        listModels {
-            OpenAiResult.Success(
+        fetchModelCatalog {
+            OpenAiModelCatalogFetchResult.Success(
                 ModelsResponse(
-                    listOf(
+                    BuiltInModelCatalog + listOf(
                         ModelInfo(
                             OpenAiModelId("test-model"),
                             "Test Model",
@@ -863,8 +842,8 @@ internal suspend fun withServices(
     }
     val providerRepo = InMemoryProviderRepository().apply {
         if (seedDefaultProvider) {
-            upsertCodexApi(
-                UpsertCodexApiProviderRequest(
+            upsertApiKey(
+                UpsertApiKeyProviderRequest(
                     label = "Test Fixture Provider",
                     baseUrl = "https://fixture.invalid/v1",
                     apiKey = "sk-fixture-0000",
@@ -876,24 +855,21 @@ internal suspend fun withServices(
     }
     try {
         withInMemoryBackendServices(
-            home = root,
-            codexHome = Path(root, "codex"),
-            agentsHome = Path(root, "agents"),
+            settingsPersistence = settingsPersistence,
             defaults = defaultBackendSettings().copy(
                 newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
                 sessionTitle = SessionTitleSettings(providerId = providerRepo.listAll().firstOrNull()?.id.takeIf { titleGenerator != null }),
             ),
             createLoginClient = { login },
             createClient = { client },
-            createTitleGenerator = { titleGenerator ?: OpenAiSessionTitleGenerator(it) },
+            createTitleGenerator = titleGenerator?.let { generator -> { generator } },
             checkAdmission = checkAdmission,
             providerRepository = providerRepo,
-            openOAuthListener = openOAuthListener,
             acpClientConfigService = acpClientConfigService,
             invocationVerifier = invocationVerifier,
             onPersistenceCreated = onPersistenceCreated,
         ) { services ->
-            block(services, login)
+            ServicesTestScope(this, root).block(services, login)
         }
         assertTrue(login.closed)
         assertTrue(clientClosed)

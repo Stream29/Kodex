@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.invocation
 import de.infix.testBalloon.framework.core.testScope
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -175,8 +176,8 @@ private fun validateSchemaIdentifier(schema: String) {
 
 /**
  * Dual-namespace Redis isolation lease covering both [turnKeyPrefix] (turns, controls, wakeups,
- * streaming, env-terminal) and [commandAdmissionNamespace] (command admission, OAuth attempts,
- * subscription multiplexer, environment connect, CLI ask wait).
+ * streaming, terminals) and [commandAdmissionNamespace] (admission, IP limits, subscription mux
+ * and enrollment). AgentCli, environment routing, ACP and byte streams can use either lease root.
  */
 internal data class CloudRedisNamespaces(
     val leaseId: String,
@@ -189,11 +190,13 @@ internal data class CloudRedisNamespaces(
 ) {
     init {
         val normalizedTurn = turnKeyPrefix.trimEnd(':')
-        require(normalizedTurn.isNotBlank()) { "turnKeyPrefix must not be blank." }
+        require(normalizedTurn.matches(Regex("kodex:test:[A-Za-z0-9_-]+:turn"))) {
+            "Redis cleanup requires a literal, isolated test turn prefix."
+        }
         require(normalizedTurn != CloudBackendServerConfig.DefaultTurnKeyPrefix) {
             "Isolated cloud tests must never use default turnKeyPrefix '${CloudBackendServerConfig.DefaultTurnKeyPrefix}'."
         }
-        require(commandAdmissionNamespace.matches(Regex("[A-Za-z0-9_-]{1,64}"))) {
+        require(commandAdmissionNamespace.matches(Regex("[A-Za-z0-9_-]{1,31}_[a-f0-9]{32}"))) {
             "Invalid commandAdmissionNamespace: '$commandAdmissionNamespace'."
         }
         require(commandAdmissionNamespace != "default") {
@@ -216,8 +219,8 @@ internal data class CloudRedisNamespaces(
         val turnRoot = turnKeyPrefix.trimEnd(':')
         return listOf(
             "$turnRoot:*",
+            "$commandAdmissionNamespace:*",
             "$CommandAdmissionRedisRoot:$commandAdmissionNamespace:*",
-            "$OAuthAttemptRedisRoot:$commandAdmissionNamespace:*",
             "$SubscriptionMuxRedisRootForTest:$commandAdmissionNamespace:*",
             "$EnvironmentConnectRedisRootForTest:$commandAdmissionNamespace:*",
         )
@@ -315,25 +318,7 @@ internal suspend fun cleanupRedisKeys(
     patterns: Iterable<String>,
     batchSize: Long = 200L,
 ): Long {
-    if (redis.isClosed) return 0L
-    var removed = 0L
-    redis.connectStrings().use { connection ->
-        val commands = connection.async()
-        for (pattern in patterns.distinct()) {
-            var cursor: ScanCursor = ScanCursor.INITIAL
-            while (!cursor.isFinished) {
-                val page = commands.scan(
-                    cursor,
-                    ScanArgs.Builder.matches(pattern).limit(batchSize),
-                ).awaitRedisCancellable()
-                if (page.keys.isNotEmpty()) {
-                    removed += commands.unlink(*page.keys.toTypedArray()).awaitRedisCancellable()
-                }
-                cursor = page
-            }
-        }
-    }
-    return removed
+    return scanRedisKeys(redis, patterns, batchSize, unlink = true)
 }
 
 internal suspend fun countRedisKeys(
@@ -341,19 +326,27 @@ internal suspend fun countRedisKeys(
     patterns: Iterable<String>,
     batchSize: Long = 200L,
 ): Long {
+    return scanRedisKeys(redis, patterns, batchSize, unlink = false)
+}
+
+private suspend fun scanRedisKeys(
+    redis: SharedRedisClient,
+    patterns: Iterable<String>,
+    batchSize: Long,
+    unlink: Boolean,
+): Long {
+    val commands = redis.connectStrings().async()
     var count = 0L
-    redis.connectStrings().use { connection ->
-        val commands = connection.async()
-        for (pattern in patterns.distinct()) {
-            var cursor: ScanCursor = ScanCursor.INITIAL
-            while (!cursor.isFinished) {
-                val page = commands.scan(
-                    cursor,
-                    ScanArgs.Builder.matches(pattern).limit(batchSize),
-                ).awaitRedisCancellable()
-                count += page.keys.size.toLong()
-                cursor = page
+    for (pattern in patterns.distinct()) {
+        var cursor: ScanCursor = ScanCursor.INITIAL
+        while (!cursor.isFinished) {
+            val page = commands.scan(cursor, ScanArgs.Builder.matches(pattern).limit(batchSize)).awaitRedisCancellable()
+            count += if (unlink && page.keys.isNotEmpty()) {
+                commands.unlink(*page.keys.toTypedArray()).awaitRedisCancellable()
+            } else {
+                page.keys.size.toLong()
             }
+            cursor = page
         }
     }
     return count
@@ -481,6 +474,8 @@ internal data class IsolatedCloudStorageLease(
     val streamingKeyPrefix: String get() = namespaces.streamingKeyPrefix
     val terminalKeyPrefix: String get() = namespaces.terminalKeyPrefix
     val commandAdmissionNamespace: String get() = namespaces.commandAdmissionNamespace
+
+    fun agentCliRegistry(replicaId: String) = AgentCliCredentialRegistry(redis, commandAdmissionNamespace, replicaId)
 }
 
 internal suspend fun <T> withIsolatedPostgresSchemaOnHeldSlot(
@@ -493,11 +488,10 @@ internal suspend fun <T> withIsolatedPostgresSchemaOnHeldSlot(
     initializeSchema: suspend (PostgresDatabase) -> Unit = {},
     block: suspend (PostgresDatabase, String) -> T,
 ): T {
-    val ownedAdmin = if (adminPool == null) openCloudPostgresAdminPool(postgres) else null
-    val activeAdmin = adminPool ?: ownedAdmin!!
+    val activeAdmin = adminPool ?: openCloudPostgresAdminPool(postgres)
     return withCleanupPreservingPrimary(
         cleanupContext = NonCancellable + Dispatchers.IO,
-        cleanup = { ownedAdmin?.close() },
+        cleanup = { if (adminPool == null) activeAdmin.close() },
     ) {
         val schema = freshIsolatedSchemaName(schemaPrefix)
         activeAdmin.createSchema(schema)
@@ -578,7 +572,7 @@ internal suspend fun <T> withIsolatedCloudPostgresSchema(
     semaphore = semaphore,
     initializeSchema = { database ->
         withContext(Dispatchers.IO) {
-            ensureKodexCloudPostgresSchema(database)
+            ensureKodexPostgresSchema(database)
             if (enableReadOnlyPool) {
                 grantReadOnlySqlRole(database, postgres.roUser, enforceReadOnlyRole = false)
             }
@@ -605,7 +599,7 @@ internal suspend fun <T> withIsolatedAuthDatabase(
     semaphore = semaphore,
     initializeSchema = { database ->
         withContext(Dispatchers.IO) {
-            ensureCloudAuthSchema(database)
+            ensureKodexPostgresSchema(database)
         }
     },
 ) { database, _ ->
@@ -627,9 +621,14 @@ internal suspend fun <T> withIsolatedRedisNamespacesOnHeldSlot(
         if (!dedicatedRedis && sharedRedis != null) {
             sharedRedis.withBorrowedRedis { redis ->
                 withCleanupPreservingPrimary(
+                    cleanupContext = NonCancellable + Dispatchers.IO,
                     cleanup = {
                         if (!redis.isClosed) {
                             cleanupRedisKeys(redis, namespaces.cleanupKeyPatterns())
+                        } else {
+                            SharedRedisClient.open(RedisConnectionConfig(uri = sharedRedis.redisUri)).use { scrubber ->
+                                cleanupRedisKeys(scrubber, namespaces.cleanupKeyPatterns())
+                            }
                         }
                     },
                 ) {
@@ -706,7 +705,7 @@ internal suspend fun <T> withIsolatedTempDir(
  * 2) isolated temporary directory,
  * 3) isolated UUID PostgreSQL schema with bounded `minimumIdle = 0` app pool and optional RO pool,
  * 4) dual Redis namespaces (`turnKeyPrefix` + `commandAdmissionNamespace`) with active-lease
- *    collision enforcement and full 6-pattern key scrubbing on teardown.
+ *    collision enforcement and lease-scoped key scrubbing on teardown.
  */
 internal suspend fun <T> withIsolatedCloudStorage(
     adminPool: CloudPostgresAdminPool? = null,
@@ -737,7 +736,7 @@ internal suspend fun <T> withIsolatedCloudStorage(
                 initializeSchema = { database ->
                     if (initializeCloudSchema) {
                         withContext(Dispatchers.IO) {
-                            ensureKodexCloudPostgresSchema(database)
+                            ensureKodexPostgresSchema(database)
                             if (enableReadOnlyPool) {
                                 grantReadOnlySqlRole(database, postgres.roUser, enforceReadOnlyRole = false)
                             }

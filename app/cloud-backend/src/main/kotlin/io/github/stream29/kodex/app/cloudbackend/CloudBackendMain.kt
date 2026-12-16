@@ -21,8 +21,10 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.canGrantReadOnlySqlRole
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.PostgresListenHub
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
@@ -32,7 +34,6 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
@@ -220,7 +221,7 @@ internal class UserInitCommand : AdminPasswordCommand(name = "init") {
         }
         val hash = readNewPasswordHash()
         openPostgresDatabase(includeReadOnly = false).use { database ->
-            ensureCloudAuthSchema(database)
+            ensureKodexPostgresSchema(database)
             if (!CloudAdminStore(database).initialize(username, hash)) {
                 throw UsageError("An administrator already exists; use user reset-password.")
             }
@@ -235,7 +236,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
     override fun run() {
         val hash = readNewPasswordHash()
         openPostgresDatabase(includeReadOnly = false).use { database ->
-            ensureCloudAuthSchema(database)
+            requireKodexPostgresSchema(database)
             if (!CloudAdminStore(database).resetPassword(hash)) {
                 throw UsageError("No administrator exists; use user init.")
             }
@@ -245,7 +246,7 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
 }
 
 internal open class ServeCommand(
-    private val createClient: ((OpenAiAuthStore) -> ModelClient)? = null,
+    private val createClient: (() -> ModelClient)? = null,
     private val enableTurnWakeupWorker: Boolean = true,
     private val enableTurnWatchdog: Boolean = true,
     private val telemetryQueueSize: Int = 2048,
@@ -451,26 +452,13 @@ internal open class ServeCommand(
 
         try {
             openPostgresDatabase().use { database ->
-                ensureKodexCloudPostgresSchema(database)
-                runBlocking { migrateCloudProvidersAndSettingsBeforeLoad(database) }
+                ensureKodexPostgresSchema(database)
                 pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
-                    val cloudPrivateTables = CloudAuthTables.mapTo(linkedSetOf()) { it.tableName }
                     if (canGrantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)) {
-                        grantReadOnlySqlRole(
-                            database = database,
-                            roleName = roUser,
-                            enforceReadOnlyRole = false,
-                            additionalPrivateTables = cloudPrivateTables,
-                        )
+                        grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
                     }
-                    verifyReadOnlySqlRole(
-                        database = database,
-                        roleName = roUser,
-                        additionalPrivateTables = cloudPrivateTables,
-                    )
+                    verifyReadOnlySqlRole(database, roUser)
                 }
-                val tokenStore = PostgresDeviceTokenStore(database)
-                val oauthHub = CloudOAuthCallbackHub()
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
                     RedisTurnStore(
                         client = sharedRedis,
@@ -484,12 +472,10 @@ internal open class ServeCommand(
                             streamKey = wakeupStreamKey,
                         ).use { turnWakeups ->
                             runBlocking {
-                                turnStore.reconcileLegacyStateOnStartup()
-                                val effectiveBase = publicBaseUrl?.trimEnd('/') ?: run {
-                                    val scheme = if (serverConfig.tls != null) "https" else "http"
-                                    "$scheme://$host:$port"
-                                }
-                                val agentCliRegistry = AgentCliCredentialRegistry()
+                                val tokenStore = PostgresDeviceTokenStore(
+                                    database,
+                                    onRevoked = authRevocationPublisher(sharedRedis, serverConfig.commandAdmissionNamespace),
+                                )
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
@@ -499,9 +485,8 @@ internal open class ServeCommand(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
                                 val streaming = CloudTurnStreaming(streamingStore)
-                                val effectiveCreateClient: (OpenAiAuthStore) -> ModelClient = createClient ?: { authStore ->
+                                val effectiveCreateClient: () -> ModelClient = createClient ?: {
                                     createCloudOpenAiClient(
-                                        authStore = authStore,
                                         responsesWebSocketEnabled = openAiWsV2Enabled,
                                         transportObserver = CloudTelemetry.active()?.transportObserver,
                                     )
@@ -509,58 +494,57 @@ internal open class ServeCommand(
                                 var acpBridges: AcpBridgeRegistry? = null
                                 var listenHub: PostgresListenHub? = null
                                 try {
-                                    withBackendServicesWithPersistence(
-                                        createClient = effectiveCreateClient,
-                                        checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
-                                        turnStore = turnStore,
-                                        mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
-                                        providerRepository = PostgresProviderRepository(database),
-                                        executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
-                                        settingsPersistence = PostgresUnifiedSettingsPersistence(database),
-                                        streamingContentReader = StreamingContentReader(streamingStore::follow),
-                                        oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
-                                        openOAuthListener = { scope, target, candidates ->
-                                            oauthHub.openListener(scope, target, candidates)
-                                        },
-                                        createPersistence = { owner, dependencies, checkAdmission ->
-                                            createPostgresBackendPersistence(
-                                                owner = owner,
-                                                database = database,
-                                                dependencies = dependencies,
-                                                checkAdmission = checkAdmission,
-                                                environmentBridge = environmentBridge,
-                                                injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
-                                                streamPublisher = streaming,
-                                            ).also { persistence ->
-                                                acpBridges = persistence.acpBridgeRegistry
-                                                listenHub = (persistence as? PostgresBackendPersistence)?.listenHub
-                                            }
-                                        },
-                                    ) { services ->
-                                        withCloudBackendServerInternal(
-                                            protocolVersion = businessProtocolVersion(CloudBackendBuildInfo.version),
-                                            config = serverConfig,
-                                            database = database,
-                                            tokenStore = tokenStore,
-                                            services = services,
-                                            oauthCallbackHub = oauthHub,
-                                            checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
-                                            sharedRedis = sharedRedis,
-                                            environmentBridge = environmentBridge,
-                                            agentCliRegistry = agentCliRegistry,
+                                    run {
+                                        val settings = PostgresUnifiedSettingsPersistence(
+                                            database, sharedRedis, serverConfig.commandAdmissionNamespace,
+                                        )
+                                        withBackendServicesWithPersistence(
+                                            createClient = effectiveCreateClient,
+                                            checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
                                             turnStore = turnStore,
-                                            turnWakeupSource = turnWakeups.asTurnWakeupSource(),
-                                            enableTurnWakeupWorker = enableTurnWakeupWorker,
-                                            enableTurnWatchdog = enableTurnWatchdog,
-                                            drainSessionsOnShutdown = services::shutdownSessions,
-                                            acpBridges = acpBridges,
-                                            turnStreaming = streaming,
-                                            listenHub = listenHub,
-                                        ) { handle ->
-                                            cliLogger.info {
-                                                "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                            mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
+                                            providerRepository = PostgresProviderRepository(database),
+                                            executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
+                                            settingsPersistence = settings,
+                                            streamingContentReader = StreamingContentReader(streamingStore::follow),
+                                            createPersistence = { owner, dependencies, checkAdmission ->
+                                                createPostgresBackendPersistence(
+                                                    owner = owner,
+                                                    database = database,
+                                                    dependencies = dependencies,
+                                                    checkAdmission = checkAdmission,
+                                                    environmentBridge = environmentBridge,
+                                                    injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
+                                                    streamPublisher = streaming,
+                                                ).also { persistence ->
+                                                    acpBridges = persistence.acpBridgeRegistry
+                                                    listenHub = (persistence as? PostgresBackendPersistence)?.listenHub
+                                                }
+                                            },
+                                        ) { services ->
+                                            withCloudBackendServerInternal(
+                                                protocolVersion = businessProtocolVersion(CloudBackendBuildInfo.version),
+                                                config = serverConfig,
+                                                database = database,
+                                                tokenStore = tokenStore,
+                                                services = services,
+                                                checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
+                                                sharedRedis = sharedRedis,
+                                                environmentBridge = environmentBridge,
+                                                turnStore = turnStore,
+                                                turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                                enableTurnWakeupWorker = enableTurnWakeupWorker,
+                                                enableTurnWatchdog = enableTurnWatchdog,
+                                                drainSessionsOnShutdown = services::shutdownSessions,
+                                                acpBridges = acpBridges,
+                                                turnStreaming = streaming,
+                                                listenHub = listenHub,
+                                            ) { handle ->
+                                                cliLogger.info {
+                                                    "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                                }
+                                                shutdownSignal.await()
                                             }
-                                            shutdownSignal.await()
                                         }
                                     }
                                 } finally {
@@ -618,8 +602,8 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
             require(days > 0L) { "--expires-days must be positive." }
             Clock.System.now() + days.days
         }
-        openPostgresDatabase().use { database ->
-            ensureCloudAuthSchema(database)
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            ensureKodexPostgresSchema(database)
             val store = PostgresDeviceTokenStore(database)
             val issued = store.createToken(
                 label = label,
@@ -644,8 +628,8 @@ internal class EnvListCommand : PostgresCliCommand(name = "list") {
     override fun help(context: Context): String = "List registered execution environments from PostgreSQL."
 
     override fun run() {
-        openPostgresDatabase().use { database ->
-            ensureCloudAuthSchema(database)
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            requireKodexPostgresSchema(database)
             val store = PostgresDeviceTokenStore(database)
             val environments = store.listEnvironments()
             echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
@@ -661,8 +645,8 @@ internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
 
     override fun run() {
         val envId = EnvironmentId(environmentId.trim())
-        openPostgresDatabase().use { database ->
-            ensureCloudAuthSchema(database)
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            requireKodexPostgresSchema(database)
             val store = PostgresDeviceTokenStore(database)
             val revoked = store.revokeEnvironment(envId)
             echo(
@@ -682,8 +666,8 @@ internal class TokenListCommand : PostgresCliCommand(name = "list") {
     override fun help(context: Context): String = "List cloud device token metadata (never displays token secrets or hashes)."
 
     override fun run() {
-        openPostgresDatabase().use { database ->
-            ensureCloudAuthSchema(database)
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            requireKodexPostgresSchema(database)
             val store = PostgresDeviceTokenStore(database)
             val tokens = store.listTokens()
             echo(CliJson.encodeToString(ListSerializer(DeviceTokenRecord.serializer()), tokens))
@@ -697,8 +681,8 @@ internal class TokenRevokeCommand : PostgresCliCommand(name = "revoke") {
     private val tokenId: String by option("--id", help = "Device token ID to revoke").required()
 
     override fun run() {
-        openPostgresDatabase().use { database ->
-            ensureCloudAuthSchema(database)
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            requireKodexPostgresSchema(database)
             val store = PostgresDeviceTokenStore(database)
             val revoked = store.revokeToken(tokenId)
             echo(
@@ -752,11 +736,9 @@ internal fun createCloudOpenAiClientConfig(
 )
 
 internal fun createCloudOpenAiClient(
-    authStore: OpenAiAuthStore,
     responsesWebSocketEnabled: Boolean = true,
     transportObserver: OpenAiTransportObserver? = null,
 ): OpenAiClient = OpenAiClient(
-    authStore = authStore,
     config = createCloudOpenAiClientConfig(responsesWebSocketEnabled = responsesWebSocketEnabled),
     transportObserver = transportObserver,
 )

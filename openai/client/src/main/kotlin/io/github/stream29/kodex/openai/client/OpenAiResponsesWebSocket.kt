@@ -19,9 +19,10 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
+import io.github.stream29.kodex.openai.client.contract.TransportResponseStream
+import io.github.stream29.kodex.openai.client.contract.isResponseTerminal
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesDispatch
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesRequestMode
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTurnSession
@@ -244,14 +245,19 @@ private class ManagedWebSocketConnection(
     }
 
     /** Detaches [channel] and returns `true` if any unexpected trailing frame was already queued after termination. */
-    fun detachRequestChannel(channel: Channel<WsInboundFrame>): Boolean {
+    fun detachRequestChannel(channel: Channel<WsInboundFrame>, onTrailingText: ((String) -> Unit)? = null): Boolean {
         synchronized(lock) {
             if (currentChannel === channel) {
                 currentChannel = null
             }
         }
-        val hadUnexpectedTrailing = channel.tryReceive().isSuccess
         channel.close()
+        var hadUnexpectedTrailing = false
+        while (true) {
+            val frame = channel.tryReceive().getOrNull() ?: break
+            hadUnexpectedTrailing = true
+            if (frame is WsInboundFrame.Text) onTrailingText?.invoke(frame.text)
+        }
         return hadUnexpectedTrailing
     }
 
@@ -465,12 +471,16 @@ internal class OpenAiResponsesTurnSessionImpl(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
     ): Flow<ResponsesStreamEvent> {
+        val effectiveProtocol = target.protocol.takeUnless { it == OpenAiResponsesProtocol.Unknown } ?: protocol
+        require(effectiveProtocol != OpenAiResponsesProtocol.DeepSeekResponses ||
+            target.protocol == OpenAiResponsesProtocol.DeepSeekResponses) { "DeepSeek requires an explicit target." }
         val fullRequest = projectResponsesApiRequest(
+            protocol = effectiveProtocol,
             model = model,
             input = input,
             instructions = instructions,
@@ -495,15 +505,15 @@ internal class OpenAiResponsesTurnSessionImpl(
         )
         val observed = streamTurnObservedResponseEvents(
             fullRequest = fullRequest,
-            turnState = turnState,
+            turnState = turnState.takeUnless { effectiveProtocol == OpenAiResponsesProtocol.DeepSeekResponses },
             onResponseHeaders = onResponseHeaders,
             target = target,
-            protocol = protocol,
+            protocol = effectiveProtocol,
             selectWireRequest = selectWireRequest,
             onDispatch = onDispatch,
         )
         val wire = observed.map { it.event }
-        return object : Flow<ResponsesStreamEvent> by wire, OpenAiResponseObservationSource {
+        return object : Flow<ResponsesStreamEvent> by wire, TransportResponseStream {
             override val eventsWithObservations: Flow<ObservedResponseEvent> = observed
         }
     }
@@ -512,7 +522,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         fullRequest: ResponsesApiRequest,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
@@ -527,9 +537,9 @@ internal class OpenAiResponsesTurnSessionImpl(
             hasTurnState = turnState != null,
         )
         var finalFailure: Throwable? = null
-        var diagnosticText = OpenAiDiagnosticText(target?.bearerToken)
+        val diagnosticText = OpenAiDiagnosticText(target.bearerToken)
         try {
-            val rawBaseUrl = target?.baseUrl ?: client.clientConfig.baseUrl
+            val rawBaseUrl = target.baseUrl
             val policy = selectResponsesWebSocketPolicy(
                 configEnabled = client.clientConfig.responsesWebSocketEnabled,
                 overrides = client.wsEndpointOverridesSnapshot,
@@ -557,18 +567,16 @@ internal class OpenAiResponsesTurnSessionImpl(
                 }
                 is WebSocketPolicyDecision.Enabled -> policy
             }
-            val auth = client.resolveAuth(target)
-            diagnosticText = OpenAiDiagnosticText(auth.bearerToken)
             val connectionKey = WebSocketConnectionKey(
                 wsUrl = enabledPolicy.wsUrl,
-                accountId = auth.chatGptAccountId,
-                tokenDigestHex = sha256Hex(auth.bearerToken),
+                accountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
+                tokenDigestHex = sha256Hex(target.bearerToken),
             )
 
             val wsResult = executeWebSocketOrDetermineFallback(
                 wsUrl = enabledPolicy.wsUrl,
                 connectionKey = connectionKey,
-                auth = auth,
+                auth = target,
                 diagnosticText = diagnosticText,
                 fullRequest = fullRequest,
                 turnState = turnState,
@@ -613,7 +621,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         fullRequest: ResponsesApiRequest,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
-        target: ProviderTarget?,
+        target: ProviderTarget,
         telemetry: ObservedOpenAiCall?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
     ): Flow<ObservedResponseEvent> {
@@ -643,7 +651,7 @@ internal class OpenAiResponsesTurnSessionImpl(
     private suspend fun executeWebSocketOrDetermineFallback(
         wsUrl: String,
         connectionKey: WebSocketConnectionKey,
-        auth: OpenAiResolvedAuth,
+        auth: ProviderTarget,
         diagnosticText: OpenAiDiagnosticText,
         fullRequest: ResponsesApiRequest,
         turnState: String?,
@@ -656,6 +664,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         val connectionReused = existingConnection != null
         val connection: ManagedWebSocketConnection = if (existingConnection != null) {
             telemetry?.beginAttempt(transport = OpenAiTransportWireName.WebSocketV2)
+            telemetry?.connection(existingConnection.generation, reused = true)
             telemetry?.webSocketHandshake(
                 status = 101,
                 requestId = existingConnection.handshakeRawRequestId,
@@ -766,7 +775,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         }
 
         val observation = ResponseAttemptObservation()
-        observation.requestSentAt = client.clock.markNow()
+        observation.requestSentAt = client.clock.markNow().also { telemetry?.submitting(it) }
         val accepted = runCatching { connection.webSocket.send(wireText) }.getOrDefault(false)
         if (!accepted) {
             connection.detachRequestChannel(requestChannel)
@@ -783,6 +792,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             return WsAttemptOutcome.FallbackToSse
         }
 
+        telemetry?.enqueued()
         telemetry?.webSocketRequestSent(
             requestMode = requestMode.wireName,
             fullRawBytes = fullRawBytes,
@@ -813,7 +823,7 @@ internal class OpenAiResponsesTurnSessionImpl(
     private suspend fun establishWebSocketConnection(
         wsUrl: String,
         connectionKey: WebSocketConnectionKey,
-        auth: OpenAiResolvedAuth,
+        auth: ProviderTarget,
         diagnosticText: OpenAiDiagnosticText,
         fullRequest: ResponsesApiRequest,
         turnState: String?,
@@ -837,6 +847,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 turnState = turnState,
             )
             val handshakeTimeoutMillis = minOf(DefaultWebSocketHandshakeTimeoutMillis, client.clientConfig.requestTimeoutMillis)
+            telemetry?.connection(generation, reused = false)
             val outcome = performSingleHandshake(
                 request = request,
                 generation = generation,
@@ -844,6 +855,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 diagnosticText = diagnosticText,
                 timeoutMillis = handshakeTimeoutMillis,
             )
+            telemetry?.handshakeFinished()
 
             when (outcome) {
                 is HandshakeOutcome.Opened -> {
@@ -1085,6 +1097,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 for (frame in requestChannel) {
                     when (frame) {
                         is WsInboundFrame.Text -> {
+                            telemetry?.inbound(frame.receivedAt)
                             val decoded = try {
                                 decodeObservedWebSocketEvent(frame.text)
                             } catch (failure: SerializationException) {
@@ -1097,7 +1110,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                                 )
                             }
                             val event = decoded.event
-                            telemetry?.event(event, diagnosticText)
+                            telemetry?.event(event, diagnosticText, frame.receivedAt)
                             val responseId = event.responseIdentifier()
                             if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
                                 observedResponseId = diagnosticText.clean(responseId)
@@ -1124,12 +1137,13 @@ internal class OpenAiResponsesTurnSessionImpl(
 
                             val observedEvent = observation.observe(decoded, frame.receivedAt)
                             emit(observedEvent)
-                            if (event.isWebSocketTerminal()) {
+                            if (event.isResponseTerminal()) {
                                 break
                             }
                         }
 
                         is WsInboundFrame.Binary -> {
+                            telemetry?.inbound(frame.receivedAt)
                             throw unknownOutcomeException(
                                 reason = "unexpected_binary_frame",
                                 connection = connection,
@@ -1163,10 +1177,10 @@ internal class OpenAiResponsesTurnSessionImpl(
             }
 
             decodedStream
-                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis)
+                .withSseIdleTimeout(client.clientConfig.sseIdleTimeoutMillis, telemetry)
                 .collect { observedEvent ->
                     emit(observedEvent)
-                    if (observedEvent.event.isWebSocketTerminal()) {
+                    if (observedEvent.event.isResponseTerminal()) {
                         terminalDelivered = true
                     }
                 }
@@ -1197,11 +1211,24 @@ internal class OpenAiResponsesTurnSessionImpl(
             attemptFailure = failure
             throw failure
         } finally {
-            val hadUnexpectedTrailing = connection.detachRequestChannel(requestChannel)
+            var duplicate: IllegalStateException? = null
+            val hadUnexpectedTrailing = connection.detachRequestChannel(requestChannel) { text ->
+                if (terminalDelivered && attemptFailure == null && duplicate == null) {
+                    val trailing = try {
+                        decodeObservedWebSocketEvent(text).event
+                    } catch (_: IllegalArgumentException) {
+                        null
+                    }
+                    if (trailing?.isResponseTerminal() == true) {
+                        duplicate = IllegalStateException("Multiple terminal events for one WebSocket response.")
+                    }
+                }
+            }
             if (!terminalDelivered || attemptFailure != null || hadUnexpectedTrailing || !connection.isAlive) {
                 discardConnection(connection, abort = true)
             }
-            telemetry?.endAttempt(attemptFailure, diagnosticText)
+            telemetry?.endAttempt(attemptFailure ?: duplicate, diagnosticText)
+            duplicate?.let { throw it }
         }
     }
 
@@ -1250,12 +1277,6 @@ private fun HandshakeOutcome.TransportFailed.fallbackReason(): String =
         OpenAiWebSocketFallbackReason.HandshakeTransportError
     }
 
-private fun ResponsesStreamEvent.isWebSocketTerminal(): Boolean =
-    this is ResponsesStreamEvent.Completed ||
-        this is ResponsesStreamEvent.Failed ||
-        this is ResponsesStreamEvent.Incomplete ||
-        this is ResponsesStreamEvent.Error
-
 private fun JsonObject.extractRetryAfterHeader(): OpenAiRetryAfter? {
     for ((name, value) in entries) {
         if (name.equals("retry-after", ignoreCase = true)) {
@@ -1268,7 +1289,7 @@ private fun JsonObject.extractRetryAfterHeader(): OpenAiRetryAfter? {
 
 private fun buildWebSocketHandshakeRequest(
     wsUrl: String,
-    auth: OpenAiResolvedAuth,
+    auth: ProviderTarget,
     config: OpenAiClientConfig,
     fullRequest: ResponsesApiRequest,
     turnState: String?,

@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -150,8 +149,8 @@ private class ComposeSessionSidebarRenderer(
                 val (focus, border) = kodexFocusBorder()
                 TextButton(onClick = onRetry, modifier = focus, border = border) { Text("Retry") }
             }
-            SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-                Text(message, style = MaterialTheme.typography.bodySmall,
+            KodexSelectionContainer(Modifier.weight(1f)) {
+                Text(message, Modifier.verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall,
                     color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -194,8 +193,8 @@ private class ComposeSessionSidebarRenderer(
         SidebarHoverPopup(interaction as ComposeShellRowOrigin, preview.title, onHoverChanged, singleLineTitle = true) {
             val state by output.collectAsState()
             val mono = browserMonospaceFontFamily()
-            SelectionContainer(Modifier.width(440.dp).weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            KodexSelectionContainer(Modifier.width(440.dp).weight(1f, fill = false)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     preview.metadataLines.forEach { line ->
                         Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -223,7 +222,7 @@ private class ComposeSessionSidebarRenderer(
                 if (follows && state.items.isNotEmpty()) list.requestScrollToItem(0)
             }
             // Allocate the viewport even before the first line so live output does not move the popup.
-            SelectionContainer(Modifier.weight(1f, fill = false)) {
+            KodexSelectionContainer(Modifier.weight(1f, fill = false)) {
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().height(112.dp).nestedScroll(gestures),
                     state = list,

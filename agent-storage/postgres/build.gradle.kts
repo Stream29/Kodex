@@ -52,7 +52,11 @@ val pgTestEnvNames = listOf(
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "v6-to-v7", "v7-to-v8", "v8-to-v9")) {
+    inputs.file(rootProject.layout.projectDirectory.file("scripts/maintenance/export-v9-migration-manifest.py"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(layout.projectDirectory.file("src/main/resources/cloud-v11.sql")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(fileTree("src/test/resources") { include("V10ToV11*.sql") }).withPathSensitivity(PathSensitivity.RELATIVE)
+    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "v6-to-v7", "v7-to-v8", "v8-to-v9", "v9-to-v10", "v10-to-v11")) {
         val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/$name.sql")
         inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
         systemProperty("kodex.test.migration.$name", migration.asFile.absolutePath)

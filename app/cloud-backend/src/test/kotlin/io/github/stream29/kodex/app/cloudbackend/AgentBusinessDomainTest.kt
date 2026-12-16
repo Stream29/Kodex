@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -10,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -149,6 +151,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
@@ -168,7 +171,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 private val testEnvironment = EnvironmentId("fixture")
-private val fixtureModel = OpenAiModelId("fhp-05-model")
+// The fixture serves an empty remote catalog, so cwd changes revalidate against the built-in catalog.
+private val fixtureModel = OpenAiModelId("gpt-6.2-sol")
 private val answer = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes"))))
 private val questions = RequestUserInputArgs(listOf(
     RequestUserInputQuestion(id = "choice", header = "Pick", question = "Confirm?", options = null),
@@ -227,16 +231,20 @@ private class AgentHttpFixture(
         if (active) repo.open(id)
         return id
     }
-    suspend fun cli(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null): String =
-        registry.issue(AgentCliHostKey(
+    private suspend fun cliHost(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null) =
+        AgentCliHostKey(
             id, invocation ?: repo.openSessions.value.getValue(id).runtime.invocationId, testEnvironment,
             generation ?: checkNotNull(hub.activeGeneration(testEnvironment)),
-        )).plaintextToken
+        )
+    suspend fun cli(id: AgentId, invocation: String? = null, generation: ConnectionGeneration? = null): String =
+        registry.issue(cliHost(id, invocation, generation)).plaintextToken
     suspend fun <R> withLiveCli(id: AgentId, block: suspend (TestCloudCliCommands) -> R): R {
         val lease = TurnLeaseId(UUID.randomUUID().toString())
         turns.actual.startTurn(id, lease)
         return try {
-            HttpClient(CIO).use { http -> block(TestCloudCliCommands(http, cliUrl, cli(id))) }
+            registry.withTestCliToken(cliHost(id)) { token ->
+                HttpClient(CIO).use { http -> block(TestCloudCliCommands(http, cliUrl, token)) }
+            }
         } finally {
             withContext(NonCancellable) { turns.actual.releaseAndWake(id, lease) }
         }
@@ -254,7 +262,7 @@ private class AgentHttpFixture(
 private suspend fun withRealAgentHttp(
     adminPool: CloudPostgresAdminPool? = null,
     sharedRedis: CloudSharedRedisFixture? = null,
-    createClient: () -> OpenAiClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+    createClient: () -> OpenAiClient,
     run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
 ) = withTimeout(75.seconds) {
     withIsolatedCloudStorage(
@@ -276,8 +284,6 @@ private suspend fun withRealAgentHttp(
             val turns = ControlledTurnStore(redisTurns)
             val cfg = lease.namespaces.serverConfig()
             val bridge = CloudEnvironmentRuntimeBridge(dispatcher = lease.database.ioDispatcher, sharedRedis = lease.redis)
-            val registry = AgentCliCredentialRegistry()
-            val oauth = CloudOAuthCallbackHub()
             val providerRepo = PostgresProviderRepository(lease.database)
             val now = kotlin.time.Clock.System.now()
             val seededOAuth = providerRepo.createOAuth(
@@ -300,9 +306,7 @@ private suspend fun withRealAgentHttp(
             )
             val seededProviderId = (seededOAuth as io.github.stream29.kodex.cli.auth.ProviderMutationResult.Success).record.id
             withBackendServicesWithPersistence(
-                home = Path(holder.root.toString(), "home"),
-                codexHome = Path(holder.root.toString(), "codex"),
-                agentsHome = Path(holder.root.toString(), "agents"),
+                settingsPersistence = PostgresUnifiedSettingsPersistence(holder.database, lease.redis, lease.commandAdmissionNamespace),
                 defaults = defaultBackendSettings().copy(
                     newSession = io.github.stream29.kodex.cli.settings.KodexNewSessionSettings(
                         providerConfig = AgentProviderConfig.Responses(seededProviderId, fixtureModel).toSelection(),
@@ -316,7 +320,6 @@ private suspend fun withRealAgentHttp(
                 createClient = { createClient() },
                 providerRepository = providerRepo,
                 turnStore = turns,
-                openOAuthListener = { _, _, _ -> error("OAuth not used in fixture") },
                 createPersistence = { owner, dependencies, admission ->
                     createPostgresBackendPersistence(owner, lease.database, dependencies, admission, environmentBridge = bridge)
                 },
@@ -328,8 +331,8 @@ private suspend fun withRealAgentHttp(
                     consumerGroup = lease.wakeupConsumerGroup,
                 ).use { wakeups ->
                 withCloudBackendServer(
-                    TestBusinessProtocolVersion, cfg, lease.database, tokens, services, oauth, { true },
-                    environmentBridge = bridge, agentCliRegistry = registry,
+                    TestBusinessProtocolVersion, cfg, lease.database, tokens, services, checkRedisReady = { lease.redis.ping() },
+                    environmentBridge = bridge,
                     turnStore = turns,
                     turnWakeupSource = wakeups.asTurnWakeupSource(),
                     enableTurnWatchdog = false,
@@ -355,6 +358,7 @@ private suspend fun withRealAgentHttp(
                     val drop = AtomicReference<String?>()
                     val subscriptions = CloudBusinessSubscriptions(this, cfg)
                     val hub = cloud.environmentHub
+                    val registry = hub.agentCliRegistry
                     val auth = CloudBusinessAuthentication(TestBusinessProtocolVersion, cfg, validateTransportConfig(cfg), lease.database, tokens, registry) { host ->
                         val owner = services.sessionRepository.openSessions.value[host.agentId]
                         owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
@@ -396,6 +400,11 @@ private suspend fun withRealAgentHttp(
                             }
                         }
                     }
+                    val revocations = launch {
+                        listenForAuthRevocations(lease.redis.bus, lease.commandAdmissionNamespace) {
+                            subscriptions.reverifyActive()
+                        }
+                    }
                     try {
                         daemon.start()
                         withTimeout(15.seconds) {
@@ -407,6 +416,7 @@ private suspend fun withRealAgentHttp(
                         run(AgentHttpFixture(url, "http://127.0.0.1:${cloud.boundPort}", services, turns, holder, hub, registry, drop, observations, daemon, seededProviderId, lease.terminalKeyPrefix))
                     } finally {
                         withContext(NonCancellable) {
+                            revocations.cancelAndJoin()
                             subscriptions.stop()
                             http.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
                             daemon.shutdown()
@@ -486,7 +496,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
 
     suspend fun withAgentHttp(
-        createClient: () -> OpenAiClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
+        createClient: () -> OpenAiClient = { mockCloudTurnClient(listOf(fixtureModel)) },
         run: suspend CoroutineScope.(AgentHttpFixture) -> Unit,
     ) = withRealAgentHttp(adminPool(), sharedRedis(), createClient, run)
 
@@ -625,7 +635,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val calls = AtomicInteger()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse { request ->
                     val call = calls.incrementAndGet()
                     entered.complete(
@@ -724,7 +734,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val stopped = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     flow {
                         entered.complete(Unit)
@@ -992,14 +1002,12 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 f.global { op ->
                     assertEquals("retained\n", op.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
                 }
-                f.fixture.redis.connectStrings().use { conn ->
-                    val prefix = f.terminalKeyPrefix
-                    val ref = third.value
-                    val redis = conn.async()
-                    assertTrue(redis.pttl("$prefix:session:${id.value}:terminals").awaitRedisCancellable() > 0L, "session ZSET index must expire")
-                    assertTrue(redis.pttl("$prefix:meta:$ref").awaitRedisCancellable() > 0L, "terminal metadata must expire")
-                    assertTrue(redis.pttl("$prefix:buf:$ref").awaitRedisCancellable() > 0L, "terminal buffer must expire")
-                }
+                val prefix = f.terminalKeyPrefix
+                val ref = third.value
+                val redis = f.fixture.redis.connectStrings().async()
+                assertTrue(redis.pttl("$prefix:session:${id.value}:terminals").awaitRedisCancellable() > 0L, "session ZSET index must expire")
+                assertTrue(redis.pttl("$prefix:meta:$ref").awaitRedisCancellable() > 0L, "terminal metadata must expire")
+                assertTrue(redis.pttl("$prefix:buf:$ref").awaitRedisCancellable() > 0L, "terminal buffer must expire")
             }
         }
     }
@@ -1011,7 +1019,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val reopenedStopped = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     flow {
                         if (entered.complete(Unit)) {
@@ -1101,7 +1109,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val releaseSteer = CompletableDeferred<Unit>()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createRemoteCompactionV2Response {
                     entered.complete(Unit)
                     release.await()
@@ -1153,7 +1161,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val secret = "provider-detail-must-not-cross-http"
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 search { request ->
                     providerModel.set(request.model)
                     when (calls.incrementAndGet()) {
@@ -1194,7 +1202,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
         val calls = AtomicInteger()
         withAgentHttp(createClient = {
             mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
                 createResponse {
                     if (calls.incrementAndGet() == 1) finalResponse("normal")
                     else flowOf(ResponsesStreamEvent.Failed(FailedResponse(
@@ -1303,10 +1311,23 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 assertEquals(head.headIndex + 1, published.headIndex)
                 assertEquals(frontier, storage.currentMainTrackFrontier())
                 val commits = storage.getFirstCommitsIn(published.headIndex..published.headIndex, AgentCommitType.MessageCommitTypes, 1)
-                val note = assertIs<io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit>(commits.single().commit)
+                val note = assertIs<StableMessageCommit>(commits.single().commit)
                 assertEquals("Prepare the workspace\nKeep this on the timeline", note.message)
-                cli.run("agent", "commit", "--agent", other.value.toString(), "-m", "cross-agent")
-                    .assertBusinessError(BusinessErrorCode.FORBIDDEN)
+                val target = f.storage(other)
+                val targetHead = target.currentHead()
+                val args = arrayOf("agent", "commit", "--agent", other.value.toString(), "-m", "cross-agent")
+                HttpClient(CIO).use { http ->
+                    TestCloudCliCommands(http, f.cliUrl, f.fixture.environment.plaintextToken)
+                        .run(*args).assertBusinessError(BusinessErrorCode.FORBIDDEN)
+                }
+                assertEquals(targetHead, target.currentHead())
+                val receipt = cli.run(*args).operationResult()
+                assertEquals(other.value, receipt.getValue("agent_id").jsonPrimitive.int)
+                val index = receipt.getValue("commit_index").jsonPrimitive.int
+                assertEquals(targetHead.headIndex + 1, index)
+                val written = target.getFirstCommitsIn(index..index, AgentCommitType.MessageCommitTypes, 1).single()
+                assertEquals(StableMessageCommit("cross-agent"), written.commit)
+                assertEquals(published, storage.currentHead())
             }
         }
     }

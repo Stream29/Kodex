@@ -26,4 +26,13 @@ val qualifiedCwdTest by testSuite {
         }
         assertEquals(CwdEnvironmentMatch.Ambiguous, listOf(first, down).matchCwdEnvironment("Host", Row::display))
     }
+    test("exact ID wins even after ambiguous aliases, without changing qualified cwd matching") {
+        data class Row(val id: String, val display: String)
+        val target = Row("dev", "other")
+        val aliases = listOf(Row("a", "Dev"), Row("b", "DEV"))
+        val catalog = aliases + target
+        assertEquals(CwdEnvironmentMatch.Ambiguous, aliases.matchEnvironment("dev", Row::id, true, Row::display))
+        assertEquals(CwdEnvironmentMatch.Unique(target), catalog.matchEnvironment("dev", Row::id, true, Row::display))
+        assertEquals(CwdEnvironmentMatch.Unknown, catalog.matchCwdEnvironment("dev", Row::display))
+    }
 }

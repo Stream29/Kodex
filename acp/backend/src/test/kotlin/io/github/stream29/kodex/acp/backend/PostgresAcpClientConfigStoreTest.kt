@@ -43,9 +43,7 @@ val postgresAcpClientConfigStoreTest by testSuite(compartment = { TestCompartmen
                             (2, 1, 1, 'acp-env', '/child', '{"type":"acp","clientConfigId":"completed-child"}'),
                             (3, 1, 1, 'acp-env', '/other', '{"type":"acp","clientConfigId":"archived-root-child"}'),
                             (4, 4, NULL, 'acp-env', '/archived-root', '{"type":"acp","clientConfigId":"archived-root"}');
-                            INSERT INTO sessions(root_agent_id, cwd_environment, cwd_path) VALUES
-                            (1, 'root-env', '/root'),
-                            (4, 'acp-env', '/archived-root')
+                            INSERT INTO sessions(root_agent_id) VALUES (1), (4)
                             """.trimIndent(),
                         )
                     }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -15,6 +16,12 @@ import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadProviderFailed
 
 internal val DefaultWebSearchModel: OpenAiModelId = OpenAiModelId("gpt-6.2-sol")
 
+internal data class WebSearchTarget(
+    val target: ProviderTarget,
+    val model: OpenAiModelId,
+    val effort: ReasoningEffort.Known,
+)
+
 /** Session-independent provider operations. The HTTP layer authorizes callers before dispatch. */
 public interface GlobalProviderTools {
     public suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse
@@ -24,20 +31,20 @@ public interface GlobalProviderTools {
 internal suspend fun OpenAiClient.searchForCli(
     commands: SearchCommands,
     sessionId: String,
-    model: OpenAiModelId = DefaultWebSearchModel,
-    target: ProviderTarget? = null,
+    route: WebSearchTarget,
 ): SearchResponse =
     WebRunToolClient(
         client = this,
         sessionId = sessionId,
-        modelProvider = { model },
-        targetProvider = { target },
+        model = route.model,
+        effort = route.effort,
+        target = route.target,
     ).run(commands).getOrThrow().copy(encryptedOutput = null)
 
 internal suspend fun OpenAiClient.generateImageForCli(
     arguments: ImageGenToolArguments,
     imageModel: String? = null,
-    target: ProviderTarget? = null,
+    target: ProviderTarget,
 ): GeneratedImagePayload =
     try {
         val resolvedModel = imageModel?.trim()?.takeIf(String::isNotBlank)?.let(::OpenAiModelId)

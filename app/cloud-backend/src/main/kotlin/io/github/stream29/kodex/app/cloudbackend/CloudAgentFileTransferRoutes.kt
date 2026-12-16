@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.cloudbackend.RedisBoundedByteStream.Claim
+import io.github.stream29.kodex.app.cloudbackend.RedisBoundedByteStream.Endpoint
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -14,73 +16,103 @@ import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun Route.installCloudAgentFileTransferRoutes(transfers: FileTransferHub) {
     route("$AgentFileTransferPathPrefix/{transferId}") {
         install(NoStoreHeadersPlugin)
         authenticate(AgentBearerAuth) {
             put {
-                val slot = call.claimTransfer(transfers, FileTransferDirection.AgentPush) ?: return@put
-                try {
-                    val receipt = slot.withHttpTransfer {
-                        slot.copyFrom(call.receiveChannel(), call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull())
-                    }
+                call.withTransfer(transfers, FileTransferDirection.AgentPush) { endpoint, _ ->
+                    val input = call.receiveChannel()
+                    val length = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                    endpoint.watchFileTransfer { endpoint.sendFile(input, endpoint.metadata.toLongOrNull(), length) }
                     call.respond(HttpStatusCode.NoContent)
-                    slot.httpCompleted.complete(receipt)
-                } catch (limit: FileTransferLimitExceeded) {
-                    slot.abort(limit)
-                    call.respond(HttpStatusCode.PayloadTooLarge)
-                } catch (cause: Throwable) {
-                    slot.abort(cause)
-                    if (cause is CancellationException || call.response.isCommitted) throw cause
-                    call.respond(HttpStatusCode.BadRequest)
                 }
             }
             get {
-                val slot = call.claimTransfer(transfers, FileTransferDirection.AgentPull) ?: return@get
-                try {
-                    call.respondBytesWriter(contentType = ContentType.Application.OctetStream) {
-                        try {
-                            val sent = slot.withHttpTransfer {
-                                slot.drainTo { buffer, size ->
-                                    writeFully(buffer, 0, size)
-                                    flush()
-                                }
-                            }
-                            slot.httpCompleted.complete(sent)
-                        } catch (cause: Throwable) {
-                            slot.abort(cause)
-                            cancel(cause)
-                            throw cause // A failed response body must not be terminated as a successful EOF.
-                        }
-                    }
-                } catch (cause: Throwable) {
-                    slot.abort(cause)
-                    throw cause
+                call.withTransfer(transfers, FileTransferDirection.AgentPull) { endpoint, abort ->
+                    call.respondFile(endpoint, abort)
                 }
             }
         }
     }
 }
 
-private suspend fun RoutingCall.claimTransfer(
+private suspend fun RoutingCall.respondFile(endpoint: Endpoint, abort: (Throwable) -> Unit) = supervisorScope {
+    val length = endpoint.metadata.toLongOrNull()
+    val ready = CompletableDeferred<Unit>()
+    val writer = CompletableDeferred<ByteWriteChannel>()
+    val body = async {
+        endpoint.watchFileTransfer {
+            endpoint.drainFile(length) { chunk ->
+                ready.complete(Unit)
+                val output = writer.await()
+                output.writeFully(chunk)
+                output.flush()
+            }
+        }
+    }
+    try {
+        // Do not commit a 200 until we have the first chunk or a verified empty body.
+        select<Unit> {
+            ready.onAwait { }
+            body.onAwait { }
+        }
+        respondBytesWriter(contentType = ContentType.Application.OctetStream, contentLength = length) {
+            writer.complete(this)
+            try {
+                body.await()
+            } catch (cause: Throwable) {
+                // Reset before Ktor's writer finally closes; a clean EOF could publish a truncated file.
+                abort(cause)
+                cancel(cause)
+                throw cause
+            }
+        }
+        endpoint.complete(body.await())
+    } finally {
+        body.cancel()
+    }
+}
+
+private suspend fun RoutingCall.withTransfer(
     transfers: FileTransferHub,
     direction: FileTransferDirection,
-): FileTransferSlot? {
-    val result = transfers.claim(
+    block: suspend (Endpoint, (Throwable) -> Unit) -> Unit,
+) {
+    val aborted = AtomicBoolean()
+    fun abort(cause: Throwable) {
+        if (response.isCommitted && aborted.compareAndSet(false, true)) {
+            runCatching { abortBusinessTransport(cause) }.onFailure(cause::addSuppressed)
+        }
+    }
+    when (val result = transfers.claim(
         parameters["transferId"].orEmpty(),
         principal<AgentPrincipal>()?.tokenContext?.boundEnvironmentId,
         direction,
-    )
-    if (result is FileTransferHub.Claim.Accepted) return result.slot
-    respond(
-        when (result) {
-            FileTransferHub.Claim.Forbidden -> HttpStatusCode.Forbidden
-            FileTransferHub.Claim.Gone -> HttpStatusCode.Gone
-            FileTransferHub.Claim.WrongDirection -> HttpStatusCode.MethodNotAllowed
-        },
-    )
-    return null
+    )) {
+        Claim.Forbidden -> respond(HttpStatusCode.Forbidden)
+        Claim.Gone -> respond(HttpStatusCode.Gone)
+        Claim.WrongDirection -> respond(HttpStatusCode.MethodNotAllowed)
+        is Claim.Accepted -> try {
+            block(result.endpoint, ::abort)
+        } catch (cause: Throwable) {
+            abort(cause)
+            result.endpoint.abortFileTransfer(cause)
+            if (cause is CancellationException || response.isCommitted) throw cause
+            respond(when {
+                cause is FileTransferLimitExceeded -> HttpStatusCode.PayloadTooLarge
+                direction == FileTransferDirection.AgentPush -> HttpStatusCode.BadRequest
+                else -> HttpStatusCode.BadGateway
+            })
+        }
+    }
 }

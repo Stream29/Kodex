@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.openai.accountusage
 
+import kotlin.test.assertFailsWith
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -12,11 +13,8 @@ import io.github.stream29.kodex.openai.CodexRateLimitResetConsumeResponse
 import io.github.stream29.kodex.openai.CodexRateLimitResetCreditsResponse
 import io.github.stream29.kodex.openai.CodexRateLimitWindow
 import io.github.stream29.kodex.openai.CodexTokenUsageProfile
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
@@ -39,8 +37,8 @@ val codexAccountUsageStoreTargetTest by testSuite(testConfig = TestConfig.testSc
                 chatGptAccountId = "acct-b",
                 accountBaseUrl = "https://chatgpt.com/backend-api",
             )
-            val observedUsageTargets = mutableListOf<ProviderTarget?>()
-            val observedConsumeTargets = mutableListOf<ProviderTarget?>()
+            val observedUsageTargets = mutableListOf<ProviderTarget>()
+            val observedConsumeTargets = mutableListOf<ProviderTarget>()
 
             val client = mockOpenAiClient {
                 getCodexAccountUsageWithTarget { target ->
@@ -67,25 +65,26 @@ val codexAccountUsageStoreTargetTest by testSuite(testConfig = TestConfig.testSc
                 getCodexTokenUsageProfileWithTarget {
                     OpenAiResult.Success(CodexTokenUsageProfile())
                 }
-                consumeCodexRateLimitResetCreditWithTarget { _, _, target ->
+                consumeCodexRateLimitResetCredit { _, target ->
                     observedConsumeTargets += target
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(code = CodexRateLimitResetConsumeCode.Reset))
                 }
             }
 
-            val targets = MutableStateFlow<ProviderTarget?>(targetA)
+            val targets = MutableStateFlow<ProviderTarget>(targetA)
             val store = backgroundScope.ownedCodexAccountUsageStore(client = client, targetFlow = targets)
             try {
                 runCurrent()
                 val availableA = assertIs<CodexAccountUsageState.Available>(store.state.value)
                 assertEquals(25L, availableA.snapshot.rateLimits.single().primaryWindow?.usedPercent)
-                assertEquals(listOf<ProviderTarget?>(targetA), observedUsageTargets)
+                assertEquals(listOf<ProviderTarget>(targetA), observedUsageTargets)
 
                 val attempt = store.createResetAttempt()
                 val outcome = store.consumeResetAttempt(attempt)
                 assertEquals(CodexRateLimitResetOutcome.Reset, outcome)
-                assertEquals(listOf<ProviderTarget?>(targetA), observedConsumeTargets)
+                assertEquals(listOf<ProviderTarget>(targetA), observedConsumeTargets)
 
+                val oldAttempt = store.createResetAttempt()
                 // Switching to targetB fetches usage for acct-b
                 targets.value = targetB
                 runCurrent()
@@ -93,29 +92,16 @@ val codexAccountUsageStoreTargetTest by testSuite(testConfig = TestConfig.testSc
                 assertEquals(80L, availableB.snapshot.rateLimits.single().primaryWindow?.usedPercent)
                 assertEquals(targetB, observedUsageTargets.last())
 
-                // Clearing target transitions to Unavailable
-                targets.value = null
-                runCurrent()
-                assertEquals(CodexAccountUsageState.Unavailable, store.state.value)
+                assertFailsWith<IllegalStateException> { store.consumeResetAttempt(oldAttempt) }
+                assertEquals(listOf(targetA), observedConsumeTargets)
             } finally {
                 store.close()
             }
         }
     }
 
-    test("authStore with targetForAccount routes requests through derived ProviderTarget") {
+    test("fixed target routes usage through its account endpoint") {
         runTest {
-            val authStore = object : OpenAiAuthStore {
-                override val state = MutableStateFlow<OpenAiAuthState>(
-                    OpenAiAuthState.Authenticated(
-                        OpenAiSubscriptionAuthState(
-                            accessToken = "oauth-tok-1",
-                            accountId = "acct-oauth-1",
-                            credentialId = "prov-1",
-                        ),
-                    ),
-                )
-            }
             var capturedTarget: ProviderTarget? = null
             val client = mockOpenAiClient {
                 getCodexAccountUsageWithTarget { target ->
@@ -132,15 +118,12 @@ val codexAccountUsageStoreTargetTest by testSuite(testConfig = TestConfig.testSc
 
             val store = backgroundScope.ownedCodexAccountUsageStore(
                 client = client,
-                authStore = authStore,
-                targetForAccount = { creds ->
-                    ProviderTarget(
-                        baseUrl = "https://chatgpt.com/backend-api/codex",
-                        bearerToken = creds.accessToken,
-                        chatGptAccountId = creds.accountId,
-                        accountBaseUrl = "https://custom-account.example.com/backend-api",
-                    )
-                },
+                target = ProviderTarget(
+                    baseUrl = "https://chatgpt.com/backend-api/codex",
+                    bearerToken = "oauth-tok-1",
+                    chatGptAccountId = "acct-oauth-1",
+                    accountBaseUrl = "https://custom-account.example.com/backend-api",
+                ),
             )
             try {
                 runCurrent()

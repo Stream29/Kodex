@@ -22,12 +22,12 @@ internal fun JdbcTransaction.insertTestAgent(id: Int, root: Int = id, parent: In
     }
 }
 
-internal fun JdbcTransaction.insertTestSession(id: Int, path: String = ".") {
-    SessionsTable.insert {
-        it[rootAgentId] = id
-        it[cwdEnvironment] = StorageTestDaemonId
-        it[cwdPath] = path
-    }
+internal fun JdbcTransaction.insertTestSession(id: Int) {
+    SessionsTable.insert { it[rootAgentId] = id }
+}
+
+internal fun JdbcTransaction.insertLegacySession(id: Int) {
+    exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) SELECT agent_id, cwd_environment, cwd_path FROM agents WHERE agent_id = $id")
 }
 
 internal data class PgTestEnv(

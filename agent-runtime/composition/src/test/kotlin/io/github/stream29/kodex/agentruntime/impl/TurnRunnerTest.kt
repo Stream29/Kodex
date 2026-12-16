@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
@@ -9,6 +12,8 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -18,6 +23,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -69,13 +75,12 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -991,8 +996,8 @@ val turnRunnerTest by testSuite {
                 }
 
                 InMemoryTurnStore().use { rawStore ->
-                    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-                        ownedOpenAiModelCatalog(client).use { catalog ->
+                    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+                        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
                             val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
                             val awaitRecord = pendingAwait("await-keep-on-error-publish-fail")
                             val parkedIdx = storage.append(UnstableSnapshot(listOf(awaitRecord)))
@@ -1050,9 +1055,9 @@ val turnRunnerTest by testSuite {
                     override val switchCodec = object : SwitchCodec by delegate.switchCodec {
                         override suspend fun validateReplay(
                             replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
-                        ): SwitchReplayRejection? {
+                        ): SwitchReplaySelection {
                             calls += "validateReplay"
-                            return null
+                            return SwitchReplaySelection(replay.incremental != null)
                         }
                     }
                 }
@@ -1128,5 +1133,6 @@ private fun testHooks(
     override suspend fun validateAndNormalize(
         agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
+        explicit: ResponsesExplicitFields, responsesOptions: ResponsesExecutionOptions?,
     ) = validate(previous, targetCwd, targetConfig, continuation)
 }

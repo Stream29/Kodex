@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -16,6 +21,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -39,11 +45,10 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -109,6 +114,7 @@ internal fun runtimeForTest(
     availableShellsProvider: (suspend (String) -> List<String>)? = null,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
+        providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
         client = client,
         modelCatalog = catalog,
         contextSettings = TestAgentContextSettings,
@@ -153,8 +159,8 @@ internal suspend fun <T> CoroutineScope.fixture(
     timeSource: TimeSource = TimeSource.Monotonic,
     block: suspend (RuntimeFixture) -> T,
 ): T = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = nowMs, onWakeup = onWakeup).use { store ->
-    mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
-        ownedOpenAiModelCatalog(client).use { catalog ->
+    mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) } }.use { client ->
+        ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token"))).use { catalog ->
             val errors = mutableListOf<TurnError>()
             val recordingStore = object : TurnStore by store {
                 override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
@@ -191,7 +197,7 @@ internal open class ScriptedProvider(
         override suspend fun validateReplay(
             replay: SwitchReplayInput, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
             nativeCheckpointProviderId: String?,
-        ) = null
+        ) = SwitchReplaySelection(replay.incremental != null)
     }
 
     override suspend fun requestLlm(

@@ -21,9 +21,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -39,7 +37,7 @@ private val wakeupLogger = KotlinLogging.logger {}
  *
  * Uses:
  * - A dedicated blocking Lettuce connection for `XREADGROUP`.
- * - A separate non-blocking connection for `XGROUP CREATE`, `XADD`, `XACK`, and `XAUTOCLAIM`.
+ * - The shared non-blocking connection for `XGROUP CREATE`, `XADD`, `XACK`, and `XAUTOCLAIM`.
  * - `XAUTOCLAIM` periodic recovery for unacknowledged entries after transient failures or crashes.
  * - Real worker readiness flag [isReady] for `/readyz`.
  */
@@ -70,13 +68,9 @@ public class RedisTurnWakeups(
 
     private val closed = AtomicBoolean(false)
     private val readyFlag = AtomicBoolean(false)
-    private val commandConnMutex = Mutex()
     private val lifecycleLock = Any()
     private var consumerRunning = false
     private val inFlightMessageIds = ConcurrentHashMap.newKeySet<String>()
-
-    @Volatile
-    private var commandConnection: StatefulRedisConnection<String, String>? = null
 
     @Volatile
     private var blockingReaderConnection: StatefulRedisConnection<String, String>? = null
@@ -88,7 +82,7 @@ public class RedisTurnWakeups(
     /** Ensures the Redis Stream and consumer group exist (`MKSTREAM`, ignoring `BUSYGROUP`). */
     public suspend fun ensureGroup() {
         checkNotClosed()
-        val conn = getCommandConnection()
+        val conn = sharedClient.connectStrings()
         try {
             conn.async().xgroupCreate(
                 StreamOffset.from(streamKey, "0-0"),
@@ -105,7 +99,7 @@ public class RedisTurnWakeups(
     /** Appends a wakeup entry for [agentIdValue] to [streamKey] with approximate trimming. */
     public suspend fun publish(agentIdValue: String): String {
         checkNotClosed()
-        val conn = getCommandConnection()
+        val conn = sharedClient.connectStrings()
         return conn.async().xadd(
             streamKey,
             XAddArgs.Builder.maxlen(maxStreamLength).approximateTrimming(true),
@@ -157,7 +151,6 @@ public class RedisTurnWakeups(
             } finally {
                 synchronized(lifecycleLock) {
                     consumerRunning = false
-                    if (closed.get()) closeCommandConnection()
                 }
             }
         }
@@ -287,7 +280,7 @@ public class RedisTurnWakeups(
         cursor: String,
         count: Int,
     ): ClaimedMessages<String, String>? {
-        val conn = getCommandConnection()
+        val conn = sharedClient.connectStrings()
         val args = XAutoClaimArgs.Builder.xautoclaim(consumer, minIdleTimeForClaimMs, cursor)
             .count(count.toLong())
         return conn.async().xautoclaim(streamKey, args).awaitRedisCancellable()
@@ -296,8 +289,9 @@ public class RedisTurnWakeups(
     private suspend fun ackSafely(messageId: String) {
         withContext(NonCancellable) {
             try {
-                val conn = commandConnection?.takeIf { it.isOpen } ?: getCommandConnection()
-                conn.async().xack(streamKey, consumerGroup, messageId).awaitRedisCancellable()
+                withTimeoutOrNull(CONSUMER_CLEANUP_TIMEOUT_MS) {
+                    sharedClient.connectStrings().async().xack(streamKey, consumerGroup, messageId).awaitRedisCancellable()
+                } ?: wakeupLogger.warn { "Timed out acknowledging wakeup $messageId on $streamKey" }
             } catch (e: Throwable) {
                 if (!closed.get()) {
                     wakeupLogger.warn(e) { "Failed to XACK wakeup message $messageId on $streamKey" }
@@ -307,10 +301,9 @@ public class RedisTurnWakeups(
     }
 
     private suspend fun cleanupConsumers(currentOnly: Boolean) {
-        val conn = commandConnection?.takeIf { it.isOpen } ?: return
         try {
             withTimeoutOrNull(CONSUMER_CLEANUP_TIMEOUT_MS) {
-                conn.evalLuaScript<String, String, Long>(
+                sharedClient.connectStrings().evalLuaScript<String, String, Long>(
                     DELETE_EMPTY_CONSUMERS,
                     ScriptOutputType.INTEGER,
                     arrayOf(streamKey),
@@ -324,28 +317,10 @@ public class RedisTurnWakeups(
         }
     }
 
-    private suspend fun getCommandConnection(): StatefulRedisConnection<String, String> {
-        checkNotClosed()
-        commandConnection?.takeIf { it.isOpen }?.let { return it }
-        return commandConnMutex.withLock {
-            checkNotClosed()
-            commandConnection?.takeIf { it.isOpen }?.let { return@withLock it }
-            val conn = sharedClient.connectStrings()
-            synchronized(lifecycleLock) {
-                if (closed.get()) {
-                    conn.closeAsync()
-                    throw IllegalStateException("RedisTurnWakeups is closed.")
-                }
-                commandConnection = conn
-            }
-            conn
-        }
-    }
-
     private suspend fun getOrOpenBlockingReader(): StatefulRedisConnection<String, String> {
         checkNotClosed()
         blockingReaderConnection?.takeIf { it.isOpen }?.let { return it }
-        val conn = sharedClient.connectStrings()
+        val conn = sharedClient.connectDedicatedStrings()
         synchronized(lifecycleLock) {
             if (closed.get()) {
                 conn.closeAsync()
@@ -375,15 +350,6 @@ public class RedisTurnWakeups(
             if (!closed.compareAndSet(false, true)) return
             readyFlag.set(false)
             blockingReaderConnection?.let(::closeBlockingReader)
-            // The consumer retains its command connection until handlers finish acking and cleanup runs.
-            if (!consumerRunning) closeCommandConnection()
-        }
-    }
-
-    private fun closeCommandConnection() {
-        commandConnection?.let { conn ->
-            commandConnection = null
-            if (conn.isOpen) runCatching { conn.closeAsync() }
         }
     }
 

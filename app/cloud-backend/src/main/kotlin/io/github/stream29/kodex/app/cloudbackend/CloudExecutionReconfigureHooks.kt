@@ -7,6 +7,9 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.ReconcileResult
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -15,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -25,9 +27,16 @@ import kotlinx.coroutines.CancellationException
 internal class CloudExecutionTargetValidator(
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val findAcpClient: suspend (String) -> AcpClientConfig?,
-    private val providerAvailable: suspend (String) -> Boolean,
+    val resolveResponses: suspend (AgentProviderConfig.Responses?, Patch.Responses) -> AgentProviderConfig.Responses?,
 ) {
-    suspend fun validate(previous: KodexAgentSettings, cwd: AgentCwd, config: AgentProviderConfig): Validation {
+    suspend fun validate(
+        previous: KodexAgentSettings,
+        cwd: AgentCwd,
+        config: AgentProviderConfig,
+        explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
+        responsesOptions: ResponsesExecutionOptions? = null,
+    ): Validation {
+        var normalizedOptions = responsesOptions
         val normalizedConfig = when (config) {
             is AgentProviderConfig.Acp -> {
                 // The RPC module's binding helper is internal; enforce the same profile/host invariant here.
@@ -40,18 +49,29 @@ internal class CloudExecutionTargetValidator(
                 if (previousClient == client.id) config else config.copy(configOverrides = client.defaults + config.configOverrides)
             }
             is AgentProviderConfig.Responses -> {
-                if (!providerAvailable(config.providerId)) {
-                    return Validation.Rejected(SwitchLlmRejection.TargetUnavailable,
-                        "Responses provider '${config.providerId}' is unavailable.")
+                val old = previous.runner.providerConfig as? AgentProviderConfig.Responses
+                val patch = Patch.Responses(
+                    providerId = config.providerId.takeIf { explicit.providerId || old == null },
+                    model = config.model.takeIf { explicit.model },
+                    reasoningEffort = config.reasoningEffort.takeIf { explicit.reasoningEffort },
+                    serviceTier = config.serviceTier.takeIf { explicit.serviceTier },
+                )
+                val selected = resolveResponses(old, patch) ?: return Validation.Rejected(
+                    SwitchLlmRejection.Unsupported,
+                    "Provider '${config.providerId}' is unavailable or does not support the requested model, " +
+                        "reasoning effort '${patch.reasoningEffort?.wireName ?: "default"}' or service tier.",
+                )
+                if (old == null || old.providerId != selected.providerId || old.model != selected.model) {
+                    val fresh = AgentRunnerSettings.Responses(selected)
+                    normalizedOptions = ResponsesExecutionOptions(
+                        fresh.reasoningSummary, fresh.reasoningContext, fresh.toolChoice, fresh.parallelToolCalls,
+                        fresh.include, fresh.text, fresh.promptCacheKey,
+                    )
                 }
-                if (config.reasoningEffort !is ReasoningEffort.Known) {
-                    return Validation.Rejected(SwitchLlmRejection.Unsupported,
-                        "Reasoning effort '${config.reasoningEffort.wireName}' is not supported for Responses execution.")
-                }
-                config
+                selected
             }
         }
-        if (cwd == previous.cwd) return Validation.Accepted(cwd, normalizedConfig)
+        if (cwd == previous.cwd) return Validation.Accepted(cwd, normalizedConfig, normalizedOptions)
         val hub = bridge.currentHub()
             ?: return Validation.Rejected(SwitchLlmRejection.TargetUnavailable, "No execution environment is connected.")
         val id = try {
@@ -84,7 +104,7 @@ internal class CloudExecutionTargetValidator(
             }
             return Validation.Accepted(
                 cwd.copy(path = (validation as DirectoryValidationResult.Directory).path),
-                normalizedConfig, releaseGuard = { lock.unlock() },
+                normalizedConfig, normalizedOptions, releaseGuard = { lock.unlock() },
             ).also { handoff = true }
         } finally {
             if (!handoff) lock.unlock()
@@ -97,13 +117,18 @@ internal class CloudExecutionReconfigureHooks(
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val acpBridges: DefaultAcpBridgeRegistry,
 ) : ExecutionReconfigureHooks {
+    override suspend fun resolveResponsesEntry(patch: Patch.Responses): AgentProviderConfig.Responses? =
+        validator.resolveResponses(null, patch)
+
     override suspend fun validateAndNormalize(
         agentId: AgentId,
         previous: KodexAgentSettings,
         targetCwd: AgentCwd,
         targetConfig: AgentProviderConfig,
         continuation: ContinuationCursor?,
-    ): Validation = validator.validate(previous, targetCwd, targetConfig)
+        explicit: ResponsesExplicitFields,
+        responsesOptions: ResponsesExecutionOptions?,
+    ): Validation = validator.validate(previous, targetCwd, targetConfig, explicit, responsesOptions)
 
     override suspend fun reconcileBeforeCommit(
         agentId: AgentId,

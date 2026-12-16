@@ -103,7 +103,9 @@ public actual fun main(args: Array<String>) {
                     val protocolVersion = businessProtocolVersion(GeneratedKodexApplicationVersion)
                     ComposeViewport(app) {
                         val host = remember { BrowserCloudHost(protocolVersion) }
-                        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, protocolVersion) } }
+                        WithBrowserViewportFocusHost("kodex-app") {
+                            WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, protocolVersion) } }
+                        }
                     }
                 }
             }
@@ -599,7 +601,8 @@ internal fun CloudBrowserApplication(
                                 UiText(title, UiTextRole.Title)
                                 message?.let { UiProse(it, UiTextRole.Error) }
                                 UiActions {
-                                    UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ }, role = UiActionRole.Primary)
+                                    UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ },
+                                        autoFocus = true, role = UiActionRole.Primary)
                                 }
                             }
                         }

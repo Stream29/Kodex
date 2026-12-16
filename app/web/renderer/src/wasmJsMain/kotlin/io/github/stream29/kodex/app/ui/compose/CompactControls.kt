@@ -48,10 +48,11 @@ internal fun rememberInitialFocusModifier(autoFocus: Boolean, enabled: Boolean):
     val reveal = remember { BringIntoViewRequester() }
     val admitted by rememberUpdatedState(enabled)
     var placed by remember { mutableStateOf(false) }
+    var consumed by remember { mutableStateOf(false) }
     LaunchedEffect(autoFocus, enabled, placed) {
-        if (autoFocus && admitted && placed) {
-            requester.requestFocus()
-            reveal.bringIntoView()
+        if (autoFocus && admitted && placed && !consumed) {
+            consumed = true
+            if (requester.requestFocus()) reveal.bringIntoView()
         }
     }
     return Modifier.focusRequester(requester).bringIntoViewRequester(reveal)
@@ -107,7 +108,8 @@ internal fun CompactChoiceMenuItem(
     val shape = RoundedCornerShape(6.dp)
     val colors = MaterialTheme.colorScheme
     Row(
-        modifier.then(rememberInitialFocusModifier(autoFocus, enabled)).fillMaxWidth().defaultMinSize(minHeight = 32.dp)
+        modifier.then(rememberInitialFocusModifier(autoFocus, enabled))
+            .sceneFocusAnchor(enabled && autoFocus).fillMaxWidth().defaultMinSize(minHeight = 32.dp)
             .clip(shape)
             .background(if (selected) colors.secondaryContainer else Color.Transparent)
             .kodexFocusRing(shape, enabled)

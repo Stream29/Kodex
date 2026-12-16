@@ -51,7 +51,7 @@ class ClientAgentFileIsolationTest {
                     },
                 )
                 try {
-                    val daemon = ClientAgentDaemon(
+                    val daemon = virtualFileDaemon(
                         config = ClientAgentConfig(
                             backendUrl = backendUrl,
                             environmentId = id,
@@ -61,7 +61,6 @@ class ClientAgentFileIsolationTest {
                             allowInsecureLoopback = true,
                         ),
                         executor = executor,
-                        protocolVersion = TestDaemonProtocolVersion,
                     )
                     try {
                         daemon.start()

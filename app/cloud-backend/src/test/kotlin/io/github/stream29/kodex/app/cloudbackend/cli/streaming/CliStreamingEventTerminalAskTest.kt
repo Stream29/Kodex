@@ -21,6 +21,7 @@ import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
 import io.github.stream29.kodex.app.cloudbackend.terminalTestFrame
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
+import io.github.stream29.kodex.app.cloudbackend.withIsolatedRedisNamespaces
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
@@ -129,8 +130,10 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         assertEquals(1, unknownRef.exitCode)
         assertContains(unknownRef.body, "SHELL_NOT_REGISTERED")
     }
+}
 
-    test("POST /cli SSE terminal follow resumes at its byte cursor") {
+val cliTerminalFollowHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    fun verifyResume(registry: AgentCliCredentialRegistry) {
         val coreFake = FakeCliCoreBackend()
         val clock = Clock.System
         val terminalRef = FakeCliCoreBackend.SampleTerminalRef
@@ -143,7 +146,6 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
 
         val config = CloudBackendServerConfig(insecureHttp = true, publicBaseUrl = "http://localhost")
         val operator = DeviceTokenRecord("op-1", "Operator", createdAt = clock.now())
-        val registry = AgentCliCredentialRegistry(clock = clock)
         val auth = CloudBusinessAuthentication(
             protocolVersion = TestBusinessProtocolVersion,
             config = config,
@@ -196,7 +198,12 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             )
             assertEquals("line-2\n", secondChunk.text)
             assertEquals(14uL, secondChunk.nextOffset)
+        }
+    }
 
+    test("POST /cli SSE terminal follow resumes at its byte cursor") {
+        withIsolatedRedisNamespaces(prefix = "cli-follow") { redis, ns ->
+            verifyResume(AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId))
         }
     }
 }

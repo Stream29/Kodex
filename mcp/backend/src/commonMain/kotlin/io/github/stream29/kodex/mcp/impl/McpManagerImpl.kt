@@ -19,8 +19,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,7 +40,6 @@ public actual class McpManagerImpl internal constructor(
     private val authenticationOverrides =
         MutableStateFlow<Map<String, McpAuthenticationState>>(emptyMap())
     private val mutableServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
-    private val removedRevisions = mutableMapOf<String, Long>()
     private var closed = false
 
     actual override val servers: StateFlow<List<McpManagedServerState>> = mutableServers.asStateFlow()
@@ -86,14 +83,13 @@ public actual class McpManagerImpl internal constructor(
         }
     }
 
-    /** Backend callback instead of broadcasting an authorization URL as a UI effect. */
-    public actual suspend fun loginWithPreparedCallback(
+    public actual suspend fun prepareLogin(
         serverName: String,
         expectedRedirectUri: String?,
-        awaitAuthorizationCode: suspend (PreparedMcpOAuthLogin) -> String,
-    ) {
-        val operation = command {
-            val configuration = store.configurations.value[serverName]
+    ): PreparedMcpOAuthLogin =
+        command {
+            // Read through the store: registration on another replica may precede its notification.
+            val configuration = store.update { it }[serverName]
                 as? McpServerConfiguration.StreamableHttp
                 ?: throw IllegalArgumentException(
                     "MCP server '$serverName' does not support browser OAuth.",
@@ -107,8 +103,7 @@ public actual class McpManagerImpl internal constructor(
             }
             val uninitialized = oauth.toUninitialized()
             val loginConfiguration = configuration.copy(oauth = uninitialized)
-            authenticationOverrides.value +=
-                serverName to McpAuthenticationState.Authorizing
+            authenticationOverrides.value -= serverName
             val preparedLogin = try {
                 loginPreparer.prepare(loginConfiguration)
             } catch (cancellation: CancellationException) {
@@ -155,62 +150,24 @@ public actual class McpManagerImpl internal constructor(
                 if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
                 throw diagnostic
             }
-            LoginOperation(
-                configuration = configuration,
-                uninitialized = prepared,
-                preparedLogin = preparedLogin,
-                removedRevision = removedRevisions[serverName] ?: 0L,
-            )
+            preparedLogin
         }
-        var authorizationCode: String? = null
-        var exchanged: McpOAuthConfiguration.Initialized? = null
-        var phase = "Waiting for browser authorization"
-        try {
-            val code = awaitAuthorizationCode(operation.preparedLogin)
-            authorizationCode = code
-            currentCoroutineContext().ensureActive()
-            phase = "Exchanging authorization code"
-            val initialized = operation.preparedLogin.exchangeCode(code)
-            exchanged = initialized
-            currentCoroutineContext().ensureActive()
-            phase = "Saving authorized MCP configuration"
-            command {
-                check((removedRevisions[serverName] ?: 0L) == operation.removedRevision) {
-                    "MCP server '$serverName' was removed during authorization."
-                }
-                store.update { current ->
-                    val latest = current[serverName]
-                        as? McpServerConfiguration.StreamableHttp
-                        ?: throw IllegalStateException(
-                            "MCP server '$serverName' changed during authorization.",
-                        )
-                    require(
-                        latest.url == operation.configuration.url &&
-                            latest.oauth?.loginIdentity() == operation.uninitialized.loginIdentity(),
-                    ) {
-                        "MCP server '$serverName' changed during authorization."
-                    }
-                    current + (serverName to latest.copy(oauth = initialized))
-                }
-                authenticationOverrides.value -= serverName
+
+    public actual suspend fun commitLogin(
+        serverName: String,
+        context: McpOAuthPendingContext,
+        initialized: McpOAuthConfiguration.Initialized,
+    ): Unit = command {
+        store.update { current ->
+            val latest = current[serverName] as? McpServerConfiguration.StreamableHttp
+            check(latest != null && latest.url == context.serverUrl &&
+                latest.oauth?.loginIdentity() == context.oauth.loginIdentity()
+            ) {
+                "MCP server '$serverName' changed during authorization."
             }
-        } catch (cancellation: CancellationException) {
-            authenticationOverrides.value -= serverName
-            throw cancellation
-        } catch (failure: Throwable) {
-            val secrets = operation.configuration.diagnosticSecrets() + listOfNotNull(
-                authorizationCode,
-                operation.preparedLogin.state,
-                operation.uninitialized.client.clientSecret?.value,
-                exchanged?.accessToken?.value,
-                exchanged?.refreshToken?.value,
-            ).withUrlEncodings()
-            val diagnostic = failure.asMcpDiagnosticException(phase, secrets)
-            authenticationOverrides.value +=
-                serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
-            if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
-            throw diagnostic
+            current + (serverName to latest.copy(oauth = initialized))
         }
+        authenticationOverrides.value -= serverName
     }
 
     /*
@@ -261,9 +218,6 @@ public actual class McpManagerImpl internal constructor(
     ): Boolean = command {
         if (!commit()) return@command false
         val changedNames = (expect.keys + update.keys).filter { expect[it] != update[it] }
-        changedNames.filter { it !in update }.forEach { removed ->
-            removedRevisions[removed] = (removedRevisions[removed] ?: 0L) + 1L
-        }
         authenticationOverrides.value -= changedNames.toSet()
         true
     }
@@ -305,13 +259,6 @@ private data class ManagerSnapshot(
     val configurations: Map<String, McpServerConfiguration>,
     val clients: Map<String, McpClient>,
     val authentication: Map<String, McpAuthenticationState>,
-)
-
-private data class LoginOperation(
-    val configuration: McpServerConfiguration.StreamableHttp,
-    val uninitialized: McpOAuthConfiguration.Uninitialized,
-    val preparedLogin: PreparedMcpOAuthLogin,
-    val removedRevision: Long,
 )
 
 private fun McpOAuthConfiguration.toUninitialized(): McpOAuthConfiguration.Uninitialized =

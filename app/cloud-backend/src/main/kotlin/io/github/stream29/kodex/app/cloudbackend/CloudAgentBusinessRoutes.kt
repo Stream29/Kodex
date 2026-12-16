@@ -12,7 +12,6 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.openai.OpenAiResponseResultException
-import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
@@ -163,7 +162,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentTurnBusy -> TURN_BUSY to BusinessEffect.NotApplied
         is AgentImageInputUnsupported -> UNSUPPORTED_IMAGE_INPUT to BusinessEffect.NotApplied
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
-        is OpenAiAuthenticationUnavailable -> PROVIDER_UNAVAILABLE to BusinessEffect.NotApplied
         is AgentProviderFailed, is OpenAiResponseResultException -> PROVIDER_FAILED to null
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
         is SubagentCompletionNoticeFailed -> SUBAGENT_NOTICE_FAILED to BusinessEffect.Partial

@@ -12,13 +12,10 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.CorePrivateSequences
-import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
-import io.github.stream29.kodex.app.cloudbackend.CloudAuthTables
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
@@ -32,14 +29,10 @@ import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.models.AgentSqlColumn
+import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
-import io.github.stream29.kodex.rpc.models.AgentSqlInputBytes
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
-import io.github.stream29.kodex.rpc.models.AgentSqlRelation
-import io.github.stream29.kodex.rpc.models.AgentSqlResultBytes
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
-import io.github.stream29.kodex.rpc.models.AgentSqlResultRows
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -56,7 +49,6 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -492,188 +484,46 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     // =========================================================================
-    // 3. kodex agent sql: dedicated RO pool only, single statement, budgets, private tables
+    // 3. kodex agent sql: delegation, structured result and transport errors
     // =========================================================================
 
-    test("kodex agent sql refuses query with UNAVAILABLE when read-only pool is missing and NEVER falls back to write pool") {
-        val sqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = false)
-        val engine = buildStreamingEngine(sql = sqlBackend)
-
-        val missingPool = assertIs<CliResult.Text>(
-            engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = "SELECT agent_id FROM agents")),
-        )
-        assertEquals(1, missingPool.exitCode)
-        assertEquals(HttpStatusCode.ServiceUnavailable, missingPool.status)
-        assertEquals(0, sqlBackend.queryCalls, "Must NEVER invoke query or fall back to write pool when read-only pool is absent")
-        val decoded = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), missingPool.body)
-        assertEquals(AgentSqlError.UNAVAILABLE, decoded.error?.code)
-        assertContains(decoded.error!!.message, "kodex_sql_ro")
-    }
-
-    test("kodex agent sql blocks write statements, multi-statements, and internal event/outbox tables while allowing safe read queries") {
-        assertEquals(
-            (CorePrivateTables + CorePrivateSequences + CloudAuthTables.map { it.tableName }).mapTo(LinkedHashSet()) { it.lowercase() },
-            AgentSqlPrivateRelations,
-        )
-        val sqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true)
-        val engine = buildStreamingEngine(sql = sqlBackend)
-
-        // --schema excludes internal event/outbox/scheduler/auth tables
+    test("agent SQL forwards both caller paths and schema to the shared SQL service") {
+        val queries = mutableListOf<String>()
+        val schema = AgentSqlSchemaResult(emptyList(), listOf("count"), emptyMap(), emptyList())
+        val result = AgentSqlQueryResult(12, listOf("name"), listOf(listOf(JsonPrimitive("demo"))), true)
+        val engine = CliEngine(CliHandlers().apply {
+            registerCliAgentSqlCommand(query = { sql ->
+                queries += sql
+                if (sql == "SELECT * FROM sessions") {
+                    AgentSqlQueryResult(7, error = AgentSqlDiagnostic(AgentSqlError.DENIED, "permission denied"))
+                } else result
+            }, schema = { schema })
+        })
         val schemaResp = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--schema"))))
         assertEquals(0, schemaResp.exitCode)
-        val schema = AgentSqlResultJson.decodeFromString(AgentSqlSchemaResult.serializer(), schemaResp.body)
-        val relationNames = schema.relations.map { it.name }.toSet()
-        assertTrue("agents" in relationNames)
-        assertTrue(AgentSqlPrivateRelations.none { it in relationNames })
-
-        // Write statements & data-modifying CTEs -> DENIED
-        val writeQueries = listOf(
-            "DELETE FROM agents",
-            "INSERT INTO agents (agent_id) VALUES (99)",
-            "UPDATE agents SET completed = true",
-            "DROP TABLE agents",
-            "WITH x AS (DELETE FROM agents RETURNING *) SELECT * FROM x",
-            "SET TRANSACTION READ WRITE",
-        )
-        for (q in writeQueries) {
-            val res = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = q)))
-            assertEquals(1, res.exitCode, "Expected failure for: $q")
-            val parsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), res.body)
-            assertEquals(AgentSqlError.DENIED, parsed.error?.code, "Expected DENIED for: $q")
-        }
-
-        // Internal event/scheduler/outbox/auth tables -> DENIED (both bare and schema/double-quoted)
-        val privateTableQueries = listOf(
-            "SELECT * FROM scheduled_jobs",
-            "SELECT * FROM dynamic_events",
-            "SELECT * FROM event_awaits",
-            "SELECT * FROM event_interests",
-            "SELECT * FROM scheduler_ticket_seq",
-            "SELECT * FROM terminal_ref_seq",
-            "SELECT * FROM event_await_id_seq",
-            "SELECT * FROM sessions",
-            "SELECT * FROM schedules",
-            "SELECT * FROM pg_wakeup_outbox",
-            """SELECT * FROM "public"."pg_wakeup_outbox"""",
-            "SELECT count(*) FROM public.dynamic_events",
-            """SELECT * FROM "public"."scheduled_jobs"""",
-        ) + CloudAuthTables.map { "SELECT * FROM ${it.tableName}" }
-        for (q in privateTableQueries) {
-            val res = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = q)))
-            assertEquals(1, res.exitCode, "Expected failure for: $q")
-            val parsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), res.body)
-            assertEquals(AgentSqlError.DENIED, parsed.error?.code, "Expected DENIED for: $q")
-        }
-
-        // Multi-statement & oversized input -> INVALID_INPUT
-        val invalidInputs = listOf(
-            "SELECT 1; SELECT 2",
-            "SELECT 1; DELETE FROM agents",
-            "   -- only a comment",
-            "SELECT '\u0000'",
-            "SELECT '" + "a".repeat(AgentSqlInputBytes + 1) + "'",
-        )
-        for (q in invalidInputs) {
-            val res = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = q)))
-            assertEquals(1, res.exitCode)
-            val parsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), res.body)
-            assertEquals(AgentSqlError.INVALID_INPUT, parsed.error?.code)
-        }
-        assertEquals(0, sqlBackend.queryCalls, "Blocked queries must never reach backend pool")
-
-        // Legitimate read-only queries with trailing semicolon, comments, and keywords inside string literals succeed
-        val validQuery = """
-            -- read-only query with string literals mentioning blocked words
-            SELECT agent_id FROM agents WHERE cwd_path <> 'delete; dynamic_events' /* ok */ ;
-        """.trimIndent()
+        assertEquals(schema, AgentSqlResultJson.decodeFromString(AgentSqlSchemaResult.serializer(), schemaResp.body))
+        assertTrue(queries.isEmpty())
+        val validQuery = "WITH sessions AS (SELECT 'demo' AS name) SELECT name FROM sessions;"
         val okOp = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = validQuery)))
         assertEquals(0, okOp.exitCode)
+        assertEquals(result, AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), okOp.body))
         val okAgent = assertIs<CliResult.Text>(
             engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("agent", "sql", "--stdin"), stdin = validQuery)),
         )
         assertEquals(0, okAgent.exitCode)
-        assertEquals(2, sqlBackend.queryCalls)
-    }
-
-    test("kodex agent sql enforces 1000ms deadline timeout, 1000-row cap, and 1 MiB byte truncation budget") {
-        // 1. Timeout enforcement
-        val slowBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true) {
-            delay(500)
-            AgentSqlQueryResult(elapsedMillis = 500, columns = listOf("x"), rows = emptyList(), truncated = false, engine = "postgresql")
-        }
-        val timeoutRegistry = CliHandlers().apply {
-            registerCliAgentSqlCommand(
-                backend = slowBackend,
-                queryDeadline = 50.milliseconds,
-                outerTimeoutGrace = 10.milliseconds,
-            )
-        }
-        val timeoutRes = assertIs<CliResult.Text>(
-            CliEngine(timeoutRegistry).execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = "SELECT 1")),
+        assertEquals(okOp.body, okAgent.body)
+        val denied = assertIs<CliResult.Text>(
+            engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = "SELECT * FROM sessions")),
         )
-        assertEquals(1, timeoutRes.exitCode)
-        val timeoutParsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), timeoutRes.body)
-        assertEquals(AgentSqlError.TIMEOUT, timeoutParsed.error?.code)
-
-        // 2. 1000-row cap + 1 MiB byte truncation enforcement
-        val bigPayload = "x".repeat(4096)
-        val oversizedResult = AgentSqlQueryResult(
-            elapsedMillis = 12,
-            columns = listOf("payload"),
-            rows = List(500) { listOf(JsonPrimitive(bigPayload)) }, // ~2 MiB > 1 MiB
-            truncated = false,
-            engine = "postgresql",
-        )
-        val bigBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true) { oversizedResult }
-        val bigEngine = buildStreamingEngine(sql = bigBackend)
-        val clippedRes = assertIs<CliResult.Text>(
-            bigEngine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = "SELECT payload_json FROM agent_commits")),
-        )
-        assertEquals(0, clippedRes.exitCode)
-        val bodyWithoutNewline = clippedRes.body.removeSuffix("\n")
-        assertTrue(
-            bodyWithoutNewline.encodeToByteArray().size <= AgentSqlResultBytes,
-            "Encoded JSON must stay <= 1 MiB (actual ${bodyWithoutNewline.encodeToByteArray().size})",
-        )
-        val clippedParsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), clippedRes.body)
-        assertEquals(true, clippedParsed.truncated)
-        val clippedRows = assertNotNull(clippedParsed.rows)
-        assertTrue(clippedRows.isNotEmpty() && clippedRows.size < 500)
-
-        // 3. Direct row cap at 1000 rows
-        val cappedByRows = enforceAgentSqlResultBudget(
-            result = AgentSqlQueryResult(
-                elapsedMillis = 5,
-                columns = listOf("id"),
-                rows = List(AgentSqlResultRows) { listOf(JsonPrimitive(it)) },
-                truncated = false,
-                engine = "postgresql",
-            ),
-            maxRows = 10,
-            maxBytes = AgentSqlResultBytes,
-        )
-        assertEquals(10, cappedByRows.rows?.size)
-        assertEquals(true, cappedByRows.truncated)
-
-        // 4. Single row exceeding 1 MiB -> VALUE_TOO_LARGE
-        val hugeSingleRow = enforceAgentSqlResultBudget(
-            result = AgentSqlQueryResult(
-                elapsedMillis = 3,
-                columns = listOf("blob"),
-                rows = listOf(listOf(JsonPrimitive("z".repeat(AgentSqlResultBytes + 64)))),
-                truncated = false,
-                engine = "postgresql",
-            ),
-        )
-        assertEquals(AgentSqlError.VALUE_TOO_LARGE, hugeSingleRow.error?.code)
-
-        // 5. CLI flag validation (--stdin / --schema mutual exclusion & required)
+        assertEquals(1, denied.exitCode)
+        assertEquals(AgentSqlError.DENIED, AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), denied.body).error?.code)
         val bothFlags = assertIs<CliResult.Text>(
-            bigEngine.execute(operatorCtx(listOf("agent", "sql", "--stdin", "--schema"), stdin = "SELECT 1")),
+            engine.execute(operatorCtx(listOf("agent", "sql", "--stdin", "--schema"), stdin = "SELECT 1")),
         )
         assertEquals(2, bothFlags.exitCode)
-        val neitherFlag = assertIs<CliResult.Text>(bigEngine.execute(operatorCtx(listOf("agent", "sql"))))
+        val neitherFlag = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql"))))
         assertEquals(2, neitherFlag.exitCode)
+        assertEquals(listOf(validQuery, validQuery, "SELECT * FROM sessions"), queries)
     }
 
     test("provider login segment reconnect preserves --relogin and mcp add --oauth handles --disabled and rejects stdio") {
@@ -741,8 +591,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         val imageBackend = CliImageBackend { _, _ ->
             GeneratedImagePayload(base64 = Base64.Default.encode(pngBytes), mimeType = "image/png")
         }
-        val sqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = false)
-        val engine = buildStreamingEngine(oauth = oauth, image = imageBackend, sql = sqlBackend)
+        val engine = buildStreamingEngine(oauth = oauth, image = imageBackend)
 
         // 1. OAuth SSE frames encode & decode cleanly via CliWireProtocol
         val oauthFrames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("provider", "login")))).frames.toList()
@@ -788,12 +637,14 @@ private fun buildStreamingEngine(
     oauthSegmentDuration: Duration? = null,
     image: CliImageBackend = CliImageBackend { _, _ -> GeneratedImagePayload("AQID") },
     media: CliMediaGateway = CliMediaGateway(FakeCliCoreBackend(), RecordingCliMediaFiles()),
-    sql: CliAgentSqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true),
 ): CliEngine {
     val registry = CliHandlers()
     registry.registerCliOAuthCommands(oauth, segmentDuration = oauthSegmentDuration)
     registry.registerCliImageCommand(media, image)
-    registry.registerCliAgentSqlCommand(sql)
+    registry.registerCliAgentSqlCommand(
+        query = { AgentSqlQueryResult(0, error = AgentSqlDiagnostic(AgentSqlError.UNAVAILABLE, "Missing read-only pool.")) },
+        schema = { error("Missing read-only pool.") },
+    )
     return CliEngine(registry)
 }
 
@@ -852,76 +703,4 @@ private class FakeCliOAuthBackend(
         releasedRefs += ref
         statesByRef[ref]?.value = OAuthAttemptState.Cancelled
     }
-}
-
-private class FakeCliAgentSqlBackend(
-    override val hasReadOnlyPool: Boolean,
-    private val onQuery: suspend (String) -> AgentSqlQueryResult = {
-        AgentSqlQueryResult(
-            elapsedMillis = 1L,
-            columns = listOf("agent_id"),
-            rows = listOf(listOf(JsonPrimitive(1))),
-            truncated = false,
-            engine = "postgresql",
-        )
-    },
-) : CliAgentSqlBackend {
-    var queryCalls: Int = 0
-
-    override suspend fun query(sql: String): AgentSqlQueryResult {
-        queryCalls++
-        return onQuery(sql)
-    }
-
-    override suspend fun schema(): AgentSqlSchemaResult = AgentSqlSchemaResult(
-        relations = listOf(
-            AgentSqlRelation(
-                name = "agents",
-                derived = false,
-                columns = listOf(AgentSqlColumn("agent_id", "INTEGER", false)),
-                primaryKey = listOf("agent_id"),
-                indices = emptyList(),
-            ),
-            // Deliberately include internal tables to verify CLI schema sanitization strips all of them
-            AgentSqlRelation(
-                name = "pg_wakeup_outbox",
-                derived = false,
-                columns = listOf(AgentSqlColumn("id", "BIGINT", false)),
-                primaryKey = listOf("id"),
-                indices = emptyList(),
-            ),
-            AgentSqlRelation(
-                name = "scheduled_jobs",
-                derived = false,
-                columns = listOf(AgentSqlColumn("kind", "TEXT", false)),
-                primaryKey = listOf("kind"),
-                indices = emptyList(),
-            ),
-            AgentSqlRelation(
-                name = "dynamic_events",
-                derived = false,
-                columns = listOf(AgentSqlColumn("event_id", "TEXT", false)),
-                primaryKey = listOf("event_id"),
-                indices = emptyList(),
-            ),
-            AgentSqlRelation(
-                name = "event_awaits",
-                derived = false,
-                columns = listOf(AgentSqlColumn("await_id", "BIGINT", false)),
-                primaryKey = listOf("await_id"),
-                indices = emptyList(),
-            ),
-            AgentSqlRelation(
-                name = "event_interests",
-                derived = false,
-                columns = listOf(AgentSqlColumn("event_id", "TEXT", false)),
-                primaryKey = listOf("event_id"),
-                indices = emptyList(),
-            ),
-        ),
-        functions = listOf("count"),
-        payloadPaths = emptyMap(),
-        examples = emptyList(),
-        engine = "postgresql",
-    )
 }

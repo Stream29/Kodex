@@ -81,6 +81,15 @@ val windowsProcessIoTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("interleaved children drain both IOCP output pipes independently") {
+        val lineCount = 2000
+        fun assertStream(prefix: String, output: String) {
+            val lines = output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+            assertEquals(lineCount, lines.size, "$prefix line count")
+            lines.forEachIndexed { index, line ->
+                assertEquals("$prefix-${index + 1}", line)
+            }
+        }
+
         val client = CoroutineScope(currentCoroutineContext()).ProcessClient()
         try {
             withTimeout(20.seconds) {
@@ -90,16 +99,14 @@ val windowsProcessIoTest by testSuite(compartment = { TestCompartment.RealTime }
                             val out = "stdout-$index-abcdefghijklmnopqrstuvwxyz"
                             val err = "stderr-$index-abcdefghijklmnopqrstuvwxyz"
                             val child = client.start(windowsCmd(
-                                "for /L %i in (1,1,2000) do (echo $out-%i & echo $err-%i 1>&2)",
+                                "for /L %i in (1,1,$lineCount) do (echo $out-%i & echo $err-%i 1>&2)",
                             ))
                             try {
                                 val stdout = async { child.stdout.readBytes().decodeToString() }
                                 val stderr = async { child.stderr.readBytes().decodeToString() }
                                 assertEquals(0, child.exitCode.await())
-                                val outLines = stdout.await().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                                val errLines = stderr.await().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-                                assertEquals((1..2000).map { "$out-$it" }, outLines)
-                                assertEquals((1..2000).map { "$err-$it" }, errLines)
+                                assertStream(out, stdout.await())
+                                assertStream(err, stderr.await())
                             } finally {
                                 child.closeAndJoin()
                             }
@@ -193,5 +200,6 @@ val windowsProcessIoTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 }
 
+// /Q suppresses cmd's echo of each expanded FOR body, not the ECHO commands' output.
 private fun windowsCmd(command: String): ProcessCommand =
-    ProcessCommand("cmd.exe", listOf("/D", "/S", "/C", command))
+    ProcessCommand("cmd.exe", listOf("/D", "/Q", "/S", "/C", command))

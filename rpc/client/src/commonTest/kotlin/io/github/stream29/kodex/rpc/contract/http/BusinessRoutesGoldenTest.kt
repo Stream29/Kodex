@@ -59,7 +59,7 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
+        val expectedIds = ((1..9) + (11..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
             (56..57) + (61..68) + (70..74) + (82..100) + (102..119)).map {
             "G" + it.toString().padStart(2, '0')
         } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44)).map {

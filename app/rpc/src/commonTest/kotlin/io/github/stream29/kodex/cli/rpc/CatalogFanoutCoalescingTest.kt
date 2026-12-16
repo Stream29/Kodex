@@ -86,6 +86,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.test.advanceTimeBy
@@ -96,6 +97,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -313,8 +315,6 @@ class CatalogFanoutCoalescingTest {
         val readErrors = mutableMapOf<AgentId, Throwable?>()
         val names = mutableMapOf(AgentId(1) to "Root 1", AgentId(2) to "Root 2", AgentId(3) to "Child 3")
         val renameHooks = mutableMapOf<AgentId, () -> Unit>()
-        val invalidateHooks = mutableMapOf<AgentId, (Throwable) -> Unit>()
-        var root1OpenCount = 0
 
         val stubClient = stubNoopHttpClient()
         val backend = object : SessionViewsBackend {
@@ -339,9 +339,7 @@ class CatalogFanoutCoalescingTest {
                 onSessionRenamed: () -> Unit,
                 invalidate: (Throwable) -> Unit,
             ): RpcSessionBinding {
-                if (agentId == AgentId(1)) root1OpenCount++
                 renameHooks[agentId] = onSessionRenamed
-                invalidateHooks[agentId] = invalidate
                 return createTestSessionBinding(scope, agentId, stubClient, onSessionRenamed, invalidate)
             }
         }
@@ -452,22 +450,27 @@ class CatalogFanoutCoalescingTest {
             assertEquals("Root 1 Recovered", root1.name.value)
 
             // Rebinding root1 preserves activeState (here set background before rebind) and never resurrects old tasks.
+            root1.awaitReady()
+            val previousBinding = root1.current()
             root1.setActive(false)
             val readsBeforeRebind = readLog.size
-            assertNotNull(invalidateHooks[AgentId(1)]).invoke(BusinessTransportUnavailable("drop"))
-            advanceTimeBy(5_000.milliseconds)
+            previousBinding.failRecovery(BusinessTransportUnavailable("drop"))
+            // Retry starts only after the old binding's children have finished shutting down.
+            assertEquals(SessionViewStatus.Loading, root1.status.first { it != SessionViewStatus.Ready })
+            assertEquals(SessionViewStatus.Ready, root1.status.first { it != SessionViewStatus.Loading })
+            assertNotSame(previousBinding, root1.current())
             runCurrent()
-            assertTrue(root1OpenCount >= 2, "Expected root1 to rebind")
             assertEquals(readsBeforeRebind, readLog.size, "Rebound background tab must preserve inactive state and not auto-read")
             // Activating rebound dirty root1 flushes once.
             root1.setActive(true)
             runCurrent()
-            assertEquals(readsBeforeRebind + 1, readLog.size)
+            assertEquals(listOf(AgentId(1)), readLog.drop(readsBeforeRebind))
 
             // AgentNotFound terminates binding cleanly (Missing / non-retryable Failed lifecycle).
+            child3.awaitReady()
             readErrors[AgentId(3)] = AgentNotFound()
             child3.setActive(true)
-            runCurrent()
+            assertEquals(SessionViewStatus.Missing, child3.status.first { it != SessionViewStatus.Ready })
             val childLifecycle = assertIs<PersistedSessionLifecycleState.Failed>(child3.lifecycle.value)
             assertFalse(childLifecycle.retryable)
             val child3ReadsAfterNotFound = readLog.count { it == AgentId(3) }

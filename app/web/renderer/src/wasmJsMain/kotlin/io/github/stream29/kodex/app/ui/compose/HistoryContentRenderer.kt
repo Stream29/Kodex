@@ -7,7 +7,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.runtime.*
@@ -15,6 +14,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -317,6 +317,20 @@ private class ComposeHistoryContentRenderer(
         val inlineNote = value.explanation?.takeIf { !failed && it.isNotBlank() && '\n' !in it }
         var noteExpanded by remember(value.explanation) { mutableStateOf(false) }
         val collapsedNote = inlineNote?.takeUnless { noteExpanded }
+        var transferFocus by remember(inlineNote) { mutableStateOf(false) }
+        val noteToggle = if (inlineNote == null) Modifier else key(inlineNote, noteExpanded) {
+            var focused by remember { mutableStateOf(false) }
+            rememberInitialFocusModifier(transferFocus, enabled = true)
+                .onFocusChanged { focused = it.isFocused }
+                .kodexFocusRing(RoundedCornerShape(4.dp))
+                .clickable(
+                    onClickLabel = if (noteExpanded) "Collapse plan explanation" else "Expand plan explanation",
+                    role = Role.Button,
+                ) {
+                    transferFocus = focused
+                    noteExpanded = !noteExpanded
+                }
+        }
         val progressing = !failed && !value.pending && value.steps.any { it.status == StepStatus.InProgress }
         Column(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
             Row(
@@ -351,9 +365,7 @@ private class ComposeHistoryContentRenderer(
                         if (collapsedNote != null) {
                             MaterialText(
                                 collapsedNote,
-                                Modifier.weight(1f).clickable(
-                                    onClickLabel = "Expand plan explanation", role = Role.Button,
-                                ) { noteExpanded = true },
+                                Modifier.weight(1f).then(noteToggle),
                                 style = typography.bodySmall,
                                 color = colors.onSurfaceVariant,
                                 maxLines = 1,
@@ -384,7 +396,7 @@ private class ComposeHistoryContentRenderer(
             ComposeHistoryPlanBody(
                 value,
                 showExplanation = collapsedNote == null,
-                onCollapseExplanation = if (inlineNote != null && noteExpanded) ({ noteExpanded = false }) else null,
+                explanationModifier = noteToggle,
             )
         }
     }
@@ -554,13 +566,14 @@ internal fun WorkspacePatchDiff(patches: List<StablePatch>, path: String) {
 private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
                 var visible by remember(identity) { mutableIntStateOf(200) }
                 val mono = browserMonospaceFontFamily()
-                presentation.lines.take(visible).forEach { line ->
-                    val lineBg = when (line.kind) {
-                        PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.08f)
-                        PatchPresentationLineKind.Removal -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
-                        else -> Color.Transparent
-                    }
-                    SelectionContainer {
+                KodexSelectionContainer {
+                    Column {
+                        presentation.lines.take(visible).forEach { line ->
+                        val lineBg = when (line.kind) {
+                            PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.08f)
+                            PatchPresentationLineKind.Removal -> MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                            else -> Color.Transparent
+                        }
                         MaterialText(
                             line.text,
                             Modifier.fillMaxWidth().background(lineBg).padding(horizontal = 4.dp),
@@ -580,6 +593,7 @@ private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
                                 PatchPresentationLineKind.File -> MaterialTheme.colorScheme.onSurface
                             },
                         )
+                        }
                     }
                 }
                 val remaining = (presentation.lines.size - visible).coerceAtLeast(0)
@@ -649,7 +663,7 @@ private fun HistoryPlainText(
     textStyle: TextStyle = MaterialTheme.typography.bodyLarge,
     modifier: Modifier = Modifier,
 ) {
-    SelectionContainer {
+    KodexSelectionContainer {
         MaterialText(
             value, modifier.fillMaxWidth(),
             fontFamily = fontFamily,
@@ -666,7 +680,7 @@ internal fun ComposeHistoryPlanBody(
     value: HistoryPlanModel,
     showGuideLine: Boolean = true,
     showExplanation: Boolean = true,
-    onCollapseExplanation: (() -> Unit)? = null,
+    explanationModifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val typography = MaterialTheme.typography
@@ -685,7 +699,7 @@ internal fun ComposeHistoryPlanBody(
     }
     Column(Modifier.fillMaxWidth().then(layout), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         value.failureMessage?.let { message ->
-            SelectionContainer {
+            KodexSelectionContainer {
                 Column(
                     Modifier
                         .fillMaxWidth()
@@ -703,23 +717,21 @@ internal fun ComposeHistoryPlanBody(
             }
         }
         if (showExplanation) value.explanation?.let { explanation ->
-            val noteModifier = if (onCollapseExplanation == null) Modifier else Modifier.clickable(
-                onClickLabel = "Collapse plan explanation", role = Role.Button, onClick = onCollapseExplanation,
-            )
-            SelectionContainer {
-                MaterialText(explanation, noteModifier, style = typography.bodySmall, color = colors.onSurfaceVariant)
+            KodexSelectionContainer {
+                MaterialText(explanation, explanationModifier, style = typography.bodySmall, color = colors.onSurfaceVariant)
             }
         }
         if (value.steps.isEmpty()) {
             value.emptyLabel?.let { label ->
-                SelectionContainer {
+                KodexSelectionContainer {
                     MaterialText(label, style = typography.bodySmall, color = colors.onSurfaceVariant)
                 }
             }
         } else {
             val density = LocalDensity.current
             val iconSlot = Modifier.size(16.dp * density.fontScale, with(density) { typography.bodyMedium.lineHeight.toDp() })
-            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            KodexSelectionContainer {
+              Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 value.steps.forEach { item ->
                     val emphasized = !failed && item.status == StepStatus.InProgress
                     val progressBar = if (emphasized) {
@@ -752,17 +764,17 @@ internal fun ComposeHistoryPlanBody(
                             },
                             slot = iconSlot,
                         )
-                        SelectionContainer(Modifier.weight(1f)) {
-                            MaterialText(
-                                item.step,
-                                style = typography.bodyMedium,
-                                fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (failed || value.pending || item.status == StepStatus.Completed)
-                                    colors.onSurfaceVariant else colors.onSurface,
-                            )
-                        }
+                        MaterialText(
+                            item.step,
+                            modifier = Modifier.weight(1f),
+                            style = typography.bodyMedium,
+                            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (failed || value.pending || item.status == StepStatus.Completed)
+                                colors.onSurfaceVariant else colors.onSurface,
+                        )
                     }
                 }
+              }
             }
         }
     }

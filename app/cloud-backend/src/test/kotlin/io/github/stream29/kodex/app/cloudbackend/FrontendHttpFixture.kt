@@ -77,6 +77,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.net.URI
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -95,11 +96,12 @@ internal const val FixtureFirstText = "a中🙂"
 internal const val FixtureSecondText = "\r\n终"
 internal const val FixturePassword = "isolated fixture original password"
 
-/** Real Netty + auth/PG. Synthetic domain values and an explicit test-only owner, no product resources. */
+/** Real Jetty, auth, PostgreSQL and Redis, with synthetic domain values and an isolated owner. */
 internal class FrontendHttpFixture(
     val database: PostgresDatabase,
     val tokens: PostgresDeviceTokenStore,
     val registry: AgentCliCredentialRegistry,
+    val cli: IssuedAgentCliCredential,
     private val owner: CoroutineScope,
     val root: Path,
     val redis: SharedRedisClient,
@@ -111,9 +113,8 @@ internal class FrontendHttpFixture(
     var tlsClientContext: SSLContext? = null
     val operator = tokens.createToken("fixture-operator")
     val environment = tokens.createToken("fixture-daemon", TokenRole.EnvironmentAgent, EnvironmentId("fixture"))
-    val host = AgentCliHostKey(FixtureAgent, "fixture-invocation", EnvironmentId("fixture"), ConnectionGeneration(1))
+    val host = cli.hostKey
     val liveHost = AtomicReference<AgentCliHostKey?>(host)
-    val cli = registry.issue(host)
     val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
     lateinit var subscriptions: CloudBusinessSubscriptions
         internal set
@@ -481,13 +482,17 @@ internal suspend fun <R> withFrontendHttpFixture(
     require(URI(lease.redisUri).host == "127.0.0.1") { "The fixture requires a separate loopback Redis instance" }
     val db = lease.database
     val redis = lease.redis
+    val namespace = lease.commandAdmissionNamespace
+    val replicaId = UUID.randomUUID().toString()
+    val onRevoked = authRevocationPublisher(redis, namespace)
+    val tokenStore = PostgresDeviceTokenStore(db, clock, onRevoked = onRevoked)
+    val registry = AgentCliCredentialRegistry(redis, namespace, replicaId)
+    val cli = registry.issue(AgentCliHostKey(FixtureAgent, "fixture-invocation", EnvironmentId("fixture"), ConnectionGeneration(1)))
     val temp = lease.tempDir.toPath()
     coroutineScope {
         val serviceScope = CoroutineScope(coroutineContext + kotlinx.coroutines.SupervisorJob(coroutineContext[kotlinx.coroutines.Job]))
-        val tokenStore = PostgresDeviceTokenStore(db, clock)
-        val registry = AgentCliCredentialRegistry(clock)
         val fixture = FrontendHttpFixture(
-            db, tokenStore, registry, serviceScope, temp, redis, lease.namespaces,
+            db, tokenStore, registry, cli, serviceScope, temp, redis, lease.namespaces,
             serviceScope.PostgresScheduleRepository(db),
         )
         val admission = CloudCommandAdmission(redis, fixture.admissionNamespace) { result ->
@@ -517,11 +522,11 @@ internal suspend fun <R> withFrontendHttpFixture(
         )
         val keyStore = tlsConfig?.let(::loadPemKeyStore)
         val proxies = validateTransportConfig(server)
-        val adminStore = CloudAdminStore(db)
+        val adminStore = CloudAdminStore(db, onRevoked = onRevoked)
         withContext(Dispatchers.IO) {
             adminStore.initialize("fixture", AdminPasswordHash.hash(FixturePassword.toCharArray()))
         }
-        val password = CloudPasswordAuth(adminStore, null)
+        val password = CloudPasswordAuth(adminStore, null, redis, namespace)
         val subscriptions = CloudBusinessSubscriptions(serviceScope, server, clock, frameBudget)
         fixture.subscriptions = subscriptions
         fixture.recheckNow = { subscriptions.reverifyActive() }
@@ -530,9 +535,14 @@ internal suspend fun <R> withFrontendHttpFixture(
             fixture.liveHostHook.get()(key)
             key == fixture.liveHost.get()
         }
-        val hub = EnvironmentConnectionHub(tokenStore, server.environmentHub, { fixture.baseUrl }, agentCliRegistry = registry)
+        val hub = EnvironmentConnectionHub(
+            tokenStore, server.environmentHub, { fixture.baseUrl }, clock, registry, redis, redis.bus, namespace, replicaId,
+        )
         val passkey = CloudPasskeyAuth(adminStore, CloudPasskeyStore(db), tokenStore, hub.backendInstanceId)
-        val access = CloudAccessOperationsImpl(tokenStore, passkey.store, adminStore, password, "fixture", subscriptions::revokeDevice)
+        val access = CloudAccessOperationsImpl(
+            tokenStore, passkey.store, adminStore, password, "fixture", subscriptions::revokeDevice,
+            connectStore = CloudEnvironmentConnectStore(redis, tokenStore, namespace, clock),
+        )
         registry.setRevocationListener(subscriptions::revokeAgentCli)
         val engine = embeddedServer(Jetty, configure = {
             configureCloudJetty(enableHttp2 = true)
@@ -547,8 +557,9 @@ internal suspend fun <R> withFrontendHttpFixture(
             installCloudSecurityAndAuthPlugins(server, proxies, db, tokenStore, registry)
             installFixtureFaults(fixture)
             routing {
-                installCloudHttpRoutes(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry, adminStore, password, passkey,
-                    CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
+                installCloudHttpRoutes(TestBusinessProtocolVersion, server, redis, proxies, db, tokenStore, registry, adminStore, password, passkey,
+                    CloudDeviceAuth(db, tokenStore), hub, null, onBrowserSessionRevoked = subscriptions::revokeBrowser,
+                    checkRedisReady = { redis.ping() }, checkTurnWakeupWorkerReady = { true })
                 installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
                     timing, { observation ->
                         logBusinessObservation(observation)
@@ -583,15 +594,22 @@ internal suspend fun <R> withFrontendHttpFixture(
                     subscriptions.reverifyActive()
                 }
             }
-            if (listen) serviceScope.launch { listenForBrowserRevocations(db) { subscriptions.reverifyActive(browserOnly = true) } }
+            if (listen) serviceScope.launch { listenForAuthRevocations(redis.bus, namespace) { subscriptions.reverifyActive() } }
             block(fixture)
         } finally {
             withContext(kotlinx.coroutines.NonCancellable) {
+                registry.setRevocationListener(null)
                 subscriptions.stop()
                 serviceScope.cancel()
-                engine.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
-                serviceScope.coroutineContext[kotlinx.coroutines.Job]?.join()
-                runCatching { fixture.subscriptionMultiplexer.close() }
+                try {
+                    engine.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                } finally {
+                    hub.closeAll()
+                    serviceScope.coroutineContext[kotlinx.coroutines.Job]?.join()
+                    fixture.subscriptionMultiplexer.close()
+                    // The fault-injection case closes its dedicated client; its lease scrubs the namespace.
+                    if (!redis.isClosed) registry.revokeOwnedEphemeral(replicaId)
+                }
             }
         }
     }

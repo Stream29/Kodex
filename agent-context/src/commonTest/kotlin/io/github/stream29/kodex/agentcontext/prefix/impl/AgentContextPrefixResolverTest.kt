@@ -109,9 +109,10 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertEquals("Project tools.", available.availableSkills.single().description)
 
         // Ignore project documents even if the provider accidentally includes them in this result.
-        scan = RemoteContextScan.WorkingDirectoryMissing(userDocuments + projectDocuments, configuredCwd)
+        scan = RemoteContextScan.WorkingDirectoryMissing(userDocuments + projectDocuments, configuredCwd, truncated = true)
         val missing = resolver.resolve(settings, AgentId(8))
         assertTrue(missing.workingDirectoryMissing)
+        assertTrue(missing.contextScanTruncated)
         assertNull(missing.offlineContext)
         assertEquals(configuredCwd, missing.qualifiedCwd)
         assertEquals("user rules", missing.agentMd.globalInstructions.single().text)
@@ -119,6 +120,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertEquals("User tools.", missing.availableSkills.single().description)
 
         val rendered = missing.render().filterIsInstance<ResponseItem.Message>()
+        assertContains(rendered.toString(), "context scan limit")
         val notice = rendered.single { it.role == MessageRole.Developer }
             .content.filterIsInstance<ContentItem.InputText>().first().text
         assertContains(notice, "<degraded_context>")
@@ -151,7 +153,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
     }
 
     test("propagates non-connectivity daemon scan failures without a local fallback") {
-        for (message in listOf("Invalid context root", "Context scan exceeds the 2 MiB cap")) {
+        for (message in listOf("Invalid context root", "Could not read AGENTS.md")) {
             val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()), { _, _, _ -> error(message) })
             val error = assertFailsWith<IllegalStateException> {
                 resolver.resolve(settings(), AgentId(8))
@@ -425,9 +427,6 @@ private suspend fun resolveDocuments(documents: List<RemoteContextDocument>) =
         .resolve(settings("/root/project"), AgentId(8))
 
 private data class TestContext(
-    override val agentsHome: Path = Path("/backend/agents"),
-    override val kodexHome: Path = Path("/backend/kodex"),
-    override val codexHome: Path = Path("/backend/codex"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings
 private fun settings(path: String = ".") = KodexAgentSettings(

@@ -69,6 +69,9 @@ internal fun Project.configureSafeNativeTestExecution() {
         ?: System.getProperty("java.io.tmpdir")
 
     tasks.withType(KotlinNativeTest::class.java).configureEach {
+        if (providers.gradleProperty("kodexTestProgress").orNull.toBoolean()) {
+            testLogging.events(TestLogEvent.STARTED, TestLogEvent.PASSED, TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+        }
         // Do not read the task environment: SwiftPM contributes task-backed providers.
         environment("TMPDIR", tmpDirValue)
     }

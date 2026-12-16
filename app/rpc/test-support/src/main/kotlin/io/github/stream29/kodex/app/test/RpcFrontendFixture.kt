@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -26,12 +27,15 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.ModelServiceTier
+import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.Response
@@ -146,17 +150,19 @@ public suspend fun startRpcFrontendFixture(
     val job = scope.async(Dispatchers.Default) {
         val root = Path(SystemTemporaryDirectory, "kodex-rpc-ui-test-${Random.nextLong()}")
         val client = mockOpenAiClient {
-            listModels {
-                OpenAiResult.Success(
+            fetchModelCatalog {
+                OpenAiModelCatalogFetchResult.Success(
                     ModelsResponse(
-                        listOf(
+                        listOf("test-model", "from-settings", "selected", "shared-model").map { id ->
                             ModelInfo(
-                                OpenAiModelId("test-model"),
-                                "Test Model",
-                                contextWindow = 100_000,
-                                maxContextWindow = 100_000,
-                            ),
-                        ),
+                                OpenAiModelId(id), if (id == "test-model") "Test Model" else id,
+                                contextWindow = 100_000, maxContextWindow = 100_000,
+                                defaultReasoningLevel = ReasoningEffort.Medium,
+                                supportedReasoningLevels = listOf(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.Max)
+                                    .map { ReasoningEffortPreset(it, it.wireName) },
+                                serviceTiers = listOf(ServiceTier.Fast, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, it.name, "") },
+                            )
+                        },
                     ),
                 )
             }
@@ -166,9 +172,6 @@ public suspend fun startRpcFrontendFixture(
             SystemCoroutineFileSystem.createDirectories(root)
             val resolvedRoot = SystemCoroutineFileSystem.resolve(root)
             withInMemoryBackendServices(
-                home = resolvedRoot,
-                codexHome = Path(resolvedRoot, "codex"),
-                agentsHome = Path(resolvedRoot, "agents"),
                 defaults = defaultBackendSettings().let {
                     it.copy(
                         sessionTitle = SessionTitleSettings(),

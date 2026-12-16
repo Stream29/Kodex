@@ -7,10 +7,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.FunctionCallOutputBody
+import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
+import io.github.stream29.kodex.openai.FunctionCallOutputPayload
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ReasoningItemContent
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ToolSpec
-import kotlinx.serialization.json.Json
+import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
 
 /**
  * Projects the semantic state track into Responses history. Continuation, pending
@@ -36,17 +41,7 @@ internal class ModelHistoryProjection(
                     add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
                 }
             }
-            is StableSummaryCompaction -> {
-                for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
-                if (commit.summary.isNotBlank()) {
-                    add(
-                        ResponseItem.Message(
-                            role = MessageRole.User,
-                            content = listOf(ContentItem.InputText("[Context Summary]\n${commit.summary}")),
-                        ),
-                    )
-                }
-            }
+            is StableSummaryCompaction -> addAll(commit.toResponseHistoryItems())
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
                 if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {
@@ -67,6 +62,12 @@ internal fun estimateHistoryItemsTokens(
     input: List<ResponseItem.HistoryItem>,
 ): Long {
     fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
+    fun outputTokens(output: FunctionCallOutputPayload): Long = when (val body = output.body) {
+        is FunctionCallOutputBody.Text -> tokens(body.text)
+        is FunctionCallOutputBody.ContentItems -> body.items.sumOf {
+            if (it is FunctionCallOutputContentItem.InputText) tokens(it.text) else 0L
+        }
+    }
     return input.sumOf { item ->
         1L + when (item) {
             is ResponseItem.Message -> item.content.sumOf { content ->
@@ -77,7 +78,18 @@ internal fun estimateHistoryItemsTokens(
                 }
             }
             is ResponseItem.Compaction -> 0L
-            is ResponseItem.Reasoning -> tokens(item.copy(encryptedContent = null).toString())
+            is ResponseItem.FunctionCallOutput -> tokens(item.callId) + outputTokens(item.output)
+            is ResponseItem.CustomToolCallOutput -> tokens(item.callId) + outputTokens(item.output)
+            is ResponseItem.Reasoning -> item.content.orEmpty().sumOf {
+                when (it) {
+                    is ReasoningItemContent.ReasoningText -> tokens(it.text)
+                    is ReasoningItemContent.Text -> tokens(it.text)
+                }
+            } + item.summary.sumOf {
+                when (it) {
+                    is ReasoningItemReasoningSummary.SummaryText -> tokens(it.text)
+                }
+            }
             else -> tokens(item.toString())
         }
     }
@@ -92,8 +104,9 @@ internal fun estimateResponsesInputTokens(
     input: List<ResponseItem.HistoryItem>,
     instructions: String,
     tools: List<ToolSpec>,
+    protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
 ): Long {
     fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
-    return tokens(instructions) + tools.sumOf { tokens(Json.encodeToString(ToolSpec.serializer(), it)) } +
+    return tokens(instructions) + tokens(encodeResponsesTools(protocol, tools)) +
         estimateHistoryItemsTokens(input)
 }

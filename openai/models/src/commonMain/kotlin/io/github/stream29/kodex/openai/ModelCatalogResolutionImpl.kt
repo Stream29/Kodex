@@ -43,6 +43,54 @@ private val ultrafastServiceTier: ModelServiceTier = ModelServiceTier(
     description = "Higher usage; account access and model support required",
 )
 
+private val deepSeekCatalog = listOf(
+    "deepseek-flash" to "DeepSeek-V4.1-Flash",
+    "deepseek-v4-pro" to "DeepSeek-V4-Pro",
+).map { (id, name) ->
+    ModelInfo(
+        slug = OpenAiModelId(id),
+        displayName = name,
+        defaultReasoningLevel = ReasoningEffort.High,
+        supportedReasoningLevels = maxReasoningLevels.filter {
+            it.effort in setOf(ReasoningEffort.Low, ReasoningEffort.High, ReasoningEffort.Max)
+        },
+        contextWindow = 1_048_576L,
+        maxOutputTokens = 393_216L,
+    )
+}
+
+public actual val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
+    get() = when (this) {
+        OpenAiResponsesProtocol.DeepSeekResponses -> deepSeekCatalog
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> BuiltInModelCatalog
+        OpenAiResponsesProtocol.Unknown -> emptyList()
+    }
+
+public actual fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort {
+    if (this != OpenAiResponsesProtocol.ChatGptOAuth && this != OpenAiResponsesProtocol.CodexApi) return effort
+    return when (effort.wireName) {
+        "ultra" -> ReasoningEffort.Max
+        "persistent" -> ReasoningEffort.Auto
+        else -> effort
+    }
+}
+
+public actual fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesProtocol): List<ReasoningEffort.Known> =
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
+        availableReasoningEfforts().filterNot { it == ReasoningEffort.None || it == ReasoningEffort.Auto }
+    } else {
+        supportedReasoningLevels.mapNotNull { protocol.normalizeEffort(it.effort) as? ReasoningEffort.Known }.distinct()
+    }
+
+public actual fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier> =
+    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) listOf(ServiceTier.Default) else availableServiceTiers()
+
+public actual fun exactModelOrNull(
+    baseModels: List<ModelInfo>,
+    model: OpenAiModelId,
+    rules: List<ProviderModelOverrideRule>,
+): ModelInfo? = baseModels.firstOrNull { it.slug == model }?.let { applyModelOverrides(rules, it) }
+
 public actual val BuiltInModelCatalog: List<ModelInfo> = listOf(
     ModelInfo(
         slug = OpenAiModelId("gpt-6.3-astra"),
@@ -280,6 +328,7 @@ public actual fun projectEffectiveModel(
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long?,
     catalogSource: ModelCatalogSource,
+    builtInCatalog: List<ModelInfo>,
 ): EffectiveModelProjection {
     val matchedRuleIndices = mutableListOf<Int>()
     var contextWindow = baseModel.contextWindow
@@ -345,7 +394,7 @@ public actual fun projectEffectiveModel(
 
     val warnings = linkedSetOf<ModelOverrideWarning>()
     val baselineWindow = baseModel.resolvedContextWindow()
-        ?: BuiltInModelCatalog.findBuiltInMatch(baseModel.slug.value)?.resolvedContextWindow()
+        ?: builtInCatalog.findBuiltInMatch(baseModel.slug.value)?.resolvedContextWindow()
     if (contextWindowRuleIndex != null && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
         warnings += ModelOverrideWarning.RaisedAboveCatalog
     }

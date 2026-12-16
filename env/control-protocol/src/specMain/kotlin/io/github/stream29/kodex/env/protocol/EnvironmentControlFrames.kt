@@ -555,6 +555,8 @@ public sealed interface EnvironmentOperationResult {
         /** Only user-scoped files are returned when the cwd is missing or not a directory. */
         public val files: List<DiscoveredContextFile>,
         public val workingDirectoryStatus: ContextWorkingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
+        /** Scan limits omitted files or directories. Returned files are always complete. */
+        public val truncated: Boolean = false,
     ) : EnvironmentOperationResult
 
     @Serializable

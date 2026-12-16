@@ -10,8 +10,15 @@ import java.nio.charset.StandardCharsets
  * JSON-RPC lines or multi-byte UTF-8 characters split across chunk boundaries
  * reassemble losslessly without any single-frame size cap.
  */
-public class AcpStreamLineDecoder {
+public class AcpStreamLineDecoder(private val maxLineBytes: Int = Int.MAX_VALUE) {
     private val pending = ByteArrayOutputStream()
+
+    public class LineTooLongException internal constructor() : IllegalArgumentException("ACP line exceeds the byte limit.")
+
+    private fun append(bytes: ByteArray, start: Int, length: Int) {
+        if (length > maxLineBytes - pending.size()) throw LineTooLongException()
+        pending.write(bytes, start, length)
+    }
 
     public fun feed(chunk: ByteArray): List<String> {
         if (chunk.isEmpty()) return emptyList()
@@ -20,7 +27,7 @@ public class AcpStreamLineDecoder {
         for (i in chunk.indices) {
             if (chunk[i] == '\n'.code.toByte()) {
                 if (i > start) {
-                    pending.write(chunk, start, i - start)
+                    append(chunk, start, i - start)
                 }
                 val raw = pending.toByteArray()
                 pending.reset()
@@ -36,7 +43,7 @@ public class AcpStreamLineDecoder {
             }
         }
         if (start < chunk.size) {
-            pending.write(chunk, start, chunk.size - start)
+            append(chunk, start, chunk.size - start)
         }
         return lines
     }

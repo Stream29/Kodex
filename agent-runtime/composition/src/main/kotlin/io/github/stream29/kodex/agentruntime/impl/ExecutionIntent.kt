@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -17,6 +18,7 @@ internal fun KodexAgentSettings.resolveIntent(
     intent: ExecutionConfigurationIntent,
     epoch: RevertClock,
     defaultProviderId: String?,
+    responsesEntry: AgentProviderConfig.Responses? = null,
 ): SwitchLlmRequest? {
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
@@ -24,6 +26,16 @@ internal fun KodexAgentSettings.resolveIntent(
     val next = when (intent) {
         is ExecutionConfigurationIntent.Target -> intent.runner.bind(providerId)
         is Patch.Runner -> intent.value.bind(providerId)
+        is Patch.Responses -> {
+            val base = responses ?: responsesEntry?.let { AgentRunnerSettings.Responses(it) } ?: return null
+            val config = base.providerConfig
+            base.copy(providerConfig = config.copy(
+                providerId = intent.providerId ?: config.providerId,
+                model = intent.model ?: config.model,
+                reasoningEffort = intent.reasoningEffort ?: config.reasoningEffort,
+                serviceTier = intent.serviceTier ?: config.serviceTier,
+            ))
+        }
         is Patch.Model -> responses?.copy(providerConfig = responses.providerConfig.copy(model = intent.value))
         is Patch.Provider -> responses?.let {
             intent.value?.takeIf(String::isNotBlank)?.let { id -> it.copy(providerConfig = it.providerConfig.copy(providerId = id)) }
@@ -46,19 +58,20 @@ internal fun KodexAgentSettings.resolveIntent(
     } ?: return null
     val targetCwd = when (intent) {
         is ExecutionConfigurationIntent.Target -> intent.cwd
-        is Patch.Workspace -> {
-            if (intent.cwd.environmentId == cwd.environmentId) {
-                cwd.withResolvedPath(intent.cwd.path)
+        is Patch.Workspace, is Patch.Responses -> {
+            val workspace = if (intent is Patch.Workspace) intent.cwd else (intent as Patch.Responses).cwd ?: cwd
+            if (workspace.environmentId == cwd.environmentId) {
+                cwd.withResolvedPath(workspace.path)
             } else {
-                if (acp != null) throw RejectedControl(
+                if (next is AgentRunnerSettings.Acp) throw RejectedControl(
                     SwitchLlmRejection.AcpEnvironmentMismatch.name,
                     "Changing an ACP workspace's environment requires a matching ACP runner target.",
                 )
-                if (!intent.cwd.path.isAbsoluteOrHome()) throw RejectedControl(
+                if (!workspace.path.isAbsoluteOrHome()) throw RejectedControl(
                     SwitchLlmRejection.InvalidWorkspace.name,
                     "A cross-environment workspace requires an absolute or home-relative path.",
                 )
-                intent.cwd
+                workspace
             }
         }
         is Patch.WorkingDirectory -> cwd.withResolvedPath(intent.value)
@@ -70,6 +83,21 @@ internal fun KodexAgentSettings.resolveIntent(
             ResponsesExecutionOptions(
                 it.reasoningSummary, it.reasoningContext, it.toolChoice, it.parallelToolCalls,
                 it.include, it.text, it.promptCacheKey,
+            )
+        },
+        explicit = when (intent) {
+            is ExecutionConfigurationIntent.Target, is Patch.Runner -> ResponsesExplicitFields()
+            is Patch.Responses -> ResponsesExplicitFields(
+                providerId = intent.providerId != null,
+                model = intent.model != null,
+                reasoningEffort = intent.reasoningEffort != null,
+                serviceTier = intent.serviceTier != null,
+            )
+            else -> ResponsesExplicitFields(
+                providerId = intent is Patch.Provider && intent.value != null,
+                model = intent is Patch.Model,
+                reasoningEffort = intent is Patch.ReasoningOptions,
+                serviceTier = intent is Patch.Tier,
             )
         },
     )

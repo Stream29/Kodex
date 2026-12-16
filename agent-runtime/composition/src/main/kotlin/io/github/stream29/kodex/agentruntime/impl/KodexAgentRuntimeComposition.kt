@@ -828,6 +828,7 @@ private class ComposedRuntime(
             )?.cursor
             val accepted = when (val validation = executionReconfigureHooks.validateAndNormalize(
                 agentId, previous, request.cwd, request.providerConfig, continuation,
+                request.explicit, request.responsesOptions,
             )) {
                 is ExecutionReconfigureHooks.Validation.Accepted -> validation
                 is ExecutionReconfigureHooks.Validation.Rejected ->
@@ -856,6 +857,7 @@ private class ComposedRuntime(
                 val normalizedRequest = request.copy(
                     cwd = accepted.normalizedCwd,
                     providerConfig = accepted.normalizedConfig,
+                    responsesOptions = accepted.normalizedResponsesOptions,
                 )
                 val targetProvider = llmProviders.resolve(agentId, normalizedRequest.cwd, normalizedRequest.providerConfig)
                     ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
@@ -1895,7 +1897,15 @@ private class ComposedRuntime(
         ) {
             if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
             val previous = storage.getSettingsAt(frontier.mainTrackIndex)
-            val request = previous.resolveIntent(command.intent, frontier.revertClock, defaultResponsesProviderId)
+            val intent = command.intent
+            val entry = if (
+                previous.runner is AgentRunnerSettings.Acp &&
+                intent is io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch.Responses
+            ) {
+                executionReconfigureHooks.resolveResponsesEntry(intent)
+                    ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "No compatible Responses target.")
+            } else null
+            val request = previous.resolveIntent(intent, frontier.revertClock, defaultResponsesProviderId, entry)
                 ?: throw RejectedControl("INVALID_PAYLOAD", "Execution intent is not applicable to the current runner.")
             val result = executeSwitch(
                 frozenFrontier = frontier,

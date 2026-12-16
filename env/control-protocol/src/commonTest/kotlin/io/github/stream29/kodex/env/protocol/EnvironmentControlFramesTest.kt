@@ -339,6 +339,7 @@ class EnvironmentControlFramesTest {
                     canonicalWorkingDirectory = "/repo/missing",
                     files = listOf(DiscoveredContextFile("/home/user/.agents/AGENTS.md", "user", "agents_md", "# Rules")),
                     workingDirectoryStatus = ContextWorkingDirectoryStatus.MissingOrNotDirectory,
+                    truncated = true,
                 ),
             ),
         )

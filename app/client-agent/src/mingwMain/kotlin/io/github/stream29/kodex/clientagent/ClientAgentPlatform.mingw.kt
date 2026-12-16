@@ -3,12 +3,30 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.ktor.client.HttpClient
+import io.ktor.client.HttpClientConfig
+import io.ktor.client.plugins.HttpSend
+import io.ktor.client.plugins.ResponseException
+import io.ktor.client.plugins.expectSuccess
+import io.ktor.client.plugins.plugin
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.setBody
+import io.ktor.http.HttpMethod
+import io.ktor.http.URLProtocol
+import io.ktor.http.content.OutgoingContent
+import io.ktor.http.isWebsocket
+import io.ktor.http.takeFrom
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import platform.windows.BOOL
 import platform.windows.CTRL_BREAK_EVENT
 import platform.windows.CTRL_CLOSE_EVENT
@@ -76,7 +94,59 @@ internal actual fun installDaemonShutdownSignalHandler(): AutoCloseable {
 internal actual fun isDaemonShutdownSignalRequested(): Boolean = mingwShutdownRequested.load() != 0
 
 internal actual fun createPlatformClientAgentHttpClient(
-    block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
-): io.ktor.client.HttpClient = createPlatformHttpClient(block)
+    block: HttpClientConfig<*>.() -> Unit,
+): HttpClient = createPlatformHttpClient {
+    block()
+    // Ktor 3.6.2's WinHttpWebSocket reader and writer both register callbacks in the
+    // same mutable WinHttpConnect.handlers map. Serialize those engine continuations;
+    // WinHTTP I/O stays asynchronous and the daemon dispatches calls in its own scope.
+    engine { dispatcher = Dispatchers.IO.limitedParallelism(1) }
+    install(WebSockets) {
+        // WinHTTP flush() is a no-op. Hand off Close only after the writer has finished
+        // AgentDraining, before Ktor releases the request on outgoing channel closure.
+        channels { outgoing = bounded(capacity = 0) }
+    }
+}.also { client ->
+    client.plugin(HttpSend).intercept { request ->
+        val upgrade = request.body
+        if (request.method != HttpMethod.Get || !request.url.protocol.isWebsocket() ||
+            upgrade !is OutgoingContent.NoContent
+        ) {
+            return@intercept execute(request)
+        }
+        try {
+            execute(request)
+        } catch (failure: IllegalStateException) {
+            if (failure is CancellationException ||
+                failure.message?.startsWith("Unable to upgrade websocket:") != true
+            ) throw failure
+
+            // Ktor WinHTTP calls CompleteUpgrade even for non-101 responses, losing the status.
+            // Repeat only the handshake GET with the same headers but without ClientUpgradeContent
+            // so WinHTTP returns the HTTP response instead of trying to open another socket.
+            val rejection = try {
+                client.prepareGet {
+                    url.takeFrom(request.url)
+                    url.protocol = if (request.url.protocol == URLProtocol.WSS) URLProtocol.HTTPS else URLProtocol.HTTP
+                    headers.appendAll(request.headers.build())
+                    setBody(object : OutgoingContent.NoContent() {
+                        override val headers = upgrade.headers
+                    })
+                    expectSuccess = false
+                }.execute { response ->
+                    classifyHttpUpgradeStatus(response.status.value)?.let { ResponseException(response, "") }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (probeFailure: Exception) {
+                failure.addSuppressed(probeFailure)
+                throw failure
+            }
+            if (rejection == null) throw failure
+            rejection.addSuppressed(failure)
+            throw rejection
+        }
+    }
+}
 
 internal actual fun acpExecutableAccessError(path: String): String? = null

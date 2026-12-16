@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.openai.client.test
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.testSuite
 
 import io.github.stream29.kodex.openai.ImageData
@@ -25,7 +26,7 @@ import kotlin.test.assertFailsWith
 val mockOpenAiClientTest by testSuite {
     test("configured handlers return dsl values") {
         val client = mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse()) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse()) }
             generateImage { request ->
                 OpenAiResult.Success(
                     ImageResponse(
@@ -36,10 +37,10 @@ val mockOpenAiClientTest by testSuite {
             }
         }
 
-        assertEquals(OpenAiResult.Success(ModelsResponse()), client.listModels())
+        assertEquals(OpenAiModelCatalogFetchResult.Success(ModelsResponse()), client.fetchModelCatalog(ProviderTarget("https://example.invalid", "test")))
         assertEquals(
             OpenAiResult.Success(ImageResponse(created = 1, data = listOf(ImageData("image:draw")))),
-            client.generateImage(ImageGenerationRequest(prompt = "draw", model = OpenAiModelId("gpt-image-2"))),
+            client.generateImage(ImageGenerationRequest(prompt = "draw", model = OpenAiModelId("gpt-image-2")), target = ProviderTarget("https://example.invalid", "test")),
         )
     }
 
@@ -55,6 +56,7 @@ val mockOpenAiClientTest by testSuite {
             client.createResponse(
                 model = request.model,
                 input = request.input,
+                target = ProviderTarget("https://example.invalid", "test"),
             ).toList(),
         )
     }
@@ -70,11 +72,11 @@ val mockOpenAiClientTest by testSuite {
 
         assertEquals(
             listOf(firstEvent),
-            first.createResponse(OpenAiModelId("model"), emptyList()).toList(),
+            first.createResponse(OpenAiModelId("model"), emptyList(), target = ProviderTarget("https://example.invalid", "test")).toList(),
         )
         assertEquals(
             listOf(secondEvent),
-            second.createResponse(OpenAiModelId("model"), emptyList()).toList(),
+            second.createResponse(OpenAiModelId("model"), emptyList(), target = ProviderTarget("https://example.invalid", "test")).toList(),
         )
     }
 
@@ -90,11 +92,11 @@ val mockOpenAiClientTest by testSuite {
 
         assertEquals(
             listOf(firstEvent),
-            first.createResponse(OpenAiModelId("model"), emptyList()).toList(),
+            first.createResponse(OpenAiModelId("model"), emptyList(), target = ProviderTarget("https://example.invalid", "test")).toList(),
         )
         assertEquals(
             listOf(secondEvent),
-            second.createResponse(OpenAiModelId("model"), emptyList()).toList(),
+            second.createResponse(OpenAiModelId("model"), emptyList(), target = ProviderTarget("https://example.invalid", "test")).toList(),
         )
     }
 
@@ -123,7 +125,7 @@ val mockOpenAiClientTest by testSuite {
 
         assertEquals(
             completed.response,
-            client.createRemoteCompactionV2Response(request).completedResponse,
+            client.createRemoteCompactionV2Response(request, target = ProviderTarget("https://example.invalid", "test")).completedResponse,
         )
         assertEquals(request, observedRequest)
         assertEquals("install", observedRequest?.clientMetadata?.installationId)
@@ -135,7 +137,7 @@ val mockOpenAiClientTest by testSuite {
         val client = mockOpenAiClient()
 
         assertFailsWith<IllegalStateException> {
-            client.listModels()
+            client.fetchModelCatalog(ProviderTarget("https://example.invalid", "test"))
         }
     }
 
@@ -146,9 +148,9 @@ val mockOpenAiClientTest by testSuite {
         val completed = ResponsesStreamEvent.Completed(Response(id = "done"))
 
         val client = mockOpenAiClient {
-            listModelsWithTarget { target ->
+            fetchModelCatalogWithTarget { target ->
                 observedListTarget = target
-                OpenAiResult.Success(ModelsResponse())
+                OpenAiModelCatalogFetchResult.Success(ModelsResponse())
             }
             createResponseWithTarget { _, _, target ->
                 observedResponseTarget = target
@@ -156,7 +158,7 @@ val mockOpenAiClientTest by testSuite {
             }
         }
 
-        assertEquals(OpenAiResult.Success(ModelsResponse()), client.listModels(target = relay))
+        assertEquals(OpenAiModelCatalogFetchResult.Success(ModelsResponse()), client.fetchModelCatalog(target = relay))
         assertEquals(relay, observedListTarget)
         assertEquals(
             listOf(completed),

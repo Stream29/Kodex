@@ -12,6 +12,7 @@ import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DirectoryEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -30,6 +31,7 @@ import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
@@ -44,6 +46,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
 import io.ktor.server.auth.bearer
@@ -59,8 +62,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
-import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.assertContains
@@ -200,9 +201,34 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
     }
 }
 
-internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(EnvironmentConnectionHub) -> Unit) {
+internal fun workspaceHub(
+    redis: SharedRedisClient,
+    namespace: String,
+    replicaId: String,
+    store: EnvironmentConnectionStore = WorkspaceEnvironmentStore(),
+) = EnvironmentConnectionHub(
+    store, redis = redis, bus = redis.bus, namespace = namespace, replicaId = replicaId,
+    agentCliRegistry = AgentCliCredentialRegistry(redis, namespace, replicaId),
+)
+
+internal fun Application.workspaceAgentAuth() {
+    install(Authentication) {
+        bearer(AgentBearerAuth) {
+            authenticate { credential ->
+                val id = listOf(alpha, beta).firstOrNull { it.value == credential.token }
+                id?.let { AgentPrincipal(AuthenticatedTokenContext(it.value, TokenRole.EnvironmentAgent, it)) }
+            }
+        }
+    }
+}
+
+internal suspend fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(EnvironmentConnectionHub) -> Unit) =
+    withIsolatedRedisNamespaces(prefix = "workspace") { redis, namespaces ->
+        workspaceApplication(workspaceHub(redis, namespaces.turnKeyPrefix, "workspace-ws"), block)
+    }
+
+private fun workspaceApplication(hub: EnvironmentConnectionHub, block: suspend ApplicationTestBuilder.(EnvironmentConnectionHub) -> Unit) {
     testApplication {
-        val hub = EnvironmentConnectionHub(WorkspaceEnvironmentStore())
         val registry = hub.agentCliRegistry
         val config = CloudBackendServerConfig(insecureHttp = true)
         val auth = CloudBusinessAuthentication(
@@ -217,25 +243,15 @@ internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(Environmen
             isBrowserActive = { false }, isTokenActive = { it == "operator-token" }, isLiveHost = { false },
         )
         val usedNonces = ConcurrentHashMap.newKeySet<String>()
-        val home = Files.createTempDirectory("kodex-workspace-http-").toFile()
         try {
-            val path = Path(home.path)
             withInMemoryBackendServices(
-                home = path, codexHome = path, agentsHome = path, createClient = { mockOpenAiClient() },
-                openOAuthListener = { _, _, _ -> error("No OAuth listener expected") },
+                createClient = { mockOpenAiClient() },
                 seedDefaultProvider = false, workspaceFiles = CloudWorkspaceFiles { hub },
             ) { services ->
                 val subscriptions = CloudBusinessSubscriptions(this, config)
                 application {
                     install(WebSockets)
-                    install(Authentication) {
-                        bearer(AgentBearerAuth) {
-                            authenticate { credential ->
-                                val id = listOf(alpha, beta).firstOrNull { it.value == credential.token }
-                                id?.let { AgentPrincipal(AuthenticatedTokenContext(it.value, TokenRole.EnvironmentAgent, it)) }
-                            }
-                        }
-                    }
+                    workspaceAgentAuth()
                     routing {
                         installCloudAgentFileTransferRoutes(hub.fileTransfers)
                         installCloudBusinessRoutes(auth, subscriptions, commandAdmission = { headers ->
@@ -250,14 +266,10 @@ internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(Environmen
                         }
                     }
                 }
-                try {
-                    withTimeout(15.seconds) { block(hub) }
-                } finally {
-                    hub.closeAll()
-                }
+                withTimeout(90.seconds) { block(hub) }
             }
         } finally {
-            home.deleteRecursively()
+            hub.closeAll()
         }
     }
 }
@@ -364,6 +376,7 @@ private suspend fun <T> HttpResponse.success(serializer: kotlinx.serialization.K
 
 private class WorkspaceEnvironmentStore : EnvironmentConnectionStore {
     private val records = ConcurrentHashMap<EnvironmentId, PersistedEnvironmentRecord>()
+    private val generations = ConcurrentHashMap<EnvironmentId, ConnectionGeneration>()
     override val ioDispatcher = Dispatchers.Default
     override fun getBackendInstanceId() = BackendInstanceId("workspace-fixture")
     override fun listEnvironments() = records.values.toList()
@@ -376,8 +389,13 @@ private class WorkspaceEnvironmentStore : EnvironmentConnectionStore {
     ) = PersistedEnvironmentRecord(
         environmentId, displayName, osPlatform, hostname, DefaultEnvironmentCapabilities, createdAt = Clock.System.now(),
     ).also { records[environmentId] = it }
-    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
-        records.computeIfPresent(environmentId) { _, record -> record.copy(lastHeartbeatAt = heartbeatAt) } != null
+    override fun nextConnectionGeneration(environmentId: EnvironmentId) =
+        generations.compute(environmentId) { _, old -> ConnectionGeneration((old?.value ?: 0L) + 1) }
+    override fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration) =
+        generations[environmentId] == generation
+    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration) =
+        isCurrentGeneration(environmentId, generation) &&
+            records.computeIfPresent(environmentId) { _, record -> record.copy(lastHeartbeatAt = heartbeatAt) } != null
     override fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>> =
         error("No revocation expected")
     override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? =

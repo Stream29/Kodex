@@ -1,6 +1,7 @@
 // Standalone integration test. Run with `node --test app/web/browser-auth.test.mjs`.
 // Requires playwright-core (can be supplied via NODE_PATH) and Chromium (CHROME_BIN).
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -12,6 +13,12 @@ const assets = new URL("./src/wasmJsMain/resources/", import.meta.url);
 const challenge = Buffer.alloc(32, 255).toString("base64url");
 const password = "fixture password only";
 const protocol = "0.14.2";
+const engineBody = "globalThis.engineExecuted = true;";
+const engineHash = createHash("sha256").update(engineBody).digest("hex");
+const engineAsset = {
+    role: "mermaid-engine", path: "kodex-mermaid.js", url: `kodex-mermaid.js?h=${engineHash}`,
+    bytes: Buffer.byteLength(engineBody), sha256: engineHash, mime: "text/javascript", policy: "immutable-sw-startup",
+};
 const releaseA = "a".repeat(64);
 const releaseB = "b".repeat(64);
 let browser;
@@ -65,6 +72,7 @@ async function fixture(t, {
 } = {}) {
     const calls = [];
     const manifestRequests = [];
+    const engineRequests = [];
     let origin;
     let revoked = false;
     let allowCookie = true;
@@ -91,6 +99,11 @@ async function fixture(t, {
         };
         try {
             if (!url.pathname.startsWith(prefix)) return response.writeHead(404).end();
+            if (path === "kodex-mermaid.dev.json" || path === engineAsset.path) {
+                engineRequests.push({ path, query: url.search, cookie: request.headers.cookie });
+                if (path.endsWith(".json")) return json(200, { sha256: engineHash, bytes: engineAsset.bytes });
+                return response.writeHead(200, { "Content-Type": "text/javascript" }).end(engineBody);
+            }
             if (path === "kodex-web.js") {
                 appRequests++;
                 // Replace only the app bundle. The packaged HTML, CSS and auth module are real.
@@ -109,6 +122,7 @@ async function fixture(t, {
                     : [path, path.endsWith(".css") ? "text/css" : "text/javascript"];
                 let content = await readFile(new URL(file, assets), "utf8");
                 if (file === "index.html" && embeddedManifest) {
+                    content = content.replace('data-asset-mode="development"', 'data-asset-mode="production"');
                     content = content.replace(
                         '<script id="kodex-shell-manifest" type="application/json">{}</script>',
                         `<script id="kodex-shell-manifest" type="application/json">${embeddedManifest}</script>`,
@@ -215,7 +229,7 @@ async function fixture(t, {
         if (error) throw error;
     });
     return {
-        page, context, url: `${origin}${prefix}`, calls, manifestRequests,
+        page, context, url: `${origin}${prefix}`, calls, manifestRequests, engineRequests,
         get appRequests() { return appRequests; },
         revoke: () => { revoked = true; },
         withholdCookie: () => { allowCookie = false; },
@@ -414,6 +428,69 @@ test("inline boot guard recovers once on missing gate script and stops with visi
     assert.equal(await page.locator("#boot-fallback-reload").isVisible(), true);
     // Confirm the page does not enter a reload loop once kodex-recover=1 is present.
     assert.equal(page.url(), `${site.url}?kodex-recover=1`);
+});
+
+test("Mermaid development reads generated metadata; missing or tampered production metadata never downgrades to development", async (t) => {
+    const dev = await fixture(t);
+    await dev.page.goto(dev.url);
+    await dev.page.locator("#password-login").waitFor();
+    assert.deepEqual(dev.engineRequests, []);
+    const bytes = await dev.page.evaluate(async () => (await kodexBrowserAuth.loadMermaidEngine()).byteLength);
+    assert.equal(bytes, engineAsset.bytes);
+    assert.deepEqual(dev.engineRequests.map((r) => r.path), ["kodex-mermaid.dev.json", engineAsset.path]);
+    const invalid = JSON.parse(buildProductionManifest());
+    invalid.model.assets.push(engineAsset);
+    for (const embeddedManifest of ["{}", JSON.stringify(invalid)]) {
+        const prod = await fixture(t, { embeddedManifest, sessionReleaseHeader: releaseA });
+        await prod.page.goto(prod.url);
+        await prod.page.waitForFunction(() => !!globalThis.kodexBrowserAuth);
+        assert.equal(await prod.page.evaluate(() => kodexBrowserAuth.loadMermaidEngine().catch((e) => e.code)), "ASSET_UNAVAILABLE");
+        assert.deepEqual(prod.engineRequests, []);
+    }
+});
+
+test("Mermaid cache failure and reloadDirect use verified single-flight reads without invalidating the handoff", async (t) => {
+    const { model } = JSON.parse(buildProductionManifest());
+    model.assets.push(engineAsset);
+    const release = createHash("sha256").update(JSON.stringify(model)).digest("hex");
+    const site = await fixture(t, {
+        embeddedManifest: JSON.stringify({ release, model }), sessionReleaseHeader: release,
+        appScript: "kodexBrowserAuth.registerAppMount(() => { globalThis.testMounted = true; });",
+    });
+    const { page } = site;
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, "serviceWorker", { value: undefined });
+    });
+    await page.goto(site.url);
+    await fillPassword(page);
+    await page.waitForFunction(() => globalThis.testMounted);
+    const result = await page.evaluate(async () => {
+        const api = kodexBrowserAuth;
+        const { url } = api.resolveAssetMeta("kodex-mermaid.js");
+        const reads = [];
+        const original = globalThis.fetch;
+        globalThis.fetch = (input, options) => {
+            if (input === url) reads.push([options.cache, options.mode, options.credentials, options.redirect]);
+            return original(input, options);
+        };
+        caches.match = async () => { throw new Error("Cache unavailable"); };
+        const pair = await Promise.all([api.loadMermaidEngine(), api.loadMermaidEngine()]);
+        caches.match = async () => new Response("corrupt");
+        const recovered = await api.loadMermaidEngine();
+        const handoff = api.takeHandoffSession();
+        globalThis.fetch = async () => new Response("bad reload");
+        const code = await api.loadMermaidEngine().catch((e) => e.code);
+        return {
+            lengths: [...pair, recovered].map((b) => b.byteLength),
+            reads, handoff: !!handoff, again: !!api.takeHandoffSession(), code, executed: !!globalThis.engineExecuted,
+        };
+    });
+    assert.deepEqual(result, {
+        lengths: Array(3).fill(engineAsset.bytes),
+        reads: ["default", "reload"].map((cache) => [cache, "same-origin", "omit", "error"]),
+        handoff: true, again: false, code: "INTEGRITY", executed: false,
+    });
+    assert.deepEqual(site.engineRequests, Array(2).fill({ path: engineAsset.path, query: `?h=${engineHash}`, cookie: undefined }));
 });
 
 test("production release verification uses X-Kodex-Web-Release with zero extra RTT and falls back to fresh asset-manifest.json when header is missing", async (t) => {

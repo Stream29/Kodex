@@ -88,8 +88,6 @@ private suspend fun withAcpRecovery(
             }
             SessionsTable.insert {
                 it[rootAgentId] = agent.value
-                it[cwdEnvironment] = TurnControlDaemonId.value
-                it[cwdPath] = cwd.path
             }
         }
         val storage = PostgresAgentStorage.open(db, agent)

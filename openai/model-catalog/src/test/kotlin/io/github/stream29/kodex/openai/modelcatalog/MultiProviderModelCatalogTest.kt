@@ -10,6 +10,8 @@ import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -34,6 +36,46 @@ import kotlin.time.Instant
 private val TestBaseInstant = Instant.parse("2026-12-08T00:00:00Z")
 
 val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
+    test("key rotation discards cached and late A results even after A to B to A") {
+        runTest {
+            val protocol = OpenAiResponsesProtocol.DeepSeekResponses
+            val config = ProviderCatalogConfig("ds", ProviderTarget("https://example.invalid", "A", protocol = protocol))
+            val late = CompletableDeferred<Unit>()
+            var attempt = 0
+            val client = mockOpenAiClient {
+                fetchModelCatalogWithTarget {
+                    when (++attempt) {
+                        1 -> OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList()))
+                        2 -> {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { late.await() }
+                            OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf(ModelInfo(OpenAiModelId("stale"), "stale"))))
+                        }
+                        else -> OpenAiModelCatalogFetchResult.HttpFailure(401)
+                    }
+                }
+            }
+            val manager = MultiProviderModelCatalogManager(client, backgroundScope)
+            try {
+                manager.upsertProvider(config)
+                runCurrent()
+                assertEquals(emptyList(), manager.modelsFor("ds"))
+                manager.upsertProvider(config.copy(target = config.target.copy(bearerToken = "B")))
+                assertEquals(protocol.builtInCatalog, manager.modelsFor("ds"))
+                runCurrent()
+                manager.syncProviders(listOf(config))
+                runCurrent()
+                late.complete(Unit)
+                runCurrent()
+                assertEquals(3, attempt)
+                assertEquals(protocol.builtInCatalog, manager.modelsFor("ds"))
+                assertNull(manager.statusFor("ds")?.lastSucceededAt)
+            } finally {
+                late.complete(Unit)
+                manager.close()
+            }
+        }
+    }
+
     test("enrichModelCatalog overlays built-in window/reasoning without injecting serviceTiers and appends extraModelIds cleanly") {
         val remoteModels = listOf(
             // Standard OpenAI /v1/models style: missing contextWindow, reasoning, serviceTiers
@@ -148,13 +190,13 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 chatGptAccountId = null,
             )
             val relayCancelled = CompletableDeferred<Unit>()
-            val fetchTargets = mutableListOf<ProviderTarget?>()
+            val fetchTargets = mutableListOf<ProviderTarget>()
             var blockRelayFetch = false
 
             val client = mockOpenAiClient {
                 fetchModelCatalogWithTarget { target ->
                     fetchTargets += target
-                    when (target?.baseUrl) {
+                    when (target.baseUrl) {
                         oauthTarget.baseUrl -> OpenAiModelCatalogFetchResult.Success(
                             ModelsResponse(
                                 listOf(
@@ -213,19 +255,14 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                             ),
                             fallbackModels = emptyList(),
                         ),
-                        ProviderCatalogConfig(
-                            providerId = "p-unavailable",
-                            target = null,
-                            fallbackModels = emptyList(),
-                        ),
                     ),
                 )
 
                 runCurrent()
 
                 // Verify isolated targets were used
-                assertEquals(listOf<ProviderTarget?>(oauthTarget, relayTarget), fetchTargets)
-                assertEquals(setOf("p-oauth", "p-relay", "p-unavailable"), manager.snapshots.value.keys)
+                assertEquals(listOf<ProviderTarget>(oauthTarget, relayTarget), fetchTargets)
+                assertEquals(setOf("p-oauth", "p-relay"), manager.snapshots.value.keys)
 
                 // OAuth provider catalog
                 val oauthSnapshot = assertNotNull(manager.snapshots.value["p-oauth"])
@@ -243,9 +280,9 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 assertNull(manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
                 assertNull(manager.resolve("p-relay", OpenAiModelId("relay-custom-only")).contextWindow)
 
-                // Unavailable provider did not fetch and returns Unavailable on manual refresh
+                // Providers without a target have no live catalog
                 val unavailableResult = manager.refresh("p-unavailable")
-                assertEquals(ModelCatalogRefreshOutcome.Unavailable, unavailableResult?.outcome)
+                assertNull(unavailableResult)
                 assertNull(manager.refresh("non-existent"))
 
                 // Updating only extraModelIds updates the snapshot immediately without losing remote source or re-fetching
@@ -281,7 +318,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                     ),
                 )
                 runCurrent()
-                assertEquals("sk-relay-rotated", fetchTargets.last()?.bearerToken)
+                assertEquals("sk-relay-rotated", fetchTargets.last().bearerToken)
 
                 // Removing provider cancels its in-flight fetch and removes it from snapshots
                 manager.removeProvider("p-relay")

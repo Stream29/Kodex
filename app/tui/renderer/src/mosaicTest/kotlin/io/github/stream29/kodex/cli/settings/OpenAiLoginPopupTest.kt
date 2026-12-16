@@ -15,10 +15,10 @@ import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -26,7 +26,8 @@ import kotlin.test.assertTrue
 
 val openAiLoginPopupTest by testSuite {
     test("renders a browser sign-in popup") {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        // The login attempt and the popup timeout must use the same test clock.
+        val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
         val openedUrl = CompletableDeferred<String>()
         val viewModel = createOpenAiLoginViewModel(
             dependencies = OpenAiLoginDependencies {
@@ -68,7 +69,7 @@ val openAiLoginPopupTest by testSuite {
     }
 
     test("renders a device code sign-in popup with verification link and user code") {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
         val viewModel = createOpenAiLoginViewModel(
             dependencies = OpenAiLoginDependencies {
                 object : KodexAuthLoginAttempt {

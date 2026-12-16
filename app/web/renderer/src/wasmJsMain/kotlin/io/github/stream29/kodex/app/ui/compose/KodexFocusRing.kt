@@ -12,6 +12,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
+
+@Composable
+internal fun allowsFocusProjection(): Boolean =
+    LocalBrowserFocusHost.current?.hostAllowsProjection != false && !isCoveredByModalSceneOverlay()
 
 internal enum class FocusRingTone { Primary, OnPrimary, Error }
 
@@ -27,16 +32,19 @@ internal fun kodexFocusBorder(
     idleBorder: BorderStroke? = null,
 ): Pair<Modifier, BorderStroke?> {
     var focused by remember { mutableStateOf(false) }
-    val obscured = isCoveredByModalSceneOverlay()
+    val scope = LocalSceneFocusScope.current
     val colors = MaterialTheme.colorScheme
-    val border = if (focused && enabled && !obscured) {
+    val border = if (focused && enabled && allowsFocusProjection()) {
         BorderStroke(1.5.dp, when (tone) {
             FocusRingTone.Primary -> colors.primary
             FocusRingTone.OnPrimary -> colors.onPrimary
             FocusRingTone.Error -> colors.error
         })
     } else idleBorder
-    return Modifier.onFocusChanged { focused = it.isFocused } to border
+    return Modifier.onFocusChanged {
+        if (it.isFocused && !focused) scope?.host?.advance()
+        focused = it.isFocused
+    } to border
 }
 
 /** For controls whose modifier bounds are already those of the visible surface. */

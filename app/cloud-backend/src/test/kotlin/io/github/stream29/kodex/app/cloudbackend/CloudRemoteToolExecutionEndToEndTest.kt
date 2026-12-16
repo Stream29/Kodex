@@ -20,7 +20,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
@@ -37,16 +36,12 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -75,6 +70,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
@@ -178,7 +175,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                 check(ImageIO.write(img, "png", pngFile)) { "Failed to write sample PNG" }
 
                 val tokenStore = PostgresDeviceTokenStore(database)
-                val oauthHub = CloudOAuthCallbackHub()
 
                 val capturedRequests = CopyOnWriteArrayList<ResponsesApiRequest>()
                 val rootTurnStep = AtomicInteger(0)
@@ -190,8 +186,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                 val offlineTestReady = CompletableDeferred<Unit>()
                 val readyForReconfigure = CompletableDeferred<Unit>()
 
-                    val openAiClient: OpenAiClient = mockOpenAiClient {
-                        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                    val openAiClient: OpenAiClient = mockCloudTurnClient {
                         createResponse { request ->
                             val serializedInput = request.input.toString()
                             if (serializedInput.contains("SUBAGENT_BOOTSTRAP_PROMPT")) {
@@ -480,20 +475,14 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     )
                     try {
                     withBackendServicesWithPersistence(
-                        home = Path(File(tempRoot, "home").absolutePath),
-                        codexHome = Path(File(tempRoot, "codex").absolutePath),
-                        agentsHome = Path(File(tempRoot, "agents").absolutePath),
+                        settingsPersistence = PostgresUnifiedSettingsPersistence(database, sharedRedis, lease.commandAdmissionNamespace),
                         defaults = defaultBackendSettings().copy(
                             sessionTitle = SessionTitleSettings(),
-                            newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                         ),
                         providerRepository = cloudTestProviderRepository(),
                         createLoginClient = { StubOpenAiLoginClient },
                         createClient = { openAiClient },
                         turnStore = turnStore,
-                        openOAuthListener = { scope, target, candidates ->
-                            oauthHub.openListener(scope, target, candidates)
-                        },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(
                                 owner = owner,
@@ -511,7 +500,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             database = database,
                             tokenStore = tokenStore,
                             services = services,
-                            oauthCallbackHub = oauthHub,
                             checkRedisReady = { sharedRedis.ping() },
                             checkTurnWakeupWorkerReady = { true },
                             environmentBridge = environmentBridge,
@@ -614,11 +602,18 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     )
                                     assertTrue(listedDirs.children.any { it.name == "subproject" })
 
-                                    // 2. Spawn session bound to remoteEnvId
+                                    // Startup defaults can still point at the built-in catalog. Bind the
+                                    // same advertised model that the later cwd-only switch must preserve.
+                                    val provider = withTimeout(15.seconds) {
+                                        services.global.getProviderCatalogsFlow().first { catalogs ->
+                                            catalogs.singleOrNull()?.baseModels?.any { it.slug == CloudTurnTestModel } == true
+                                        }.single().provider
+                                    }
                                     val spawned = assertIs<SessionSpawnResult.Created>(
                                         globalRpc.spawnSession(
                                             SessionSpawnRequest(
                                                 cwd = AgentCwd(remoteEnvId.value, remoteWorkspace.absolutePath),
+                                                providerConfig = AgentProviderSelection.Responses(provider.id, CloudTurnTestModel),
                                             ),
                                         ),
                                     )
@@ -636,22 +631,23 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                     // 3. Spawn child subagent with remote subdirectory override; inherits environmentId
                                     val parentLease = TurnLeaseId(UUID.randomUUID().toString())
-                                    val registry = checkNotNull(handle.agentCliRegistry)
+                                    val registry = handle.environmentHub.agentCliRegistry
                                     val invocation = services.sessionRepository.open(rootAgentId).runtime.invocationId
                                     val remoteName = globalRpc.getEnvironments().single { it.environmentId == remoteEnvId }.displayName
                                     turnStore.startTurn(rootAgentId, parentLease)
                                     val subSpawn = try {
-                                        val credential = registry.issue(
-                                            AgentCliHostKey(rootAgentId, invocation, remoteEnvId,
-                                                checkNotNull(handle.environmentHub.activeGeneration(remoteEnvId))),
+                                        val host = AgentCliHostKey(
+                                            rootAgentId, invocation, remoteEnvId,
+                                            checkNotNull(handle.environmentHub.activeGeneration(remoteEnvId)),
                                         )
-                                        TestCloudCliCommands(rpcHttpClient, baseHttps, credential.plaintextToken).run(
-                                            "agent", "spawn", "--name", "remote-worker", "--message", "SUBAGENT_BOOTSTRAP_PROMPT",
-                                            "--cwd", "$remoteName:${remoteSubdir.absolutePath}",
-                                        ).spawnedSubagent()
+                                        registry.withTestCliToken(host) { token ->
+                                            TestCloudCliCommands(rpcHttpClient, baseHttps, token).run(
+                                                "agent", "spawn", "--name", "remote-worker", "--message", "SUBAGENT_BOOTSTRAP_PROMPT",
+                                                "--cwd", "$remoteName:${remoteSubdir.absolutePath}",
+                                            ).spawnedSubagent()
+                                        }
                                     } finally {
-                                        registry.revokeByAgent(rootAgentId, invocation)
-                                        turnStore.releaseAndWake(rootAgentId, parentLease)
+                                        withContext(NonCancellable) { turnStore.releaseAndWake(rootAgentId, parentLease) }
                                     }
                                     assertEquals(
                                         remoteEnvId.value,

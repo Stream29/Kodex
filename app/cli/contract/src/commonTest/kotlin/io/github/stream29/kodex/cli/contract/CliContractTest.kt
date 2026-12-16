@@ -138,6 +138,7 @@ class CliContractTest {
         ordinary.forEach { assertEquals(StdinSpec(MaxCliStdinBytes, false), parsed(*it.toTypedArray()).stdinSpec, it.toString()) }
         val secret = listOf(
             listOf("provider", "add-codex-api", "--label", "test", "--base-url", "https://api.example", "--stdin"),
+            listOf("provider", "add-deepseek-responses", "--label", "test", "--stdin"),
             listOf("provider", "update", "provider", "--stdin"),
             listOf("config", "login", "--username", "admin", "--stdin"),
             listOf("daemon", "register", "--username", "admin", "--stdin"),
@@ -157,6 +158,13 @@ class CliContractTest {
         usage("config", "login", "--password-stdin")
         usage("daemon", "register", "--password-stdin")
         usage("provider", "add-codex-api", "--api-key-stdin")
+        val deepSeek = listOf("provider", "add-deepseek-responses")
+        val help = assertIs<CliParseResult.Help>(CliContract.parse(deepSeek + "--help"))
+        assertFalse("--image-model" in help.text)
+        assertFalse("remote_v2" in help.text)
+        usage(*deepSeek.toTypedArray(), "--label", "test", "--stdin", "--image-model", "image")
+        usage(*deepSeek.toTypedArray(), "--label", "test", "--stdin", "--base-url", " ")
+        usage(*deepSeek.toTypedArray(), "--label", "test")
         usage("shell", "add", "sh", "--base", "bash", "--script-stdin")
         usage("terminal", "write", "--stdin")
         usage("terminal", "write", "ref", "chars", "--stdin")

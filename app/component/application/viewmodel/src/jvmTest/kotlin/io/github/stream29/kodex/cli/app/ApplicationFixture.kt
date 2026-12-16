@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -13,6 +14,7 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.deleteTestDirectory
 import io.github.stream29.kodex.app.test.testAnswer
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -34,21 +36,23 @@ import kotlin.time.Duration.Companion.seconds
 internal suspend fun applicationFixture(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
     onNotificationHook: suspend (NotificationHook, String) -> Unit = { _, _ -> },
+    settingsPersistence: InMemorySettingsPersistence = InMemorySettingsPersistence(),
     block: suspend CoroutineScope.(KodexApplication, Path) -> Unit,
 ) = withContext(Dispatchers.Default) { withTimeout(45.seconds) {
     val home = Path(SystemTemporaryDirectory, "kodex-application-rpc-${Random.nextLong()}")
     try {
         SystemCoroutineFileSystem.createDirectories(home)
-        UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
+        UnifiedSettingsStore.open(settingsPersistence, defaultBackendSettings()).backendStore.update {
             it.copy(
                 sessionTitle = it.sessionTitle.copy(providerId = null),
                 newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
             )
         }
         withKodexApplication(
-            home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
+            home, home, applicationWidth = 120,
             createClient = { applicationClient(response) }, createLoginClient = { ApplicationLoginClient },
             onNotificationHook = onNotificationHook,
+            settingsPersistence = settingsPersistence,
         ) { app -> block(app, home) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 } }
@@ -102,10 +106,15 @@ internal class ApplicationFixtureChild(
 internal fun applicationClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
 ): OpenAiClient = mockOpenAiClient {
-    listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
-        OpenAiModelId("test-model"), "Test", contextWindow = 100_000, maxContextWindow = 100_000,
-        serviceTiers = listOf(ModelServiceTier(ServiceTier.Ultrafast.requestValue, "Ultrafast", "Fixture support")),
-    )))) }
+    fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(listOf("test-model", "from-settings", "from-singleton").map { id ->
+        ModelInfo(
+            OpenAiModelId(id), id, contextWindow = 100_000, maxContextWindow = 100_000,
+            defaultReasoningLevel = ReasoningEffort.Medium,
+            supportedReasoningLevels = listOf(ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.Max)
+                .map { ReasoningEffortPreset(it, it.wireName) },
+            serviceTiers = listOf(ServiceTier.Fast, ServiceTier.Ultrafast).map { ModelServiceTier(it.requestValue, it.name, "") },
+        )
+    })) }
     createResponse { flow { response() } }
 }
 

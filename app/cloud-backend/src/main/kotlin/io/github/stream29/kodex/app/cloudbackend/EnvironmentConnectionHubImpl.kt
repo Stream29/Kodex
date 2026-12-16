@@ -21,19 +21,30 @@ import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Clock
@@ -56,7 +67,9 @@ internal interface EnvironmentConnectionStore {
         osPlatform: OsPlatform,
         hostname: String,
     ): PersistedEnvironmentRecord
-    fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean
+    fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration?
+    fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
+    fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
     fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>>
     fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord?
     fun isTokenActive(tokenId: String): Boolean
@@ -85,8 +98,12 @@ private class PostgresEnvironmentConnectionStore(private val store: PostgresDevi
         osPlatform: OsPlatform,
         hostname: String,
     ) = store.upsertEnvironment(environmentId, displayName, osPlatform, hostname)
-    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
-        store.updateEnvironmentHeartbeat(environmentId, heartbeatAt)
+    override fun nextConnectionGeneration(environmentId: EnvironmentId) =
+        store.environments.nextConnectionGeneration(environmentId)
+    override fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration) =
+        store.environments.isCurrentGeneration(environmentId, generation)
+    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration) =
+        store.environments.updateEnvironmentHeartbeat(environmentId, heartbeatAt, generation)
     override fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId) =
         store.revokeEnvironmentAndCollectTokenIds(environmentId)
     override fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
@@ -115,23 +132,34 @@ public class EnvironmentConnectionHub internal constructor(
     internal val config: EnvironmentHubConfig = EnvironmentHubConfig(),
     internal val backendUrlProvider: () -> String = { "" },
     internal val clock: Clock = Clock.System,
-    public val agentCliRegistry: AgentCliCredentialRegistry = AgentCliCredentialRegistry(clock),
+    public val agentCliRegistry: AgentCliCredentialRegistry,
+    internal val redis: SharedRedisClient,
+    internal val bus: RedisPubSubBus,
+    internal val namespace: String,
+    internal val replicaId: String,
 ) {
     public constructor(
         tokenStore: PostgresDeviceTokenStore,
         config: EnvironmentHubConfig = EnvironmentHubConfig(),
         backendUrlProvider: () -> String = { "" },
         clock: Clock = Clock.System,
-        agentCliRegistry: AgentCliCredentialRegistry = AgentCliCredentialRegistry(clock),
-    ) : this(PostgresEnvironmentConnectionStore(tokenStore), config, backendUrlProvider, clock, agentCliRegistry)
+        agentCliRegistry: AgentCliCredentialRegistry,
+        redis: SharedRedisClient,
+        bus: RedisPubSubBus,
+        namespace: String,
+        replicaId: String,
+    ) : this(PostgresEnvironmentConnectionStore(tokenStore), config, backendUrlProvider, clock, agentCliRegistry,
+        redis, bus, namespace, replicaId)
 
     internal val stateLock: Any = Any()
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
-    private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
+    internal val owners = EnvironmentOwnerDirectory(redis, namespace, config.deadTimeoutMillis)
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
-    internal val fileTransfers = FileTransferHub(clock)
+    private val hubJob = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.Default + hubJob)
+    internal val acp = RedisAcpBridges(this, scope, redis, bus, namespace, replicaId)
+    internal val fileTransfers = FileTransferHub(RedisBoundedByteStream(redis, bus, namespace, replicaId), owners)
     internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
-    private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
     private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
 
     @Volatile
@@ -213,66 +241,79 @@ public class EnvironmentConnectionHub internal constructor(
 
     public val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()
 
-    private val _environments: MutableStateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList())
+    private val inventoryLock = Mutex()
+    private val _environments = MutableStateFlow(tokenStore.listEnvironments().map { it.descriptor() })
     public val environments: StateFlow<List<EnvironmentDescriptor>> = _environments.asStateFlow()
-
-    init {
-        refreshEnvironments()
-    }
 
     internal fun admissionLockFor(environmentId: EnvironmentId): Mutex =
         admissionLocks.computeIfAbsent(environmentId) { Mutex() }
 
-    internal fun allocateNextGenerationLocked(environmentId: EnvironmentId): ConnectionGeneration {
-        val next = lastAssignedGenerations[environmentId]?.next() ?: ConnectionGeneration(1L)
-        lastAssignedGenerations[environmentId] = next
-        return next
+    private fun PersistedEnvironmentRecord.descriptor() = EnvironmentDescriptor(
+        environmentId = environmentId,
+        displayName = displayName,
+        osPlatform = osPlatform,
+        hostname = hostname,
+        capabilities = DefaultEnvironmentCapabilities,
+        status = if (revokedAt == null) EnvironmentStatus.Offline else EnvironmentStatus.Revoked,
+        connectionGeneration = null,
+        lastHeartbeatEpochMillis = lastHeartbeatAt?.toEpochMilliseconds(),
+    )
+
+    /** Hot path: inventory changes are observed separately. Only leases are volatile per read. */
+    public suspend fun listEnvironments(): List<EnvironmentDescriptor> = projectOwners(_environments.value)
+
+    private suspend fun projectOwners(inventory: List<EnvironmentDescriptor>): List<EnvironmentDescriptor> {
+        val online = owners.snapshot(inventory.map { it.environmentId })
+        return inventory.map { descriptor ->
+            if (descriptor.status == EnvironmentStatus.Revoked) return@map descriptor
+            val generation = online[descriptor.environmentId]?.generation
+            descriptor.copy(
+                status = if (generation == null) EnvironmentStatus.Offline else EnvironmentStatus.Online,
+                connectionGeneration = generation,
+            )
+        }
     }
 
-    public fun listEnvironments(): List<EnvironmentDescriptor> = _environments.value
-
-    public fun refreshEnvironments(): List<EnvironmentDescriptor> {
-        val persisted = tokenStore.listEnvironments()
-        val liveSnapshot: Map<EnvironmentId, Pair<ConnectionGeneration, Long>>
-        synchronized(stateLock) {
-            liveSnapshot = liveSessions
-                .filterValues { !it.closed }
-                .mapValues { (_, live) -> live.generation to live.lastActivityEpochMillis }
-        }
-        val descriptors = buildList(persisted.size) {
-            for (record in persisted) {
-                val liveInfo = liveSnapshot[record.environmentId]
-                val status = when {
-                    record.revokedAt != null -> EnvironmentStatus.Revoked
-                    liveInfo != null -> EnvironmentStatus.Online
-                    else -> EnvironmentStatus.Offline
-                }
-                val persistedHeartbeat = record.lastHeartbeatAt?.toEpochMilliseconds()
-                val lastHeartbeat = when {
-                    liveInfo != null && persistedHeartbeat != null -> maxOf(liveInfo.second, persistedHeartbeat)
-                    liveInfo != null -> liveInfo.second
-                    else -> persistedHeartbeat
-                }
-                add(
-                    EnvironmentDescriptor(
-                        environmentId = record.environmentId,
-                        displayName = record.displayName,
-                        osPlatform = record.osPlatform,
-                        hostname = record.hostname,
-                        capabilities = DefaultEnvironmentCapabilities,
-                        status = status,
-                        connectionGeneration = if (status == EnvironmentStatus.Online) liveInfo?.first else null,
-                        lastHeartbeatEpochMillis = lastHeartbeat,
-                    ),
-                )
+    public suspend fun refreshEnvironments(): List<EnvironmentDescriptor> = inventoryLock.withLock {
+        val inventory = withContext(tokenStore.ioDispatcher) { tokenStore.listEnvironments() }.map { it.descriptor() }
+        val projected = projectOwners(inventory)
+        _environments.update { previous ->
+            val remembered = previous.associateBy { it.environmentId }
+            projected.map { descriptor ->
+                val prior = remembered[descriptor.environmentId]?.lastHeartbeatEpochMillis
+                if (prior != null && prior > (descriptor.lastHeartbeatEpochMillis ?: Long.MIN_VALUE)) {
+                    descriptor.copy(lastHeartbeatEpochMillis = prior)
+                } else descriptor
             }
         }
-        _environments.value = descriptors
-        return descriptors
+        _environments.value
     }
 
-    public fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
-        synchronized(stateLock) { liveSessions[environmentId]?.takeIf { !it.closed }?.generation }
+    internal suspend fun observeEnvironmentDirectory() {
+        while (true) {
+            try {
+                bus.withSubscription(owners.changes, capacity = 1) { signals ->
+                    while (true) {
+                        refreshEnvironments()
+                        // Lease expiry after a crash publishes nothing.
+                        if (withTimeoutOrNull(config.deadTimeoutMillis) { signals.receiveCatching().isClosed } == true) {
+                            break
+                        }
+                    }
+                }
+                return
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                hubLogger.warn(failure.forDiagnosticLog()) { "Environment inventory refresh failed; resubscribing." }
+                delay(1_000L)
+            }
+        }
+    }
+
+    public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
+        owners.current(environmentId)?.generation
+
+    internal suspend fun kodexHome(environmentId: EnvironmentId): String? = owners.current(environmentId)?.kodexHome
 
     public suspend fun dispatchCall(
         environmentId: EnvironmentId,
@@ -306,26 +347,23 @@ public class EnvironmentConnectionHub internal constructor(
     )
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        val revokedIds = mutableListOf<String>()
-        val result = admissionLockFor(environmentId).withLock {
-            val (revokedInDb, boundTokenIds) = withContext(tokenStore.ioDispatcher) {
+        val (revokedInDb, revokedIds) = admissionLockFor(environmentId).withLock {
+            withContext(tokenStore.ioDispatcher) {
                 tokenStore.revokeEnvironmentAndCollectTokenIds(environmentId)
             }
-            revokedIds += boundTokenIds
-            agentCliRegistry.revokeByEnvironment(environmentId)
-            val active = synchronized(stateLock) { liveSessions[environmentId] }
-            if (active != null) {
-                detachSession(active, DisconnectReason.EnvironmentRevoked)
-            }
-            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
-            revokedInDb || active != null
         }
+        val active = synchronized(stateLock) { liveSessions[environmentId] }
+        if (active != null) detachSession(active, DisconnectReason.EnvironmentRevoked)
         if (revokedIds.isNotEmpty()) {
             for (listener in environmentTokenRevocationListeners) {
                 listener(revokedIds)
             }
         }
-        return result
+        agentCliRegistry.revokeByEnvironment(environmentId)
+        owners.signal(owners.takeover(environmentId))
+        owners.signal(owners.changes)
+        refreshEnvironments()
+        return revokedInDb || active != null
     }
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
@@ -336,7 +374,8 @@ public class EnvironmentConnectionHub internal constructor(
             val updated = withContext(tokenStore.ioDispatcher) {
                 tokenStore.renameEnvironment(environmentId, trimmed)
             } ?: return@withLock null
-            withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+            owners.signal(owners.changes)
+            refreshEnvironments()
                 .firstOrNull { it.environmentId == updated.environmentId }
         }
     }
@@ -348,6 +387,7 @@ public class EnvironmentConnectionHub internal constructor(
      */
     public suspend fun reverifyActiveConnections() {
         val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed }.toList() }
+        if (snapshot.isEmpty()) return
         val persisted = withContext(tokenStore.ioDispatcher) { tokenStore.listEnvironments() }
         val revokedEnvIds = persisted.filter { it.revokedAt != null }.map { it.environmentId }.toSet()
         for (live in snapshot) {
@@ -358,28 +398,30 @@ public class EnvironmentConnectionHub internal constructor(
                 withContext(tokenStore.ioDispatcher) { tokenStore.isTokenActive(live.tokenId) }
             }
             if (envRevoked || !tokenActive) {
-                agentCliRegistry.revokeByEnvironment(live.environmentId)
                 detachSession(live, DisconnectReason.EnvironmentRevoked)
+                agentCliRegistry.revokeByEnvironment(live.environmentId)
             }
         }
-        withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
     }
 
     internal suspend fun disconnectRevokedToken(tokenId: String) {
         val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed && it.tokenId == tokenId } }
         for (live in snapshot) {
-            agentCliRegistry.revokeByEnvironment(live.environmentId)
             detachSession(live, DisconnectReason.EnvironmentRevoked)
+            agentCliRegistry.revokeByEnvironment(live.environmentId)
         }
-        if (snapshot.isNotEmpty()) withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+        if (snapshot.isNotEmpty()) refreshEnvironments()
     }
 
     public suspend fun closeAll() {
-        val snapshot = synchronized(stateLock) { liveSessions.values.toList() }
-        for (live in snapshot) {
-            detachSession(live, DisconnectReason.SocketClosed)
+        withContext(NonCancellable) {
+            try {
+                val snapshot = synchronized(stateLock) { liveSessions.values.toList() }
+                for (live in snapshot) detachSession(live, DisconnectReason.SocketClosed)
+            } finally {
+                hubJob.cancelAndJoin()
+            }
         }
-        withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
     }
 
     internal suspend fun handleAgentWebSocket(
@@ -389,53 +431,17 @@ public class EnvironmentConnectionHub internal constructor(
         runAgentWebSocketSession(session, tokenContext)
     }
 
-    internal fun markHeartbeatPersistedAt(environmentId: EnvironmentId, timestampMs: Long) {
-        lastHeartbeatPersistMs[environmentId] = timestampMs
-    }
-
-    internal fun shouldPersistEnvironmentHeartbeat(
-        environmentId: EnvironmentId,
-        receivedAtMs: Long,
-    ): Boolean {
-        var shouldWrite = false
-        lastHeartbeatPersistMs.compute(environmentId) { _, prev ->
-            if (prev == null || receivedAtMs - prev >= DbHeartbeatPersistMinIntervalMillis) {
-                shouldWrite = true
-                receivedAtMs
-            } else {
-                prev
-            }
-        }
-        return shouldWrite
-    }
-
     internal fun updateLiveHeartbeatInMemory(
         environmentId: EnvironmentId,
         generation: ConnectionGeneration,
         heartbeatEpochMillis: Long,
     ) {
-        val currentList = _environments.value
-        var changed = false
-        val updated = currentList.map { descriptor ->
-            if (descriptor.environmentId == environmentId &&
-                descriptor.status == EnvironmentStatus.Online &&
-                descriptor.connectionGeneration == generation
-            ) {
-                val mergedHeartbeat = descriptor.lastHeartbeatEpochMillis
-                    ?.let { maxOf(it, heartbeatEpochMillis) }
-                    ?: heartbeatEpochMillis
-                if (mergedHeartbeat != descriptor.lastHeartbeatEpochMillis) {
-                    changed = true
-                    descriptor.copy(lastHeartbeatEpochMillis = mergedHeartbeat)
-                } else {
-                    descriptor
-                }
-            } else {
-                descriptor
+        _environments.update { current ->
+            current.map { descriptor ->
+                if (descriptor.environmentId == environmentId && descriptor.connectionGeneration == generation &&
+                    heartbeatEpochMillis > (descriptor.lastHeartbeatEpochMillis ?: Long.MIN_VALUE)
+                ) descriptor.copy(lastHeartbeatEpochMillis = heartbeatEpochMillis) else descriptor
             }
-        }
-        if (changed) {
-            _environments.value = updated
         }
     }
 
@@ -481,19 +487,35 @@ public class EnvironmentConnectionHub internal constructor(
         for (bridge in acpBridges) bridge.end(AcpBridgeCloseCause.EnvironmentDisconnect(diagnostic))
         // Revoke only generation-bound AgentCli credentials (e.g. ACP bridges). Remote terminal
         // credentials (connectionGeneration == null) survive short WS disconnects until exit/kill/TTL.
-        agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
         withContext(NonCancellable) {
             for ((handle, failedState) in failedHandles) {
                 handle.deferred.complete(failedState)
             }
+            live.sessionJob?.cancel()
             try {
-                notifyAcpDisconnected(live)
+                cleanup(live, "release owner") {
+                    owners.release(live.environmentId, live.owner(replicaId))
+                }
+                cleanup(live, "revoke credentials") {
+                    agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+                }
+                cleanup(live, "notify ACP disconnect") { notifyAcpDisconnected(live) }
             } finally {
                 closeLiveSession(
                     live = live,
                     closeReason = CloseReason(CloseReason.Codes.GOING_AWAY, reason.name),
                 )
             }
+        }
+    }
+
+    private suspend fun cleanup(live: LiveAgentSession, operation: String, block: suspend () -> Unit) {
+        try {
+            if (withTimeoutOrNull(2_000L) { block() } == null) {
+                hubLogger.warn { "Timed out trying to $operation for ${live.environmentId}/${live.generation}." }
+            }
+        } catch (failure: Exception) {
+            hubLogger.warn(failure.forDiagnosticLog()) { "Failed to $operation for ${live.environmentId}/${live.generation}." }
         }
     }
 }

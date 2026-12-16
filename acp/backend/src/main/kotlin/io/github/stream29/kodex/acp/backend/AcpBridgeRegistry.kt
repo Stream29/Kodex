@@ -39,6 +39,16 @@ import kotlin.time.TimeSource
 
 private val DefaultRegistryMonotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
+/** Process ownership is shared by cloud workers; protocol state stays on the worker that opened it. */
+public interface AcpBridgeDirectory {
+    public suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean
+    public suspend fun currentLiveAttachment(
+        agentId: AgentId, invocationId: String, envId: String, generation: Long,
+    ): LiveAcpAttachment?
+    public suspend fun publishAttachment(attachment: LiveAcpAttachment)
+    public suspend fun closeAgent(agentId: AgentId)
+}
+
 /** Owns the process for each active ACP binding, independently of Agent/Turn residency. */
 public class DefaultAcpBridgeRegistry(
     private val scope: CoroutineScope,
@@ -115,6 +125,10 @@ public class DefaultAcpBridgeRegistry(
         envProvider.resolveEnvironmentById(clientConfig.environmentId)?.online == true
 
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean {
+        if (envProvider is AcpBridgeDirectory) {
+            if (synchronized(lock) { closed || !scope.isActive || isDisconnected(envId, generation) }) return false
+            return envProvider.hasLiveBridge(agentId, invocationId, envId, generation)
+        }
         val env = envProvider.resolveEnvironmentById(envId)
         if (env?.online != true || (env.generation != null && env.generation != generation)) return false
         return synchronized(lock) {
@@ -127,12 +141,19 @@ public class DefaultAcpBridgeRegistry(
 
     override suspend fun currentLiveAttachment(
         agentId: AgentId, invocationId: String, envId: String, generation: Long,
-    ): LiveAcpAttachment? = synchronized(lock) {
-        if (closed || !scope.isActive || isDisconnected(envId, generation)) return@synchronized null
-        entries.value.firstNotNullOfOrNull { (key, entry) ->
-            if (key.agentId == agentId && key.cwd.environmentId == envId) {
-                entry.handle.currentLiveAttachment(invocationId, envId, generation)
-            } else null
+    ): LiveAcpAttachment? {
+        val directory = envProvider as? AcpBridgeDirectory
+        if (directory != null) {
+            if (synchronized(lock) { closed || !scope.isActive || isDisconnected(envId, generation) }) return null
+            return directory.currentLiveAttachment(agentId, invocationId, envId, generation)
+        }
+        return synchronized(lock) {
+            if (closed || !scope.isActive || isDisconnected(envId, generation)) return@synchronized null
+            entries.value.firstNotNullOfOrNull { (key, entry) ->
+                if (key.agentId == agentId && key.cwd.environmentId == envId) {
+                    entry.handle.currentLiveAttachment(invocationId, envId, generation)
+                } else null
+            }
         }
     }
 
@@ -257,7 +278,11 @@ public class DefaultAcpBridgeRegistry(
     }
 
     override suspend fun closeAgent(agentId: AgentId) {
-        removeEntries { key, _ -> key.agentId == agentId }.forEach { it.handle.close() }
+        try {
+            (envProvider as? AcpBridgeDirectory)?.closeAgent(agentId)
+        } finally {
+            removeEntries { key, _ -> key.agentId == agentId }.forEach { it.handle.close() }
+        }
     }
 
     override suspend fun close() {

@@ -220,22 +220,6 @@ private suspend fun TestMosaic<String>.clickContextText(snapshot: String, text: 
 private class ContextRenderPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
     val operationFailure = MutableStateFlow(false)
-    override val pathPolicy = object : ContextSourcePathPolicy {
-        override suspend fun evaluate(candidate: String, originalPaths: List<String>): ContextPathEvaluation {
-            fun compare(path: String): ContextPathComparison {
-                val key = normalize(path)
-                return ContextPathComparison(key, key == "/home/test/.agents")
-            }
-            return ContextPathEvaluation.Evaluated(compare(candidate), originalPaths.map(::compare))
-        }
-        private fun normalize(path: String): String? = when {
-            path.isBlank() || '$' in path -> null
-            path == "~" -> "/home/test"
-            path.startsWith("~/") -> "/home/test/" + path.substring(2)
-            path.startsWith("/") -> path
-            else -> null
-        }
-    }
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     var replaceFailure: Exception? = null
     val saved = mutableListOf<List<AgentContextCustomSource>>()

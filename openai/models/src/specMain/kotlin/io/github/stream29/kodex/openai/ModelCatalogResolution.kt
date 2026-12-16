@@ -12,6 +12,23 @@ public const val FallbackContextWindow: Long = 272_000L
  */
 public expect val BuiltInModelCatalog: List<ModelInfo>
 
+/** Cold-start metadata, never merged into a successful DeepSeek catalog. */
+public expect val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
+
+/** Resolve legacy aliases only at a known OpenAI protocol boundary. */
+public expect fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort
+
+public expect fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesProtocol): List<ReasoningEffort.Known>
+
+public expect fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier>
+
+/** Exact identity for capability checks. Prefix matching is reserved for budgets. */
+public expect fun exactModelOrNull(
+    baseModels: List<ModelInfo>,
+    model: OpenAiModelId,
+    rules: List<ProviderModelOverrideRule> = emptyList(),
+): ModelInfo?
+
 /**
  * Provider-scoped metadata override rule matched against model slugs using a
  * case-sensitive, full-string anchored pure `*` wildcard glob.
@@ -159,6 +176,7 @@ public expect fun projectEffectiveModel(
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long? = null,
     catalogSource: ModelCatalogSource = ModelCatalogSource.Remote,
+    builtInCatalog: List<ModelInfo> = BuiltInModelCatalog,
 ): EffectiveModelProjection
 
 /**

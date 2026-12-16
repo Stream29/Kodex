@@ -8,6 +8,7 @@ import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
+import io.github.stream29.kodex.mcp.contract.McpOAuthTokenEndpointAuthMethod
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
@@ -17,6 +18,7 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
+import kotlinx.serialization.Serializable
 import kotlin.coroutines.CoroutineContext
 
 /** Prepares one listener-free browser OAuth login from an uninitialized server declaration. */
@@ -39,18 +41,15 @@ public expect class McpManagerImpl : McpManager {
     override suspend fun reconnect(serverName: String)
     override fun close()
 
-    /**
-     * Runs browser authorization using [awaitAuthorizationCode] to publish the prepared login and
-     * receive the accepted authorization code.
-     * @throws IllegalArgumentException If the server cannot use OAuth or a redirect/identity check fails.
-     * @throws IllegalStateException If the manager is closed, or the server is removed or stops
-     * using HTTP during authorization.
-     * @throws Throwable If preparation, persistence, callback waiting, or code exchange fails.
-     */
-    public suspend fun loginWithPreparedCallback(
+    public suspend fun prepareLogin(
         serverName: String,
         expectedRedirectUri: String? = null,
-        awaitAuthorizationCode: suspend (PreparedMcpOAuthLogin) -> String,
+    ): PreparedMcpOAuthLogin
+
+    public suspend fun commitLogin(
+        serverName: String,
+        context: McpOAuthPendingContext,
+        initialized: McpOAuthConfiguration.Initialized,
     )
 
     /** Returns the latest runtime authentication states merged with active manager overrides. */
@@ -104,7 +103,17 @@ public expect fun CoroutineScope.McpServiceImpl(
     stdioWorkingDirectoryOverride: Path? = null,
     httpClientFactory: (() -> HttpClient)? = null,
     processClientFactory: (() -> ProcessClient)? = null,
+    coordinateRefresh: McpRefreshCoordinator? = null,
 ): McpServiceImpl
+
+/** Only the owner invokes exchangeAndSave; peers return the current durable credentials. */
+public fun interface McpRefreshCoordinator {
+    public suspend fun coordinate(
+        name: String,
+        old: McpOAuthConfiguration.Initialized,
+        exchangeAndSave: suspend () -> McpOAuthConfiguration.Initialized?,
+    ): McpOAuthConfiguration.Initialized?
+}
 
 /** Shared OAuth browser-login preparation and token-refresh implementation for Streamable HTTP servers. */
 public expect class DefaultMcpOAuthClient : McpOAuthLoginPreparer, McpOAuthTokenRefresher {
@@ -120,6 +129,11 @@ public expect class DefaultMcpOAuthClient : McpOAuthLoginPreparer, McpOAuthToken
         configuration: McpServerConfiguration.StreamableHttp,
     ): PreparedMcpOAuthLogin
 
+    public suspend fun exchangeAuthorizationCode(
+        context: McpOAuthPendingContext,
+        code: String,
+    ): McpOAuthConfiguration.Initialized
+
     override suspend fun refresh(
         configuration: McpOAuthConfiguration.Initialized,
     ): McpOAuthConfiguration.Initialized
@@ -128,22 +142,32 @@ public expect class DefaultMcpOAuthClient : McpOAuthLoginPreparer, McpOAuthToken
 /** Creates one OAuth client whose HTTP lifetime follows this scope. */
 public expect fun CoroutineScope.DefaultMcpOAuthClient(): DefaultMcpOAuthClient
 
-/** Prepared authorization data without exposing the exchange callback's captured state. */
-public expect class PreparedMcpOAuthLogin(
-    preparedConfiguration: McpOAuthConfiguration.Uninitialized,
-    state: String,
-    authorizationUrl: String,
-    exchange: suspend (String) -> McpOAuthConfiguration.Initialized,
-) {
-    public val preparedConfiguration: McpOAuthConfiguration.Uninitialized
-    public val state: String
-    public val authorizationUrl: String
+/** Private server-side binding. Never part of a public login challenge. */
+@Serializable
+public class McpOAuthPendingContext(
+    public val serverUrl: String,
+    public val oauth: McpOAuthConfiguration.Uninitialized,
+    public val resolvedMetadata: ResolvedOAuthMetadata,
+    public val verifier: String,
+)
 
-    /**
-     * Delegates [code] to the callback and returns its result.
-     * @throws Throwable If the supplied exchange callback fails or is cancelled.
-     */
-    public suspend fun exchangeCode(code: String): McpOAuthConfiguration.Initialized
+@Serializable
+public data class ResolvedOAuthMetadata(
+    public val authorizationEndpoint: String,
+    public val tokenEndpoint: String,
+    public val tokenEndpointAuthMethods: List<String>,
+    public val registrationEndpoint: String?,
+    public val resource: String,
+    public val scopes: List<String>,
+    public val tokenEndpointAuthMethod: McpOAuthTokenEndpointAuthMethod = McpOAuthTokenEndpointAuthMethod.None,
+)
+
+public class PreparedMcpOAuthLogin(
+    public val context: McpOAuthPendingContext,
+    public val state: String,
+    public val authorizationUrl: String,
+) {
+    public val preparedConfiguration: McpOAuthConfiguration.Uninitialized get() = context.oauth
 }
 
 /**

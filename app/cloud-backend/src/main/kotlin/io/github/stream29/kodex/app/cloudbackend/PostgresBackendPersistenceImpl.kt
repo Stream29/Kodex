@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
@@ -41,8 +40,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
-import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
-import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.scheduler.contract.EngineOptions
 import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
@@ -152,7 +149,7 @@ public suspend fun createPostgresBackendPersistence(
             executionReconfigureHooks = CloudExecutionReconfigureHooks(
                 CloudExecutionTargetValidator(
                     activeBridge, acpClientConfigService::getClientConfig,
-                    providerAvailable = { effectiveDependencies.providerResolver?.invoke(it) != null },
+                    resolveResponses = { previous, patch -> effectiveDependencies.resolveResponses?.invoke(previous, patch) },
                 ),
                 activeBridge,
                 acpBridges,
@@ -321,22 +318,6 @@ internal class PostgresBackendPersistence(
         checkAdmission()
     }
 
-    override val sessionGroupsNonce: Flow<Long> get() = sessions.sessionGroupsNonce
-
-    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = sessions.sessionGroupNonce(cwd)
-
-    override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
-        ensureAdmission()
-        return sessions.listSessionGroups().map { group ->
-            BackendSessionGroupSummary(
-                cwd = group.cwd,
-                latestUpdatedAt = group.latestUpdatedAt,
-                hasRunning = group.hasRunning,
-                hasUnarchived = group.hasUnarchived,
-            )
-        }
-    }
-
     override suspend fun listManagedSchedules() = admittedRead { catalog.managedSchedules() }
     override suspend fun listSessionGroupHeads() = admittedRead { catalog.groupHeads() }
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = admittedRead {
@@ -349,19 +330,6 @@ internal class PostgresBackendPersistence(
     private suspend inline fun <T> admittedRead(read: () -> T): T {
         ensureAdmission()
         return read()
-    }
-
-    override suspend fun listSessionsInGroup(
-        cwd: AgentCwd,
-        includeArchived: Boolean,
-        limit: Int?,
-    ): BackendSessionGroupPage {
-        ensureAdmission()
-        val page = sessions.listSessionsInGroup(cwd, includeArchived, limit)
-        return BackendSessionGroupPage(
-            entries = page.entries,
-            hiddenCount = page.hiddenCount,
-        )
     }
 
     override suspend fun getEnvironments(): List<EnvironmentDescriptor> {

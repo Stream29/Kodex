@@ -37,7 +37,6 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
@@ -386,8 +385,8 @@ val globalBusinessLiveTest by testSuite(
                                     assertEquals(510, it.executeUpdate())
                                 }
                                 exec("""
-                                    INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path, archived_at, created_at, updated_at)
-                                    SELECT agent_id, cwd_environment, cwd_path, '2099-01-01 UTC', '2099-01-01 UTC', '2099-01-01 UTC'
+                                    INSERT INTO sessions (root_agent_id, archived_at, created_at, updated_at)
+                                    SELECT agent_id, '2099-01-01 UTC', '2099-01-01 UTC', '2099-01-01 UTC'
                                     FROM agents WHERE agent_id BETWEEN 100000 AND 100509
                                 """.trimIndent())
                                 exec("""
@@ -418,7 +417,14 @@ val globalBusinessLiveTest by testSuite(
                                 it.taskStatus == TaskSessionStatus.Idle
                             }.map { it.rootAgentId })
                             assertEquals(491, tasks.hiddenIdleCount)
-                            assertEquals(5, g.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(A.value, shared, true)).entries.size)
+                            val countIdle = g.listTaskSessions(UnifiedTasksQuery(includeArchived = true, idleLimit = 0))
+                            assertEquals(tasks.entries.filter { it.taskStatus != TaskSessionStatus.Idle }, countIdle.entries)
+                            assertEquals(511, countIdle.hiddenIdleCount)
+                            val groupQuery = UnifiedSessionGroupQuery(A.value, shared, includeArchived = true)
+                            val page = g.listUnifiedSessionsInGroup(groupQuery)
+                            assertEquals((100509 downTo 100505).map(::AgentId), page.entries.map { it.rootAgentId })
+                            assertEquals(509, page.hiddenCount)
+                            assertEquals(514, g.listUnifiedSessionsInGroup(groupQuery.copy(limit = 0)).hiddenCount)
                             with(g.listAllSchedules().single()) {
                                 assertTrue(sessionRunning)
                                 assertTrue(sessionAwaitingEvent)
@@ -454,8 +460,6 @@ val globalBusinessLiveTest by testSuite(
                         DirectoryQueryFailure.EnvironmentRequired,
                         assertIs<DirectoryValidationResult.Failure>(g.validateDirectory(q.copy(environmentId = null))).reason,
                     )
-                    val contextQuery = ContextPathQuery("custom/relative", listOf("custom/relative", "./legacy"), "/unused")
-                    assertEquals(g.evaluateContextPaths(contextQuery), g.evaluateContextPaths(contextQuery.copy(launchBaseDirectory = "/other")))
                     assertFalse(g.revokeEnvironment(EnvironmentId("unused")))
                     assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment),
                         g.spawnSession(SessionSpawnRequest(AgentCwd(A.value, shared))))
@@ -880,7 +884,9 @@ val globalBusinessLiveTest by testSuite(
                         // Register an offline daemon (connected briefly then cleanly shut down) + a revoked tombstone.
                         daemon(B, "offline-host") {}
                         val tombstoneId = EnvironmentId("tombstone-id")
-                        tokens.createToken("revoked-tombstone", TokenRole.EnvironmentAgent, tombstoneId)
+                        // Legacy revoked rows had the raw ID as their display name. Revoking
+                        // an unenrolled token alone no longer creates an environment row.
+                        daemon(tombstoneId, tombstoneId.value) {}
                         assertTrue(g.revokeEnvironment(tombstoneId))
 
                         daemon(A, "host-a") {

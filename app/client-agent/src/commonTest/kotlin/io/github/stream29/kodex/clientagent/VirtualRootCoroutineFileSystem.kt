@@ -6,9 +6,26 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.FileFingerprint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.io.files.FileMetadata
 import kotlinx.io.files.FileNotFoundException
 import kotlinx.io.files.Path
+
+internal fun CoroutineScope.virtualFileDaemon(
+    config: ClientAgentConfig,
+    executor: ClientAgentExecutor,
+): ClientAgentDaemon = ClientAgentDaemon(
+    parentScope = this,
+    config = config,
+    suppliedExecutor = executor,
+    suppliedHttpClient = null,
+    protocolVersion = TestDaemonProtocolVersion,
+    // The handshake resolves home before the virtual executor runs. A Windows host's
+    // drive-qualified home would be interpreted as a relative path by a Linux daemon.
+    env = { if (it == "KODEX_HOME") "/${config.environmentId.value}/.kodex" else null },
+    probeHostShells = { HostShellDiscovery(emptyList(), null) },
+)
 
 /**
  * Test-only sandboxed [CoroutineFileSystem] mapping logical OS paths onto an isolated host directory

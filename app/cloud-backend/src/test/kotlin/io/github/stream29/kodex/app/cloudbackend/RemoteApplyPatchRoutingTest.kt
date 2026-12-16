@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -26,6 +27,7 @@ import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.server.application.install
 import io.ktor.server.routing.routing
+import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
@@ -53,24 +55,9 @@ val remoteApplyPatchRoutingTest by testSuite(compartment = { TestCompartment.Rea
         val linuxDispatches = ConcurrentLinkedQueue<EnvironmentOperation.ApplyPatch>()
         val macDispatches = ConcurrentLinkedQueue<EnvironmentOperation.ApplyPatch>()
 
-        testApplication {
-            val store = PatchRoutingEnvironmentStore()
-            val hub = EnvironmentConnectionHub(store)
-            application {
-                install(WebSockets)
-                routing {
-                    webSocket("/patch-daemon/{id}") {
-                        val id = EnvironmentId(checkNotNull(call.parameters["id"]))
-                        hub.handleAgentWebSocket(
-                            this,
-                            AuthenticatedTokenContext("daemon-${id.value}", TokenRole.EnvironmentAgent, id),
-                        )
-                    }
-                }
-            }
-
-            val wsClient = createClient { install(ClientWebSockets) }
-            try {
+        withPatchHub(PatchRoutingEnvironmentStore()) { hub ->
+            testApplication {
+                val wsClient = patchClient(hub)
                 withTimeout(15.seconds) {
                     val tool = RemoteApplyPatchTool(
                         targetProvider = {
@@ -159,8 +146,6 @@ val remoteApplyPatchRoutingTest by testSuite(compartment = { TestCompartment.Rea
                         macPeer.await()
                     }
                 }
-            } finally {
-                hub.closeAll()
             }
         }
 
@@ -177,26 +162,12 @@ val remoteApplyPatchRoutingTest by testSuite(compartment = { TestCompartment.Rea
         val revokedId = EnvironmentId("revoked-env")
         val linuxDispatches = ConcurrentLinkedQueue<EnvironmentOperation>()
 
-        testApplication {
-            val store = PatchRoutingEnvironmentStore()
-            store.seed(macOfflineId, "MacBook Offline", OsPlatform.Macos, revoked = false)
-            store.seed(revokedId, "Revoked Host", OsPlatform.Macos, revoked = true)
-            val hub = EnvironmentConnectionHub(store)
-            application {
-                install(WebSockets)
-                routing {
-                    webSocket("/patch-daemon/{id}") {
-                        val id = EnvironmentId(checkNotNull(call.parameters["id"]))
-                        hub.handleAgentWebSocket(
-                            this,
-                            AuthenticatedTokenContext("daemon-${id.value}", TokenRole.EnvironmentAgent, id),
-                        )
-                    }
-                }
-            }
-
-            val wsClient = createClient { install(ClientWebSockets) }
-            try {
+        val store = PatchRoutingEnvironmentStore()
+        store.seed(macOfflineId, "MacBook Offline", OsPlatform.Macos, revoked = false)
+        store.seed(revokedId, "Revoked Host", OsPlatform.Macos, revoked = true)
+        withPatchHub(store) { hub ->
+            testApplication {
+                val wsClient = patchClient(hub)
                 withTimeout(15.seconds) {
                     val tool = RemoteApplyPatchTool(
                         targetProvider = {
@@ -285,8 +256,6 @@ val remoteApplyPatchRoutingTest by testSuite(compartment = { TestCompartment.Rea
                         linuxPeer.await()
                     }
                 }
-            } finally {
-                hub.closeAll()
             }
         }
 
@@ -294,6 +263,40 @@ val remoteApplyPatchRoutingTest by testSuite(compartment = { TestCompartment.Rea
         val op = assertIs<EnvironmentOperation.ApplyPatch>(linuxDispatches.single())
         assertContains(op.patch, "sentinel.txt")
     }
+}
+
+private suspend fun withPatchHub(store: PatchRoutingEnvironmentStore, block: suspend (EnvironmentConnectionHub) -> Unit) {
+    withIsolatedRedisNamespaces(prefix = "patch-routing") { redis, ns ->
+        val hub = EnvironmentConnectionHub(
+            tokenStore = store,
+            agentCliRegistry = AgentCliCredentialRegistry(redis, ns.turnKeyPrefix, ns.leaseId),
+            redis = redis,
+            bus = redis.bus,
+            namespace = ns.turnKeyPrefix,
+            replicaId = ns.leaseId,
+        )
+        try {
+            block(hub)
+        } finally {
+            hub.closeAll()
+        }
+    }
+}
+
+private fun ApplicationTestBuilder.patchClient(hub: EnvironmentConnectionHub): HttpClient {
+    application {
+        install(WebSockets)
+        routing {
+            webSocket("/patch-daemon/{id}") {
+                val id = EnvironmentId(checkNotNull(call.parameters["id"]))
+                hub.handleAgentWebSocket(
+                    this,
+                    AuthenticatedTokenContext("daemon-${id.value}", TokenRole.EnvironmentAgent, id),
+                )
+            }
+        }
+    }
+    return createClient { install(ClientWebSockets) }
 }
 
 private suspend fun HttpClient.connectPatchPeer(
@@ -351,6 +354,7 @@ private suspend fun DefaultClientWebSocketSession.receivePatchControl(): Environ
 
 private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
     private val records = ConcurrentHashMap<EnvironmentId, PersistedEnvironmentRecord>()
+    private val generations = mutableMapOf<EnvironmentId, ConnectionGeneration>()
     override val ioDispatcher = Dispatchers.Default
     override fun getBackendInstanceId() = BackendInstanceId("patch-routing-fixture")
     override fun listEnvironments() = records.values.toList()
@@ -374,17 +378,35 @@ private class PatchRoutingEnvironmentStore : EnvironmentConnectionStore {
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-    ) = PersistedEnvironmentRecord(
-        environmentId,
-        displayName,
-        osPlatform,
-        hostname,
-        DefaultEnvironmentCapabilities,
-        createdAt = Clock.System.now(),
-    ).also { records[environmentId] = it }
+    ): PersistedEnvironmentRecord = checkNotNull(records.compute(environmentId) { _, current ->
+        current?.copy(displayName = displayName, osPlatform = osPlatform, hostname = hostname)
+            ?: PersistedEnvironmentRecord(
+                environmentId, displayName, osPlatform, hostname, DefaultEnvironmentCapabilities,
+                createdAt = Clock.System.now(),
+            )
+    })
 
-    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
-        records.computeIfPresent(environmentId) { _, record -> record.copy(lastHeartbeatAt = heartbeatAt) } != null
+    @Synchronized
+    override fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration? {
+        val record = records[environmentId] ?: return null
+        if (record.revokedAt != null) return null
+        return ConnectionGeneration((generations[environmentId]?.value ?: 0L) + 1L)
+            .also { generations[environmentId] = it }
+    }
+
+    @Synchronized
+    override fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean =
+        generations[environmentId] == generation && !isEnvironmentRevoked(environmentId)
+
+    @Synchronized
+    override fun updateEnvironmentHeartbeat(
+        environmentId: EnvironmentId,
+        heartbeatAt: Instant,
+        generation: ConnectionGeneration,
+    ): Boolean {
+        if (!isCurrentGeneration(environmentId, generation)) return false
+        return records.computeIfPresent(environmentId) { _, record -> record.copy(lastHeartbeatAt = heartbeatAt) } != null
+    }
 
     override fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>> =
         error("No revocation expected")

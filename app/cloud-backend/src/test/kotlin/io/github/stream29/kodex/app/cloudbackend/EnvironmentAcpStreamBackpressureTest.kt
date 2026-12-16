@@ -6,13 +6,16 @@ import ch.qos.logback.classic.spi.ThrowableProxyUtil
 import ch.qos.logback.core.AppenderBase
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.backend.AcpV1Bridge
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentOfflineException
+import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
 import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
-import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -26,6 +29,8 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.decodeAcpBinaryFrame
 import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.zlib.ZlibFormat
 import io.github.stream29.kodex.utils.zlib.compressBlock
 import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficial
@@ -48,14 +53,18 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.slf4j.LoggerFactory
-import java.lang.management.ManagementFactory
 import java.util.Base64
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
@@ -82,7 +91,7 @@ val environmentAcpBurstTest by testSuite(compartment = { CloudStorageConcurrentC
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
     for (chunkSize in listOf(1, 16 * KiB, MaxChunk)) {
-        test("paused reader accepts a 256-chunk burst of $chunkSize byte binary chunks in order") {
+        test("paused reader resumes and accepts 256 ordered $chunkSize byte chunks across Redis windows") {
             withIsolatedAuthDatabase(adminPool()) { database ->
                 withBridgePeer(database) {
                 val bridge = openBridge()
@@ -90,17 +99,25 @@ val environmentAcpBurstTest by testSuite(compartment = { CloudStorageConcurrentC
                 val expected = List(4) { i -> rpcLine(i, 64 * chunkSize + if (i % 2 == 0) 1 else -1) }
                 val wire = expected.joinToString("\n", postfix = "\n").encodeToByteArray()
                 assertEquals(256 * chunkSize, wire.size)
-                for (i in 0 until 256) {
-                    chunk(bridge, wire.copyOfRange(i * chunkSize, (i + 1) * chunkSize))
-                    val count = i + 1
-                    if (count == 32 || count == 33 || count == 256) {
-                        barrier()
-                        assertTrue(bridge.isOpen, "bridge closed after $count valid $chunkSize-byte chunks")
-                    }
-                }
                 val sentinel = rpcLine(999, 64)
-                chunk(bridge, "$sentinel\n".encodeToByteArray())
-                val received = bridge.incomingLines.takeWhile { it != sentinel }.toList()
+                val received = coroutineScope {
+                    val reader = async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                        bridge.incomingLines.takeWhile { it != sentinel }.toList()
+                    }
+                    for (i in 0 until 256) {
+                        chunk(bridge, wire.copyOfRange(i * chunkSize, (i + 1) * chunkSize))
+                        if ((i + 1) % 32 == 0) {
+                            if (i == 31) {
+                                barrier()
+                                assertTrue(bridge.isOpen)
+                                reader.start()
+                            }
+                            awaitChunks(bridge, i + 1)
+                        }
+                    }
+                    chunk(bridge, "$sentinel\n".encodeToByteArray())
+                    reader.await()
+                }
                 assertEquals(expected.size, received.size)
                 for ((i, line) in received.withIndex()) {
                     assertTrue(line == expected[i], "JSON-RPC line $i differs or arrived out of order")
@@ -116,6 +133,62 @@ val environmentAcpBurstTest by testSuite(compartment = { CloudStorageConcurrentC
 val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
 
+    test("a remote worker owns multiple prompts and cancellation, while the WS replica resolves and retires its invocation") {
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withBridgePeer(database) {
+                val agent = AgentId(73)
+                val invocation = "invocation-73"
+                val env = FixtureEnv.value
+                val gen = generation.value
+                val transport = coroutineScope {
+                    val pending = async { provider.openTransport(env, "fixture", emptyList(), agent, invocation) }
+                    val open = receive<EnvironmentControlFrame.AcpBridgeOpen>()
+                    assertTrue(!open.environment["KODEX_BACKEND_TOKEN"].isNullOrBlank())
+                    send(EnvironmentControlFrame.AcpBridgeStatePush(generation, open.bridgeId, AcpBridgeState.Ready))
+                    assertIs<RedisAcpTransport>(pending.await().second)
+                }
+                assertTrue(worker.liveSessions.isEmpty())
+                assertTrue(hub.acp.hasLiveBridge(agent, invocation, env, gen))
+                assertFalse(hub.acp.hasLiveBridge(agent, "previous", env, gen))
+                assertFalse(hub.acp.hasLiveBridge(agent, invocation, env, gen + 1))
+                assertEquals(null, hub.acp.currentLiveAttachment(agent, invocation, env, gen))
+                coroutineScope {
+                    AcpV1Bridge(this, transport).use { protocol ->
+                        suspend fun reply(request: JsonObject, result: String) {
+                            val id = checkNotNull(request["id"])
+                            chunk(transport, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n".encodeToByteArray())
+                        }
+                        val opening = async {
+                            protocol.ensureInitialized()
+                            protocol.newSession("/fixture")
+                        }
+                        reply(rpc(transport, "initialize"), """{"protocolVersion":1}""")
+                        reply(rpc(transport, "session/new"), """{"sessionId":"s"}""")
+                        assertEquals("s", opening.await().externalSessionId)
+                        val attachment = LiveAcpAttachment(agent, invocation, env, gen, 17)
+                        provider.publishAttachment(attachment)
+                        assertEquals(attachment, hub.acp.currentLiveAttachment(agent, invocation, env, gen))
+                        assertEquals(null, hub.acp.currentLiveAttachment(agent, "previous", env, gen))
+                        for (stop in listOf("end_turn", "cancelled")) {
+                            val prompt = async { protocol.compactNative("s") }
+                            val request = rpc(transport, "session/prompt")
+                            if (stop == "cancelled") {
+                                transport.sendLine("""{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}""")
+                                rpc(transport, "session/cancel")
+                            }
+                            reply(request, """{"stopReason":"$stop"}""")
+                            assertEquals(stop, prompt.await().stopReason)
+                        }
+                        hub.acp.closeAgent(agent)
+                        expectCloseFrame(transport)
+                        transport.closed.await()
+                        assertFalse(provider.hasLiveBridge(agent, invocation, env, gen))
+                    }
+                }
+            }
+        }
+    }
+
     test("a stalled bridge does not block another bridge, remote calls or heartbeats") {
         withIsolatedAuthDatabase(adminPool()) { database ->
             withBridgePeer(database) {
@@ -123,7 +196,8 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             val progressing = openBridge()
             val filler = ByteArray(MaxChunk) { 'a'.code.toByte() }
             val fillerFrame = buildBinaryChunk(stalled, filler)
-            repeat(96) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
+            repeat(RedisBoundedByteStream.MaxChunks) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
+            awaitChunks(stalled, RedisBoundedByteStream.MaxChunks)
             val line = rpcLine(123, 64)
             chunk(progressing, "$line\n".encodeToByteArray())
             assertEquals(line, progressing.incomingLines.first())
@@ -163,7 +237,7 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("cancelling a stalled collector releases three batches of queued payload") {
+    test("a stalled bridge closes only after both the Redis window and bounded WS handoff are exhausted") {
         withIsolatedAuthDatabase(adminPool()) { database ->
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
@@ -179,29 +253,59 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                     chunk(bridge, "${rpcLine(1, 64)}\n".encodeToByteArray())
                     enteredCollector.await()
                     val fillerFrame = buildBinaryChunk(bridge, ByteArray(MaxChunk) { 'a'.code.toByte() })
-                    val baseline = usedHeapAfterGc()
-                    val peaks = List(3) { batch ->
-                        repeat(256) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
-                        barrier()
-                        assertTrue(bridge.isOpen)
-                        val queuedBytes = (batch + 1) * 256 * MaxChunk
-                        val heap = usedHeapAfterGc()
-                        println("ACP backlog: queuedPayload=$queuedBytes B, heapUsed=$heap B, delta=${heap - baseline} B")
-                        heap
-                    }
-                    reader.cancelAndJoin()
+                    repeat(RedisBoundedByteStream.MaxChunks - 1) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
+                    awaitChunks(bridge, RedisBoundedByteStream.MaxChunks)
+                    assertTrue(bridge.isOpen)
+                    repeat(RedisBoundedByteStream.MaxChunks + 2) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
                     expectCloseFrame(bridge)
-                    assertClosed(bridge, "initiator=local-close", "Incoming stream collector stopped")
-                    logs.assertClose(bridge.bridgeId, "initiator=local-close", "Incoming stream collector stopped")
-                    val closed = usedHeapAfterGc()
-                    println(
-                        "ACP backlog after cancellation: queuedPayload=0 B, baselineHeap=$baseline B, " +
-                            "heapUsed=$closed B, delta=${closed - baseline} B, releasedSincePeak=${peaks.last() - closed} B",
-                    )
-                    assertFalse(bridge.isOpen)
+                    bridge.closed.await()
+                    reader.cancelAndJoin()
+                    assertClosed(bridge, "initiator=backpressure", "handoff full")
+                    logs.assertClose(bridge.bridgeId, "initiator=backpressure", "handoff full")
+                    barrier()
                 }
             }
         }
+        }
+    }
+
+    test("Exited(0) drains final stdout before retiring the bridge, even when the RPC reader starts late") {
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withBridgePeer(database) {
+                val bridge = openBridge()
+                val response = """{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"""
+                chunk(bridge, response.take(17).encodeToByteArray())
+                chunk(bridge, "${response.drop(17)}\n".encodeToByteArray())
+                send(EnvironmentControlFrame.AcpBridgeStatePush(generation, bridge.bridgeId, AcpBridgeState.Exited(0)))
+                barrier()
+                assertEquals(listOf(response), bridge.incomingLines.toList())
+                assertClosed(bridge, "initiator=remote-exit", "exitCode=0")
+                openBridge().close() // Exited must not be echoed as a close.
+            }
+        }
+    }
+
+    test("a delayed launch cannot replace the current invocation on another worker") {
+        withIsolatedAuthDatabase(adminPool()) { database ->
+            withBridgePeer(database) {
+                val agent = AgentId(97)
+                val env = FixtureEnv.value
+                val bridge = coroutineScope {
+                    val opening = async { provider.openTransport(env, "fixture", emptyList(), agent, "current") }
+                    val open = receive<EnvironmentControlFrame.AcpBridgeOpen>()
+                    send(EnvironmentControlFrame.AcpBridgeStatePush(generation, open.bridgeId, AcpBridgeState.Ready))
+                    assertIs<RedisAcpTransport>(opening.await().second)
+                }
+                val late = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = hub))
+                assertFailsWith<AcpEnvironmentOfflineException> {
+                    late.openTransport(env, "fixture", emptyList(), agent, "old")
+                }
+                assertTrue(late.hasLiveBridge(agent, "current", env, generation.value))
+                assertFalse(late.hasLiveBridge(agent, "old", env, generation.value))
+                chunk(bridge, "still-live\n".encodeToByteArray())
+                assertEquals("still-live", bridge.incomingLines.first())
+                expectCloseFrame(bridge)
+            }
         }
     }
 
@@ -288,29 +392,29 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                 val zipBomb = compressBlock(ByteArray(MaxChunk + 1024) { 'z'.code.toByte() }, ZlibFormat.Zlib)
                 val emptyZlib = compressBlock(ByteArray(0), ZlibFormat.Zlib)
 
-                val faultCases: List<Pair<(EnvironmentAcpTransport) -> ByteArray, String>> = listOf(
+                val faultCases: List<Pair<(RedisAcpTransport) -> ByteArray, String>> = listOf(
                     // Non-zero flags
-                    { b: EnvironmentAcpTransport ->
+                    { b: RedisAcpTransport ->
                         encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
                             .also { it[7] = 0x01 }
                     } to "NonZeroFlags",
                     // Unknown encoding
-                    { b: EnvironmentAcpTransport ->
+                    { b: RedisAcpTransport ->
                         encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
                             .also { it[5] = 0x02 }
                     } to "UnknownEncoding",
                     // Oversized wire payload (64 KiB + 1)
-                    { b: EnvironmentAcpTransport ->
+                    { b: RedisAcpTransport ->
                         val base = encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
                         val headerLen = 18 + b.bridgeId.encodeToByteArray().size
                         ByteArray(headerLen + MaxChunk + 1).also { base.copyInto(it, endIndex = headerLen) }
                     } to "ACP chunk exceeds 64 KiB",
                     // Corrupted Adler-32
-                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, badAdler) } to "ChecksumMismatch",
+                    { b: RedisAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, badAdler) } to "ChecksumMismatch",
                     // Zip-bomb (> 64 KiB decompressed)
-                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, zipBomb) } to "ACP chunk exceeds 64 KiB",
+                    { b: RedisAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, zipBomb) } to "ACP chunk exceeds 64 KiB",
                     // Zlib decompressing to 0 bytes
-                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, emptyZlib) } to "must not be empty",
+                    { b: RedisAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, emptyZlib) } to "must not be empty",
                 )
 
                 for ((frameBuilder, expectedReason) in faultCases) {
@@ -349,15 +453,18 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                     val first = buildBinaryChunk(bridge, filled.copyOf().also { head.copyInto(it) })
                     val middle = buildBinaryChunk(bridge, filled)
                     val last = buildBinaryChunk(bridge, filled.copyOf().also { "\"}".encodeToByteArray().copyInto(it, it.size - 2) })
-                    suspend fun sendLine() {
+                    suspend fun sendLine(previousChunks: Int) {
                         socket.send(Frame.Binary(fin = true, data = first))
-                        repeat(32 * MiB / MaxChunk - 2) { socket.send(Frame.Binary(fin = true, data = middle)) }
+                        repeat(32 * MiB / MaxChunk - 2) { index ->
+                            socket.send(Frame.Binary(fin = true, data = middle))
+                            if ((index + 2) % 32 == 0) awaitChunks(bridge, previousChunks + index + 2)
+                        }
                         socket.send(Frame.Binary(fin = true, data = last))
                     }
-                    sendLine()
+                    sendLine(0)
                     chunk(bridge, byteArrayOf('\n'.code.toByte()))
                     assertEquals(32 * MiB, atLimit.await())
-                    sendLine()
+                    sendLine(32 * MiB / MaxChunk + 1)
                     chunk(bridge, "x\n".encodeToByteArray())
                     val failure = reader.await()
                     assertDiagnostic(failure.message.orEmpty(), bridge.bridgeId, "initiator=line-limit-exceeded", "32 MiB")
@@ -424,18 +531,30 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 }
 
-/** In-memory WebSocket peer with real frame serialization, hub admission/routing and ACP transport. */
+/** Independent Redis clients, buses and hub lifetimes; the worker never holds a daemon WS. */
 private suspend fun withBridgePeer(
     database: PostgresDatabase,
     block: suspend BridgePeer.() -> Unit,
 ) = withContext(Dispatchers.IO) {
     val clock = FixtureClock()
-    val auth = AuthenticatedTokenContext(AuthMarker, TokenRole.EnvironmentAgent, FixtureEnv)
-    val hub = EnvironmentConnectionHub(
-        PostgresDeviceTokenStore(database, clock = clock),
+    val socketStore = PostgresDeviceTokenStore(database, clock = clock)
+    socketStore.upsertEnvironment(FixtureEnv, "ACP fixture", OsPlatform.Linux, "fixture-host")
+    val issued = socketStore.createToken("ACP fixture", TokenRole.EnvironmentAgent, FixtureEnv)
+    val auth = checkNotNull(socketStore.verifyTokenContext(issued.plaintextToken))
+    withIsolatedRedisNamespacesOnHeldSlot(prefix = "acp") { redis, namespaces ->
+    openCloudSharedRedis().use { workerRedis ->
+    workerRedis.withBorrowedRedis { borrowed ->
+    fun replica(client: SharedRedisClient, replicaId: String, store: PostgresDeviceTokenStore) = EnvironmentConnectionHub(
+        store,
         config = EnvironmentHubConfig(heartbeatIntervalMillis = 50, deadTimeoutMillis = 10_000),
         clock = clock,
+        backendUrlProvider = { "https://backend.invalid" },
+        redis = client, bus = client.bus, namespace = namespaces.turnKeyPrefix, replicaId = replicaId,
+        agentCliRegistry = AgentCliCredentialRegistry(client, namespaces.turnKeyPrefix, replicaId),
     )
+    val hub = replica(redis, "socket", socketStore)
+    val worker = replica(borrowed, "worker", PostgresDeviceTokenStore(database, clock = clock))
+    try {
     testApplication {
         application {
             install(ServerWebSockets)
@@ -455,9 +574,17 @@ private suspend fun withBridgePeer(
                 )))
                 val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()
                 hub.environments.first { it.singleOrNull()?.status == EnvironmentStatus.Online }
-                BridgePeer(this@webSocket, hub, welcome.connectionGeneration, clock).block()
+                worker.refreshEnvironments()
+                BridgePeer(this@webSocket, hub, worker, welcome.connectionGeneration, clock).block()
             }
         }
+    }
+    } finally {
+        worker.closeAll()
+        hub.closeAll()
+    }
+    }
+    }
     }
 }
 
@@ -469,10 +596,11 @@ private class FixtureClock : Clock {
 private class BridgePeer(
     val socket: DefaultClientWebSocketSession,
     val hub: EnvironmentConnectionHub,
+    val worker: EnvironmentConnectionHub,
     val generation: ConnectionGeneration,
     val clock: FixtureClock,
 ) {
-    val provider = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = hub))
+    val provider = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = worker))
 
     suspend fun send(frame: EnvironmentControlFrame) {
         socket.send(Frame.Text(EnvironmentControlJson.encodeToString(frame)))
@@ -480,18 +608,49 @@ private class BridgePeer(
 
     suspend inline fun <reified T : EnvironmentControlFrame> receive(): T = socket.receiveControl<T>()
 
-    suspend fun openBridge(): EnvironmentAcpTransport = coroutineScope {
+    suspend fun rpc(bridge: RedisAcpTransport, method: String): JsonObject {
+        for (frame in socket.incoming) {
+            if (frame !is Frame.Binary) continue
+            val decoded = assertIs<AcpBinaryFrameDecodeResult.Valid>(decodeAcpBinaryFrame(frame.data)).frame
+            assertEquals(bridge.bridgeId, decoded.bridgeId)
+            assertEquals(generation, decoded.generation)
+            val bytes = when (decoded.encoding) {
+                AcpBinaryEncoding.Identity -> decoded.payload
+                AcpBinaryEncoding.Zlib -> decompressBlock(decoded.payload, ZlibFormat.Zlib, MaxChunk)
+            }
+            val request = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+            assertEquals(method, request["method"]?.jsonPrimitive?.content)
+            return request
+        }
+        fail("Socket closed before $method")
+    }
+
+    suspend fun openBridge(): RedisAcpTransport = coroutineScope {
         val pending = async { provider.openTransport(FixtureEnv.value, "fixture", emptyList(), null) }
         val request = receive<EnvironmentControlFrame.AcpBridgeOpen>()
         send(EnvironmentControlFrame.AcpBridgeStatePush(generation, request.bridgeId, AcpBridgeState.Ready))
         val (openedGeneration, opened) = pending.await()
-        val transport = assertIs<EnvironmentAcpTransport>(opened)
+        val transport = assertIs<RedisAcpTransport>(opened)
         assertEquals(generation.value, openedGeneration)
         assertEquals(request.bridgeId, transport.bridgeId)
         transport
     }
 
-    fun buildBinaryChunk(bridge: EnvironmentAcpTransport, bytes: ByteArray): ByteArray {
+    // Pace the synthetic WS producer against actual Redis acceptance, not elapsed time.
+    // Beyond the first window this cannot advance unless partial lines return credit.
+    suspend fun awaitChunks(bridge: RedisAcpTransport, count: Int) {
+        val key = "${hub.namespace}:bytes:acp:${bridge.bridgeId}:d2c"
+        val commands = hub.redis.connectStrings().async()
+        while (true) {
+            val values = commands.hmget(key, "seq", "bytes").awaitRedisCancellable()
+            assertTrue(bridge.isOpen)
+            assertTrue(values[1].value.toInt() <= RedisBoundedByteStream.WindowBytes)
+            if (values[0].value.toInt() >= count) return
+            delay(1)
+        }
+    }
+
+    fun buildBinaryChunk(bridge: RedisAcpTransport, bytes: ByteArray): ByteArray {
         val compressed = compressBlockIfBeneficial(bytes, ZlibFormat.Zlib)
         return encodeAcpBinaryFrame(
             generation = generation,
@@ -501,11 +660,11 @@ private class BridgePeer(
         )
     }
 
-    suspend fun chunk(bridge: EnvironmentAcpTransport, bytes: ByteArray) {
+    suspend fun chunk(bridge: RedisAcpTransport, bytes: ByteArray) {
         socket.send(Frame.Binary(fin = true, data = buildBinaryChunk(bridge, bytes)))
     }
 
-    suspend fun expectCloseFrame(bridge: EnvironmentAcpTransport) {
+    suspend fun expectCloseFrame(bridge: RedisAcpTransport) {
         val close = receive<EnvironmentControlFrame.AcpBridgeClose>()
         assertEquals(bridge.bridgeId, close.bridgeId)
         assertEquals(generation, close.generation)
@@ -531,7 +690,8 @@ private suspend inline fun <reified T : EnvironmentControlFrame> DefaultClientWe
     fail("Socket closed before ${T::class.simpleName}")
 }
 
-private suspend fun assertClosed(bridge: EnvironmentAcpTransport, initiator: String, reason: String) {
+private suspend fun assertClosed(bridge: RedisAcpTransport, initiator: String, reason: String) {
+    bridge.closed.await()
     assertFalse(bridge.isOpen)
     val failure = assertFailsWith<CancellationException> {
         bridge.incomingLines.collect { fail("A closed transport must not deliver queued data") }
@@ -584,9 +744,3 @@ private fun rpcLine(id: Int, bytesWithNewline: Int): String {
 }
 
 private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
-
-// Informational only: whole test JVM, not a bridge allocator metric or a GC timing assertion.
-private fun usedHeapAfterGc(): Long {
-    System.gc()
-    return ManagementFactory.getMemoryMXBean().heapMemoryUsage.used
-}

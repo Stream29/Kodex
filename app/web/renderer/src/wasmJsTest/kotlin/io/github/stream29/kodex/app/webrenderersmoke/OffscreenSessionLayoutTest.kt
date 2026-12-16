@@ -4,12 +4,14 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.ScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
@@ -33,6 +35,10 @@ import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.AssistantMarkdownText
+import io.github.stream29.kodex.app.ui.compose.LocalMermaidCache
+import io.github.stream29.kodex.app.ui.compose.MermaidCache
+import io.github.stream29.kodex.app.ui.compose.MermaidPng
+import io.github.stream29.kodex.app.ui.compose.WorkspaceMarkdownPreview
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.WithWorkspaceConversationPreview
 import io.github.stream29.kodex.cli.settings.*
@@ -51,6 +57,43 @@ import kotlin.math.roundToInt
 import kotlin.test.*
 
 val offscreenSessionLayoutTest by testSuite {
+    test("Markdown preview defers distant diagrams and preserves the visible text when a preceding image loads") {
+        offscreenTest {
+            val loaded = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val scroll = ScrollState(0)
+            val requests = mutableListOf<String>()
+            val document = "```mermaid\ngraph LR\n```\n\nSpacer\n\nAnchor\n\n" +
+                "More text\n\n".repeat(65) + "```mermaid\ngraph TD\n```"
+            OffscreenScene.create(width = 320, height = 260) {
+                val scope = rememberCoroutineScope()
+                val cache = remember {
+                    MermaidCache(scope) { source, _, _ ->
+                        requests += source
+                        loaded.await()
+                        MermaidPng(ImageBitmap(32, 20), 600f, 400f, false)
+                    }
+                }
+                DisposableEffect(cache) { onDispose { cache.close() } }
+                CompositionLocalProvider(LocalMermaidCache provides cache) { WorkspaceMarkdownPreview(document, scroll) }
+            }.use { scene ->
+                scene.settle { requests.isNotEmpty() && scene.hasText("Anchor") }
+                fun anchor() = scene.text("Anchor").boundsInWindow.top
+                scroll.dispatchRawDelta(anchor() - 12f)
+                scene.settle { anchor() in 11f..13f }
+                val original = scroll.value
+                loaded.complete(Unit)
+                scene.settle("anchor restored") { scroll.value > original && anchor() in 11f..13f }
+                assertEquals(listOf("graph LR"), requests)
+                scroll.dispatchRawDelta(scroll.maxValue.toFloat())
+                scene.settle { requests.lastOrNull() == "graph TD" }
+                assertEquals(listOf("graph LR", "graph TD"), requests)
+                scroll.dispatchRawDelta(-scroll.maxValue.toFloat())
+                scene.settle { scene.hasDescription("Mermaid diagram") && scroll.value == 0 }
+                assertEquals(2, requests.size)
+            }
+        }
+    }
+
     test("workspace draws Files and Preview independently of tabs and raises Preview on a narrow screen") { runtimeScene { _, runtime, owner ->
         val firstAgent = pageAgent("workspace-a", runtime, owner)
         val secondAgent = pageAgent("workspace-b", runtime, owner)

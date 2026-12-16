@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import kotlinx.serialization.json.jsonArray
@@ -9,7 +10,9 @@ import kotlinx.serialization.json.jsonArray
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -37,8 +40,6 @@ import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.channels.Channel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -89,7 +90,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -193,18 +193,29 @@ private val Stage404TestShell = ResolvedShellSpec(
     baseLogin = true,
 )
 
+internal suspend fun <T> AgentCliCredentialRegistry.withTestCliToken(
+    host: AgentCliHostKey,
+    block: suspend (String) -> T,
+): T {
+    val credential = issue(host)
+    return try {
+        block(credential.plaintextToken)
+    } finally {
+        withContext(NonCancellable) { revokeByCredentialId(credential.credentialId) }
+    }
+}
+
 internal suspend fun withStage404LiveServerLease(
     adminPool: CloudPostgresAdminPool? = null,
     sharedRedis: CloudSharedRedisFixture? = null,
     postgres: Stage404PgEnv? = null,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     useRedisTurns: Boolean = false,
-    enableTurnWakeups: Boolean = false,
     enableReadOnlyPool: Boolean = true,
     protocolVersion: String = TestBusinessProtocolVersion,
     createClient: () -> OpenAiClient = {
         mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
         }
     },
     block: suspend (Stage404ServerContext) -> Unit,
@@ -226,19 +237,13 @@ internal suspend fun withStage404LiveServerLease(
         val sharedRedisClient = lease.redis
         val tempRoot = lease.tempDir
         val tokenStore = PostgresDeviceTokenStore(database)
-        val oauthHub = CloudOAuthCallbackHub()
         val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedisClient)
-        val wakeups = Channel<AgentId>(Channel.UNLIMITED)
-        val turnStore = if (useRedisTurns) {
-            RedisTurnStore(
-                client = sharedRedisClient,
-                keyPrefix = lease.turnKeyPrefix,
-                wakeupStreamKey = lease.wakeupStreamKey,
-                leaseTtlMs = 60_000,
-            )
-        } else {
-            InMemoryTurnStore(onWakeup = { wakeups.trySend(it) })
-        }
+        val turnStore = RedisTurnStore(
+            client = sharedRedisClient,
+            keyPrefix = lease.turnKeyPrefix,
+            wakeupStreamKey = lease.wakeupStreamKey,
+            leaseTtlMs = 60_000,
+        )
         val redisWakeups = if (useRedisTurns) {
             RedisTurnWakeups(
                 sharedClient = sharedRedisClient,
@@ -249,22 +254,18 @@ internal suspend fun withStage404LiveServerLease(
             null
         }
         try {
+            val settings = PostgresUnifiedSettingsPersistence(database, sharedRedisClient, lease.commandAdmissionNamespace)
             withBackendServicesWithPersistence(
-                home = Path(File(tempRoot, "home").absolutePath),
-                codexHome = Path(File(tempRoot, "codex").absolutePath),
-                agentsHome = Path(File(tempRoot, "agents").absolutePath),
                 defaults = defaultBackendSettings().copy(
                     sessionTitle = SessionTitleSettings(),
                     newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                 ),
                 providerRepository = cloudTestProviderRepository(),
                 createLoginClient = { StubOpenAiLoginClient },
-                createClient = { _ -> createClient() },
+                createClient = createClient,
                 turnStore = turnStore,
-                mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
-                openOAuthListener = { scope, target, candidates ->
-                    oauthHub.openListener(scope, target, candidates)
-                },
+                settingsPersistence = settings,
+                mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore, settings),
                 createPersistence = { owner, deps, admission ->
                     createPostgresBackendPersistence(
                         owner = owner,
@@ -287,20 +288,9 @@ internal suspend fun withStage404LiveServerLease(
                     database = database,
                     tokenStore = tokenStore,
                     services = services,
-                    oauthCallbackHub = oauthHub,
                     checkRedisReady = { sharedRedisClient.ping() },
-                    checkTurnWakeupWorkerReady = { true },
                     turnStore = turnStore,
-                    turnWakeupSource = redisWakeups?.asTurnWakeupSource() ?: if (enableTurnWakeups) object : TurnWakeupSource {
-                        override val isReady: Boolean = true
-
-                        override suspend fun consume(
-                            prefetch: Int,
-                            onWakeup: suspend (agentIdValue: String) -> Boolean,
-                        ) {
-                            for (agentId in wakeups) onWakeup(agentId.value.toString())
-                        }
-                    } else null,
+                    turnWakeupSource = redisWakeups?.asTurnWakeupSource(),
                     environmentBridge = environmentBridge,
                     sharedRedis = sharedRedisClient,
                 ) { handle ->
@@ -331,7 +321,6 @@ internal suspend fun withStage404LiveServerLease(
         } finally {
             withContext(NonCancellable) {
                 redisWakeups?.close()
-                wakeups.close()
                 turnStore.close()
             }
         }
@@ -341,7 +330,6 @@ internal suspend fun withStage404LiveServerLease(
 internal suspend fun withStage404LiveServer(
     env: Stage404PgEnv,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
-    useRedisTurns: Boolean = false,
     enableTurnWakeups: Boolean = false,
     protocolVersion: String = TestBusinessProtocolVersion,
     adminPool: CloudPostgresAdminPool? = null,
@@ -349,7 +337,7 @@ internal suspend fun withStage404LiveServer(
     enableReadOnlyPool: Boolean = true,
     createClient: () -> OpenAiClient = {
         mockOpenAiClient {
-            listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+            fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) }
         }
     },
     block: suspend (
@@ -367,8 +355,7 @@ internal suspend fun withStage404LiveServer(
         sharedRedis = sharedRedis,
         postgres = env,
         hubConfig = hubConfig,
-        useRedisTurns = useRedisTurns,
-        enableTurnWakeups = enableTurnWakeups,
+        useRedisTurns = enableTurnWakeups,
         enableReadOnlyPool = enableReadOnlyPool,
         protocolVersion = protocolVersion,
         createClient = createClient,
@@ -712,17 +699,13 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
 val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorageConcurrentCompartment }) {
     val adminPool = testFixture { openCloudPostgresAdminPool() } closeWith { closeAsync() }
     val sharedRedis = testFixture { openCloudSharedRedis() } closeWith { closeAsync() }
+    val dispatchModels = listOf(CloudTurnTestModel, OpenAiModelId("switched-model"), OpenAiModelId("peer-model"))
 
     suspend fun withLiveServer(
         hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
-        useRedisTurns: Boolean = false,
         enableTurnWakeups: Boolean = false,
         enableReadOnlyPool: Boolean = false,
-        createClient: () -> OpenAiClient = {
-            mockOpenAiClient {
-                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
-            }
-        },
+        createClient: () -> OpenAiClient = { mockCloudTurnClient(dispatchModels) },
         block: suspend (
             database: PostgresDatabase,
             tokenStore: PostgresDeviceTokenStore,
@@ -735,39 +718,49 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
     ) = withStage404LiveServer(
         env = adminPool().postgres,
         hubConfig = hubConfig,
-        useRedisTurns = useRedisTurns,
         enableTurnWakeups = enableTurnWakeups,
         adminPool = adminPool(),
         sharedRedis = sharedRedis(),
         enableReadOnlyPool = enableReadOnlyPool,
         createClient = createClient,
-        block = block,
-    )
+    ) { database, tokens, services, handle, http, baseHttp, baseWs ->
+        if (enableTurnWakeups) {
+            // The provider initially publishes its built-in fallback while the mock catalog loads.
+            services.global.getProviderCatalogsFlow().first { catalogs ->
+                val models = catalogs.singleOrNull()?.baseModels.orEmpty()
+                dispatchModels.all { expected -> models.any { it.slug == expected } }
+            }
+        }
+        block(database, tokens, services, handle, http, baseHttp, baseWs)
+    }
 
-    test("a connected daemon's invalid context root and 2 MiB cap remain explicit failures") {
+    test("a connected daemon reports invalid roots as failures and scan limits as partial results") {
         withTimeout(30.seconds) {
             withLiveServer { _, tokens, _, handle, http, baseHttp, _ ->
                 val id = EnvironmentId("context-error-daemon")
                 val token = tokens.createToken("context-error", TokenRole.EnvironmentAgent, id)
-                val errorsByPath = mapOf(
-                    "/invalid" to "Invalid context root",
-                    "/too-large" to "Encoded context scan exceeds the 2 MiB cap",
-                )
                 withTrackOneCloudTestDaemon(baseHttp, handle, id, token.plaintextToken, httpClient = http,
                     handleOperation = { operation ->
                         if (operation is EnvironmentOperation.ScanEnvironmentContext) {
-                            error(errorsByPath.getValue(operation.workingDirectory))
-                        }
-                        null
+                            if (operation.workingDirectory == "/invalid") error("Invalid context root")
+                            EnvironmentOperationResult.EnvironmentContextScanned(
+                                operation.workingDirectory,
+                                listOf(DiscoveredContextFile("/AGENTS.md", "user", "agents_md", "rules")),
+                                truncated = true,
+                            )
+                        } else null
                     },
                 ) {
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
-                    for ((cwd, expected) in errorsByPath) {
-                        val failure = assertFailsWith<IllegalStateException> {
-                            bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, cwd), AgentContextSourceSettings())
-                        }
-                        assertTrue(expected in failure.message.orEmpty(), failure.message)
+                    val failure = assertFailsWith<IllegalStateException> {
+                        bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, "/invalid"), AgentContextSourceSettings())
                     }
+                    assertTrue("Invalid context root" in failure.message.orEmpty(), failure.message)
+                    val partial = assertIs<RemoteContextScan.Available>(
+                        bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, "/limited"), AgentContextSourceSettings()),
+                    )
+                    assertTrue(partial.truncated)
+                    assertEquals("rules", partial.documents.single().content)
                 }
             }
         }
@@ -804,7 +797,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     },
                 ) {
                     val id = assertIs<SessionSpawnResult.Created>(
-                        services.global.spawnSession(SessionSpawnRequest(AgentCwd(a.value, "/start"))),
+                        services.global.spawnSession(SessionSpawnRequest(
+                            AgentCwd(a.value, "/start"),
+                            AgentProviderSelection.Responses(checkNotNull(services.providerStore.defaultLlmProviderId()), CloudTurnTestModel),
+                        )),
                     ).rootAgentId
                     val owner = services.sessionRepository.open(id)
                     val storage = assertIs<PostgresAgentStorage>(owner.storage)
@@ -820,7 +816,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         assertEquals(controls, turns.listControlsWithVersion(id))
                     }
                     suspend fun apply(cwd: String, expected: AgentCwd) {
-                        assertEquals(HttpStatusCode.Accepted, set(cwd).status)
+                        val reply = set(cwd)
+                        assertEquals(HttpStatusCode.Accepted, reply.status, reply.body)
                         while (storage.getWorkspace() != expected) delay(10.milliseconds)
                     }
                     val envAName = "Cloud test daemon ${a.value}"
@@ -901,7 +898,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         handleOperation = { op -> handleWsOp("B", op) },
                     ) {
                         withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
-                            val created = ports.global.spawnTestSession(sharedDir, a.value)
+                            val created = ports.global.spawnTestSession(
+                                sharedDir, a.value,
+                                AgentProviderSelection.Responses(checkNotNull(services.providerStore.defaultLlmProviderId()), CloudTurnTestModel),
+                            )
                             val initial = ports.agent.getWorkspace(created)
                             assertEquals(AgentCwd(a.value, sharedDir), initial)
 
@@ -949,22 +949,23 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
 
                             // Spawn on A while the root is on B; the token must bind to A, not the root's host.
                             val parentOwner = services.sessionRepository.open(created)
-                            val registry = checkNotNull(handle.agentCliRegistry)
+                            val registry = handle.environmentHub.agentCliRegistry
                             val turnStore = services.sessionRepository.turnStore
                             val parentLease = TurnLeaseId("workspace-spawn")
                             ports.turns.observeTurnState(created).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             turnStore.startTurn(created, parentLease)
-                            val parentToken = registry.issue(AgentCliHostKey(
-                                created, parentOwner.runtime.invocationId, b,
-                                checkNotNull(handle.environmentHub.activeGeneration(b)),
-                            ))
                             val spawned = try {
-                                TestCloudCliCommands(http, baseHttp, parentToken.plaintextToken).run(
-                                    "agent", "spawn", "--name", "worker", "--message", "child task",
-                                    "--cwd", "Cloud test daemon ${a.value}:$sharedDir",
-                                ).spawnedSubagent()
+                                val parentHost = AgentCliHostKey(
+                                    created, parentOwner.runtime.invocationId, b,
+                                    checkNotNull(handle.environmentHub.activeGeneration(b)),
+                                )
+                                registry.withTestCliToken(parentHost) { token ->
+                                    TestCloudCliCommands(http, baseHttp, token).run(
+                                        "agent", "spawn", "--name", "worker", "--message", "child task",
+                                        "--cwd", "Cloud test daemon ${a.value}:$sharedDir",
+                                    ).spawnedSubagent()
+                                }
                             } finally {
-                                registry.revokeByCredentialId(parentToken.credentialId)
                                 withContext(NonCancellable) { turnStore.releaseAndWake(created, parentLease) }
                             }
                             val childId = spawned.agentId
@@ -972,25 +973,25 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                             assertEquals(AgentCwd(a.value, sharedDir), childInitial)
                             ports.turns.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             val childOwner = checkNotNull(services.sessionRepository.openAgent(childId))
-                            fun host(environment: EnvironmentId) = AgentCliHostKey(
+                            suspend fun host(environment: EnvironmentId) = AgentCliHostKey(
                                 childId, childOwner.runtime.invocationId, environment,
                                 checkNotNull(handle.environmentHub.activeGeneration(environment)),
                             )
                             val childLease = TurnLeaseId("workspace-credential-check")
                             turnStore.startTurn(childId, childLease)
-                            val correct = registry.issue(host(a))
-                            val wrong = registry.issue(host(b))
                             try {
-                                withTestBearerBusiness(baseHttp, correct.plaintextToken) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
-                                withTestBearerBusiness(baseHttp, wrong.plaintextToken) {
-                                    assertEquals(BusinessErrorCode.UNAUTHENTICATED,
-                                        assertIs<BusinessCallFailure.Reported>(
-                                            assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
-                                        ).error.code)
+                                registry.withTestCliToken(host(a)) { correct ->
+                                    registry.withTestCliToken(host(b)) { wrong ->
+                                        withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
+                                        withTestBearerBusiness(baseHttp, wrong) {
+                                            assertEquals(BusinessErrorCode.UNAUTHENTICATED,
+                                                assertIs<BusinessCallFailure.Reported>(
+                                                    assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
+                                                ).error.code)
+                                        }
+                                    }
                                 }
                             } finally {
-                                registry.revokeByCredentialId(correct.credentialId)
-                                registry.revokeByCredentialId(wrong.credentialId)
                                 withContext(NonCancellable) { turnStore.releaseAndWake(childId, childLease) }
                             }
                             val childExec = assertIs<RemoteSpawnTerminalClient>(childOwner.runtime.spawnTerminalClient)
@@ -1032,13 +1033,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
         }
     }
 
-    test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
+    test("PG identity, startup gate, role-scoped token constraints, and environment revocation cascade") {
         withTimeout(60.seconds) {
-            withIsolatedCloudPostgresSchema(adminPool(), schemaPrefix = "stage404", enableReadOnlyPool = false) { database, _ ->
+            withIsolatedCloudStorage(adminPool(), sharedRedis(), prefix = "stage404") { lease ->
+                val database = lease.database
                 val store = PostgresDeviceTokenStore(database)
                 val firstId = store.getBackendInstanceId()
-                // Calling ensureCloudAuthSchema repeatedly preserves the immutable BackendInstanceId.
-                ensureCloudAuthSchema(database)
+                ensureKodexPostgresSchema(database)
                 assertEquals(firstId, store.getBackendInstanceId())
 
                 // Enforce role-to-environmentId binding invariants: EnvironmentAgent requires boundEnvironmentId;
@@ -1060,7 +1061,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     role = TokenRole.EnvironmentAgent,
                     boundEnvironmentId = envId,
                 )
-                val cliRegistry = AgentCliCredentialRegistry()
+                val replicaId = UUID.randomUUID().toString()
+                val cliRegistry = AgentCliCredentialRegistry(lease.redis, lease.commandAdmissionNamespace, replicaId)
                 val cliTok = cliRegistry.issue(
                     hostKey = AgentCliHostKey(
                         agentId = AgentId(77),
@@ -1103,6 +1105,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 assertTrue(revokedAgentCtx.revoked)
                 assertNull(store.verifyDeviceToken(agentTok.plaintextToken))
                 assertNull(store.verifyDeviceToken(cliTok.plaintextToken))
+                assertEquals(setOf(cliTok.credentialId), cliRegistry.revokeOwnedEphemeral(replicaId))
+                assertNull(cliRegistry.verify(cliTok.plaintextToken))
 
                 // Unrelated FrontendClient token remains unaffected.
                 val stillValidFe = store.verifyTokenContext(frontendTok.plaintextToken)
@@ -1110,7 +1114,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                 assertFalse(stillValidFe.revoked)
             }
 
-            // Also verify seamless upgrade of legacy cloud_device_tokens schema (missing role / bound_environment_id).
+            // A cloud-only legacy schema must not be mistaken for an empty database.
             withIsolatedPostgresSchema(adminPool(), schemaPrefix = "stage404_upgrade", enableReadOnlyPool = false) { db, _ ->
                 db.transaction {
                     exec(
@@ -1134,13 +1138,14 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         listOf(VarCharColumnType() to sha256Hex("kdx_legacy_secret")),
                     )
                 }
-                ensureCloudAuthSchema(db)
-                val upgradedStore = PostgresDeviceTokenStore(db)
-                val legacyCtx = upgradedStore.verifyTokenContext("kdx_legacy_secret")
-                assertNotNull(legacyCtx)
-                assertEquals(TokenRole.FrontendClient, legacyCtx.role)
-                assertNull(legacyCtx.boundEnvironmentId)
-                assertFalse(legacyCtx.revoked)
+                val error = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+                assertTrue("schema_version" in error.message.orEmpty())
+                db.transaction {
+                    assertEquals(true, exec("SELECT to_regclass('schema_version') IS NULL") { rs ->
+                        check(rs.next())
+                        rs.getBoolean(1)
+                    })
+                }
             }
         }
     }
@@ -1155,7 +1160,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     role = TokenRole.EnvironmentAgent,
                     boundEnvironmentId = envId,
                 )
-                val cliRegistry = requireNotNull(handle.agentCliRegistry)
+                val cliRegistry = handle.environmentHub.agentCliRegistry
                 val cliTok = cliRegistry.issue(
                     hostKey = AgentCliHostKey(
                         agentId = AgentId(1),
@@ -1245,7 +1250,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     setBody(buildJsonObject { put("token", frontendTok.plaintextToken) }.toString())
                 }
                 assertEquals(HttpStatusCode.OK, loginResp.status)
-                val cookiePair = loginResp.headers.getAll(HttpHeaders.SetCookie)!!.single().substringBefore(';')
+                val cookiePair = assertNotNull(loginResp.headers.getAll(HttpHeaders.SetCookie)).single().substringBefore(';')
                 val sessionResp = httpClient.get("$baseHttp/api/v1/auth/session") {
                     header(HttpHeaders.Cookie, cookiePair)
                 }
@@ -1518,7 +1523,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     terminalStore.createPendingRunning(
                         ref = termRef,
                         environmentId = envId,
-                        environmentName = "Dev Workstation",
                         agentId = liveAgentId,
                         name = "echo hello",
                         command = "echo hello",
@@ -1803,8 +1807,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     runCatching { ws2.close() }
                 }
 
-                // Wait briefly for G=2 cleanup before G=3
-                delay(100.milliseconds)
+                suspend fun awaitOffline() = withTimeout(5.seconds) {
+                    while (handle.environmentHub.activeGeneration(envId) != null) delay(10.milliseconds)
+                    assertNull(handle.environmentHub.activeGeneration(envId))
+                }
+                awaitOffline()
 
                 // C. Heartbeat timeout mid-call (deadTimeoutMillis = 400ms): Agent goes completely silent!
                 val (ws3, welcome3) = connectAgentAndWelcome(httpClient, baseWs, agentTok.plaintextToken, hello)
@@ -1825,7 +1832,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     assertEquals(ConnectionGeneration(3L), state3.generation)
                     assertEquals(DisconnectReason.HeartbeatTimeout, state3.reason)
                     assertTrue(state3.sideEffectsPossible)
-                    assertNull(handle.environmentHub.activeGeneration(envId))
+                    // Pending calls complete before the hub releases the generation in Redis.
+                    awaitOffline()
                 } finally {
                     runCatching { ws3.close() }
                 }
@@ -2447,9 +2455,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         )
                     }
 
-                    val cliRegistry = requireNotNull(handle.agentCliRegistry)
+                    val cliRegistry = handle.environmentHub.agentCliRegistry
                     val cliPlaintext = withTimeout(10.seconds) { observedFailedToken.await() }
-                    // While SpawnTerminal is active, the in-memory AgentCli credential is valid and NEVER creates PG rows!
+                    // Active terminal credentials are stored in Redis and never create PG rows.
                     val activeCli = cliRegistry.verify(cliPlaintext)
                     assertNotNull(activeCli)
                     assertEquals(AgentId(42), activeCli.hostKey.agentId)
@@ -2459,7 +2467,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     assertTrue(tokenStore.listTokens().none { it.role == TokenRole.AgentCli })
                     assertTrue(tokenStore.listTokens().any { it.tokenId == feTok.record.tokenId })
 
-                    // Failed SpawnTerminal -> finally block revokes the in-memory AgentCli credential immediately!
+                    // Failed SpawnTerminal revokes the AgentCli credential immediately.
                     releaseFailedExec.complete(Unit)
                     assertIs<RemoteCallState.FailedToolError>(withTimeout(10.seconds) { dispatchDeferred.await() })
                     assertNull(cliRegistry.verify(cliPlaintext))
@@ -2470,7 +2478,6 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                     terminalStore.createPendingRunning(
                         ref = bgRef,
                         environmentId = envId,
-                        environmentName = "Cleanup Worker",
                         agentId = AgentId(42),
                         name = "bg-daemon",
                         command = "bg-daemon",
@@ -2580,11 +2587,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
             try {
                 withTimeout(75.seconds) {
                     withLiveServer(
-                        useRedisTurns = true,
                         enableTurnWakeups = true,
                         createClient = {
-                            mockOpenAiClient {
-                                listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+                            mockCloudTurnClient(dispatchModels) {
                                 createResponse { request ->
                                     llmRequests.send(request)
                                     when (val index = callCounter.incrementAndGet()) {
@@ -2650,7 +2655,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { CloudStorage
                         ) {
                             try {
                                 withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
-                                    val agentId = ports.global.spawnTestSession(workDir.canonicalPath, envId.value)
+                                    val agentId = ports.global.spawnTestSession(
+                                        workDir.canonicalPath, envId.value,
+                                        AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
+                                    )
                                     val storage = PostgresAgentStorage(database, agentId)
                                     ports.turns.submit(
                                         agentId,

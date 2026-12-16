@@ -1,11 +1,11 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -14,7 +14,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.decodeToImageBitmap
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -24,6 +29,9 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import kotlin.io.encoding.Base64
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun WorkspacePreviewPane(
@@ -168,7 +176,7 @@ internal fun WorkspacePreviewPane(
                     verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Text(if (review != null) "Review details" else "Preview details", style = MaterialTheme.typography.titleSmall)
-                    SelectionContainer {
+                    KodexSelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             if (location != null) Text(location)
                             if (payload != null) {
@@ -189,7 +197,7 @@ internal fun WorkspacePreviewPane(
                             }
                         }
                     }
-                    CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End)) { Text("Close") }
+                    CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End).sceneFocusAnchor()) { Text("Close") }
                 }
             }
         }
@@ -261,6 +269,7 @@ private fun WorkspaceReviewSelector(
                         },
                         onClick = { expanded = false; onSelect(index) },
                         modifier = (if (isSelected) Modifier.background(colors.secondaryContainer, shape) else Modifier)
+                            .sceneFocusAnchor(expanded && isSelected)
                             .kodexFocusRing(shape).semantics { this.selected = isSelected },
                     )
                 }
@@ -287,9 +296,7 @@ private fun WorkspaceFileBody(
                 } else {
                     val text = payload.textContent
                     if (text == null) WorkspacePaneMessage("Text is unavailable.")
-                    else Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
-                        CompositionLocalProvider(LocalAssistantMarkdownRaw provides false) { AssistantMarkdownText(text) }
-                    }
+                    else key(text) { WorkspaceMarkdownPreview(text) }
                 }
                 WorkspaceFileKind.Html -> if (file.documentMode == DocumentPreviewMode.Raw) {
                     WorkspaceTextPreview(payload.textContent)
@@ -311,6 +318,75 @@ private fun WorkspaceFileBody(
 }
 
 @Composable
+internal fun WorkspaceMarkdownPreview(text: String, scroll: ScrollState = rememberScrollState()) {
+    val scope = rememberCoroutineScope()
+    val viewport = remember(scroll, scope, text) { MarkdownViewport(scroll, scope) }
+    DisposableEffect(viewport) { onDispose { viewport.close() } }
+    Box(Modifier.fillMaxSize().onGloballyPositioned { viewport.clip(it.boundsInWindow()) }) {
+        Box(Modifier.fillMaxSize().verticalScroll(scroll).padding(10.dp)) {
+            CompositionLocalProvider(LocalAssistantMarkdownRaw provides false, LocalMarkdownViewport provides viewport) {
+                AssistantMarkdownText(text)
+            }
+        }
+    }
+}
+
+internal val LocalMarkdownViewport = staticCompositionLocalOf<MarkdownViewport?> { null }
+
+internal class MarkdownDiagramPosition {
+    var visibility by mutableStateOf(MermaidVisibility.Outside)
+    var top = 0f
+    var height = 0
+    val bottom get() = top + height
+}
+
+internal fun mermaidVisibility(top: Float, bottom: Float, clip: Rect): MermaidVisibility = when {
+    clip.isEmpty || bottom <= clip.top - clip.height || top >= clip.bottom + clip.height -> MermaidVisibility.Outside
+    bottom <= clip.top || top >= clip.bottom -> MermaidVisibility.Nearby
+    else -> MermaidVisibility.Visible
+}
+
+internal class MarkdownViewport(private val scroll: ScrollState, private val scope: CoroutineScope) {
+    private var bounds = Rect.Zero
+    private val blocks = mutableSetOf<MarkdownDiagramPosition>()
+    private var correction: Job? = null
+
+    fun clip(rect: Rect) {
+        if (bounds == rect) return
+        bounds = rect
+        blocks.forEach { it.visibility = mermaidVisibility(it.top, it.bottom, bounds) }
+    }
+
+    fun beforeResize(block: MarkdownDiagramPosition) {
+        if (block !in blocks || block.bottom > bounds.top || correction?.isActive == true || scroll.isScrollInProgress) return
+        // A visible diagram has a stable leading edge. For ordinary Markdown, the
+        // preceding diagram's trailing edge locates the same point in the text.
+        val first = blocks.filter { it.visibility == MermaidVisibility.Visible }.minByOrNull { it.top }
+        val anchor = first ?: blocks.filter { it.bottom <= bounds.top }.maxByOrNull { it.bottom } ?: return
+        fun offset() = if (first == null) anchor.bottom else anchor.top
+        val before = offset()
+        val origin = scroll.value
+        val clip = bounds
+        correction = scope.launch {
+            withFrameNanos { }
+            if (anchor in blocks && bounds == clip && scroll.value == origin && !scroll.isScrollInProgress) {
+                scroll.dispatchRawDelta(offset() - before)
+            }
+        }
+    }
+
+    fun position(block: MarkdownDiagramPosition, coordinates: LayoutCoordinates) {
+        blocks.add(block)
+        block.top = coordinates.positionInWindow().y
+        block.height = coordinates.size.height
+        block.visibility = mermaidVisibility(block.top, block.bottom, bounds)
+    }
+
+    fun remove(block: MarkdownDiagramPosition) { blocks.remove(block) }
+    fun close() { correction?.cancel() }
+}
+
+@Composable
 private fun WorkspaceTextPreview(text: String?) {
     if (text == null) WorkspacePaneMessage("Text is unavailable.")
     else if (text.isEmpty()) WorkspacePaneMessage("Empty file")
@@ -320,7 +396,7 @@ private fun WorkspaceTextPreview(text: String?) {
         Row(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
             Text(numbers, Modifier.padding(end = 10.dp), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Box(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                SelectionContainer { Text(text, style = style, softWrap = false) }
+                KodexSelectionContainer { Text(text, style = style, softWrap = false) }
             }
         }
     }

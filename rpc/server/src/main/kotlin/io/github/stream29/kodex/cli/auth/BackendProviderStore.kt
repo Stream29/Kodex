@@ -2,9 +2,13 @@
 
 package io.github.stream29.kodex.cli.auth
 
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.cli.sessiontitle.SessionTitleTarget
 import io.github.stream29.kodex.rpc.models.BackendSettings
 
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -18,7 +22,11 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.resolveModel
+import io.github.stream29.kodex.openai.builtInCatalog
+import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
@@ -32,8 +40,10 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.applyModelOverrides
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
@@ -47,6 +57,8 @@ import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.server.DefaultWebSearchModel
+import io.github.stream29.kodex.rpc.server.WebSearchTarget
 import io.github.stream29.kodex.rpc.server.globalRejection
 import io.github.stream29.kodex.rpc.server.credentialFailure
 import io.github.stream29.kodex.rpc.server.diagnostic
@@ -80,6 +92,8 @@ private val BackendSettings.preferredLlmProviderId: String?
     get() = (newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
 
 private val ProviderStoreLogger = KotlinLogging.logger {}
+// Alpha Search support is verified independently of membership in the Responses catalog.
+private val DeepSeekSearchModels = listOf(OpenAiModelId("deepseek-flash"), OpenAiModelId("deepseek-v4-pro"))
 internal const val DefaultChatGptBaseUrl: String = "https://chatgpt.com/backend-api/codex"
 internal const val DefaultChatGptAccountBaseUrl: String = "https://chatgpt.com/backend-api"
 
@@ -96,7 +110,6 @@ public class BackendProviderStore(
     private val clock: Clock = Clock.System,
     private val defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
     private val defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
-    private val fallbackAuthStateSink: MutableStateFlow<OpenAiAuthState>? = null,
     private val waitMaintenance: suspend () -> Unit = { delay(1.minutes) },
 ) : AutoCloseable {
     private val childScope = owner.supervisorChildScope()
@@ -120,7 +133,7 @@ public class BackendProviderStore(
         childScope.ownedMultiProviderModelCatalogManager(openAiClient)
 
     private class ManagedUsage(
-        val targetFlow: MutableStateFlow<ProviderTarget?>,
+        val targetFlow: MutableStateFlow<ProviderTarget>,
         val store: CodexAccountUsageStore,
     )
 
@@ -133,34 +146,9 @@ public class BackendProviderStore(
         syncFromRepository()
         reconcileSettingsReferences()
         childScope.launch {
-            combine(providers, catalogManager.snapshots) { summaries, snapshots ->
-                summaries.map { summary ->
-                    val snap = snapshots[summary.id]
-                    ProviderCatalogEntry(
-                        provider = summary,
-                        baseModels = snap?.models.orEmpty(),
-                        catalogStatus = snap?.status ?: ModelCatalogStatus(
-                            source = ModelCatalogSource.BuiltIn,
-                            modelCount = 0,
-                        ),
-                    )
-                }
-            }.collect { entries ->
-                mutableProviderCatalogs.value = entries
-                val preferredId = settingsStore.settings.value.preferredLlmProviderId
-                val chosen = preferredId?.let { id -> entries.firstOrNull { it.provider.id == id } }
-                    ?: entries.firstOrNull { ProviderCapability.Llm in it.provider.capabilities }
-                    ?: entries.firstOrNull()
-                if (chosen != null) {
-                    mutableDefaultModels.value = chosen.models
-                    mutableDefaultCatalogStatus.value = chosen.catalogStatus
-                } else {
-                    mutableDefaultModels.value = emptyList()
-                    mutableDefaultCatalogStatus.value = ModelCatalogStatus(
-                        source = ModelCatalogSource.BuiltIn,
-                        modelCount = 0,
-                    )
-                }
+            combine(catalogManager.snapshots, settingsStore.settings) { _, _ -> Unit }.collect {
+                // Re-read both sources under the same lock: a queued emission may predate a key rotation.
+                writes.withLock { publishCatalogsLocked() }
             }
         }
         childScope.launch {
@@ -181,26 +169,90 @@ public class BackendProviderStore(
 
     // --- Resolution for Execution, Tools & Titles ---
 
-    /** Resolves only the bound ID, even if another provider is available. */
-    public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = writes.withLock {
-        loadedRecords[providerId]?.toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+    private fun publishCatalogsLocked() {
+        val snapshots = catalogManager.snapshots.value
+        val entries = loadedRecords.values.map { record ->
+            val snapshot = snapshots[record.id]
+            val base = snapshot?.models ?: if (ProviderCapability.Llm in record.capabilities) {
+                enrichModelCatalog(
+                    record.protocol.responsesProtocol.builtInCatalog, record.extraModelIds,
+                    enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses,
+                )
+            } else emptyList()
+            ProviderCatalogEntry(
+                record.toSummary(), base,
+                snapshot?.status ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = base.size),
+            )
+        }
+        mutableProviderCatalogs.value = entries
+        val preferred = settingsStore.settings.value.preferredLlmProviderId
+        val llms = entries.filter { ProviderCapability.Llm in it.provider.capabilities }
+        val chosen = llms.firstOrNull { it.provider.id == preferred } ?: llms.firstOrNull()
+        mutableDefaultModels.value = chosen?.models.orEmpty()
+        mutableDefaultCatalogStatus.value = chosen?.catalogStatus
+            ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0)
     }
 
-    internal suspend fun resolveCreationLlmProviderId(providerId: String?): String? = writes.withLock {
+    /** Resolves only the bound ID, even if another provider is available. */
+    public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = writes.withLock {
+        val target = loadedRecords[providerId]?.toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+            ?: return@withLock null
+        val catalog = catalogManager.snapshots.value[providerId] ?: return@withLock null
+        target.copy(baseModels = catalog.models)
+    }
+
+    internal suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? = writes.withLock {
+        creationCatalog(providerId)
+    }
+
+    private fun creationCatalog(providerId: String?): ProviderCatalogEntry? {
         fun StoredProvider.isUsable(): Boolean =
             toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) != null
-        if (providerId != null) loadedRecords[providerId]?.takeIf { it.isUsable() }?.id
-        else loadedRecords.values.firstOrNull { it.isUsable() }?.id
+        val record = (if (providerId != null) loadedRecords[providerId]?.takeIf { it.isUsable() }
+            else loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null
+        val snapshot = catalogManager.snapshots.value[record.id] ?: return null
+        return ProviderCatalogEntry(record.toSummary(), snapshot.models, snapshot.status)
+    }
+
+    public suspend fun resolveResponses(
+        previous: AgentProviderConfig.Responses?,
+        patch: ExecutionConfigurationIntent.Patch.Responses,
+    ): AgentProviderConfig.Responses? = writes.withLock {
+        val old = previous?.toSelection()
+            ?: settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
+        val entry = creationCatalog(patch.providerId ?: old?.providerId) ?: return@withLock null
+        entry.chooseResponses(
+            old = old,
+            model = patch.model ?: previous?.takeIf { it.providerId == entry.provider.id }?.model,
+            reasoningEffort = patch.reasoningEffort,
+            serviceTier = patch.serviceTier,
+        )?.bind(entry.provider.id)
     }
 
     internal suspend fun resolveDefaultExecutionLlmProviderId(): String? =
-        resolveCreationLlmProviderId(settingsStore.settings.value.preferredLlmProviderId)
+        resolveCreationCatalog(settingsStore.settings.value.preferredLlmProviderId)?.provider?.id
 
-    public suspend fun resolveWebSearchTarget(): ProviderTarget? = writes.withLock {
+    internal suspend fun resolveWebSearchTarget(onIncompatible: (String) -> Nothing): WebSearchTarget? = writes.withLock {
         val id = settingsStore.settings.value.toolRouting.webSearchProviderId ?: return@withLock null
         val record = loadedRecords[id] ?: return@withLock null
         if (ProviderCapability.WebSearch !in record.capabilities) return@withLock null
-        record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+        val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) ?: return@withLock null
+        when (record.protocol) {
+            ProviderProtocol.ChatGptOAuth -> WebSearchTarget(target, DefaultWebSearchModel, ReasoningEffort.Medium)
+            ProviderProtocol.CodexApi -> null
+            ProviderProtocol.DeepSeekResponses -> {
+                val models = if (ProviderCapability.Llm in record.capabilities) {
+                    catalogManager.snapshots.value[id]?.models.orEmpty()
+                } else target.protocol.builtInCatalog
+                DeepSeekSearchModels.firstNotNullOfOrNull { model ->
+                    val row = exactModelOrNull(models, model) ?: return@firstNotNullOfOrNull null
+                    val effort = row.defaultReasoningLevel
+                    if (effort is ReasoningEffort.Known && effort in row.availableReasoningEfforts(target.protocol)) {
+                        WebSearchTarget(target, model, effort)
+                    } else null
+                } ?: onIncompatible("Web Search provider '$id' has no compatible model with a valid default reasoning effort.")
+            }
+        }
     }
 
     public suspend fun resolveImageTarget(): Pair<ProviderTarget, String?>? = writes.withLock {
@@ -211,11 +263,16 @@ public class BackendProviderStore(
         target to record.imageModel
     }
 
-    public suspend fun resolveSessionTitleTarget(): ProviderTarget? = writes.withLock {
-        val explicitId = settingsStore.settings.value.sessionTitle.providerId ?: return@withLock null
-        val record = loadedRecords[explicitId]?.takeIf { ProviderCapability.Llm in it.capabilities }
+    internal suspend fun resolveSessionTitleTarget(): SessionTitleTarget? = writes.withLock {
+        val title = settingsStore.settings.value.sessionTitle
+        val id = title.providerId ?: return@withLock null
+        val entry = creationCatalog(id) ?: return@withLock null
+        val selection = entry.chooseResponses(
+            model = title.model, reasoningEffort = title.reasoningEffort, forTitle = true,
+        ) ?: return@withLock null
+        val target = loadedRecords[id]?.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
             ?: return@withLock null
-        record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+        SessionTitleTarget(target, selection)
     }
 
     public suspend fun getProviderRecord(providerId: String): StoredProvider? = writes.withLock {
@@ -230,15 +287,43 @@ public class BackendProviderStore(
         loadedRecords.values.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
     }
 
-    internal suspend fun validateNewSessionProvider(settings: BackendSettings, acpService: AcpClientConfigService?) {
-        val acp = settings.newSession.providerConfig as? AgentProviderConfig.Acp ?: return
-        val config = acpService?.getClientConfig(acp.clientConfigId)
-        if (config == null || config.environmentId != settings.newSession.defaultEnvironmentId) {
-            throw globalRejection(
-                BusinessErrorCode.INVALID_SETTINGS,
-                "The default session environment must match the environment of ACP client profile '${acp.clientConfigId}'.",
-            )
+    internal suspend fun validateSettingsChange(
+        before: BackendSettings,
+        settings: BackendSettings,
+        acpService: AcpClientConfigService?,
+    ): BackendSettings {
+        val entries = providerCatalogs.value.associateBy { it.provider.id }
+        fun invalid(message: String): Nothing = throw globalRejection(BusinessErrorCode.INVALID_SETTINGS, message)
+        fun checkRoute(old: String?, id: String?, capability: ProviderCapability) {
+            if (old != id && id != null && entries[id]?.provider?.capabilities?.contains(capability) != true) {
+                invalid("Provider '$id' does not have $capability enabled.")
+            }
         }
+        checkRoute(before.toolRouting.webSearchProviderId, settings.toolRouting.webSearchProviderId, ProviderCapability.WebSearch)
+        checkRoute(before.toolRouting.imageProviderId, settings.toolRouting.imageProviderId, ProviderCapability.Image)
+        var selection = settings.newSession.providerConfig
+        val changed = selection != before.newSession.providerConfig
+        when (val candidate = selection) {
+            is AgentProviderConfig.Acp -> if (changed || settings.newSession.defaultEnvironmentId != before.newSession.defaultEnvironmentId) {
+                val config = acpService?.getClientConfig(candidate.clientConfigId)
+                if (config == null || config.environmentId != settings.newSession.defaultEnvironmentId) {
+                    invalid("The default session environment must match the environment of ACP client profile '${candidate.clientConfigId}'.")
+                }
+            }
+            is AgentProviderSelection.Responses -> if (changed && candidate.providerId != null) {
+                selection = entries[candidate.providerId]?.chooseResponses(
+                    model = candidate.model, reasoningEffort = candidate.reasoningEffort, serviceTier = candidate.serviceTier,
+                ) ?: invalid("Invalid new session provider, model, reasoning effort or service tier.")
+            }
+        }
+        val title = settings.sessionTitle
+        val normalizedTitle = if (title != before.sessionTitle && title.providerId != null) {
+            val choice = entries[title.providerId]?.chooseResponses(
+                model = title.model, reasoningEffort = title.reasoningEffort, forTitle = true,
+            ) ?: invalid("Invalid session title provider, model or reasoning effort.")
+            title.copy(reasoningEffort = choice.reasoningEffort)
+        } else title
+        return settings.copy(newSession = settings.newSession.copy(providerConfig = selection), sessionTitle = normalizedTitle)
     }
 
     public fun defaultOAuthProviderIdOrNull(): String? {
@@ -252,24 +337,14 @@ public class BackendProviderStore(
 
     public fun modelsForProvider(providerId: String?): List<ModelInfo> {
         val targetId = providerId ?: defaultCatalogProviderId() ?: return emptyList()
-        val summary = mutableProviders.value.firstOrNull { it.id == targetId }
-        val base = catalogManager.snapshots.value[targetId]?.models.orEmpty()
-        val rules = summary?.modelOverrides.orEmpty()
-        return base.map { applyModelOverrides(rules, it) }
+        return providerCatalogs.value.firstOrNull { it.provider.id == targetId }?.models.orEmpty()
     }
 
     public fun resolveModelInfo(providerId: String?, model: OpenAiModelId): ModelInfo {
         val targetId = providerId ?: defaultCatalogProviderId()
         if (targetId != null) {
-            val summary = mutableProviders.value.firstOrNull { it.id == targetId }
-            val rules = summary?.modelOverrides.orEmpty()
-            val baseModels = catalogManager.snapshots.value[targetId]?.models
-                ?: if (summary != null) {
-                    enrichModelCatalog(BuiltInModelCatalog, summary.extraModelIds, enrichWithBuiltIn = true)
-                } else {
-                    BuiltInModelCatalog
-                }
-            return resolveModelInfo(baseModels, model, rules)
+            return providerCatalogs.value.firstOrNull { it.provider.id == targetId }?.resolveModel(model)
+                ?: resolveModelInfo(emptyList(), model)
         }
         return resolveModelInfo(BuiltInModelCatalog, model)
     }
@@ -339,23 +414,20 @@ public class BackendProviderStore(
             is OpenAiOAuthTarget.Relogin -> repository.commitOAuthRelogin(target.credentialId, payload, now)
                 ?: throw IllegalStateException("The target OAuth provider no longer exists.")
         }
-        syncFromRepository()
-        bindEmptyDefaultsIfNeeded(committed)
-        if (target is OpenAiOAuthTarget.CreateNew) bindFirstTitleProvider(committed, hadAnyLlmBefore)
+        loadAndSyncProviders()
+        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
         committed
     }
 
     // --- CRUD & Connection Testing ---
 
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary = providerMutations.withLock {
+    public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary = providerMutations.withLock {
         childScope.ensureActive()
         val hadAnyLlmBefore = repository.hasLlmProvider()
-        val result = repository.upsertCodexApi(request, clock.now())
+        val result = repository.upsertApiKey(request, clock.now())
         val record = unwrapMutation(result, request.id ?: request.label)
-        syncFromRepository()
-        reconcileSettingsReferences()
-        bindEmptyDefaultsIfNeeded(record)
-        bindFirstTitleProvider(record, hadAnyLlmBefore)
+        loadAndSyncProviders()
+        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
         record.toSummary()
     }
 
@@ -364,9 +436,8 @@ public class BackendProviderStore(
         val hadAnyLlmBefore = repository.hasLlmProvider()
         val result = repository.updateProvider(request, clock.now())
         val record = unwrapMutation(result, request.id)
-        syncFromRepository()
-        reconcileSettingsReferences()
-        bindFirstTitleProvider(record, hadAnyLlmBefore)
+        loadAndSyncProviders()
+        reconcileSettingsReferences(bindFirstTitle = !hadAnyLlmBefore)
         record.toSummary()
     }
 
@@ -374,7 +445,7 @@ public class BackendProviderStore(
         childScope.ensureActive()
         if (providerId.isBlank()) return false
         val deleted = repository.delete(providerId)
-        syncFromRepository()
+        loadAndSyncProviders()
         reconcileSettingsReferences()
         deleted
     }
@@ -408,13 +479,6 @@ public class BackendProviderStore(
                     message = "Connected (${result.response.models.size} models).",
                 )
             }
-            OpenAiModelCatalogFetchResult.AuthUnavailable -> {
-                TestProviderConnectionResult(
-                    ok = false,
-                    latencyMs = started.elapsedNow().inWholeMilliseconds,
-                    message = "Authentication credentials are unavailable.",
-                )
-            }
             is OpenAiModelCatalogFetchResult.HttpFailure -> {
                 TestProviderConnectionResult(
                     ok = false,
@@ -431,7 +495,7 @@ public class BackendProviderStore(
                     latencyMs = started.elapsedNow().inWholeMilliseconds,
                     message = requireNotNull(providerDenial(
                         if (result.timedOut) "Connection timed out." else "Transport error contacting provider.",
-                        result.providerError?.httpStatus, result.providerError?.errorCode, result.providerError?.errorMessage, result.detail,
+                        null, null, null, result.detail,
                     ).message),
                 )
             }
@@ -447,16 +511,11 @@ public class BackendProviderStore(
 
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult {
         childScope.ensureActive()
-        val record = writes.withLock { loadedRecords[providerId] }
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
-        if (ProviderCapability.Llm !in record.capabilities) {
-            return ModelCatalogRefreshResult(
-                outcome = ModelCatalogRefreshOutcome.Unavailable,
-                status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0),
-            )
+        return catalogManager.refresh(providerId) ?: writes.withLock {
+            val entry = mutableProviderCatalogs.value.firstOrNull { it.provider.id == providerId }
+                ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+            ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Unavailable, status = entry.catalogStatus)
         }
-        return catalogManager.refresh(providerId)
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
     }
 
     // --- Per-Provider Account Usage ---
@@ -469,10 +528,11 @@ public class BackendProviderStore(
             ?: SettingsAccountUsageState.Unavailable
     }
 
-    public fun getAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> {
-        val managed = usageStores[providerId] ?: return flowOf(SettingsAccountUsageState.Unavailable)
-        return managed.store.state.map { it.toSettingsUsageState() }
-    }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    public fun getAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        providers.map { usageStores[providerId]?.store }.distinctUntilChanged().flatMapLatest { store ->
+            store?.state?.map { it.toSettingsUsageState() } ?: flowOf(SettingsAccountUsageState.Unavailable)
+        }
 
     public suspend fun refreshAccountUsage(providerId: String) {
         val record = writes.withLock { loadedRecords[providerId] }
@@ -500,28 +560,42 @@ public class BackendProviderStore(
     // --- Sync, OAuth Refresh & Settings Closure ---
 
     public suspend fun syncFromRepository() {
+        providerMutations.withLock { loadAndSyncProviders() }
+    }
+
+    // Hold providerMutations from the read through publication so an older sweep cannot undo a login.
+    private suspend fun loadAndSyncProviders(): List<StoredProvider> {
+        childScope.ensureActive()
         val rows = repository.listAll()
         val catalogConfigs = mutableListOf<ProviderCatalogConfig>()
         val removedUsageStores = mutableListOf<CodexAccountUsageStore>()
         writes.withLock {
+            childScope.ensureActive()
+            if (rows == loadedRecords.values.toList()) {
+                syncDefaultAuth()
+                return rows
+            }
             loadedRecords.clear()
             rows.forEach { loadedRecords[it.id] = it }
 
-            val activeIds = rows.mapTo(HashSet()) { it.id }
+            val targets = rows.associate { record ->
+                record.id to record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+            }
             for (existingId in usageStores.keys.toList()) {
-                if (existingId !in activeIds || loadedRecords[existingId]?.protocol != ProviderProtocol.ChatGptOAuth) {
+                if (targets[existingId] == null || loadedRecords[existingId]?.protocol != ProviderProtocol.ChatGptOAuth) {
                     usageStores.remove(existingId)?.store?.let(removedUsageStores::add)
                 }
             }
 
             for (record in rows) {
-                val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
+                val target = targets[record.id] ?: continue
                 if (ProviderCapability.Llm in record.capabilities) {
                     catalogConfigs += ProviderCatalogConfig(
                         providerId = record.id,
                         target = target,
                         extraModelIds = record.extraModelIds,
-                        enrichWithBuiltIn = true,
+                        enrichWithBuiltIn = record.protocol != ProviderProtocol.DeepSeekResponses,
+                        fallbackModels = record.protocol.responsesProtocol.builtInCatalog,
                     )
                 }
                 if (record.protocol == ProviderProtocol.ChatGptOAuth) {
@@ -535,19 +609,23 @@ public class BackendProviderStore(
                     }
                 }
             }
-            val preferredId = settingsStore.settings.value.preferredLlmProviderId
-            val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
-                ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
-            val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
-            mutableDefaultAuthState.value = nextAuthState
-            fallbackAuthStateSink?.value = nextAuthState
+            syncDefaultAuth()
             // Publish provider summaries only after usageStores and defaultAuthState are synchronized,
             // so eager collectors (e.g. providers.flatMapLatest { getAccountUsageFlow(...) }) never
             // observe a newly added OAuth provider before its usage store exists.
-            mutableProviders.value = rows.map(StoredProvider::toSummary)
+            catalogManager.syncProviders(catalogConfigs)
+            publishCatalogsLocked()
+            mutableProviders.value = mutableProviderCatalogs.value.map { it.provider }
         }
         removedUsageStores.forEach { runCatching { it.close() } }
-        catalogManager.syncProviders(catalogConfigs)
+        return rows
+    }
+
+    private fun syncDefaultAuth() {
+        val preferredId = settingsStore.settings.value.preferredLlmProviderId
+        val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
+            ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
+        mutableDefaultAuthState.value = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
     }
 
     /**
@@ -556,9 +634,10 @@ public class BackendProviderStore(
      * - Title provider ID -> `null` when deleted or LLM capability disabled
      * - Responses new-session provider ID -> first remaining LLM provider (or `null`)
      */
-    private suspend fun reconcileSettingsReferences() {
-        val snapshot = writes.withLock { loadedRecords.toMap() }
-        val firstLlmId = snapshot.values.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+    private suspend fun reconcileSettingsReferences(bindFirstTitle: Boolean = false) {
+        val entries = providerCatalogs.value
+        val snapshot = entries.associate { it.provider.id to it.provider }
+        val llms = entries.filter { ProviderCapability.Llm in it.provider.capabilities }
 
         settingsStore.update { current ->
             val validWebSearch = current.toolRouting.webSearchProviderId?.takeIf { id ->
@@ -569,12 +648,24 @@ public class BackendProviderStore(
             }
             val currentProvider = current.newSession.providerConfig
             val validNewSession = if (currentProvider is AgentProviderSelection.Responses) {
-                currentProvider.copy(providerId = currentProvider.providerId?.takeIf { id ->
-                    snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
-                } ?: firstLlmId)
+                val bound = llms.firstOrNull { it.provider.id == currentProvider.providerId }
+                bound?.chooseResponses(old = currentProvider)
+                    ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
+                    ?: currentProvider.copy(providerId = null)
             } else currentProvider
-            val validSessionTitle = current.sessionTitle.providerId?.takeIf { id ->
-                snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
+            val title = current.sessionTitle
+            val titleProvider = llms.firstOrNull { it.provider.id == title.providerId }
+            val validSessionTitle = when {
+                titleProvider != null -> title.copy(
+                    reasoningEffort = titleProvider.provider.protocol.responsesProtocol.normalizeEffort(title.reasoningEffort),
+                )
+                title.providerId == null && bindFirstTitle -> {
+                    val choice = llms.firstNotNullOfOrNull { it.chooseResponses(forTitle = true) }
+                    if (choice == null) title else title.copy(
+                        providerId = choice.providerId, model = choice.model, reasoningEffort = choice.reasoningEffort,
+                    )
+                }
+                else -> title.copy(providerId = null)
             }
 
             val next = current.copy(
@@ -583,45 +674,18 @@ public class BackendProviderStore(
                     imageProviderId = validImage,
                 ),
                 newSession = current.newSession.copy(providerConfig = validNewSession),
-                sessionTitle = current.sessionTitle.copy(providerId = validSessionTitle),
+                sessionTitle = validSessionTitle,
             )
             next
         }
     }
 
-    private suspend fun bindEmptyDefaultsIfNeeded(record: StoredProvider) {
-        settingsStore.update { current ->
-            val nextWebSearch = current.toolRouting.webSearchProviderId
-                ?: record.id.takeIf { ProviderCapability.WebSearch in record.capabilities }
-            val nextImage = current.toolRouting.imageProviderId
-                ?: record.id.takeIf { ProviderCapability.Image in record.capabilities }
-            val currentProvider = current.newSession.providerConfig
-            val nextNewSession = if (currentProvider is AgentProviderSelection.Responses && currentProvider.providerId == null &&
-                ProviderCapability.Llm in record.capabilities
-            ) currentProvider.copy(providerId = record.id) else currentProvider
-            current.copy(
-                toolRouting = current.toolRouting.copy(
-                    webSearchProviderId = nextWebSearch,
-                    imageProviderId = nextImage,
-                ),
-                newSession = current.newSession.copy(providerConfig = nextNewSession),
-            )
-        }
-    }
-
-    private suspend fun bindFirstTitleProvider(record: StoredProvider, hadAnyLlmBefore: Boolean) {
-        if (hadAnyLlmBefore || ProviderCapability.Llm !in record.capabilities) return
-        settingsStore.update { current ->
-            if (current.sessionTitle.providerId != null) current
-            else current.copy(sessionTitle = current.sessionTitle.copy(providerId = record.id))
-        }
-    }
-
     public suspend fun refreshAllDueOAuth() {
-        val rows = repository.listAll().filter { it.protocol == ProviderProtocol.ChatGptOAuth }
+        val rows = providerMutations.withLock { loadAndSyncProviders() }
         val now = clock.now()
         var mutated = false
         for (record in rows) {
+            if (record.protocol != ProviderProtocol.ChatGptOAuth) continue
             currentCoroutineContext().ensureActive()
             val tokens = record.tokens ?: continue
             val lastRefresh = record.lastRefreshAt ?: record.createdAt
@@ -721,7 +785,6 @@ public class BackendProviderStore(
 }
 
 private fun CodexAccountUsageState.toSettingsUsageState(): SettingsAccountUsageState = when (this) {
-    CodexAccountUsageState.Unavailable -> SettingsAccountUsageState.Unavailable
     is CodexAccountUsageState.Loading -> SettingsAccountUsageState.Loading(previous)
     is CodexAccountUsageState.Available -> SettingsAccountUsageState.Available(snapshot)
     is CodexAccountUsageState.Failed -> SettingsAccountUsageState.Failed(message, previous)

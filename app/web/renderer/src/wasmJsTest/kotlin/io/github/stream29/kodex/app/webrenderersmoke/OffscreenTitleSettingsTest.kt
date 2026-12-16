@@ -11,6 +11,7 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
@@ -22,42 +23,37 @@ val offscreenTitleSettingsTest by testSuite {
             scene.clickDescription("Title provider: Default")
             scene.settle { scene.hasDescription("Title provider: Disabled") }
             scene.clickDescription("Title provider: Disabled")
-            scene.settle { ports.providerWrites.size == 1 }
-            assertEquals(listOf<Pair<String?, String?>>("default-provider" to null), ports.providerWrites)
+            scene.settle { ports.writes.size == 1 }
+            assertEquals(ports.settings.value to ports.settings.value.copy(providerId = null), ports.writes.single())
             assertEquals("default-provider", ports.settings.value.providerId)
             ports.settings.value = ports.settings.value.copy(providerId = null)
             scene.settle { scene.hasDescription("Title provider: Disabled") }
             scene.clickDescription("Title model: compiled-title")
             assertFalse(scene.hasDescription("Title model: first"))
-            assertTrue(ports.modelWrites.isEmpty())
             child.setModel(OpenAiModelId("programmatic"))
-            assertEquals(listOf(OpenAiModelId("compiled-title") to OpenAiModelId("programmatic")), ports.modelWrites)
+            assertEquals(1, ports.writes.size)
             assertNull(ports.settings.value.providerId)
         }
     }
     test("title menus retain the stored model and custom reasoning without optimistic publication or hidden writes") {
         titleScene { ports, _, scene ->
-            assertTrue(ports.providerWrites.isEmpty() && ports.modelWrites.isEmpty() && ports.reasoningWrites.isEmpty())
+            assertTrue(ports.writes.isEmpty())
             scene.clickDescription("Title model: compiled-title")
             scene.settle { scene.hasDescription("Title model: first") }
             scene.clickDescription("Title model: first")
-            scene.settle { ports.modelWrites.size == 1 }
-            assertEquals(listOf(OpenAiModelId("compiled-title") to OpenAiModelId("first")), ports.modelWrites)
+            scene.settle { ports.writes.size == 1 }
+            val initial = ports.settings.value
+            assertEquals(initial to initial.copy(model = OpenAiModelId("first"), reasoningEffort = ReasoningEffort.Low), ports.writes.single())
             assertEquals(OpenAiModelId("compiled-title"), ports.settings.value.model)
             assertTrue(scene.hasDescription("Title model: compiled-title"))
             scene.clickDescription("Title reasoning: provider-effort")
             scene.settle { scene.hasDescription("Title reasoning: max") }
-            for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max")) {
-                assertTrue(scene.hasDescription("Title reasoning: $effort"))
-            }
+            assertTrue(scene.hasDescription("Title reasoning: low"))
+            assertFalse(scene.hasDescription("Title reasoning: auto"))
             scene.clickDescription("Title reasoning: max")
-            scene.settle { ports.reasoningWrites.size == 1 }
-            assertEquals<List<Pair<ReasoningEffort, ReasoningEffort>>>(
-                listOf(ReasoningEffort.Custom("provider-effort") to ReasoningEffort.Max), ports.reasoningWrites,
-            )
-            assertIs<ReasoningEffort.Custom>(ports.settings.value.reasoningEffort)
-            assertEquals(1, ports.modelWrites.size)
-            assertEquals(1, ports.reasoningWrites.size)
+            scene.settle { ports.writes.size == 2 }
+            assertEquals(initial to initial.copy(reasoningEffort = ReasoningEffort.Max), ports.writes.last())
+            assertEquals(initial, ports.settings.value)
             scene.frame()
         }
     }
@@ -101,22 +97,17 @@ internal class TitlePorts : SessionTitleSettingsDependencies {
                 compactionStrategy = ProviderCompactionStrategy.RemoteV2,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            baseModels = listOf(ModelInfo(OpenAiModelId("first"), "First")),
-            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 1),
+            baseModels = listOf("first", "compiled-title").map { id ->
+                ModelInfo(OpenAiModelId(id), id, ReasoningEffort.Low,
+                    listOf(ReasoningEffort.Low, ReasoningEffort.Max).map { ReasoningEffortPreset(it, it.wireName) })
+            },
+            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 2),
         ),
     ))
-    val providerWrites = mutableListOf<Pair<String?, String?>>()
-    val modelWrites = mutableListOf<Pair<OpenAiModelId, OpenAiModelId>>()
-    val reasoningWrites = mutableListOf<Pair<ReasoningEffort, ReasoningEffort>>()
+    val writes = mutableListOf<Pair<SessionTitleSettings, SessionTitleSettings>>()
     var dismissals = 0
-    override fun setProviderId(expected: String?, providerId: String?) {
-        providerWrites += expected to providerId
-    }
-    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) {
-        modelWrites += expected to model
-    }
-    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort) {
-        reasoningWrites += expected to reasoningEffort
+    override fun setSettings(expected: SessionTitleSettings, requested: SessionTitleSettings) {
+        writes += expected to requested
     }
     override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected title settings failure", failure) }
     override fun dismissFailure() { dismissals++ }

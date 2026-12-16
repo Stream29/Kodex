@@ -22,7 +22,7 @@ internal class CloudAccessOperationsImpl(
     private val passwordAuth: CloudPasswordAuth,
     private val rateLimitIp: String,
     private val onTokenRevoked: (String) -> Unit,
-    private val connectStore: CloudEnvironmentConnectStore = CloudEnvironmentConnectStore(null, tokenStore),
+    private val connectStore: CloudEnvironmentConnectStore,
     private val backendBaseUrl: String = "",
 ) : CloudAccessOperations {
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> = withContext(tokenStore.ioDispatcher) {

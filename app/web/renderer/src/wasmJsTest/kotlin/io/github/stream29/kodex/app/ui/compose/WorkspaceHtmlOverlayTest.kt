@@ -90,6 +90,8 @@ val workspaceHtmlOverlayTest by testSuite {
 
             waitForWidth(250)
             val frame = assertNotNull(findWorkspaceFrame(host))
+            val wrapper = frame.parentElement as HTMLElement
+            val pointerEvents = wrapper.style.getPropertyValue("pointer-events")
             val initialSource = assertNotNull(frame.getAttribute("src"))
             assertTrue(initialSource.startsWith("data:text/html;charset=utf-8;base64,"))
             assertEquals("allow-scripts", frame.getAttribute("sandbox"))
@@ -105,14 +107,23 @@ val workspaceHtmlOverlayTest by testSuite {
             await("script message after expansion") { messages.size >= 2 }
             assertEquals("workspace-overlay-test:null:2", messages.last())
 
+            frame.focus()
             visible = false
             await("hidden frame") { frame.style.visibility == "hidden" }
             assertEquals(-1, frame.tabIndex)
+            for (node in listOf(frame, wrapper)) {
+                assertEquals("none", node.style.getPropertyValue("pointer-events"))
+                assertEquals("true", node.getAttribute("aria-hidden"))
+            }
+            assertFalse(workspaceFrameFocused(frame))
             enlarged = false
             visible = true
             waitForWidth(250)
             assertSame(frame, findWorkspaceFrame(host))
             assertEquals(0, frame.tabIndex)
+            assertNull(frame.getAttribute("aria-hidden"))
+            assertNull(wrapper.getAttribute("aria-hidden"))
+            assertEquals(pointerEvents, wrapper.style.getPropertyValue("pointer-events"))
             requestWorkspaceFrameTestMessage(frame)
             await("script message after restore") { messages.size >= 3 }
             assertEquals("workspace-overlay-test:null:3", messages.last())
@@ -150,3 +161,6 @@ private fun workspaceFrameTestMessage(event: Event): String =
 
 private fun requestWorkspaceFrameTestMessage(frame: HTMLIFrameElement): Unit =
     js("frame.contentWindow.postMessage('report', '*')")
+
+private fun workspaceFrameFocused(frame: HTMLIFrameElement): Boolean =
+    js("frame.getRootNode().activeElement === frame")

@@ -35,7 +35,7 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
 
             val input = requests.single().input
             assertTrue(input.developerText().contains("<tool_cli_instructions>"))
-            assertTrue(input.developerText().contains("kodex ask (create | list | get)"))
+            assertContains(input.developerText(), "`kodex ask create`")
             assertTrue(input.contextText().contains("user instructions\n\nkodex instructions\n\n--- project-doc ---\n\nproject instructions"))
             assertEquals(user, input.last())
             assertEquals(listOf(StableUserMessage(user.content)), storage.groupAt(inputIndex))
@@ -58,7 +58,7 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
             request(prefix = prefix)
 
             fixture.writeUserAgentsMd("second instructions")
-            fixture.settings.value = ProjectionContextSettings(fixture.agentsHome, fixture.kodexHome)
+            fixture.settings.value = ProjectionContextSettings(AgentContextSourceSettings(codexHomeEnabled = false))
             val current = storage.getSettingsAt(storage.latestIndex())
             assertTrue(state.compareAndSetSettings(current, current.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
             assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(current.cwd.copy(path = updatedProject.toString()), current.runner.providerConfig), provider.switchCodec))
@@ -67,11 +67,11 @@ val agentContextProjectionTest by testSuite(compartment = { TestCompartment.Conc
             assertEquals(listOf(null, null), requests.map { it.previousResponseId })
             assertTrue(requests[0].input.contextText().contains("first instructions"))
             assertFalse(requests[0].input.contextText().contains("<shell>"))
-            assertTrue(requests[0].input.developerText().contains("kodex ask (create | list | get)"))
+            assertContains(requests[0].input.developerText(), "`kodex ask create`")
             assertTrue(requests[1].input.contextText().contains("second instructions"))
             assertTrue(requests[1].input.contextText().contains("updated project instructions"))
             assertFalse(requests[1].input.contextText().contains("<shell>"))
-            assertFalse(requests[1].input.developerText().contains("kodex ask (create | list | get)"))
+            assertFalse("kodex ask" in requests[1].input.developerText())
             assertEquals(visibleToolSpecs(), requests[0].tools)
             assertEquals(visibleToolSpecs(), requests[1].tools)
         }
@@ -163,11 +163,9 @@ private fun contextFixture(name: String): ContextFixture {
     val root = Path("/daemon-fixtures/$name")
     val agentsHome = Path(root, "agents-home")
     val kodexHome = Path(root, "kodex-home")
-    return ContextFixture(root, agentsHome, kodexHome, Path(root, "project"), MutableStateFlow(ProjectionContextSettings(agentsHome, kodexHome)))
+    return ContextFixture(root, agentsHome, kodexHome, Path(root, "project"), MutableStateFlow(ProjectionContextSettings()))
 }
 
 private data class ProjectionContextSettings(
-    override val agentsHome: Path, override val kodexHome: Path,
-    override val codexHome: Path = Path(kodexHome, "codex-home"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings

@@ -12,14 +12,14 @@ public val AgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNull
 
 public const val AgentSqlQueryModelVersion: Int = 2
 public const val AgentSqlInputBytes: Int = 64 * 1024
-public const val AgentSqlCellBytes: Int = 256 * 1024
 public const val AgentSqlResultBytes: Int = 1024 * 1024
+public const val AgentSqlCellBytes: Int = AgentSqlResultBytes
 public const val AgentSqlResultRows: Int = 1000
 public const val AgentSqlDeadlineMillis: Long = 1000
 
 @Serializable
 public enum class AgentSqlError {
-    INVALID_INPUT, DENIED, BUSY, TIMEOUT, VALUE_TOO_LARGE, UNAVAILABLE, QUERY_FAILED,
+    INVALID_INPUT, DENIED, TIMEOUT, VALUE_TOO_LARGE, UNAVAILABLE, QUERY_FAILED,
 }
 
 @Serializable
@@ -36,7 +36,7 @@ public data class AgentSqlQueryResult(
     public val rows: List<List<JsonElement>>? = null,
     public val truncated: Boolean? = null,
     public val error: AgentSqlDiagnostic? = null,
-    public val engine: String = "sqlite",
+    public val engine: String = "postgresql",
     @SerialName("query_model_version") public val queryModelVersion: Int = AgentSqlQueryModelVersion,
 ) {
     init {
@@ -51,7 +51,7 @@ public data class AgentSqlQueryResult(
 @Serializable
 public data class AgentSqlColumn(
     public val name: String,
-    public val sqliteType: String,
+    @SerialName("postgres_type") public val postgresType: String,
     public val nullable: Boolean,
 )
 
@@ -73,6 +73,6 @@ public data class AgentSqlSchemaResult(
     public val functions: List<String>,
     @SerialName("payload_paths") public val payloadPaths: Map<String, List<String>>,
     public val examples: List<AgentSqlExample>,
-    public val engine: String = "sqlite",
+    public val engine: String = "postgresql",
     @SerialName("query_model_version") public val queryModelVersion: Int = AgentSqlQueryModelVersion,
 )

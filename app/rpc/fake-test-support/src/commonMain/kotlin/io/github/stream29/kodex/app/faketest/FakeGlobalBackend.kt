@@ -7,8 +7,6 @@ import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.classifyAcpUsageEligibility
-import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
-import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -23,9 +21,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
@@ -42,7 +37,8 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
+import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -108,7 +104,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -361,6 +356,7 @@ internal class FakeGlobalBackend(
     }
 
     fun registerGlobalRoutes(routes: FakeBusinessRoutes, kernel: FakeAgentBackend) = with(routes) {
+        kernel.responsesCatalogs = { providerCatalogs(providersFlow.value) }
         kernel.defaultResponsesProviderId = {
             providersFlow.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
         }
@@ -398,12 +394,6 @@ internal class FakeGlobalBackend(
             }
             WorkspaceFileOpenLocalResult(started = false, message = "The test fixture does not launch a desktop application.")
         }
-        unary(G.evaluateContextPaths) { _, query ->
-            ContextPathEvaluation.Evaluated(
-                candidate = contextPathComparison(query.candidate),
-                originalPaths = query.originalPaths.map(::contextPathComparison),
-            )
-        }
 
         unary(G.getFrontendSettings) { _, _ -> frontendSettings.value }
         stream(G.getFrontendSettingsFlow) { _, _ -> frontendSettings }
@@ -414,7 +404,7 @@ internal class FakeGlobalBackend(
 
         unary(G.listProviders) { _, _ -> providersFlow.value }
         stream(G.getProvidersFlow) { _, _ -> providersFlow }
-        unary(G.upsertCodexApiProvider) { _, b -> upsertCodexApiProvider(b) }
+        unary(G.upsertApiKeyProvider) { _, b -> upsertApiKeyProvider(b) }
         unary(G.updateProvider) { _, b -> updateProvider(b) }
         unary(G.deleteProvider) { _, b ->
             providersFlow.getAndUpdate { list -> list.filterNot { it.id == b.providerId } }.any { it.id == b.providerId }
@@ -507,7 +497,6 @@ internal class FakeGlobalBackend(
             else AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.EnvironmentOffline)
         }
 
-    private fun contextPathComparison(path: String) = ContextPathComparison(path.trim().takeIf(String::isNotEmpty), false)
 
     private fun directoryFailure(environmentId: String): DirectoryQueryFailure? =
         when (environmentsFlow.value.firstOrNull { it.environmentId.value == environmentId }?.status) {
@@ -525,7 +514,7 @@ internal class FakeGlobalBackend(
             launchBase.isNotBlank() -> Path(Path(launchBase), raw)
             else -> return null
         }
-        return runCatching { SystemFileSystem.resolve(candidate) }.getOrElse { candidate }
+        return runCatching { fixtureDirectories.resolve(candidate) }.getOrElse { candidate }
     }
 
     internal fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
@@ -535,10 +524,10 @@ internal class FakeGlobalBackend(
         if (raw.isEmpty() || '\u0000' in raw) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         val path = resolvePath(raw, query.launchBaseDirectory)
             ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
-        if (SystemFileSystem.metadataOrNull(path)?.isDirectory == true) {
+        if (fixtureDirectories.isDirectory(path)) {
             return DirectoryValidationResult.Directory(path.toString())
         }
-        val parent = path.parent?.takeIf { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+        val parent = path.parent?.takeIf(fixtureDirectories::isDirectory)
         return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, parent?.toString())
     }
 
@@ -547,11 +536,10 @@ internal class FakeGlobalBackend(
         directoryFailure(envId)?.let { return DirectoryListResult.Failure(it) }
         val path = resolvePath(query.path.trim(), query.launchBaseDirectory)
             ?: return DirectoryListResult.Failure(DirectoryQueryFailure.InvalidPath)
-        if (SystemFileSystem.metadataOrNull(path)?.isDirectory != true) {
+        if (!fixtureDirectories.isDirectory(path)) {
             return DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory)
         }
-        val children = SystemFileSystem.list(path)
-            .filter { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+        val children = fixtureDirectories.listDirectories(path)
             .sortedBy { it.name }
             .map { BackendChildDirectory(it.toString(), it.name) }
         return DirectoryListResult.Directories(path.toString(), path.parent?.toString(), children)
@@ -560,15 +548,20 @@ internal class FakeGlobalBackend(
     private fun builtInCatalogStatus(modelCount: Int) = ModelCatalogStatus(ModelCatalogSource.BuiltIn, modelCount = modelCount)
 
     private fun providerCatalogs(providers: List<ProviderSummary>): List<ProviderCatalogEntry> = providers.map { provider ->
-        val availableModels = if (ProviderCapability.Llm in provider.capabilities) models else emptyList()
+        val availableModels = when {
+            ProviderCapability.Llm !in provider.capabilities -> emptyList()
+            provider.protocol == ProviderProtocol.DeepSeekResponses -> provider.protocol.responsesProtocol.builtInCatalog
+            else -> models
+        }
         ProviderCatalogEntry(provider, availableModels, builtInCatalogStatus(availableModels.size))
     }
 
-    private suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+    private suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
         registryMutex.withLock {
             val existing = request.id?.let { id -> providersFlow.value.firstOrNull { it.id == id } }
             if (request.id != null) {
                 if (existing == null) rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+                if (existing.protocol != request.protocol) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
                 if (existing.generation != request.expectedGeneration) {
                     rejectFakeRoute(BusinessErrorCode.PROVIDER_GENERATION_CONFLICT)
                 }
@@ -577,10 +570,10 @@ internal class FakeGlobalBackend(
             val summary = ProviderSummary(
                 id = id,
                 label = request.label,
-                protocol = ProviderProtocol.CodexApi,
+                protocol = request.protocol,
                 capabilities = request.capabilities,
                 compactionStrategy = request.compactionStrategy,
-                baseUrl = request.baseUrl,
+                baseUrl = request.resolvedBaseUrl,
                 apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" } ?: existing?.apiKeyMasked,
                 imageModel = request.imageModel,
                 extraModelIds = request.extraModelIds,
@@ -728,39 +721,13 @@ internal class FakeGlobalBackend(
                 .collect { emit(++nonce) }
         }
 
-        private suspend fun sessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = kernel.mutex.withLock {
-            rootEntriesLocked().filter { includeArchived || !it.lifecycle.isArchived }
-                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
-        }
-
-        private suspend fun rootEntriesLocked(): List<SessionCatalogEntry> = kernel.agents.values
-            .filter { it.agentId == it.rootAgentId }.map { kernel.catalogEntry(it) }
-
-        private suspend fun listSessionGroups(): List<SessionGroupSummary> = kernel.mutex.withLock {
-            rootEntriesLocked().groupBy { it.cwd }.map { (cwd, rows) ->
-                SessionGroupSummary(
-                    cwd = cwd,
-                    latestUpdatedAt = rows.mapNotNull { it.updatedAt }.maxOrNull(),
-                    hasRunning = rows.any { it.running },
-                    hasUnarchived = rows.any { !it.lifecycle.isArchived },
-                )
-            }
-        }
-
-        private suspend fun listSessionsInGroup(query: BusinessRequests.SessionGroupQuery): SessionGroupPage {
-            val cwd = AgentCwd(query.environmentId.trim(), requireNotNull(query.cwd))
-            val entries = sessionCatalog(query.includeArchived).filter { it.cwd == cwd }
-            val shown = query.limit?.takeIf { it >= 0 }?.let(entries::take) ?: entries
-            return SessionGroupPage(cwd, shown, entries.size - shown.size)
-        }
-
         private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = kernel.mutex.withLock { unifiedEntriesLocked() }
 
         private suspend fun unifiedEntriesLocked(): List<UnifiedSessionEntry> {
             val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
             val online = onlineEnvironmentIds()
-            return rootEntriesLocked().map { entry ->
-                val agent = kernel.agents.getValue(entry.rootAgentId)
+            return kernel.agents.values.filter { it.agentId == it.rootAgentId }.map { agent ->
+                val entry = kernel.catalogEntry(agent)
                 val acp = entry.providerConfig as? AgentProviderConfig.Acp
                 val frontier = agent.storage.currentFrontierKind()
                 val ask = agent.storage.hasPendingAsk()

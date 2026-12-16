@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.tool.imagegeneration
 
+import io.github.stream29.kodex.openai.ProviderTarget
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.ImageData
 import io.github.stream29.kodex.openai.ImageOutputFormat
@@ -21,7 +22,7 @@ import kotlin.test.assertTrue
 
 val imageGenerationToolClientTest by testSuite {
     test("too many referenced images fail before calling api") {
-        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient())
+        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient(), target = ProviderTarget("https://example.invalid", "test-token"))
 
         assertFailsWith<ImageGenerationToolException> {
             toolClient.generateToFile(
@@ -35,7 +36,7 @@ val imageGenerationToolClientTest by testSuite {
     }
 
     test("conversation image selection requires agent loop history") {
-        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient())
+        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient(), target = ProviderTarget("https://example.invalid", "test-token"))
 
         assertFailsWith<ImageGenerationToolException> {
             toolClient.generateToFile(
@@ -53,6 +54,7 @@ val imageGenerationToolClientTest by testSuite {
         val bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 1, 2, 3)
         try {
             val toolClient = ImageGenerationToolClient(
+                target = ProviderTarget("https://example.invalid", "test-token"),
                 client = mockOpenAiClient {
                     generateImage { request ->
                         assertEquals("draw", request.prompt)
@@ -85,6 +87,7 @@ val imageGenerationToolClientTest by testSuite {
         val refPng = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
         try {
             val toolClient = ImageGenerationToolClient(
+                target = ProviderTarget("https://example.invalid", "test-token"),
                 client = mockOpenAiClient {
                     generateImage { request ->
                         assertEquals(ImageOutputFormat.Gif, request.outputFormat)
@@ -149,7 +152,7 @@ val imageGenerationToolClientTest by testSuite {
     }
 
     test("out-of-range GIF options fail before calling api") {
-        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient())
+        val toolClient = ImageGenerationToolClient(client = mockOpenAiClient(), target = ProviderTarget("https://example.invalid", "test-token"))
         val invalidOptions = listOf(
             ImageGifOptions(frameCount = 1),
             ImageGifOptions(frameCount = 17),

@@ -29,8 +29,6 @@ import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
@@ -273,27 +271,9 @@ private suspend fun <R> assembleFrontendApplication(
             if (error !is AgentTimelineControlRejected) unhandledErrors.tryEmit(error.diagnostic())
         }
     }
-    val outages = RpcOutages()
-    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + outages + CoroutineExceptionHandler { _, error ->
+    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
         reportUnhandledError(error)
     })
-    supervisedScope.launch {
-        outages.incidents.collect { incidents ->
-            val message = incidents.values.takeIf { it.isNotEmpty() }?.joinToString(
-                separator = "\n\n",
-                prefix = "Backend updates interrupted. Reconnecting automatically.\n",
-            ) { incident ->
-                val stream = incident.stream
-                val error = incident.failure
-                val route = error.findBusinessCall()?.routeId?.let(diagnosticRoutes::get)
-                val heading = if (route != null && route.pathTemplate !in stream) {
-                    "$stream (${route.id} ${route.pathTemplate})"
-                } else stream
-                "$heading\n${error.diagnostic()}"
-            }
-            toasts.updatePersistent("rpc-stream-outage", message, FrontendToastSeverity.Warning)
-        }
-    }
     try {
         val binding = services.open(FrontendApplicationContext(
             supervisedScope, cwd, applicationWidth, backendUrl, reportUnhandledError,
@@ -368,6 +348,3 @@ private val ApplicationLogger = KotlinLogging.logger {}
 private fun Throwable.diagnostic(): String =
     if (this !is BusinessCallException && cause == null && suppressedExceptions.isEmpty()) message?.takeIf(String::isNotBlank) ?: toString()
     else frontendDiagnostic()
-
-private val diagnosticRoutes =
-    (GlobalBusinessRoutes.all + AgentBusinessRoutes.all + StatelessAgentRoutes.routes).associateBy { it.id }

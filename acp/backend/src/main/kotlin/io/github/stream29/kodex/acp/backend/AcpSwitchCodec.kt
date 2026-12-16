@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayInput
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayDecision
+import io.github.stream29.kodex.agentstate.contract.SwitchReplaySelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -46,10 +48,10 @@ public object AcpSwitchCodec : SwitchCodec {
         target: SwitchLlmRequest,
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
-    ): SwitchReplayRejection? =
+    ): SwitchReplayDecision =
         if (target.providerConfig is AgentProviderConfig.Acp) {
             // ACP reads Kodex history through the host CLI; it does not replay opaque provider items.
-            null
+            SwitchReplaySelection(replay.incremental != null)
         } else {
             SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
         }

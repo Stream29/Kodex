@@ -1041,12 +1041,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val historySignals = mutableListOf<Set<AgentCommitType>?>()
-            val groupSignals = mutableListOf<Set<AgentCwd>>()
+            var groupSignals = 0
             val storage = PostgresAgentStorage.open(
                 db,
                 AgentId(0),
                 onHistoryChanged = { historySignals += it },
-                onSessionGroupsChanged = { groupSignals += it },
+                onSessionGroupsChanged = { groupSignals++ },
             )
             fun hasPendingAskCol(): Boolean = db.transaction {
                 AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq 0 }
@@ -1063,13 +1063,13 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
 
             // Case 1: mixed SynchronousCli + SteerTurn retained -> sync cancelled, async kept, has_pending_ask stays true.
             historySignals.clear()
-            groupSignals.clear()
+            groupSignals = 0
             val rev1 = storage.revertTo(turn.revertClock, turn.turnClock, mixedBoundary)
             assertEquals(mixedBoundary + 1, rev1.headIndex)
             assertEquals(0, storage.currentMainTrackFrontier().mainTrackIndex)
             assertTrue(hasPendingAskCol())
             assertEquals(listOf<Set<AgentCommitType>?>(null), historySignals)
-            assertEquals(1, groupSignals.size)
+            assertEquals(1, groupSignals)
             val afterMixed = storage.getAskUsersAt(rev1.headIndex)
             assertEquals(AskUserCancellationReason.WaiterDisconnected, afterMixed.single { it.askId == syncAsk.askId }.cancelled?.reason)
             assertTrue(afterMixed.single { it.askId == asyncAsk.askId }.isPending)
@@ -1082,12 +1082,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(hasPendingAskCol())
             val syncOnlyHead = storage.currentHead()
             historySignals.clear()
-            groupSignals.clear()
+            groupSignals = 0
             val rev2 = storage.revertTo(syncOnlyHead.revertClock, turn.turnClock, syncOnlyHead.headIndex)
             assertEquals(syncOnlyHead.headIndex + 1, rev2.headIndex)
             assertFalse(hasPendingAskCol())
             assertEquals(listOf<Set<AgentCommitType>?>(null), historySignals)
-            assertEquals(1, groupSignals.size)
+            assertEquals(1, groupSignals)
             assertEquals(
                 AskUserCancellationReason.WaiterDisconnected,
                 storage.getAskUsersAt(rev2.headIndex).single { it.askId == syncOnly.askId }.cancelled?.reason,
@@ -1213,12 +1213,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val historySignals = mutableListOf<Set<AgentCommitType>?>()
-            val groupSignals = mutableListOf<Set<AgentCwd>>()
+            var groupSignals = 0
             val storage = PostgresAgentStorage.open(
                 db,
                 AgentId(0),
                 onHistoryChanged = { historySignals += it },
-                onSessionGroupsChanged = { groupSignals += it },
+                onSessionGroupsChanged = { groupSignals++ },
             )
             fun hasPendingAskCol(): Boolean = db.transaction {
                 AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq 0 }
@@ -1231,7 +1231,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(-1, storage.currentHead().headIndex)
             assertFalse(hasPendingAskCol())
             assertTrue(historySignals.isEmpty())
-            assertTrue(groupSignals.isEmpty())
+            assertEquals(0, groupSignals)
 
             // Initialized with AskUser succeeds and allocates AskId(1).
             val askSettings = pgSettings("ask-gate")
@@ -1246,7 +1246,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             storage.commit(askSettings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion))
             val before = storage.currentHead()
             historySignals.clear()
-            groupSignals.clear()
+            groupSignals = 0
             val disabledFailure = assertFailsWith<AskUserDisabledException> {
                 storage.createAskUser(questions, expectedRevertClock = before.revertClock)
             }
@@ -1255,7 +1255,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertFalse(hasPendingAskCol())
             assertEquals(listOf(first.askId), storage.getAskUsersAt(before.headIndex).map { it.askId })
             assertTrue(historySignals.isEmpty())
-            assertTrue(groupSignals.isEmpty())
+            assertEquals(0, groupSignals)
 
             // Re-enabling AskUser allocates AskId(2) (rejected attempt consumed no AskId).
             storage.commit(askSettings.copy(requestUserInputMode = RequestUserInputMode.AskUser))

@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Published snapshots and reset attempts are account-bound: switching accounts
  * must not expose the previous account's data or permit its attempt to be used
  * under the new account. This store owns its observation and refresh work, not
- * the injected authentication store or OpenAI client.
+ * the injected OpenAI client.
  */
 public interface CodexAccountUsageStore : AutoCloseable {
     /**
@@ -18,8 +18,7 @@ public interface CodexAccountUsageStore : AutoCloseable {
     public val state: StateFlow<CodexAccountUsageState>
 
     /**
-     * Reloads usage for the current account. Without authentication, publishes
-     * [CodexAccountUsageState.Unavailable]. While that account remains
+     * Reloads usage for the current account. While that account remains
      * current, publishes Loading and then Available or Failed; a
      * non-cancellation mandatory usage failure retains only a same-account
      * previous snapshot. A non-cancellation failure of an optional section
@@ -33,7 +32,7 @@ public interface CodexAccountUsageStore : AutoCloseable {
      * idempotency key. A blank [creditId] is treated as no selected credit.
      * Creating another attempt replaces the previous claimable attempt.
      *
-     * @throws IllegalStateException if no account is authenticated or the
+     * @throws IllegalStateException if the
      * current account has no available usage snapshot.
      */
     public suspend fun createResetAttempt(creditId: String? = null): CodexRateLimitResetAttempt
@@ -52,7 +51,7 @@ public interface CodexAccountUsageStore : AutoCloseable {
      * definitive outcome.
      *
      * @throws IllegalArgumentException if the attempt has a blank idempotency key.
-     * @throws IllegalStateException if no account is authenticated, the attempt
+     * @throws IllegalStateException if the attempt
      * does not belong to the current account, or no current usage snapshot exists.
      */
     public suspend fun consumeResetAttempt(
@@ -65,9 +64,6 @@ public interface CodexAccountUsageStore : AutoCloseable {
 
 /** Loading and operation state for the current Codex account usage snapshot. */
 public sealed interface CodexAccountUsageState {
-    /** Authentication cannot currently provide an account for usage requests. */
-    public data object Unavailable : CodexAccountUsageState
-
     /** A snapshot is being loaded; [previous] remains account-safe fallback data when present. */
     public data class Loading(
         public val previous: CodexAccountUsageSnapshot? = null,
@@ -98,7 +94,6 @@ public fun CodexAccountUsageState.snapshotOrNull(): CodexAccountUsageSnapshot? =
         is CodexAccountUsageState.Failed -> previous
         is CodexAccountUsageState.Loading -> previous
         is CodexAccountUsageState.Redeeming -> snapshot
-        is CodexAccountUsageState.Unavailable -> null
     }
 
 /**

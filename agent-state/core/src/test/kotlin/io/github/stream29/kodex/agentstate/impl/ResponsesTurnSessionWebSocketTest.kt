@@ -12,7 +12,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ResponsesProviderProtocol
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
@@ -37,7 +37,6 @@ import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiVerbosity
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -66,7 +65,6 @@ import io.github.stream29.kodex.openai.client.OpenAiCompressionEndpoint
 import io.github.stream29.kodex.openai.client.OpenAiRequestShape
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
@@ -214,7 +212,14 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         assertNull(extractStrictIncrementalDelta(listOf(ResponseItem.Other), emptyList(), listOf(ResponseItem.Other, d0)))
     }
 
-    test("mergeCompletedOutputs rejects index gaps, conflicts, unprojected items, and unencrypted reasoning for baseline") {
+    test("only wire-aligned outputs that survive storage replay qualify for a WS baseline") {
+        fun baseline(
+            done: Map<Long, ResponseItem>, completed: List<ResponseItem>, conflict: Boolean = false,
+        ): List<ResponseItem.HistoryItem>? {
+            val merged = io.github.stream29.kodex.openai.client.contract.mergeCompletedOutputs(done, completed, conflict)
+            val items = merged.output.filterIsInstance<ResponseItem.HistoryItem>()
+            return items.takeIf { merged.outputAligned && it.size == merged.output.size && it.canReplayWebSocketBaseline() }
+        }
         val msg = ResponseItem.Message(
             id = ResponseItemId("m1"),
             role = MessageRole.Assistant,
@@ -224,22 +229,19 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         val encryptedReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_1"), encryptedContent = "enc_ok")
         val plainReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_plain"), encryptedContent = null)
 
-        val aligned = mergeCompletedOutputs(mapOf(0L to encryptedReasoning, 1L to msg), listOf(encryptedReasoning, msg), false)
-        assertEquals(listOf(encryptedReasoning, msg), aligned.baselineItems)
-
-        val alignedFromDoneOnly = mergeCompletedOutputs(mapOf(0L to msg), emptyList(), false)
-        assertEquals(listOf(msg), alignedFromDoneOnly.baselineItems)
+        assertEquals(listOf(encryptedReasoning, msg), baseline(mapOf(0L to encryptedReasoning, 1L to msg), listOf(encryptedReasoning, msg)))
+        assertEquals(listOf(msg), baseline(mapOf(0L to msg), emptyList()))
 
         // Gap in done indices -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(1L to msg), emptyList(), false).baselineItems)
+        assertNull(baseline(mapOf(1L to msg), emptyList()))
         // Conflict between done and completed.output -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(0L to msg), listOf(msg.copy(id = ResponseItemId("m2"))), false).baselineItems)
+        assertNull(baseline(mapOf(0L to msg), listOf(msg.copy(id = ResponseItemId("m2")))))
         // Output conflict flag -> baseline discarded
-        assertNull(mergeCompletedOutputs(mapOf(0L to msg), listOf(msg), true).baselineItems)
+        assertNull(baseline(mapOf(0L to msg), listOf(msg), true))
         // Dropped non-HistoryItem -> baseline discarded
-        assertNull(mergeCompletedOutputs(emptyMap(), listOf(msg, ResponseItem.Other), false).baselineItems)
+        assertNull(baseline(emptyMap(), listOf(msg, ResponseItem.Other)))
         // Unencrypted reasoning (dropped by ModelHistoryProjection) -> baseline discarded
-        assertNull(mergeCompletedOutputs(emptyMap(), listOf(plainReasoning, msg), false).baselineItems)
+        assertNull(baseline(emptyMap(), listOf(plainReasoning, msg)))
     }
 }
 
@@ -305,7 +307,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             val observer = StateRecordingTransportObserver()
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -323,9 +324,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
 
@@ -415,7 +415,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -439,9 +438,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
 
@@ -524,7 +522,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -537,9 +534,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -589,7 +585,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -602,9 +597,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -654,7 +648,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -667,9 +660,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -709,7 +701,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -722,9 +713,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     val failAppend = AtomicBoolean(true)
@@ -771,7 +761,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val baseUrl = "${server.baseUrl}/backend-api/codex"
                 val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
                 OpenAiClient(
-                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                     config = OpenAiClientConfig(
                         baseUrl = baseUrl,
                         retry = noStateWsRetry,
@@ -784,9 +773,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                         ProviderExecutionTarget(
                             providerId = id,
-                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                            target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                             compactionMode = ResponsesCompactionMode.RemoteV2,
-                            protocol = ResponsesProviderProtocol.ChatGptOAuth,
                         )
                     }
                     TurnSessionTestHost(baseHost).use { host ->
@@ -812,7 +800,6 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
             val baseUrl = "${relayServer.baseUrl}/v1"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = null,
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -825,9 +812,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, chatGptAccountId = null),
+                        target = ProviderTarget(baseUrl, StateWsToken, protocol = OpenAiResponsesProtocol.CodexApi),
                         compactionMode = ResponsesCompactionMode.Disabled,
-                        protocol = ResponsesProviderProtocol.CodexApi,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->
@@ -858,16 +844,12 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 ctx.sendOutputItemDone(0, msg)
                 ctx.sendCompleted("resp_cmp_${ctx.requestIndex}", listOf(msg), endTurn = true)
             },
-            httpPostHandler = { _ ->
-                """data: {"type":"response.output_text.done","item_id":"sum_1","output_index":0,"content_index":0,"text":"Compacted summary"}""" + "\n\n" +
-                    """data: {"type":"response.completed","response":{"id":"resp_sum_1"}}""" + "\n\n"
-            },
+            httpResponseText = "Compacted summary",
         )
         try {
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -880,9 +862,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.LocalSummary(),
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->
@@ -900,6 +881,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     )
                     waitForStateCondition { server.activeSockets.get() == 0 }
                     assertEquals(1, server.httpPosts.size)
+                    val summary = storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>().single()
+                    assertEquals("Compacted summary", summary.summary)
 
                     baseHost.appendCommits(testUserMessage("after-compact"))
                     assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
@@ -932,18 +915,12 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     )
                 }
             },
-            httpPostHandler = { req ->
-                val text = req.body.decodeToString()
-                // Local summary request returns summary text
-                """data: {"type":"response.output_text.done","item_id":"sum_1","output_index":0,"content_index":0,"text":"Plaintext summary of window"}""" + "\n\n" +
-                    """data: {"type":"response.completed","response":{"id":"resp_sum_${text.length}"}}""" + "\n\n"
-            },
+            httpResponseText = "Plaintext summary of window",
         )
         try {
             val baseUrl = "${server.baseUrl}/backend-api/codex"
             val endpoint = OpenAiCompressionEndpoint.parseLoopbackHttp(baseUrl)
             OpenAiClient(
-                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState(StateWsToken, StateWsAccountId)),
                 config = OpenAiClientConfig(
                     baseUrl = baseUrl,
                     retry = noStateWsRetry,
@@ -959,9 +936,8 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                 val resolver: suspend (String) -> ProviderExecutionTarget = { id ->
                     ProviderExecutionTarget(
                         providerId = id,
-                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId),
+                        target = ProviderTarget(baseUrl, StateWsToken, StateWsAccountId, protocol = OpenAiResponsesProtocol.ChatGptOAuth),
                         compactionMode = ResponsesCompactionMode.RemoteV2,
-                        protocol = ResponsesProviderProtocol.ChatGptOAuth,
                     )
                 }
                 TurnSessionTestHost(baseHost).use { host ->
@@ -970,7 +946,9 @@ val responsesTurnSessionWebSocketTest by testSuite(compartment = { TestCompartme
                     assertEquals(RequestFinish.Continue, p1.requestLlm(host, ProviderTurn(), EmptyTestPrefixSource))
                     assertEquals(2, server.wsHandshakes.size, "Self-heal must close old socket and re-handshake")
                     assertEquals(1, server.httpPosts.size, "Self-heal runs 1 local summary HTTP call")
-                    assertEquals(1, storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>().size)
+                    val summaries = storage.recordsOf(AgentCommitType.SummaryCompaction).filterIsInstance<StableSummaryCompaction>()
+                    assertEquals(1, summaries.size)
+                    assertEquals("Plaintext summary of window", summaries.single().summary)
 
                     // Inject another encrypted compaction and construct a BRAND NEW ResponsesLlmProvider in the SAME Turn:
                     // Per-Turn self-heal latch must prevent a 2nd self-heal!
@@ -1117,18 +1095,20 @@ private class StateLoopbackServer(
         ctx.sendOutputItemDone(0, msg)
         ctx.sendCompleted("resp_ws_${ctx.requestIndex}", listOf(msg), endTurn = true)
     },
-    private val httpPostHandler: (StateCapturedHttpRequest) -> String = { _ ->
+    private val httpResponseText: String = "sse-ok",
+) : AutoCloseable {
+    private fun httpResponseBody(): String {
         val msg = ResponseItem.Message(
             id = ResponseItemId("msg_sse"),
             role = MessageRole.Assistant,
-            content = listOf(ContentItem.OutputText("sse-ok")),
+            content = listOf(ContentItem.OutputText(httpResponseText)),
             phase = MessagePhase.FinalAnswer,
         )
         val itemJson = OpenAiJsonCodec.encodeToString(ResponseItem.serializer(), msg)
-        """data: {"type":"response.output_item.done","output_index":0,"item":$itemJson}""" + "\n\n" +
+        return """data: {"type":"response.output_item.done","output_index":0,"item":$itemJson}""" + "\n\n" +
             """data: {"type":"response.completed","response":{"id":"resp_sse","end_turn":true,"output":[$itemJson]}}""" + "\n\n"
-    },
-) : AutoCloseable {
+    }
+
     private val serverSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     private val executor: ExecutorService = Executors.newCachedThreadPool()
     private val closed = AtomicBoolean(false)
@@ -1169,7 +1149,7 @@ private class StateLoopbackServer(
                 handleWsUpgrade(socket, req, input, output)
             } else {
                 httpPosts += req
-                val bodyBytes = httpPostHandler(req).encodeToByteArray()
+                val bodyBytes = httpResponseBody().encodeToByteArray()
                 val header = buildString {
                     append("HTTP/1.1 200 OK\r\n")
                     append("Content-Type: text/event-stream\r\n")

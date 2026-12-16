@@ -7,17 +7,14 @@ import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageUrl
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchRequest
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.ktor.http.ContentType
@@ -36,7 +33,6 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -205,11 +201,6 @@ val openAiProviderTargetRoutingTest by testSuite(compartment = { TestCompartment
             val defaultPort = defaultServer.engine.resolvedConnectors().single().port
             val relayPort = relayServer.engine.resolvedConnectors().single().port
 
-            // Even with an Unavailable default authStore, explicit ProviderTarget succeeds!
-            val unavailableAuthStore = object : OpenAiAuthStore {
-                override val state = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
-            }
-
             val relayApiKeyTarget = ProviderTarget(
                 baseUrl = "http://127.0.0.1:$relayPort/v1/",
                 bearerToken = "sk-relay-secret",
@@ -223,17 +214,12 @@ val openAiProviderTargetRoutingTest by testSuite(compartment = { TestCompartment
             )
 
             OpenAiClient(
-                authStore = unavailableAuthStore,
                 config = OpenAiClientConfig(
                     baseUrl = "http://127.0.0.1:$defaultPort",
                     accountBaseUrl = "http://127.0.0.1:$defaultPort",
                     retry = noRetryConfig,
                 ),
             ).use { client ->
-                // 1. Default target without auth fails cleanly as AuthUnavailable
-                assertEquals(OpenAiModelCatalogFetchResult.AuthUnavailable, client.fetchModelCatalog())
-
-                // 2. API-key relay fetchModelCatalog & listModels: routes to relay, omits ChatGPT-Account-Id & client_version
                 val fetched = assertIs<OpenAiModelCatalogFetchResult.Success>(
                     client.fetchModelCatalog(target = relayApiKeyTarget),
                 )
@@ -247,11 +233,6 @@ val openAiProviderTargetRoutingTest by testSuite(compartment = { TestCompartment
                 assertEquals("Bearer sk-relay-secret", catalogReq.authorization)
                 assertNull(catalogReq.chatGptAccountId)
                 assertNull(catalogReq.clientVersionQuery)
-
-                val listed = assertIs<OpenAiResult.Success<*>>(client.listModels(target = relayApiKeyTarget))
-                assertEquals(2, (listed.value as io.github.stream29.kodex.openai.ModelsResponse).models.size)
-                assertNull(requests.value.last().chatGptAccountId)
-                assertNull(requests.value.last().clientVersionQuery)
 
                 // 3. API-key relay Responses + remote compaction + images: routes to relay, no ChatGPT-Account-Id
                 val streamEvents = client.createResponse(
@@ -321,33 +302,16 @@ val openAiProviderTargetRoutingTest by testSuite(compartment = { TestCompartment
                 assertIs<OpenAiResult.Success<*>>(client.getCodexTokenUsageProfile(target = oauthAccountTarget))
                 assertEquals("/account-api/wham/profiles/me", requests.value.last().path)
 
-                val matchingAccount = OpenAiSubscriptionAuthState(
-                    accessToken = "oauth-jwt-1",
-                    accountId = "acct-oauth-99",
-                )
                 assertIs<OpenAiResult.Success<*>>(
                     client.consumeCodexRateLimitResetCredit(
                         request = CodexRateLimitResetConsumeRequest(redeemRequestId = "req-1"),
-                        expectedAccount = matchingAccount,
                         target = oauthAccountTarget,
                     ),
                 )
                 assertEquals("/account-api/wham/rate-limit-reset-credits/consume", requests.value.last().path)
 
-                // Mismatched expectedAccount rejected before request
-                assertFailsWith<IllegalStateException> {
-                    client.consumeCodexRateLimitResetCredit(
-                        request = CodexRateLimitResetConsumeRequest(redeemRequestId = "req-2"),
-                        expectedAccount = OpenAiSubscriptionAuthState(accessToken = "other-token", accountId = "acct-other"),
-                        target = oauthAccountTarget,
-                    )
-                }
-
-                // 5. Fallback to default server when target == null and default authStore is authenticated
-                unavailableAuthStore.state.value = OpenAiAuthState.Authenticated(
-                    OpenAiSubscriptionAuthState(accessToken = "default-tok", accountId = "default-acct"),
-                )
-                val defaultFetched = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog())
+                val defaultTarget = ProviderTarget("http://127.0.0.1:$defaultPort", "default-tok", "default-acct")
+                val defaultFetched = assertIs<OpenAiModelCatalogFetchResult.Success>(client.fetchModelCatalog(defaultTarget))
                 assertEquals(listOf(OpenAiModelId("default-model")), defaultFetched.response.models.map { it.slug })
                 val defaultReq = requests.value.last()
                 assertEquals("default", defaultReq.serverName)

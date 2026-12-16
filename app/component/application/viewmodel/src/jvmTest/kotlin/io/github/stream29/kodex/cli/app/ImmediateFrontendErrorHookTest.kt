@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
 import io.github.stream29.kodex.app.test.deleteTestDirectory
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -31,7 +32,8 @@ val immediateFrontendErrorHookTest by testSuite(compartment = { TestCompartment.
             val launch = Path(root, "frontend-launch")
             try {
                 Fs.createDirectories(launch)
-                val settings = UnifiedSettingsStore.open(root, defaultBackendSettings())
+                val persistence = InMemorySettingsPersistence()
+                val settings = UnifiedSettingsStore.open(persistence, defaultBackendSettings())
                 val before = settings.current.frontend
                 val hook = NotificationHook(
                     "capture-immediate",
@@ -42,8 +44,9 @@ val immediateFrontendErrorHookTest by testSuite(compartment = { TestCompartment.
                 assertTrue(settings.compareAndSetFrontend(before, before.copy(hooks = listOf(hook))))
                 val captured = CompletableDeferred<Pair<NotificationHook, String>>()
                 withKodexApplication(
-                    root, launch, Path(root, "codex"), Path(root, "agents"),
+                    root, launch,
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
+                    settingsPersistence = persistence,
                     onNotificationHook = { recordedHook, payloadJson -> captured.complete(recordedHook to payloadJson) },
                 ) { app ->
                     app.reportUnhandledError(IOException("first-warning"))

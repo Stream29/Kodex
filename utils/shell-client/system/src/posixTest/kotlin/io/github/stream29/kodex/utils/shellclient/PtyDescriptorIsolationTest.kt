@@ -9,9 +9,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import platform.posix.F_DUPFD
@@ -104,14 +104,16 @@ val ptyDescriptorIsolationTest by testSuite(compartment = { TestCompartment.Real
                     while ("ready" !in process.stdout.read(offset = 0uL).renderedBytes().decodeToString()) {
                         delay(10.milliseconds)
                     }
-                    coroutineScope {
+                    supervisorScope {
                         val sender = async(start = CoroutineStart.UNDISPATCHED) {
                             process.writeStdin("x".repeat(1_048_576))
                         }
                         delay(100.milliseconds)
                         assertFalse(sender.isCompleted)
                         process.close()
-                        assertFailsWith<CancellationException> { sender.await() }
+                        // Either the process job or the writer abort can wake the blocked send first.
+                        val failure = assertFailsWith<Exception> { sender.await() }
+                        if (failure !is CancellationException && failure !is ProcessStdinClosedException) throw failure
                         assertTrue(process.exitCode.await() != 0)
                         requireNotNull(process.scope.coroutineContext[Job]).join()
                     }

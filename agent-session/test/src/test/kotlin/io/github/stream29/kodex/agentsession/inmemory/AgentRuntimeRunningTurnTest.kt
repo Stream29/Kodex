@@ -147,6 +147,7 @@ val agentRuntimeRunningTurnTest by testSuite {
         val clientFailure = IllegalStateException("client close")
         testKodexAgentDependencies().use { base ->
             val dependencies = KodexAgentDependencies(
+                providerResolver = base.providerResolver,
                 client = object : OpenAiClient by base.client {
                     override fun close() { order += "client"; throw clientFailure }
                 },
@@ -247,6 +248,9 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val activeAtCompaction = CompletableDeferred<Unit>()
                 val finish = CompletableDeferred<Unit>()
                 val metadata = mutableListOf<String>()
+                // Leave room for the full first request; only reported usage should trigger compaction.
+                val settings = fixtureSettings().copy(autoCompactionTokenLimit = 50_000)
+                val usage = TokenUsage(60_000, 10, 60_010)
                 var requests = 0
                 testKodexAgentDependencies(mockOpenAiClient {
                     createRemoteCompactionV2Response { request ->
@@ -263,21 +267,22 @@ val agentRuntimeRunningTurnTest by testSuite {
                                 content = listOf(ContentItem.OutputText("working")),
                             )),
                             ResponsesStreamEvent.Completed(Response(
-                                id = "commentary", endTurn = false, usage = TokenUsage(80, 10, 90),
+                                id = "commentary", endTurn = false, usage = usage,
                             )),
                         ) else finalResponse("final")
                     }
                 }).use { dependencies ->
                     val repo = InMemoryKodexSessionRepository(dependencies)
-                    val id = repo.createInitialized(fixtureSettings().copy(autoCompactionTokenLimit = 20))
+                    val id = repo.createInitialized(settings)
                     val storage = checkNotNull(repo.storageOrNull(id))
                     if (preTurn) {
-                        storage.append(LlmRequestMeta.Usage(totalTokens = 90))
+                        storage.append(LlmRequestMeta.Usage(totalTokens = usage.totalTokens))
                     }
                     repo.enqueue(id, steer("continue"))
                     val turn = async { repo.drainControls(id) }
                     try {
                         activeAtCompaction.await()
+                        assertEquals(if (preTurn) 0 else 1, requests)
                         val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
                         assertEquals(storage.currentMainTrackFrontier().turnClock, active.turnClock)
                         assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }

@@ -57,6 +57,10 @@ public data class ModelInfo(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("effective_context_window_percent")
     public val effectiveContextWindowPercent: Long = DefaultEffectiveContextWindowPercent,
+    /** Independent output limit, not a reservation against [contextWindow]. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("max_output_tokens")
+    public val maxOutputTokens: Long? = null,
 )
 
 /** One server-advertised reasoning effort and its UI-facing description. */

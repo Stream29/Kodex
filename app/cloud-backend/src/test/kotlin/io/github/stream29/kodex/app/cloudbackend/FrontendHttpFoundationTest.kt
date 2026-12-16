@@ -21,7 +21,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
-import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -82,7 +82,6 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
@@ -394,8 +393,7 @@ val frontendHttpFoundationTest by testSuite(
     test("D1 real Redis expiry reaches end of age window, never extends on duplicate or resurrects") {
         withFixture { f ->
             HttpClient(CIO).use { client ->
-                f.redis.connectStrings().use { redis ->
-                    val commands = redis.async()
+                f.redis.connectStrings().async().let { commands ->
                     val time = commands.time().awaitRedisCancellable()
                     val now = time[0].toLong() * 1000 + time[1].toLong() / 1000
                     val nonce = newNonce(now - 115_000)
@@ -452,9 +450,8 @@ val frontendHttpFoundationTest by testSuite(
                 suspend fun delete(id: Long, n: String?) = f.http(client, path, HttpMethod.Post, bearer = cli,
                     commandNonce = n, json = body(BusinessRequests.DeleteSchedule.serializer(), BusinessRequests.DeleteSchedule(id)))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, delete(Long.MAX_VALUE, null))
-                f.redis.connectStrings().use { redis ->
-                    assertEquals(0L, redis.async().exists(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
-                }
+                val commands = f.redis.connectStrings().async()
+                assertEquals(0L, commands.exists(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
                 assertEquals("true", delete(other.scheduleId, nonce).bodyAsText())
                 assertTrue(f.schedules.list(AgentId(38)).isEmpty())
                 assertEquals("true", delete(own.scheduleId, newNonce()).bodyAsText())
@@ -520,7 +517,6 @@ val frontendHttpFoundationTest by testSuite(
         withTimeout(30.seconds) {
             withFixture(listen = false) { f ->
                 val now = Clock.System.now()
-                val oauth = CloudOAuthCallbackHub()
                 RedisTurnStore(
                     client = f.redis,
                     keyPrefix = f.namespaces.turnKeyPrefix,
@@ -528,13 +524,10 @@ val frontendHttpFoundationTest by testSuite(
                 ).use { turns ->
                     lateinit var persistence: BackendPersistence
                     withBackendServicesWithPersistence(
-                        home = Path(f.root.toString(), "schedule-home"),
-                        codexHome = Path(f.root.toString(), "schedule-codex"),
-                        agentsHome = Path(f.root.toString(), "schedule-agents"),
+                        settingsPersistence = PostgresUnifiedSettingsPersistence(f.database, f.redis, f.admissionNamespace),
                         clock = Clock.System,
                         turnStore = turns,
-                        createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
-                        openOAuthListener = { _, _, _ -> error("OAuth not used in the schedule test") },
+                        createClient = { mockOpenAiClient { fetchModelCatalog { OpenAiModelCatalogFetchResult.Success(ModelsResponse(emptyList())) } } },
                         createPersistence = { owner, deps, admission ->
                             createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }
                         },
@@ -551,7 +544,6 @@ val frontendHttpFoundationTest by testSuite(
                             database = f.database,
                             tokenStore = f.tokens,
                             services = services,
-                            oauthCallbackHub = oauth,
                             checkRedisReady = { f.redis.ping() },
                             enableTurnWakeupWorker = false,
                             enableTurnWatchdog = false,
@@ -651,9 +643,8 @@ val frontendHttpFoundationTest by testSuite(
                 f.dropAdmissionReceipt.set(true)
                 assertUnconfirmed(BusinessErrorCode.UNAVAILABLE, send(nonce))
                 assertEquals(1, f.droppedAdmissionReceipts.get())
-                f.redis.connectStrings().use { redis ->
-                    assertEquals("1", redis.async().get(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
-                }
+                val commands = f.redis.connectStrings().async()
+                assertEquals("1", commands.get(commandAdmissionKey(f.admissionNamespace, nonce)).awaitRedisCancellable())
                 assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, send(nonce))
                 f.redis.close()
                 assertUnconfirmed(BusinessErrorCode.UNAVAILABLE, send(newNonce()))
@@ -1081,7 +1072,7 @@ private fun FrontendHttpFixture.seedScheduleSessions() {
         val config = """'{"type":"responses","providerId":"test-provider","model":"test-model"}'::jsonb"""
         exec("INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config) " +
             "VALUES (37, 37, 'fixture', '/work', $config), (38, 38, 'fixture', '/work', $config)")
-        exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (37, 'fixture', '/work'), (38, 'fixture', '/work')")
+        exec("INSERT INTO sessions (root_agent_id) VALUES (37), (38)")
     }
 }
 private val spawnBody = body(SessionSpawnRequest.serializer(),

@@ -18,6 +18,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -26,7 +27,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.retainedByteCount
@@ -70,10 +71,10 @@ val environmentTerminalStoreUnitTest by testSuite(
 
     test("terminal snapshot reads retained running timeout and exited status") {
         withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_snap") { redis, namespaces ->
-            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix).use { store ->
+            EnvironmentTerminalStore(redis, redis.bus, namespace = namespaces.terminalKeyPrefix).use { store ->
                 val environment = EnvironmentId("snapshot-read")
                 val summary = store.createPendingRunning(
-                    environmentId = environment, environmentName = "fixture", command = "complete", cwd = "/work",
+                    environmentId = environment, command = "complete", cwd = "/work",
                 )
                 val startedAt = Clock.System.now()
                 val client = RemoteSpawnTerminalClient(
@@ -99,13 +100,12 @@ val environmentTerminalStoreUnitTest by testSuite(
 
     test("EnvironmentTerminalStore handles ordered HTTP UTF-8 output, follow, observation, quota, and kill tombstone in Redis") {
         withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_unit") { redis, namespaces ->
-            EnvironmentTerminalStore(redis, keyPrefix = namespaces.terminalKeyPrefix, maxRetainedBytes = 32).use { store ->
+            EnvironmentTerminalStore(redis, redis.bus, namespace = namespaces.terminalKeyPrefix, maxRetainedBytes = 32).use { store ->
                 val envId = EnvironmentId("env-unit")
                 val worldBytes = "世界!".encodeToByteArray()
 
                 val summary = store.createPendingRunning(
                     environmentId = envId,
-                    environmentName = "MacBook",
                     name = "Greet world",
                     command = "echo",
                     cwd = "/work",
@@ -153,7 +153,6 @@ val environmentTerminalStoreUnitTest by testSuite(
 
                 val overflow = store.createPendingRunning(
                     environmentId = envId,
-                    environmentName = "MacBook",
                     command = "big",
                     cwd = "/work",
                 )
@@ -166,8 +165,8 @@ val environmentTerminalStoreUnitTest by testSuite(
                 assertEquals("012", retained.head.decodeToString())
                 assertEquals("AIL", retained.tail.decodeToString())
 
-                val afterKill = assertNotNull(store.markKilled(overflow.ref))
-                assertEquals(TerminalLifecycle.Killed, afterKill.lifecycle)
+                assertTrue(store.markKilled(overflow.ref))
+                assertEquals(TerminalLifecycle.Killed, store.get(overflow.ref)?.lifecycle)
                 assertEquals(TerminalHttpReportResult.Gone, store.acceptHttpReport(overflow.ref, envId, 36uL, ByteArray(0), null))
                 assertTrue(store.observeList(envId, null).first().any { it.ref == overflow.ref })
             }
@@ -181,8 +180,8 @@ val environmentTerminalStoreUnitTest by testSuite(
                 val env = EnvironmentId("catalog")
                 val agentA = AgentId(1)
                 val agentB = AgentId(2)
-                EnvironmentTerminalStore(redis, keyPrefix = prefix).use { store ->
-                    RedisPubSubBus(redis).use { bus ->
+                EnvironmentTerminalStore(redis, redis.bus, namespace = prefix).use { store ->
+                    redis.bus.let { bus ->
                         bus.withSubscription("$prefix:changes:agent:${agentA.value}") { aChanges ->
                             bus.withSubscription("$prefix:changes:agent:${agentB.value}") { bChanges ->
                                 bus.withSubscription("$prefix:changes:env:${env.value}") { envChanges ->
@@ -195,7 +194,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                                             assertEquals(emptyList(), a.receive())
                                             assertEquals(emptyList(), b.receive())
                                             val terminal = store.createPendingRunning(
-                                                environmentId = env, environmentName = env.value, agentId = agentA,
+                                                environmentId = env, agentId = agentA,
                                                 command = "cat", cwd = "/work", notifyOnExit = false,
                                             )
                                             assertEquals(listOf(terminal), a.receive())
@@ -236,6 +235,27 @@ val environmentTerminalStoreUnitTest by testSuite(
         }
     }
 
+    test("an empty catalog recovers a missed first insert without another publication") {
+        withTimeout(5.seconds) {
+            withIsolatedRedisNamespaces(sharedRedis(), prefix = "term_missed_insert") { redis, namespaces ->
+                val prefix = namespaces.terminalKeyPrefix
+                val env = EnvironmentId("missed-insert")
+                val index = "$prefix:env:${env.value}:terminals"
+                val commands = redis.connectStrings().async()
+                EnvironmentTerminalStore(redis, redis.bus, prefix, emptyListRecheck = 200.milliseconds).use { store ->
+                    val terminal = store.createPendingRunning(environmentId = env, command = "cat", cwd = "/work")
+                    val score = checkNotNull(commands.zscore(index, terminal.ref.value).awaitRedisCancellable())
+                    commands.zrem(index, terminal.ref.value).awaitRedisCancellable()
+                    val snapshots = store.observeList(env).onEach { rows ->
+                        // Restore the real index entry without publishing a change after the empty snapshot.
+                        if (rows.isEmpty()) commands.zadd(index, score, terminal.ref.value).awaitRedisCancellable()
+                    }.take(2).toList()
+                    assertEquals(listOf(emptyList(), listOf(terminal)), snapshots)
+                }
+            }
+        }
+    }
+
     test("an empty catalog stays idle and both rolling lease and terminal retention expire without publications") {
         withTimeout(10.seconds) {
             withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_exp") { redis, namespaces ->
@@ -246,7 +266,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                     override fun now() = Clock.System.now().also { clockReads.incrementAndGet() }
                 }
                 EnvironmentTerminalStore(
-                    redis, keyPrefix = prefix, activeLease = 600.milliseconds,
+                    redis, redis.bus, namespace = prefix, activeLease = 600.milliseconds,
                     postTerminalRetention = 350.milliseconds, clock = clock,
                 ).use { store ->
                     val updates = Channel<List<EnvironmentTerminalSummary>>(Channel.UNLIMITED)
@@ -255,10 +275,10 @@ val environmentTerminalStoreUnitTest by testSuite(
                         assertEquals(emptyList(), updates.receive())
                         val idleReads = clockReads.get()
                         assertNull(withTimeoutOrNull(350.milliseconds) { updates.receive() })
-                        assertEquals(idleReads, clockReads.get(), "Empty observer must not read the catalog again")
+                        assertEquals(idleReads, clockReads.get(), "Empty observer must not poll before the low-frequency recheck")
                         for (exitCode in listOf(null, 7)) {
                             val summary = store.createPendingRunning(
-                                environmentId = env, environmentName = env.value, command = "cat", cwd = "/work",
+                                environmentId = env, command = "cat", cwd = "/work",
                                 ttlSeconds = 30L,
                             )
                             assertEquals(listOf(summary), updates.receive())
@@ -272,7 +292,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                             assertNull(store.get(summary.ref))
                         }
                     } finally {
-                        collector.cancelAndJoin()
+                        withTimeout(2.seconds) { collector.cancelAndJoin() }
                     }
                 }
             }
@@ -283,10 +303,10 @@ val environmentTerminalStoreUnitTest by testSuite(
         withTimeout(10.seconds) {
             withIsolatedRedisNamespaces(sharedRedis(), prefix = "env_term_cli") { redis, namespaces ->
                 EnvironmentTerminalStore(
-                    redis, keyPrefix = namespaces.terminalKeyPrefix, activeLease = 2.seconds,
+                    redis, redis.bus, namespace = namespaces.terminalKeyPrefix, activeLease = 2.seconds,
                 ).use { store ->
                     val env = EnvironmentId("cli")
-                    val terminal = store.createPendingRunning(environmentId = env, environmentName = env.value, command = "cat", cwd = "/work")
+                    val terminal = store.createPendingRunning(environmentId = env, command = "cat", cwd = "/work")
                     val rune = "界".encodeToByteArray()
                     assertIs<TerminalHttpReportResult.Accepted>(
                         store.acceptHttpReport(terminal.ref, env, 0uL, "hi-".encodeToByteArray() + rune.copyOfRange(0, 2), null),
@@ -296,7 +316,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                         registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds, draining = draining))
                     }
                     val initial = assertIs<CliResult.Stream>(
-                        firstEngine.execute(operatorContext(listOf("terminal", "read", "--follow", terminal.ref.value))),
+                        firstEngine.execute(operatorContext(listOf("terminal", "read", "--follow", "--", terminal.ref.value))),
                     )
                     val firstFrames = buildList {
                         initial.frames.collect { frame ->
@@ -326,9 +346,13 @@ val environmentTerminalStoreUnitTest by testSuite(
                     assertEquals(7, tail.exitCode)
                     assertEquals(CliStreamFrame.Exit(0), resumed.last())
 
-                    val expiring = store.createPendingRunning(environmentId = env, environmentName = env.value, command = "cat", cwd = "/work")
+                    // The CLI forwards positional arguments after "--", including dash-prefixed base64url IDs.
+                    val expiring = store.createPendingRunning(
+                        ref = EnvironmentTerminalRef("-AAAAAAAAAAAAAAAAAAAAA"),
+                        environmentId = env, command = "cat", cwd = "/work",
+                    )
                     val expired = assertIs<CliResult.Stream>(
-                        nextEngine.execute(operatorContext(listOf("terminal", "read", "--follow", expiring.ref.value))),
+                        nextEngine.execute(operatorContext(listOf("terminal", "read", "--follow", "--", expiring.ref.value))),
                     ).frames.toList()
                     assertEquals(listOf(CliStreamFrame.Stderr("SHELL_NOT_REGISTERED\n"), CliStreamFrame.Exit(1)), expired)
                 }
@@ -347,7 +371,7 @@ val environmentTerminalEndToEndTest by testSuite(
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture(
                 terminalStoreFactory = { redis, prefix ->
-                    EnvironmentTerminalStore(redis, keyPrefix = prefix, activeLease = 3.seconds)
+                    EnvironmentTerminalStore(redis, redis.bus, namespace = prefix, activeLease = 3.seconds)
                 },
                 adminPool = adminPool(),
                 sharedRedis = sharedRedis(),
@@ -356,7 +380,7 @@ val environmentTerminalEndToEndTest by testSuite(
                 val store = checkNotNull(terminalStoreOverride)
                 val env = EnvironmentId("g67")
                         suspend fun terminal() = store.createPendingRunning(
-                            environmentId = env, environmentName = env.value, command = "cat", cwd = "/work",
+                            environmentId = env, command = "cat", cwd = "/work",
                         ).ref
 
                         // Distinct four-byte sequences straddle both chunk boundaries and the overflow edges.
@@ -517,6 +541,18 @@ val environmentTerminalEndToEndTest by testSuite(
                                     }
                                 }
                                 assertEquals(deadline, reaped.single { it.ref == ttlSpawn.ref }.hardDeadlineAt)
+
+                                // The retained terminal must follow the catalog even without a terminal update.
+                                val renamed = withTimeout(5.seconds) {
+                                    g.listEnvironmentTerminalsFlow(envBeta.value).onEach { rows ->
+                                        if (rows.any { it.ref == interactive.ref && it.environmentName == "WinBox" }) {
+                                            g.renameEnvironment(envBeta, "Renamed WinBox")
+                                        }
+                                    }.first { rows -> rows.any { it.ref == interactive.ref && it.environmentName == "Renamed WinBox" } }
+                                }
+                                assertEquals(TerminalLifecycle.Exited(7), renamed.single { it.ref == interactive.ref }.lifecycle)
+                                assertEquals("Renamed WinBox", g.getEnvironmentTerminalDetails(interactive.ref).environmentName)
+                                assertTrue(g.listEnvironmentTerminals("Renamed WinBox").any { it.ref == interactive.ref })
 
                                 // 5. Running sleeper on MacBook can be killed offline via Redis tombstone
                                 g.spawnEnvironmentTerminal(

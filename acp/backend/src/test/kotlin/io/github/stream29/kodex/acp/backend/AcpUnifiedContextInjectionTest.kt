@@ -24,7 +24,6 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -646,8 +645,5 @@ class AcpUnifiedContextInjectionTest {
 }
 
 private data class TestAcpContextSettings(
-    override val agentsHome: Path = Path("/backend/agents"),
-    override val kodexHome: Path = Path("/backend/kodex"),
-    override val codexHome: Path = Path("/backend/codex"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings

@@ -23,6 +23,9 @@ val v9MigrationRoleTest by testSuite(compartment = { TestCompartment.RealTime })
 
                 val (retryCode, retryOutput) = db.runV9ToV10Psql(staging, readOnlyRole = "")
                 assertEquals(0, retryCode, retryOutput)
+                db.assertV10RejectedByStartup()
+                val (upgrade, result) = db.runV11Script(roRole = "")
+                assertEquals(0, upgrade, result)
                 requireKodexPostgresSchema(db)
             }
         }
@@ -90,6 +93,14 @@ val v9MigrationRoleTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertEquals(0, retryCode, retryOutput)
                 }
 
+                db.assertV10RejectedByStartup()
+                assertEquals(0L, db.scalarLongV10("SELECT has_table_privilege('$reader', 'cloud_openai_credentials', 'SELECT')::int"))
+                val (missingWriter, reason) = db.runV11Script(reader)
+                assertNotEquals(0, missingWriter, reason)
+                assertTrue("app_role" in reason, reason)
+                db.assertV10RejectedByStartup()
+                db.migrateToV11(reader, app)
+
                 assertEquals(
                     0L,
                     db.scalarLongV10(
@@ -120,7 +131,7 @@ val v9MigrationRoleTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertEquals(1L, db.scalarLongV10("SELECT * FROM agents"))
                     db.jdbcDataSource.connection.use { connection ->
                         connection.createStatement().use { statement ->
-                            for (relation in CorePrivateTables + "schema_version" + "cloud_openai_credentials" + sequences) {
+                            for (relation in CorePrivateTables + "schema_version" + sequences) {
                                 val failure = assertFailsWith<SQLException>(relation) {
                                     statement.executeQuery("SELECT * FROM ${quotePostgresIdentifier(relation)}").close()
                                 }

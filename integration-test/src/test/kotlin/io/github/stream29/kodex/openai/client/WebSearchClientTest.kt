@@ -21,7 +21,6 @@ private fun testSearchSessionId(): String =
 val openAiClientWebSearchTest by testSuite {
     testFixture {
         OpenAiClient(
-            authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
     } closeWith { close() } asParameterForEach {
@@ -32,7 +31,8 @@ val openAiClientWebSearchTest by testSuite {
             val result = try {
                 withContext(Dispatchers.Default) {
                     client.search(
-                        SearchRequest(
+                        target = kodexTarget(),
+                        request = SearchRequest(
                             id = testSearchSessionId(),
                             model = ResponsesTestModel,
                             commands = SearchCommands(searchQuery = listOf(SearchQuery("OpenAI Codex"))),

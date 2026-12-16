@@ -6,13 +6,9 @@ import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
-import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.security.MessageDigest
-import java.util.HexFormat
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 internal const val CommandAdmissionRedisRoot = "kodex:frontend-command-admission:v1"
@@ -32,28 +28,19 @@ private val reserveNonce = RedisLuaScript(
     """.trimIndent()
 )
 
-/** Shared client owns the dedicated, lazily connected Lettuce connection and its reconnect lifecycle. */
 internal class CloudCommandAdmission(
-    private val redis: SharedRedisClient?,
+    private val redis: SharedRedisClient,
     private val namespace: String,
     // Fixture may prevent the HTTP waiter from learning a real Lua result. Never passed wire data.
     private val awaitReceipt: suspend (Long?) -> Long? = { it },
 ) : BusinessCommandAdmission {
-    private val connectionLock = Mutex()
-    @Volatile private var connection: StatefulRedisConnection<String, String>? = null
-
-    private suspend fun connect(): StatefulRedisConnection<String, String> =
-        connection ?: connectionLock.withLock {
-            connection ?: checkNotNull(redis).connectStrings().also { connection = it }
-        }
-
     override suspend fun requireFirst(header: List<String>?) {
         val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected exactly one command nonce header.")
         val issued = noncePattern.matchEntire(nonce)?.groupValues?.get(1)?.toLongOrNull()
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Command nonce must contain an issue time and a v4 UUID.")
         val result = try {
             withTimeoutOrNull(2.seconds) {
-                val receipt = connect().evalLuaScript<String, String, Long>(
+                val receipt = redis.connectStrings().evalLuaScript<String, String, Long>(
                     reserveNonce, ScriptOutputType.INTEGER, arrayOf(commandAdmissionKey(namespace, nonce)), arrayOf(issued.toString()),
                 )
                 awaitReceipt(receipt)
@@ -75,7 +62,36 @@ internal class CloudCommandAdmission(
     }
 }
 
-internal fun commandAdmissionKey(namespace: String, nonce: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(nonce.encodeToByteArray())
-    return "$CommandAdmissionRedisRoot:$namespace:${HexFormat.of().formatHex(digest)}"
+internal fun commandAdmissionKey(namespace: String, nonce: String): String =
+    "$CommandAdmissionRedisRoot:$namespace:${sha256Hex(nonce)}"
+
+private val countIpAttempt = RedisLuaScript(
+    """
+    local count = redis.call('INCR', KEYS[1])
+    if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+    return count
+    """.trimIndent()
+)
+
+/** The first attempt opens the window. Neither success nor excess traffic shifts its expiry. */
+internal class CloudIpAttemptLimiter(
+    private val redis: SharedRedisClient,
+    namespace: String,
+    bucket: String,
+    private val maxAttempts: Int,
+    window: Duration,
+) {
+    private val prefix = "$CommandAdmissionRedisRoot:$namespace:ip:$bucket"
+    private val windowSeconds = window.inWholeSeconds.also { require(it > 0) }.toString()
+
+    suspend fun tryAcquire(ip: String): Boolean {
+        val key = "$prefix:${sha256Hex(ip.trim().ifEmpty { "unknown" })}"
+        val count = withTimeoutOrNull(2.seconds) {
+            redis.connectStrings().evalLuaScript<String, String, Long>(
+                countIpAttempt, ScriptOutputType.INTEGER, arrayOf(key), arrayOf(windowSeconds),
+            )
+        }
+        check(count != null && count > 0) { "Redis did not confirm IP admission." }
+        return count <= maxAttempts
+    }
 }

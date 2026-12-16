@@ -5,6 +5,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSwitchHandoff
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchMode
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -13,6 +18,14 @@ import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
+
+/** Fields supplied by this change, before filling omissions from the current binding. */
+public data class ResponsesExplicitFields(
+    public val providerId: Boolean = true,
+    public val model: Boolean = true,
+    public val reasoningEffort: Boolean = true,
+    public val serviceTier: Boolean = true,
+)
 
 /** Caller-controlled Responses options not carried by [AgentProviderConfig.Responses]. */
 public data class ResponsesExecutionOptions(
@@ -35,6 +48,7 @@ public data class SwitchLlmRequest(
     public val providerConfig: AgentProviderConfig,
     public val expectedRevertClock: RevertClock? = null,
     public val responsesOptions: ResponsesExecutionOptions? = null,
+    public val explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
 ) {
     init {
         require(responsesOptions == null || providerConfig is AgentProviderConfig.Responses)
@@ -42,7 +56,7 @@ public data class SwitchLlmRequest(
 }
 
 public sealed interface SwitchLlmResult {
-    /** [compacted] is retained for compatibility; direct switches never compact. */
+    /** [compacted] indicates a new window, including a host history boundary. */
     public data class Applied(
         public val commitIndex: Int,
         public val compacted: Boolean,
@@ -62,11 +76,26 @@ public enum class SwitchReplayFailure {
     ContextBudgetExceeded,
 }
 
-/** A target's known rejection of the input it would replay, not a compaction failure. */
+public sealed interface SwitchReplayDecision
+
+public data class SwitchReplaySelection(
+    public val continuationReused: Boolean,
+    public val handoff: StableSwitchHandoff? = null,
+    public val checkpoint: CompactionCheckpoint? = null,
+    public val verifyTarget: suspend () -> Unit = {},
+) : SwitchReplayDecision {
+    init {
+        if (handoff != null) {
+            require(continuationReused == (handoff.mode == SwitchMode.Continue))
+            require((checkpoint != null) == (handoff.mode == SwitchMode.Compact || handoff.mode == SwitchMode.ReadHistory))
+        }
+    }
+}
+
 public data class SwitchReplayRejection(
     public val reason: SwitchReplayFailure,
     public val detail: String,
-)
+) : SwitchReplayDecision
 
 public enum class SwitchLlmRejection {
     StaleEpoch,
@@ -98,6 +127,16 @@ public data class SwitchIncrementalReplay(
 public data class SwitchReplayInput(
     public val window: List<AgentCommit>,
     public val incremental: SwitchIncrementalReplay? = null,
+    public val persisted: List<IndexedAgentCommit> = emptyList(),
+    public val source: SwitchReplaySource? = null,
+)
+
+/** Read-only frozen history. Pending settlement is part of [SwitchReplayInput.window], never clipped. */
+public data class SwitchReplaySource(
+    public val storage: KodexAgentStorage,
+    public val throughIndex: Int,
+    public val revertClock: RevertClock,
+    public val requireCurrent: suspend () -> Unit,
 )
 
 /**
@@ -157,7 +196,7 @@ public interface SwitchCodec {
     ): Boolean
 
     /**
-     * Returns a known replay rejection or null if the target can attempt ordinary replay.
+     * Select the first usable target view, or give the concrete reason none can be built.
      * [nativeCheckpointProviderId] is the recorded binding when the active native checkpoint was written.
      */
     public suspend fun validateReplay(
@@ -165,5 +204,5 @@ public interface SwitchCodec {
         target: SwitchLlmRequest,
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
-    ): SwitchReplayRejection?
+    ): SwitchReplayDecision
 }

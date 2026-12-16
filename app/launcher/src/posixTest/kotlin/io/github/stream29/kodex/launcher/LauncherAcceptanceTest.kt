@@ -10,7 +10,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.EnvironmentCliTarget
-import io.github.stream29.kodex.launcher.testinterop.posix_spawn
+import io.github.stream29.kodex.launcher.testinterop.kodex_test_spawn
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -366,7 +366,7 @@ private class Sandbox(val home: Path) {
             .map { (key, value) -> "$key=$value" }
         val pid = alloc<IntVar>()
         val status = alloc<IntVar>()
-        val result = posix_spawn(pid.ptr, "/bin/sh", null, null, terminatedStrings(argv), terminatedStrings(environment))
+        val result = kodex_test_spawn(pid.ptr, terminatedStrings(argv), terminatedStrings(environment))
         check(result == 0) { "posix_spawn failed: $result" }
         var reaped = false
         try {

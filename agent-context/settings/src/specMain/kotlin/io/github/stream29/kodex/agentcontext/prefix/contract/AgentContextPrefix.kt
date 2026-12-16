@@ -38,4 +38,5 @@ public data class AgentContextPrefix(
     public val workingDirectoryMissing: Boolean = false,
     public val agentPath: List<Int> = emptyList(),
     public val availableShells: List<String> = emptyList(),
+    public val contextScanTruncated: Boolean = false,
 )

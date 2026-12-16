@@ -5,19 +5,20 @@ import io.lettuce.core.ClientOptions
 import io.lettuce.core.RedisClient
 import io.lettuce.core.RedisNoScriptException
 import io.lettuce.core.RedisURI
-import io.lettuce.core.ScanArgs
-import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.SslOptions
 import io.lettuce.core.SslVerifyMode
 import io.lettuce.core.StaticCredentialsProvider
 import io.lettuce.core.api.StatefulRedisConnection
+import io.lettuce.core.api.StatefulConnection
 import io.lettuce.core.codec.ByteArrayCodec
+import io.lettuce.core.codec.RedisCodec
 import io.lettuce.core.codec.StringCodec
+import io.lettuce.core.event.command.CommandListener
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileInputStream
 import java.security.KeyStore
@@ -46,88 +47,110 @@ public class SharedRedisClient private constructor(
     private val client: RedisClient,
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
-    private val pingConnectionMutex = Mutex()
+    private val lifecycle = Any()
+    private val strings = SharedConnection(StringCodec.UTF8)
+    private val bytes = SharedConnection(ByteArrayCodec.INSTANCE)
+    private val subscriptions = lazy(lifecycle) {
+        checkNotClosed()
+        RedisPubSubBus(this)
+    }
 
-    @Volatile
-    private var pingConnection: StatefulRedisConnection<String, String>? = null
+    /** Borrowed by every subscriber using this client. Only the client shuts it down. */
+    public val bus: RedisPubSubBus by subscriptions
 
     public val isClosed: Boolean
         get() = closed.get()
 
-    public suspend fun connectBytes(): StatefulRedisConnection<ByteArray, ByteArray> {
+    /** Register before opening connections; the listener lives for this client's lifetime. */
+    internal fun addCommandListener(listener: CommandListener) {
         checkNotClosed()
-        return client.connectAsync(ByteArrayCodec.INSTANCE, redisUri).awaitRedisCancellable()
+        client.addListener(listener)
     }
 
-    public suspend fun connectStrings(): StatefulRedisConnection<String, String> {
-        checkNotClosed()
-        return client.connectAsync(StringCodec.UTF8, redisUri).awaitRedisCancellable()
-    }
+    /** Borrowed non-blocking connection. Never close it or change connection-wide state. */
+    public suspend fun connectBytes(): StatefulRedisConnection<ByteArray, ByteArray> = bytes.borrow()
 
-    public suspend fun connectPubSubStrings(): StatefulRedisPubSubConnection<String, String> {
-        checkNotClosed()
-        return client.connectPubSubAsync(StringCodec.UTF8, redisUri).awaitRedisCancellable()
-    }
+    /** Borrowed non-blocking connection. Never close it or change connection-wide state. */
+    public suspend fun connectStrings(): StatefulRedisConnection<String, String> = strings.borrow()
+
+    /** Caller-owned connection for blocking commands such as XREADGROUP BLOCK. */
+    public suspend fun connectDedicatedStrings(): StatefulRedisConnection<String, String> =
+        openDedicated { client.connectAsync(StringCodec.UTF8, redisUri) }
+
+    internal suspend fun connectPubSubStrings(): StatefulRedisPubSubConnection<String, String> =
+        openDedicated { client.connectPubSubAsync(StringCodec.UTF8, redisUri) }
 
     /** Lightweight, non-mutating readiness check executing a Redis `PING`. */
     public suspend fun ping(): Boolean {
         if (closed.get()) return false
-        return runCatching {
-            getPingConnection().async().ping().awaitRedisCancellable().equals("PONG", ignoreCase = true)
-        }.getOrDefault(false)
+        return try {
+            connectStrings().async().ping().awaitRedisCancellable().equals("PONG", ignoreCase = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
     }
 
-    /**
-     * One-time startup cleanup of legacy `kodex:stream:*` keys from retired `:utils-stream-redis`.
-     * Uses non-blocking `SCAN` + `UNLINK` in batches.
-     */
-    public suspend fun cleanupLegacyStreamKeys(
-        legacyPrefix: String = "kodex:stream:",
-        batchSize: Long = 200L,
-    ): Long {
-        checkNotClosed()
-        require(legacyPrefix.isNotBlank()) { "legacyPrefix must not be blank." }
-        val conn = getPingConnection()
-        val pattern = if (legacyPrefix.endsWith("*")) legacyPrefix else "$legacyPrefix*"
-        var cursor: ScanCursor = ScanCursor.INITIAL
-        var removed = 0L
-        while (!cursor.isFinished) {
-            val result = conn.async().scan(
-                cursor,
-                ScanArgs.Builder.matches(pattern).limit(batchSize),
-            ).awaitRedisCancellable()
-            val keys = result.keys
-            if (!keys.isNullOrEmpty()) {
-                removed += conn.async().unlink(*keys.toTypedArray()).awaitRedisCancellable()
+    // A request only awaits this client's handshake. Cancelling any waiter, even the first,
+    // must not cancel the handshake. After it succeeds Lettuce owns automatic reconnect.
+    private inner class SharedConnection<T>(private val codec: RedisCodec<T, T>) {
+        private var pending: CompletableDeferred<StatefulRedisConnection<T, T>>? = null
+
+        suspend fun borrow(): StatefulRedisConnection<T, T> {
+            val opening = synchronized(lifecycle) {
+                checkNotClosed()
+                pending?.takeUnless { it.isCancelled } ?: open().also { pending = it }
             }
-            cursor = result
+            val connection = opening.await()
+            checkNotClosed()
+            return connection
         }
-        return removed
+
+        private fun open(): CompletableDeferred<StatefulRedisConnection<T, T>> {
+            val result = CompletableDeferred<StatefulRedisConnection<T, T>>()
+            client.connectAsync(codec, redisUri).whenComplete { connection, error ->
+                if (error != null) result.completeExceptionally(unwrapFutureError(error))
+                else if (!result.complete(connection)) connection.closeAsync()
+            }
+            return result
+        }
+
+        fun stopOpening() {
+            pending?.completeExceptionally(IllegalStateException("SharedRedisClient is closed."))
+        }
     }
+
+    private suspend fun <C : StatefulConnection<*, *>> openDedicated(start: () -> CompletionStage<C>): C =
+        suspendCancellableCoroutine { waiter ->
+            val opening = synchronized(lifecycle) {
+                checkNotClosed()
+                start()
+            }
+            opening.whenComplete { connection, error ->
+                when {
+                    error != null -> waiter.resumeWithException(unwrapFutureError(error))
+                    isClosed -> {
+                        connection.closeAsync()
+                        waiter.resumeWithException(IllegalStateException("SharedRedisClient is closed."))
+                    }
+                    else -> waiter.resume(connection) { _, unused, _ -> unused.closeAsync() }
+                }
+            }
+        }
 
     public override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        logger.debug { "Closing SharedRedisClient ($config)" }
-        pingConnection?.let { conn ->
-            pingConnection = null
-            runCatching { conn.closeAsync() }
+        synchronized(lifecycle) {
+            if (!closed.compareAndSet(false, true)) return
         }
-        runCatching { client.shutdown(Duration.ZERO, SHUTDOWN_TIMEOUT) }
-    }
-
-    private suspend fun getPingConnection(): StatefulRedisConnection<String, String> {
-        checkNotClosed()
-        pingConnection?.takeIf { it.isOpen }?.let { return it }
-        return pingConnectionMutex.withLock {
-            checkNotClosed()
-            pingConnection?.takeIf { it.isOpen }?.let { return@withLock it }
-            val conn = connectStrings()
-            if (closed.get()) {
-                conn.closeAsync()
-                throw IllegalStateException("SharedRedisClient is closed.")
-            }
-            pingConnection = conn
-            conn
+        logger.debug { "Closing SharedRedisClient ($config)" }
+        try {
+            if (subscriptions.isInitialized()) bus.close()
+        } finally {
+            strings.stopOpening()
+            bytes.stopOpening()
+            // Lettuce closes and waits for all registered connections before the event loops.
+            client.shutdown(Duration.ZERO, SHUTDOWN_TIMEOUT)
         }
     }
 

@@ -43,21 +43,30 @@ private class DefaultNewSessionSettingsViewModel(
         revision: Long,
         value: KodexNewSessionSettings,
         pending: PendingDefaultEnvironment? = null,
+        draft: PendingResponsesChoice? = null,
     ): NewSessionSettingsState {
         val llmEntries = dependencies.providerCatalogs.value.llmCatalogs()
         val responses = value.providerConfig as? AgentProviderSelection.Responses
-        val selectedId = responses?.providerId
-        val selectedEntry = if (selectedId != null) {
-            llmEntries.firstOrNull { it.provider.id == selectedId }
-        } else {
-            llmEntries.firstOrNull()
+        val staged = draft?.takeIf { choice ->
+            llmEntries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() } &&
+                (!choice.automatic || llmEntries.firstOrNull()?.provider?.id == choice.providerId)
         }
-        val modelOptions = responses?.let { (selectedEntry?.models.orEmpty().map { model -> model.slug } + it.model).distinct() }.orEmpty()
+        val selectedId = staged?.providerId ?: responses?.providerId
+        val selectedEntry = when {
+            selectedId != null -> llmEntries.firstOrNull { it.provider.id == selectedId }
+            responses != null -> llmEntries.firstOrNull()
+            else -> null
+        }
+        val model = staged?.model ?: responses?.model
+        val modelOptions = selectedEntry?.selectableModels().orEmpty()
         return NewSessionSettingsState(
-            revision = revision,
+            revision = if (draft != staged) revision + 1 else revision,
             settings = value,
             providerOptions = llmEntries.map { it.provider },
             modelOptions = modelOptions,
+            pendingResponses = staged,
+            reasoningOptions = model?.let { selectedEntry?.availableReasoningEfforts(it) }.orEmpty(),
+            serviceTierOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableServiceTiers(it) }.orEmpty(),
             selectedProviderUnavailable = selectedId != null && selectedEntry == null,
             environments = dependencies.environments?.value.orEmpty(),
             acpClients = acpProvidersForEnvironment(
@@ -96,13 +105,13 @@ private class DefaultNewSessionSettingsViewModel(
 
     private fun saveProvider(snapshot: NewSessionSettingsState, provider: AgentProviderSelection) {
         val current = snapshot.settings
-        if (snapshot.pendingEnvironment == null && current.providerConfig == provider) return
         setPending(snapshot, null)
+        if (snapshot.pendingEnvironment == null && current.providerConfig == provider) return
         dependencies.admitExecutionDefaults(current, snapshot.effectiveEnvironmentId, provider)
     }
 
     private fun setPending(snapshot: NewSessionSettingsState, pending: PendingDefaultEnvironment?) {
-        if (snapshot.pendingEnvironment == pending) return
+        if (snapshot.pendingEnvironment == pending && snapshot.pendingResponses == null) return
         val canonical = dependencies.defaults.value
         mutableState.value = project(snapshot.revision + 1, canonical, pending.takeIf { canonical == snapshot.settings })
     }
@@ -115,6 +124,7 @@ private class DefaultNewSessionSettingsViewModel(
             previous.revision + if (unchanged) 0 else 1,
             value,
             previous.pendingEnvironment.takeIf { unchanged },
+            previous.pendingResponses.takeIf { unchanged },
         )
     }
 
@@ -135,30 +145,60 @@ private class DefaultNewSessionSettingsViewModel(
 
     override fun updateProvider(expectedRevision: Long, providerId: String?) {
         edit(expectedRevision) { snapshot ->
-            val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
-            if (providerId == null) {
-                val responses = current ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-                saveProvider(snapshot, responses.copy(providerId = null))
+            val id = providerId?.trim()
+            if (id != null && id.isEmpty()) return@edit
+            val entries = dependencies.providerCatalogs.value.llmCatalogs()
+            if (id == null && entries.isEmpty()) {
+                saveProvider(snapshot, KodexNewSessionSettings().providerConfig)
                 return@edit
             }
-            val id = providerId.trim().takeIf(String::isNotEmpty) ?: return@edit
-            val target = dependencies.providerCatalogs.value.llmCatalogs().firstOrNull { it.provider.id == id } ?: return@edit
-            val responses = current ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-            saveProvider(snapshot, responses.copy(providerId = id, model = target.compatibleModel(responses.model)))
+            val target = (if (id == null) entries.firstOrNull() else entries.firstOrNull { it.provider.id == id }) ?: return@edit
+            choose(snapshot, target, automatic = id == null)
         }
     }
 
-    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) {
-        edit(expectedRevision) { (it.settings.providerConfig as? AgentProviderSelection.Responses)?.let { current -> dependencies.admitModel(current.model, model) } }
+    private fun choose(
+        snapshot: NewSessionSettingsState,
+        target: ProviderCatalogEntry,
+        automatic: Boolean,
+        model: OpenAiModelId? = null,
+        effort: ReasoningEffort? = null,
+        tier: ServiceTier? = null,
+    ) {
+        val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
+        val old = current?.let { if (it.providerId == null && automatic) it.copy(providerId = target.provider.id) else it }
+        val choice = target.chooseResponses(old, model, effort, tier)
+        if (choice == null) {
+            require(effort == null && tier == null) { "Choose a supported model, reasoning effort and service tier." }
+            val pending = target.requireEffortChoice(model, automatic)
+            mutableState.value = project(snapshot.revision + 1, snapshot.settings, snapshot.pendingEnvironment, pending)
+            return
+        }
+        saveProvider(snapshot, if (automatic) choice.copy(providerId = null) else choice)
     }
 
-    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) {
-        edit(expectedRevision) { (it.settings.providerConfig as? AgentProviderSelection.Responses)?.let { current -> dependencies.admitReasoningEffort(current.reasoningEffort, reasoningEffort) } }
+    private fun editResponses(
+        revision: Long,
+        model: OpenAiModelId? = null,
+        effort: ReasoningEffort? = null,
+        tier: ServiceTier? = null,
+    ) = edit(revision) { snapshot ->
+        val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
+        val staged = snapshot.pendingResponses
+        if (current == null && staged == null) return@edit
+        val id = staged?.providerId ?: current?.providerId
+        val entries = dependencies.providerCatalogs.value.llmCatalogs()
+        val entry = if (id == null) entries.firstOrNull() else entries.firstOrNull { it.provider.id == id }
+        if (entry != null) choose(snapshot, entry, staged?.automatic ?: (id == null), model ?: staged?.model ?: current?.model, effort, tier)
     }
 
-    override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) {
-        edit(expectedRevision) { (it.settings.providerConfig as? AgentProviderSelection.Responses)?.let { current -> dependencies.admitServiceTier(current.serviceTier, serviceTier) } }
-    }
+    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = editResponses(expectedRevision, model = model)
+
+    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) =
+        editResponses(expectedRevision, effort = reasoningEffort)
+
+    override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) =
+        editResponses(expectedRevision, tier = serviceTier)
 
     override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) {
         edit(expectedRevision) { dependencies.admitRequestUserInputMode(it.settings.requestUserInputMode, mode) }

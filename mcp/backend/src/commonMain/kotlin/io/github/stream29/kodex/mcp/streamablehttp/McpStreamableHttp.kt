@@ -59,19 +59,20 @@ internal fun CoroutineScope.McpStreamableHttpClient(): HttpClient {
  * same-endpoint server declarations.
  */
 internal fun HttpClient.withMcpAuthorization(
-    authorize: suspend (forceRefresh: Boolean) -> String?,
+    authorize: suspend (rejectedToken: String?) -> String?,
 ): HttpClient =
     config {}.also { client ->
         client.plugin(HttpSend).intercept { request ->
-            authorize(false)?.let { token ->
+            val sentToken = authorize(null)
+            sentToken?.let { token ->
                 request.headers.remove(HttpHeaders.Authorization)
                 request.header(HttpHeaders.Authorization, "Bearer $token")
             }
             val response = execute(request)
-            if (response.response.status != HttpStatusCode.Unauthorized) {
+            if (response.response.status != HttpStatusCode.Unauthorized || sentToken == null) {
                 return@intercept response
             }
-            val refreshed = authorize(true) ?: return@intercept response
+            val refreshed = authorize(sentToken) ?: return@intercept response
             response.response.bodyAsChannel().cancel(
                 CancellationException("Retrying MCP request after authorization refresh."),
             )
