@@ -324,7 +324,10 @@ val mcpServiceImplIoTest by testSuite(
             }
 
             assertNotSame(authorizedClient, blocked)
-            assertEquals(McpClientState.Closed, authorizedClient.state.value)
+            // Reconciliation publishes the replacement before retiring the previous owner.
+            withTimeout(10.seconds) {
+                authorizedClient.state.first { it == McpClientState.Closed }
+            }
             val blockedTool = blocked.listTools().single()
             assertEquals(originalTool.toolName, blockedTool.toolName)
             assertEquals(originalTool.inputSchema, blockedTool.inputSchema)
