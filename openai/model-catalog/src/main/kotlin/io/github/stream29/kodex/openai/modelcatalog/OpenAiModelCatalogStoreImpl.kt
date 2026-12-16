@@ -84,6 +84,12 @@ internal class OpenAiModelCatalogStoreImpl(
         var job: Job? = null,
     )
 
+    private data class RejectionStreak(
+        val statusCode: Int,
+        val intervalMultiplier: Int,
+        val suppressedWarnings: Long,
+    )
+
     private val mutex = Mutex()
     private var currentProviderConfig = providerConfigFlow.value
     private var rawRemoteModels: List<ModelInfo>? = null
@@ -101,6 +107,7 @@ internal class OpenAiModelCatalogStoreImpl(
     private var activeFetch: ActiveFetch? = null
     private var scheduledTimer: Job? = null
     private var consecutiveTransientFailures: Int = 0
+    private var rejectionStreak: RejectionStreak? = null
     private var lastRequestStartedMark: ComparableTimeMark? = null
     private var retryAfterDeadline: ComparableTimeMark? = null
     private var retryAfterWall: Instant? = null
@@ -199,6 +206,7 @@ internal class OpenAiModelCatalogStoreImpl(
             generation++
             cancelInFlightAndTimerLocked()
             consecutiveTransientFailures = 0
+            rejectionStreak = null
             lastRequestStartedMark = null
             retryAfterDeadline = null
             retryAfterWall = null
@@ -235,6 +243,7 @@ internal class OpenAiModelCatalogStoreImpl(
         if (tokenChanged) {
             generation++
             cancelInFlightAndTimerLocked()
+            rejectionStreak = null
             val nowMark = timeSource.markNow()
             val nowWall = wallClock()
             val retryUntil = activeRetryAfterAtLocked(nowMark, nowWall)
@@ -324,8 +333,30 @@ internal class OpenAiModelCatalogStoreImpl(
             }
 
             activeFetch = null
+            val providerId = currentProviderConfig.providerId
             val finishedMark = timeSource.markNow()
             val finishedWall = wallClock()
+
+            val previousRejection = rejectionStreak
+            val rejectedStatus = (result as? OpenAiModelCatalogFetchResult.HttpFailure)?.statusCode
+                ?.takeIf { it == 401 || it == 403 || it == 404 }
+            val repeatingRejection = rejectedStatus != null && rejectedStatus == previousRejection?.statusCode
+            val previouslySuppressed = previousRejection?.suppressedWarnings ?: 0L
+            val rejection = rejectedStatus?.let {
+                RejectionStreak(
+                    statusCode = it,
+                    intervalMultiplier = previousRejection?.let { previous ->
+                        (previous.intervalMultiplier * 2).coerceAtMost(4)
+                    } ?: 1,
+                    suppressedWarnings = if (repeatingRejection) previouslySuppressed + 1L else 0L,
+                )
+            }
+            rejectionStreak = rejection
+            val suppressionSummary = if (!repeatingRejection && previouslySuppressed > 0) {
+                " previousRejectedStatus=${previousRejection?.statusCode} suppressedWarnings=$previouslySuppressed"
+            } else {
+                ""
+            }
 
             when (result) {
                 is OpenAiModelCatalogFetchResult.Success -> {
@@ -352,7 +383,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     )
                     scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall)
                     logger.info {
-                        "OpenAI model catalog refreshed: source=remote modelCount=${published.size} elapsedMs=$elapsedMs"
+                        "OpenAI model catalog refreshed: source=remote modelCount=${published.size} elapsedMs=$elapsedMs$suppressionSummary providerId=$providerId"
                     }
                     fetch.completion.complete(
                         ModelCatalogRefreshResult(
@@ -387,7 +418,7 @@ internal class OpenAiModelCatalogStoreImpl(
                         maxOf(backoff, retryRemaining)
                     } else {
                         consecutiveTransientFailures = 0
-                        autoRefreshInterval
+                        autoRefreshInterval * (rejection?.intervalMultiplier ?: 1)
                     }
                     val nextWall = finishedWall + nextDelay
                     updateStateLocked(
@@ -403,8 +434,10 @@ internal class OpenAiModelCatalogStoreImpl(
                         ),
                     )
                     scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall)
-                    logger.warn {
-                        "OpenAI model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${state.models.size}"
+                    if (!repeatingRejection) {
+                        logger.warn {
+                            "OpenAI model catalog refresh failed: reason=http_status status=$statusCode elapsedMs=$elapsedMs modelCount=${state.models.size}$suppressionSummary providerId=$providerId"
+                        }
                     }
                     fetch.completion.complete(
                         ModelCatalogRefreshResult(
@@ -437,7 +470,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     )
                     scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall)
                     logger.warn {
-                        "OpenAI model catalog refresh failed: reason=${if (result.timedOut) "timeout" else "connection_failed"} elapsedMs=$elapsedMs modelCount=${state.models.size}"
+                        "OpenAI model catalog refresh failed: reason=${if (result.timedOut) "timeout" else "connection_failed"} elapsedMs=$elapsedMs modelCount=${state.models.size}$suppressionSummary providerId=$providerId"
                     }
                     fetch.completion.complete(
                         ModelCatalogRefreshResult(
@@ -464,7 +497,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     )
                     scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall)
                     logger.warn {
-                        "OpenAI model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${state.models.size}"
+                        "OpenAI model catalog refresh failed: reason=decode_failed elapsedMs=$elapsedMs modelCount=${state.models.size}$suppressionSummary providerId=$providerId"
                     }
                     fetch.completion.complete(
                         ModelCatalogRefreshResult(
