@@ -221,4 +221,41 @@ jobs:
           command -v google-chrome
           echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Run and audit platform tests
-        run: bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python -PkodexTestProgress=true
+        id: platform-tests
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          fi
+          bash scripts/gradlew-retry-429.sh --no-configuration-cache --continue ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python -PkodexTestProgress=true
+      - name: Report native test process faults
+        if: failure() && runner.os == 'Windows' && steps.platform-tests.outcome == 'failure' && steps.platform-tests.outputs.started != ''
+        shell: pwsh
+        env:
+          TEST_STARTED: ${{ steps.platform-tests.outputs.started }}
+        run: |
+          $filter = @{
+            LogName = 'Application'
+            ProviderName = 'Application Error'
+            Id = 1000
+            StartTime = [DateTimeOffset]::Parse($env:TEST_STARTED).LocalDateTime
+            EndTime = Get-Date
+          }
+          $found = $false
+          try {
+            Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
+              $fields = @{}
+              foreach ($field in ([xml]$_.ToXml()).Event.EventData.Data) {
+                $fields[$field.Name] = $field.InnerText
+              }
+              if ($fields.AppName -eq 'test.kexe') {
+                $found = $true
+                $module = [IO.Path]::GetFileName($fields.ModuleName)
+                $code = $fields.ExceptionCode
+                if ($code -notmatch '^(0x)?[a-fA-F0-9]{8}$') { $code = 'unknown' }
+                Write-Host "test.kexe at $($_.TimeCreated.ToUniversalTime().ToString('o')): exception=$code module=$module"
+              }
+            }
+          } catch {
+            Write-Host "Application Error query: $($_.Exception.GetType().Name)"
+          }
+          if (!$found) { Write-Host 'No test.kexe fault recorded in the test interval.' }
