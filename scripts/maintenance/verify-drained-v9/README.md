@@ -15,16 +15,11 @@ nor a normal exit attests that those owners finished naturally.
 
 ## First handoff from stock v9
 
-Use a separately authorized maintenance window with an external operator.
-Require a single writer, a persistent exclusive gate and independently tracked
-completion of the work admitted by **the stock process**. Retire direct client
-sessions and stop creation of new work at every source, including schedulers,
-workers and retained channels. Settle terminal reports and remote outcomes
-with their owners before retiring environment connections. Preserve the
-original service and reconcile any ambiguous dispatch before replacing it.
-If that independent accounting is unavailable, there is no proven lossless
-first hop from stock v9. Defer the migration; do not restart just to install
-this overlay. A new process cannot witness what the old one lost.
+Follow [the stock writer reconciliation](first-handoff.md) before installing
+the overlay. A fresh 0.14.4 process cannot attest to its predecessor. The
+stock writer's ordinary records can resolve individual operations but do not
+establish a complete admission inventory. Without independent coverage,
+defer the migration and keep the old service available for settlement.
 
 ## Prepare the maintenance writer
 
