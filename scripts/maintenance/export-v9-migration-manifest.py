@@ -1749,6 +1749,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("Offline v11 preflight: SQL inputs readable; payload and schedule audits passed.")
         return 0
 
+    if not args.redis_url and not args.redis_dump_json:
+        args.redis_url = os.environ.get("KODEX_MIGRATION_REDIS_URL")
     if bool(args.redis_url) == bool(args.redis_dump_json):
         parser.error("Specify exactly one of --redis-url or --redis-dump-json for mandatory Redis audit.")
 

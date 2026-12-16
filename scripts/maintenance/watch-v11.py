@@ -32,7 +32,7 @@ def submit(args):
     label = "io.kodex.upgrade." + uuid.uuid4().hex
     plist = work / "watch.plist"
     command = [sys.executable, str(Path(__file__).resolve()), "_run", label,
-               str(args.driver.resolve()), str(args.jar.resolve()), args.sha256,
+               str(args.site.resolve()), str(args.jar.resolve()), args.sha256,
                str(args.timeout), *args.writer]
     with plist.open("xb") as f:
         plistlib.dump({
@@ -45,13 +45,14 @@ def submit(args):
     subprocess.run([LAUNCHCTL, "bootstrap", DOMAIN, str(plist)], check=True)
 
 
-def supervise(label, driver, jar, expected, timeout, *writers):
+def supervise(label, site, jar, expected, timeout, *writers):
     work = Path.cwd()
     freeze = label.split(".")[-1]
     deadline = time.monotonic() + int(timeout)
     receipt = dict(unit=f"{DOMAIN}/{label}", freeze=freeze, target_sha256=expected,
                    deadline=int(time.time()) + int(timeout), pid=os.getpid())
-    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze)
+    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site)
+    driver = [sys.executable, str(EXPORTER.with_name("site-v11.py"))]
 
     def report(phase, code=None):
         receipt.update(phase=phase, exit=code, updated=int(time.time()))
@@ -97,12 +98,13 @@ def supervise(label, driver, jar, expected, timeout, *writers):
     signal.signal(signal.SIGTERM, interrupted)
     try:
         report("preflight")
-        if digest(Path(jar)) != expected or not os.access(driver, os.X_OK):
+        if digest(Path(jar)) != expected:
             raise ValueError("Target digest or maintenance driver invalid")
         run(sys.executable, str(EXPORTER), "--preflight-v11")
         for writer in writers:
             run(LAUNCHCTL, "print", f"{DOMAIN}/{writer}")
-        run(driver, "preflight")
+        os.environ["SITE_SHA256"] = digest(Path(site))
+        run(*driver, "preflight")
         report("await-takeover")
         while not (work / "proceed").exists():
             if time.monotonic() >= deadline:
@@ -111,10 +113,26 @@ def supervise(label, driver, jar, expected, timeout, *writers):
         if (work / "proceed").read_text().strip() != freeze:
             raise ValueError("Wrong takeover receipt")
         report("drain")
-        run(driver, "drain")
-        report("fence")
-        for writer in writers:
-            run(LAUNCHCTL, "bootout", "--wait", f"{DOMAIN}/{writer}")
+        # The driver keeps the v9 schedule lock until bootout has completed.
+        with subprocess.Popen([*driver, "drain"], start_new_session=True,
+                              stdin=subprocess.DEVNULL) as drain:
+            try:
+                while not (work / "drained").exists():
+                    if drain.poll() is not None:
+                        raise subprocess.CalledProcessError(drain.returncode or 1, driver)
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(driver, int(timeout))
+                    time.sleep(0.2)
+                report("fence")
+                for writer in writers:
+                    run(LAUNCHCTL, "bootout", "--wait", f"{DOMAIN}/{writer}")
+                fenced()
+                (work / "fenced").touch()
+                if drain.wait(timeout=max(0, deadline - time.monotonic())):
+                    raise subprocess.CalledProcessError(drain.returncode, driver)
+            finally:
+                if drain.poll() is None:
+                    os.killpg(drain.pid, signal.SIGKILL)
         for phase in ("verify-frozen", "backup", "verify-restore", "export", "migrate-10",
                       "verify-10", "migrate-11", "verify-11"):
             report(phase)
@@ -123,7 +141,7 @@ def supervise(label, driver, jar, expected, timeout, *writers):
                 receipt["pair_sha256"] = pair()
             if phase in ("migrate-10", "migrate-11") and pair() != receipt["pair_sha256"]:
                 raise ValueError("Backup pair changed")
-            run(driver, phase)
+            run(*driver, phase)
             if phase in ("verify-restore", "verify-10", "verify-11"):
                 evidence = json.loads((work / f"{phase}.json").read_text())
                 version = {"verify-restore": 9, "verify-10": 10, "verify-11": 11}[phase]
@@ -154,7 +172,7 @@ if __name__ == "__main__":
         sys.exit(supervise(*sys.argv[2:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--driver", type=Path, required=True)
+    parser.add_argument("--site", type=Path, required=True)
     parser.add_argument("--jar", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--writer", action="append", required=True)

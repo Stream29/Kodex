@@ -29,7 +29,7 @@ Use the verified **target** all-in-one backend JAR, not the installed v9 JAR. Fr
 set -euo pipefail
 umask 077
 stage=$(mktemp -d "${MAINTENANCE_ROOT:?}/upgrade.XXXXXXXX")
-git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{watch-v11.py,export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
+git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{watch-v11.py,site-v11.py,export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
     agent-storage/postgres/src/main/resources/cloud-v11.sql | tar -xf - -C "$stage"
 export KODEX_MIGRATION_CLASSPATH="${VERIFIED_TARGET_JAR:?}" # absolute path, Java 25 via JAVA_HOME
 cd "$stage"
@@ -47,7 +47,7 @@ Use a stable, absolute maintenance root, a logged-in GUI session that will remai
 window="$stage/window"
 python3 scripts/maintenance/watch-v11.py --work "$window" \
     --jar "$VERIFIED_TARGET_JAR" --sha256 "${VERIFIED_TARGET_SHA256:?}" \
-    --driver "${SITE_DRIVER:?}" --writer "${OLD_WRITER_LABEL:?}" \
+    --site "${SITE_JSON:?}" --writer "${OLD_WRITER_LABEL:?}" \
     --timeout "${WINDOW_SECONDS:?}"
 cat "$window/status.json"
 ```
@@ -59,7 +59,14 @@ printf '%s\n' "${TAKEOVER_FREEZE_ID:?}" > "$window/proceed.tmp"
 mv "$window/proceed.tmp" "$window/proceed"
 ```
 
-The driver is an absolute executable for the site's maintenance commands, with one phase argument, working directory `$window` and `FREEZE_ID` supplied by the supervisor. Pin it before submission. Only `PATH` and `JAVA_HOME` are copied from the submitter; use protected host-side configuration, not secrets in arguments or plists. Each invocation must finish synchronously, return nonzero on incomplete checks and never launch a detached writer. Do not substitute a successful no-op for an unavailable operation.
+`site-v11.py` is the bundled driver. The supervisor pins a private mode-0600 JSON file by digest. Only `PATH` and `JAVA_HOME` are copied from the submitter. Put PG17 and Redis tools on PATH. Supply these actual site values, outside the checkout and Home:
+
+- `host`, `port`, `database`, `schema`, `owner`, `passfile` (absolute libpq file), `app_role`, `read_only_role` as described in section 3. The owner must be able to create and drop an isolated restore database on this cluster. Provision passfile access to the temporary database and the maintenance database too. The driver requires exclusive client access to the application database after shutdown.
+- `redis_url`, `turn_prefix`, `terminal_prefix`, `dedicated_redis: true`. Use a dedicated instance: `redis-cli --rdb` snapshots the entire server, not just the selected logical database. Ensure replication backup access and a matching local Redis version. Restore verification starts a private Unix-socket-only instance.
+- `old_jar` (absolute path), `old_sha256`, `zone` (original IANA zone), optionally `schedule_zones` (array of `id=zone`), `audited_monotonic_clock` or `audited_undelivered_outbox_ids` (comma-separated, subject to section 2 evidence).
+- `close_ingress` and `verify_closed`: nonempty argv arrays with absolute executables for the actual ingress controller and independent closure probe. Close new requests while preserving existing drain channels; return nonzero on any discrepancy. No portable v9 administrative route replaces these two site operations. No automatic reopen.
+
+The driver runs in `$window` with `FREEZE_ID` from the supervisor. It holds an exclusive table lock on v9 schedules through bootout, allowing ordinary reads while blocking new claims. If a client fails to drain, inspect the private log and leave ingress closed. A failed or interrupted restore may leave `kodex_restore_<freeze>`; verify ownership and absence of clients before removing only that scratch database.
 
 1. `preflight`: verify target scope, prior JAR, restore tools, driver inputs and independent access. `drain`: close ingress, stop claiming and complete step 1 below. The supervisor unloads the listed writers and checks absence before every subsequent phase.
 2. `verify-frozen`: verify steps 2–3 below, including all other replicas. `backup`: produce the matched step 4 artifacts `pg.dump`, `redis.rdb`, `old.jar` and `pair.json` in the private window. The JSON object contains `freeze` (the supplied ID), `source_version` (9), `scope` (database/schema and Redis database/prefixes) and a lowercase SHA-256 under each exact filename. The supervisor checks each digest before restore verification and again before each migration.
