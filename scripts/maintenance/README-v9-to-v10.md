@@ -64,12 +64,16 @@ mv "$window/proceed.tmp" "$window/proceed"
 
 - `host`, `port`, `database`, `schema`, `owner`, `passfile` (absolute libpq file), `app_role`, `read_only_role` as described in section 3. Use the original `schema_version` owner for both SQL transactions; no CREATEDB grant is needed. Provide separate `maintenance_user`, `maintenance_passfile` and `maintenance_db` (not the application database) on that PG17 cluster for temporary database creation, owner-preserving restore and recovery. This operator needs CREATEDB, permission to recreate the original ownership and ACLs and access to the scratch database. The ordinary owner must be able to read the restored objects. PG17 public-schema restores retain the template default grants and replay the archive ACLs. The driver requires exclusive client access to the application database after shutdown.
 - `redis_url`, `turn_prefix`, `terminal_prefix`, `dedicated_redis: true`. Use a dedicated instance: `redis-cli --rdb` snapshots the entire server, not just the selected logical database. Ensure replication backup access and a matching local Redis version. Provide `redis_dir`, `redis_label` and `redis_plist` for the dedicated local Redis 8 service. Recovery requires standard multipart AOF names (`appendonlydir`, `appendonly.aof`). Verification loads a copy of the RDB in a private socket-only instance, enables AOF, waits for the rewrite, then removes the scratch RDB and checks the FIFO again after an AOF-only restart.
-- `old_jar` (stable live file, separate from the staged target), `old_sha256`, `old_version`, `target_version`, `backend_plist` (matches the first writer), `backend_url` (trusted direct HTTPS endpoint reachable behind the closed ingress), `launcher` (absolute stable thin launcher), `zone` (original IANA zone), optionally `schedule_zones` (array of `id=zone`), `audited_monotonic_clock` or `audited_undelivered_outbox_ids` (comma-separated, subject to section 2 evidence).
+- `old_jar` (stable live file, separate from the staged target), `old_sha256`, `old_version`, `target_version`, `backend_plist` (matches the first writer), `backend_url` (same trusted HTTPS origin as the public gate), `launcher` (absolute stable thin launcher), `zone` (original IANA zone), optionally `schedule_zones` (array of `id=zone`), `audited_monotonic_clock` or `audited_undelivered_outbox_ids` (comma-separated, subject to section 2 evidence).
 - `close_ingress`, `verify_closed`, `reopen`, `verify_open`: four argv arrays `[absolute node, absolute ingress-v11.mjs, action, absolute dir]` with the same paths and the key as the literal action. All inherit the same `FREEZE_ID` (32 lowercase hex characters). The closed probe runs before unloading, with writers absent and after restart. Close new requests while preserving existing drain channels. A direct Jetty listener bypassing the gate is a blocker. The isolated `ingress-v11` fixture is not a live controller.
 - `verify_drained`: `[absolute python3, absolute $stage/scripts/maintenance/verify-drained-v9/verify-drained-v9.py, absolute private JVM directory, instance generation]`. Use the running JVM's per-start directory and 32 lowercase hex generation. Its `instance` file must contain exactly `<generation> <pid>\n`, with the PID of the first `--writer` launchd job. The driver checks both fields at preflight, before publishing `request`, and after the final drain checks. The launch script must `exec` the JVM so its PID matches the job.
 
 While holding the schedule lock, after the first successful PG/Redis audit, the site driver atomically publishes `request` containing exactly the 32 ASCII bytes of `FREEZE_ID` without a newline. Existing requests block the window; never replace or delete one to retry. The verifier only reads, waits for this freeze and generation, and exits zero only with positive evidence that pre-gate direct connections are gone, retained channels cannot create new work, and no JVM dispatch or transfer/report slots remain. The site driver then rechecks the gate and both stores before unloading writers. Missing evidence or an interrupted request leaves ingress closed; inspect the original JVM state before recovery.
-- `expected_environments`: the verified list of distinct, usable environment names (five for this deployment), pinned before shutdown. Do not infer the expected set from the post-upgrade response.
+- `expected_environments`: a private JSON object mapping the five independently recorded stable environment IDs to their distinct usable display names (including overrides). `command_admission_namespace`: the v11 backend's `--command-admission-namespace` value (`default` if unchanged). Preflight checks the v9 registration and absence of preexisting v11 owners. Do not derive the expected set from the post-upgrade response.
+
+Use the [ingress contract](ingress-v11.md) for both activation and recovery. The maintenance host must resolve that same origin exclusively to `127.0.0.1` or `::1`, connect directly to the gate and trust its certificate in both Python and Darwin. Keep mTLS from the gate to private Jetty. No local forwarding proxy, public hairpin, PAC, redirect, alternate origin, bare Jetty access or TLS bypass. Set `--cli-release-base-url=` for embedded assets. Only after bootstrap, allow the local peer exact GETs of `/readyz`, `/downloads/cli/manifest.json` and `/downloads/cli/kodex-core-0.14.{4,5}-macos-arm64` (one literal version, no `.gz`). Do not probe readiness on the drained old JVM.
+
+Python checks the actual TLS peer before GET and rejects redirects. The driver clears proxy variables and rejects enabled system proxies before invoking the launcher. Verify the launcher's real loopback peer and requests at the gate; DNS and environment checks alone cannot attest Darwin routing. Compare `business_protocol` verbatim with the pinned manifest, including its wire revision. The isolated 0.14.4 recovery demonstrated all three maintenance GETs with the gate closed, including 39,875,408 raw core bytes and matching SHA-256. This did not exercise the Darwin launcher or the final target JAR. Require the real launcher update and help receipt before reopening.
 
 The driver runs in `$window` with `FREEZE_ID` from the supervisor. It holds an exclusive table lock on v9 schedules through bootout, allowing ordinary reads while blocking new claims. If a client fails to drain, inspect the private log and leave ingress closed. A failed or interrupted restore may leave `kodex_restore_<freeze>`; verify ownership and absence of clients before removing only that scratch database.
 
@@ -112,7 +116,38 @@ python3 scripts/maintenance/watch-v11.py verify-reconnected --work "$window" \
     --site "$SITE_JSON" --freeze "$TAKEOVER_FREEZE_ID"
 ```
 
-This one-shot command requires each pinned environment to be uniquely online and addressable. A different online host cannot substitute for a missing one. The environment list does not expose installed daemon binary versions: the receipt records the verified backend version, not five binary digests. Collect separate daemon evidence for per-host binary attestation. Keep the original handoff receipt even if a client has not reconnected; repeat only this read after the missing connection is resolved.
+`verify-reconnected` compares the live manifest with the boot receipt and requires each CLI name online and usable, uniquely bound to its unrevoked PG identity. For v11 the PG generation must advance past the pre-bootstrap value and equal the generation of a live Redis owner lease. The backend accepts the exact business protocol before claiming ownership. On v9 recovery the restarted JVM reports its live sessions directly. Keep the receipt private; repeat only the read if a connection is missing.
+
+The protocol identifies what the daemon negotiated. Neither the CLI list nor the owner lease includes a binary digest. `daemon_binary_attested=false` remains explicit. For each of the five pinned hosts, use an independent local operator session and compare the **running** service image to `targets[platform].core` in the verified active JAR's `static/cli/manifest.json` (raw size and SHA-256, not the launcher, cache status or compressed sums). Use the applicable Bash block:
+
+```bash
+set -euo pipefail
+# Linux, systemd user service
+service_pid() { systemctl --user show kodex-daemon.service -p MainPID --value; }
+pid=$(service_pid)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+image=/proc/$pid/exe
+stat -Lc '%s' "$image"
+sha256sum "$image"
+[[ $(service_pid) == "$pid" ]]
+```
+
+```bash
+set -euo pipefail
+# macOS, standard LaunchAgent (POSIX launcher execs the core)
+service_pid() { launchctl print "gui/$(id -u)/io.github.stream29.kodex.daemon" | awk '$1=="pid" && $2=="=" {print $3}'; }
+pid=$(service_pid)
+[[ $pid =~ ^[1-9][0-9]*$ ]]
+image=$(ps -p "$pid" -o comm=)
+[[ $image == /*/kodex-core ]]
+inode=$(stat -f '%i' "$image")
+lsof -a -p "$pid" -d txt -Fi "$image" | grep -Fx "i$inode"
+stat -f '%z' "$image"
+shasum -a 256 "$image"
+[[ $(service_pid) == "$pid" && $(stat -f '%i' "$image") == "$inode" ]]
+```
+
+Record the matching platform, active manifest version, size and digest per pinned host and freeze in the private receipt. If the service is unmanaged, the PID changes, the image cannot be identified or any comparison fails, withhold per-host version confirmation. Never substitute the configured target version or an online count.
 
 ## 1. Stop-Writer Freeze Sequence (Mandatory L1 Evidence Rules)
 

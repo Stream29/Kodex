@@ -2,15 +2,18 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import plistlib
 import signal
+import socket
 import subprocess
 import sys
 import time
 import uuid
+from urllib.parse import urlsplit
 
 
 DOMAIN = f"gui/{os.getuid()}"
@@ -18,13 +21,59 @@ LAUNCHCTL = "/bin/launchctl"
 EXPORTER = Path(__file__).resolve().with_name("export-v9-migration-manifest.py")
 
 
-def expected_names(site):
-    names = site["expected_environments"]
-    if (not isinstance(names, list) or not names
-            or any(not isinstance(n, str) or not n.strip() for n in names)
-            or len(set(names)) != len(names)):
-        raise ValueError("Expected unique, nonempty environment names")
-    return set(names)
+def expected_devices(site):
+    devices = site["expected_environments"]
+    if (not isinstance(devices, dict) or len(devices) != 5
+            or any(not isinstance(n, str) or not n.strip() for n in (*devices, *devices.values()))
+            or len(set(devices.values())) != len(devices)):
+        raise ValueError("Pin the five stable environment IDs to distinct usable names")
+    return devices
+
+
+def maintenance_origin(config):
+    origin = config["backend_url"].rstrip("/")
+    url = urlsplit(origin)
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or origin != "https://" + url.netloc or "\\" in origin):
+        raise ValueError("Expected the trusted HTTPS origin without a path")
+    addresses = socket.getaddrinfo(url.hostname, url.port or 443, type=socket.SOCK_STREAM)
+    if not addresses or any(row[4][0] not in ("127.0.0.1", "::1") for row in addresses):
+        raise ValueError("Maintenance origin must resolve exclusively to the local gate")
+    return origin
+
+
+def maintenance_json(config, path):
+    # Direct TLS to the public hostname (SNI and CA verification enabled). Never
+    # use proxy discovery or follow redirects. Check the actual peer before GET.
+    if path not in ("/readyz", "/downloads/cli/manifest.json"):
+        raise ValueError("Not a maintenance read")
+    url = urlsplit(maintenance_origin(config))
+    conn = http.client.HTTPSConnection(url.hostname, url.port or 443, timeout=10)
+    try:
+        conn.connect()
+        if conn.sock.getpeername()[0] not in ("127.0.0.1", "::1"):
+            raise ValueError("Nonlocal gate peer")
+        conn.request("GET", path, headers={"Accept-Encoding": "identity"})
+        response = conn.getresponse()
+        if path == "/readyz" and response.status in (502, 503, 504):
+            raise ConnectionRefusedError("Backend not ready")
+        if response.status != 200:
+            raise ValueError(f"Maintenance GET failed: HTTP {response.status}")
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def launcher_env(config):
+    # Darwin's URL loading system can use system settings independently of env.
+    proxies = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True, timeout=5)
+    if "<dictionary>" not in proxies or any(
+            line.partition(":")[0].strip().endswith("Enable") and line.partition(":")[2].strip() != "0"
+            for line in proxies.splitlines()):
+        raise ValueError("Require direct maintenance access without system proxies or PAC")
+    env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    env.update(NO_PROXY="*", no_proxy="*", KODEX_BACKEND_URL=maintenance_origin(config))
+    return env
 
 
 def validate_gate(config):
@@ -86,19 +135,27 @@ def verify_reconnected(work, site, freeze):
     if (work / "reopened").read_text() != freeze:
         raise ValueError("No successful reopen in this freeze")
     gate_command(config, "verify_open", freeze)
-    expected = expected_names(config)
-    command = [config["launcher"]]
-    result = subprocess.run([*command, "environment", "list"], stdin=subprocess.DEVNULL,
-                            capture_output=True, timeout=45, check=True)
+    expected = expected_devices(config)
+    observed = json.loads((work / "backend-verified.json").read_text())
+    if observed["freeze"] != freeze or observed["action"] != status["phase"].split("-")[0]:
+        raise ValueError("Missing verified backend identity")
+    live = maintenance_json(config, "/downloads/cli/manifest.json")
+    if (live["version"], live["business_protocol"]) != (observed["version"], observed["protocol"]):
+        raise ValueError("Backend changed after handoff")
+    result = subprocess.run([config["launcher"], "environment", "list"], stdin=subprocess.DEVNULL,
+                            env=launcher_env(config), capture_output=True, timeout=45, check=True)
     rows = json.loads(result.stdout)
     if not isinstance(rows, list):
         raise ValueError("Unexpected environment catalog")
-    for name in expected:
+    for name in expected.values():
         matches = [row for row in rows if row.get("env_name") == name]
         if len(matches) != 1 or matches[0].get("status") != "online" or matches[0].get("cwd_unusable_reason"):
             raise ValueError("Expected environment missing, ambiguous, unusable or offline")
-    release = config["target_version" if status["phase"].startswith("activate-") else "old_version"]
-    output = dict(freeze=freeze, backend_version=release, expected_online=len(expected),
+    subprocess.run([sys.executable, EXPORTER.with_name("site-v11.py"), "verify-reconnected"],
+                   env=dict(os.environ, KODEX_SITE=str(site.resolve()), SITE_SHA256=status["site_sha256"],
+                            FREEZE_ID=freeze), cwd=work, stdin=subprocess.DEVNULL, timeout=45, check=True)
+    output = dict(freeze=freeze, backend_version=live["version"], business_protocol=live["business_protocol"],
+                  expected_online=len(expected), daemon_binary_attested=False,
                   observed_at=int(time.time()))
     print(json.dumps(output))
 
@@ -204,7 +261,7 @@ def supervise(label, site, jar, expected, timeout, *writers):
             run(LAUNCHCTL, "print", f"{DOMAIN}/{writer}")
         os.environ["SITE_SHA256"] = digest(Path(site))
         receipt["site_sha256"] = os.environ["SITE_SHA256"]
-        receipt["expected_environments"] = len(expected_names(json.loads(Path(site).read_text())))
+        receipt["expected_environments"] = len(expected_devices(json.loads(Path(site).read_text())))
         run(*driver, "preflight")
         report("await-takeover")
         while not (work / "proceed").exists():
