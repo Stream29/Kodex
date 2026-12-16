@@ -1,0 +1,61 @@
+# DeepSeek Gate B：合成入口与受限的官方请求
+
+在 Kodex 工作树进入 `scripts/gateb`。#12 待答复。以下默认走离线入口：
+
+```sh
+uv run --offline --no-project --no-python-downloads python -I -B offline.py
+```
+
+`offline.py` 用本地 Git 对象 `ef51d4149` 中的 `SharedKodexCliInstructionsImpl.kt` 和 `AgentContextPrefixRenderer.kt` 重建 NoQuestion 样本。空设置指令、无文档和技能的首个根会话中，CLI、NoQuestion 运行时、持久指令按顺序用两个 LF 连接，末尾无换行。UTF-8 SHA-256 必须是 `0d2ff621186ef3d2793af51568c1ff03e6ca100da8f9ab5853fccb64d5d85bbf`。源码缺失或变更时先复核，不自动刷新白名单。
+
+其余检查均用内存中的合成 HTTP、管道帧和模拟上游：两条路由、错票与多余票据、关闭状态、上下文、工具名单、目录、SSE、用例顺序和额度。未启动服务、调用产品、读取凭据、建立 SSH 或发送真实请求。这里不执行 Kotlin 序列化、SQL、文件账本或真实管道；工具说明和参数仅检验字段结构，不比对完整 schema。
+
+## 本机隔离产品入口
+
+Mac 需要非 root 用户、`sandbox-exec`、Python 3.10+、支持 LZ4 的 PG17、Redis、JDK 和同一份集成版源码已生成的 Cloud Backend classpath 与 Native `kodex` core（非下载器）。classpath 各项用绝对路径，以 `:` 分隔。下列命令使用路径占位。
+
+```sh
+uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
+  --cli /absolute/path/kodex.kexe --java /absolute/path/jdk/bin/java \
+  --classpath '/absolute/path/backend.jar' --pg-bin /absolute/path/postgresql@17/bin \
+  --redis /absolute/path/redis-server --stage all --synthetic
+```
+
+`--synthetic` 不建 SSH 通道、不碰付费账本。`catalog` 查目录；`search` 用四个不同输出核对两条路由和禁用；`session` 从首个 Flash 文本会话继续运行 `synthetic.py`，`all` 合并三者。子进程只允许访问本机临时端口。`completed` 记录消费端已确认项，`loopback_requests` 只表示本机收到请求，`simulated_reserve_fen` 不计费。
+
+1. 新根会话使用固定的标题 JSON 和 `read_media` 调用，读取本次工作目录生成的 1×1 PNG。检查标题写入、第二次请求同一 call ID 的调用与结果、图片 URL 和 `original`。
+2. 保留临时 PG 和 Redis 重启后端，再用 `agent config set` 切 Flash → Pro → Flash。等配置生效后用 `agent submit` 检查实际模型、图片与工具配对，历史中只允许一次 `tool_read_media`。
+3. `agent compact` 后等摘要落库。合成长文本使摘要有实际缩短空间，再返回 A4 的 400、摘要和缩短后的重投。普通 400 必须停止，不能走摘要。合成 usage 只供解析，不证明官方计费、模型行为或真实窗口上限。
+
+### 已有跨协议复现入口
+
+复用已有 Kotlin 入口，不对 OAuth、CodexApi 或 ACP 发真实请求。按需只选下列场景；`--synthetic` 的通过不代替它们：
+
+- `agent-state/core/.../DeepSeekResponsesProjectionTest.kt:30,47,80,104,130`：明文/伪密文、消息图和工具图、旧轮配对、重启、普通超窗。`openai/client/.../DeepSeekResponsesTest.kt:76,169` 对照实际线缆、A4 与普通 400。
+- `agent-state/core/.../SwitchLlmTest.kt:53,95,140,391,505`：剪辑、可用摘要与回读、Steer 后首次明确超窗、离线 ACP 源、结算与漂移。第 140 行的长旧输入与新增输入可用于重现首发恢复。`app/cloud-backend/.../SwitchLlmEndToEndTest.kt:694,939` 已有队列 Patch/Target 和 ACP 互切入口。
+- 整链验收仍需在获准隔离实例中将临时 Agent 用 `agent config set --agent ID --provider P --model M` 或 `--acp-client C` 切至各目标并切回。每次等 `agent status` 后提交唯一标记，对照目标下一请求与 `agent sql` 中同一分支的 `(commit_index, ordinal)`。验证回读可取原请求和最后工具结果，重启后新增标记一次、旧调用零次重跑。预检超窗用长正文、禁用摘要且无可剪日志；首发超窗用已保存的新输入。禁止把配置回执当成实际接手。
+
+## 官方请求子集（#12 待答复）
+
+仅在获得明确授权并核实费率后，将上述命令的 `--synthetic` 替换成 `--approved-gate-b --remaining-fen "$REMAINING_FEN" --confirm-peak-rates`。`REMAINING_FEN` 是已扣除其他已用或在途费用的整数分，不超过实际授权余额且最多 2980。参数是操作者对授权和计价的确认，不自行授权。旧临时目录若有 `.remaining-fen`，须先对账并取更低余额，绝不同时启动旧入口。
+
+Mac 必须已有指向 `thinkpad-ubuntu` 的可信非交互 SSH 连接和已登记的主机密钥。远端要求 Linux、主机短名 `thinkpad-ubuntu`、非 root 和 Python 3.10+。Mac 脚本自己创建私有管道，以 `ssh -T` 把 `thinkpad.py` 送入远端 Python 内存，不安装文件、不开远端监听端口。不要传 Key、重定向 env 文件、开启 shell 跟踪或手工执行中继。ThinkPad 仅在本机按登录用户目录只读 `~/ACodeSpace/deepseek.env`，要求非符号链接、本人所有，单个 `DEEPSEEK_API_KEY=…`，允许 `export` 和成对引号，不做 shell 展开。路径、字段或主机名不符时停止。真实 Key 只由 ThinkPad 发往固定的 `https://api.deepseek.com`，不跟随重定向、不走环境代理、不重试。
+
+Mac 新建临时 Home、合成目录、回环 PG17、Redis、后端、Native CLI 登录及前台 daemon，子进程沙箱限制出站端口。Mac 本地 HTTP 入口接收两个 Provider 各自的随机票据，每次运行重新生成。每次转发仅传固定用例名及对应票据，ThinkPad 按次序和限额分别检查。Mac 拒绝其他历史、非文本输入、非白名单指令、托管工具和意外搜索参数。五个外部上下文来源均关闭，自定义来源、MCP 和 hooks 必须为空。内置 NoQuestion 指令按源码 SHA-256 校验，合成环境只允许指定目录、已知 shell、UTC 日期和空名首个会话。模型请求在 ThinkPad 重建为单条固定提问，不发本地环境、指令或工具定义；搜索使用新的合成 ID。响应在 Mac 完整校验后才交给产品，不执行工具。会话 ID、指令或序列化结构漂移须先核对产品源码，不能直接放宽白名单。
+
+仅 `search` 和 `all` 签发独立搜索票据。目录核对两个模型的精确 ID、名称、上下文、最大输出、支持档位 `low/high/max` 和默认 `high`。会话要求两条用户输入（合成环境、固定问题）和指定指令。工具按该提交的 `CloudRemoteToolAdapters.createRemoteToolSet` 和空 `additionalToolSpecs` 核对 `spawn_terminal`、`read_media`、`apply_patch`。静态 `visibleToolSpecs()` 另列 `update_plan`、`await_event`，本验收不证明这两项已接入云端。
+
+仅接受完整 `response.completed.output`，允许前置推理，最终只允许一条 assistant 消息和一个内容恰为 `GATEB_OK` 的 `output_text`。校验响应 ID、用量合计、已出现的输出槽和文本片段，拒绝终态后额外数据。按 Gate A 单行 JSON 帧设计，不覆盖省略终态输出、跨行 SSE 或流式重排恢复。
+
+`--confirm-peak-rates` 表示已核实目录免费、Flash 输入不超过 ¥4/百万 token、输出不超过 ¥20/百万 token、单查询 `/alpha/search` 不超过 ¥0.02 且无额外收费。脚本不获取价格。Flash 按 1048576 输入和 1024 输出预扣，搜索按次预扣。费率或目录变化时停用。
+
+| `--stage` | 观察范围 | 最多上游请求 | 最多预扣 |
+|---|---|---:|---:|
+| `catalog` | 添加、脱敏列表、自动及显式刷新、两个远端模型 | 2 | ¥0 |
+| `session` | 目录 + Flash low 一次，SSE 终态、usage、CLI 绑定与临时 PG 最终答案 | 3 | ¥4.22 |
+| `search` | 目录 + 空会话；合用和仅搜索各两次，交叉覆盖全局/Agent、`-q`/JSON、high、请求头与输出；关闭后两入口均须报告未配置且无中继连接 | 6 | ¥0.08 |
+| `all` | 在同一隔离实例上合并上述子集 | 7 | ¥4.30 |
+
+工作树共用 `~/.kodex-deepseek-gateb-2020.fen`，独占锁下只追加非增整数余额；每次计费调用前先写入并同步，断连不退。跨主机与外部费用仍须集中核账。保留 stdout 单行 JSON：`stage` 为停止位置，`completed` 为消费端已核实项，`requests` 含路由、预留、`outcome_unknown` 或 `reply_received`、可见 usage；`ceiling_fen` 为估算上界。结果未知先对账，不重发。正常退出、失败和 SIGTERM/SIGINT 均清理本次临时实例和管道；强杀或断电后先核对残留及账本。
+
+待集中确认：SSH 与远端环境格式、实际费率、沙箱和产品启动、真实 API、CLI 报错形式、SSE 及落库。`all` 只覆盖表中子集，不证明官方 URL 直连、真实 Key 入库、原始请求全量透传、实时流延迟、标题、多轮工具、媒体、手动/自动摘要、模型及跨协议切换或重启重读。扩展场景前须另核固定合成样本和费用。
