@@ -15,6 +15,14 @@ public sealed interface CwdEnvironmentMatch<out T> {
     public data object Ambiguous : CwdEnvironmentMatch<Nothing>
 }
 
+/** Exact IDs take priority over aliases. Ambiguous aliases never select an arbitrary row. */
+public expect fun <T> Iterable<T>.matchEnvironment(
+    name: String,
+    id: ((T) -> String)? = null,
+    ignoreCase: Boolean = false,
+    displayName: (T) -> String?,
+): CwdEnvironmentMatch<T>
+
 /**
  * Match a display name exactly against the supplied catalog, before filtering by availability.
  * Never falls back to IDs, hostnames, trimmed strings, or another capitalization.

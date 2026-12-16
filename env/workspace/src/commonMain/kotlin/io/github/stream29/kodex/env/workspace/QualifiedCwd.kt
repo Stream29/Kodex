@@ -13,15 +13,24 @@ public actual fun isCwdEnvironmentName(name: String): Boolean = name.isNotBlank(
 public actual fun <T> Iterable<T>.matchCwdEnvironment(
     name: String,
     displayName: (T) -> String,
+): CwdEnvironmentMatch<T> = if (isCwdEnvironmentName(name)) {
+    matchEnvironment(name, displayName = displayName)
+} else CwdEnvironmentMatch.Unknown
+
+public actual fun <T> Iterable<T>.matchEnvironment(
+    name: String,
+    id: ((T) -> String)?,
+    ignoreCase: Boolean,
+    displayName: (T) -> String?,
 ): CwdEnvironmentMatch<T> {
-    if (!isCwdEnvironmentName(name)) return CwdEnvironmentMatch.Unknown
-    var match: CwdEnvironmentMatch.Unique<T>? = null
+    var match: CwdEnvironmentMatch<T> = CwdEnvironmentMatch.Unknown
     for (environment in this) {
-        if (displayName(environment) != name) continue
-        if (match != null) return CwdEnvironmentMatch.Ambiguous
-        match = CwdEnvironmentMatch.Unique(environment)
+        if (id?.invoke(environment) == name) return CwdEnvironmentMatch.Unique(environment)
+        if (match == CwdEnvironmentMatch.Ambiguous || !name.equals(displayName(environment), ignoreCase)) continue
+        match = if (match == CwdEnvironmentMatch.Unknown) CwdEnvironmentMatch.Unique(environment)
+        else CwdEnvironmentMatch.Ambiguous
     }
-    return match ?: CwdEnvironmentMatch.Unknown
+    return match
 }
 
 public actual fun qualifiedCwdOrNull(environmentName: String?, path: String): String? =
