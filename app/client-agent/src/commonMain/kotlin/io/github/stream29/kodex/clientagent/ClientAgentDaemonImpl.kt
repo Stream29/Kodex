@@ -189,7 +189,20 @@ public actual class ClientAgentDaemon internal constructor(
             diagnoseCleanup("close executor") { executor.close() }
         }
         if (ownsHttpClient) {
-            diagnoseCleanup("close HTTP client") { httpClient.close() }
+            diagnoseCleanup("close HTTP client") {
+                // webSocketSession launches its request in the client scope. Closing the
+                // socket alone does not wait for that request or its native engine to exit.
+                httpClient.close()
+                val engine = httpClient.engine.coroutineContext[Job]
+                withTimeoutOrNull(SocketShutdownTimeoutMillis) {
+                    httpClient.coroutineContext[Job]?.join()
+                    engine?.join()
+                    Unit
+                } ?: run {
+                    DaemonLogger.warn { "Timed out closing HTTP client for ${config.environmentId}" }
+                    engine?.cancel()
+                }
+            }
         }
         mutableState.value = ClientAgentSessionState.Closed
         daemonScope.cancel()
