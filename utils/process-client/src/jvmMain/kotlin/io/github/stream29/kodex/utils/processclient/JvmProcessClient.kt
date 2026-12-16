@@ -89,12 +89,14 @@ private class JvmProcessSession(
     private val lifecycle = ownerScope.launch(start = CoroutineStart.ATOMIC) {
         val stdoutPump = launch(Dispatchers.IO) { processStdout.pump() }
         val stderrPump = launch(Dispatchers.IO) { processStderr.pump() }
+        launch { publishExit() }
         try {
-            publishExit()
             closeRequested.await()
         } finally {
             close()
-            withContext(NonCancellable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                terminateProcessTree(process)
+                publishExit()
                 var cleanup: Throwable? = null
                 suspend fun release(action: suspend () -> Unit) {
                     try {
@@ -112,14 +114,12 @@ private class JvmProcessSession(
                 stderrPump.cancel()
                 release { stdoutPump.join() }
                 release { stderrPump.join() }
-                publishExit()
                 releaseResult.complete(cleanup?.let { Result.failure(it) } ?: Result.success(Unit))
             }
         }
     }
 
     override fun close() {
-        terminateProcessTree(process)
         processStdin.requestClose()
         processStdout.requestClose()
         processStderr.requestClose()
@@ -365,13 +365,34 @@ private class JvmProcessOutputSink(
 }
 
 private fun terminateProcessTree(process: Process) {
-    val descendants = runCatching {
-        process.descendants().use { stream -> stream.toList() }
-    }.getOrDefault(emptyList())
-    for (descendant in descendants) {
-        runCatching { descendant.destroyForcibly() }
+    if (!process.isAlive) return
+    try {
+        // A newly started shell can fork between descendants() and destroyForcibly().
+        // A missed child keeps both pipes open and blocks the JDK's process reaper.
+        if (System.getProperty("os.name") == "Linux") {
+            runCatching {
+                val stop = ProcessBuilder("/bin/kill", "-STOP", process.pid().toString()).start()
+                if (stop.waitFor() == 0) {
+                    val status = File("/proc/${process.pid()}/status")
+                    // If the process is stuck in kernel I/O, still proceed to SIGKILL.
+                    val deadline = System.nanoTime() + 250_000_000L
+                    while (process.isAlive && System.nanoTime() - deadline < 0L) {
+                        val state = status.useLines { lines -> lines.first { it.startsWith("State:") } }
+                        if (state.startsWith("State:\tT") || state.startsWith("State:\tZ")) break
+                        Thread.sleep(1)
+                    }
+                }
+            }
+        }
+        val descendants = runCatching {
+            process.descendants().use { stream -> stream.toList() }
+        }.getOrDefault(emptyList())
+        for (descendant in descendants.asReversed()) {
+            runCatching { descendant.destroyForcibly() }
+        }
+    } finally {
+        runCatching { process.destroyForcibly() }
     }
-    runCatching { process.destroyForcibly() }
 }
 
 private suspend fun awaitProcessExit(process: Process): Int =

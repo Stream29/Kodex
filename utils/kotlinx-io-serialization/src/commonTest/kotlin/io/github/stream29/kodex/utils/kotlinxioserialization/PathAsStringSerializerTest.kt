@@ -2,7 +2,6 @@ package io.github.stream29.kodex.utils.kotlinxioserialization
 
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.json.Json
@@ -20,7 +19,10 @@ val pathAsStringSerializerTest by testSuite {
     }
 
     test("relative and platform-native absolute paths round-trip as JSON strings") {
-        for (path in listOf(Path("directory with spaces", "résumé.txt"), Path(SystemTemporaryDirectory, "résumé.txt"))) {
+        // Joining path segments reads Node's path module on Wasm. Serialization only needs the path text.
+        val paths = listOf("directory with spaces/résumé.txt", "/tmp/résumé.txt", "C:\\Temp\\résumé.txt")
+        for (text in paths) {
+            val path = Path(text)
             val encoded = Json.encodeToString(PathAsStringSerializer, path)
             assertEquals(Json.encodeToString(path.toString()), encoded)
             assertEquals(path, Json.decodeFromString(PathAsStringSerializer, encoded))
