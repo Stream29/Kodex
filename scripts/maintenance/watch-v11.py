@@ -9,6 +9,7 @@ from pathlib import Path
 import plistlib
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -62,6 +63,44 @@ def maintenance_json(config, path):
         return json.load(response)
     finally:
         conn.close()
+
+
+def upstream_tls(config):
+    upstream = config["upstream_mtls"]
+    port = upstream["port"]
+    if type(port) is not int or not 0 < port < 65536:
+        raise ValueError("Pin the private Jetty loopback TLS port")
+    for name in ("server_ca", "client_cert", "client_key"):
+        path = Path(upstream[name])
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("Pin absolute certificate and key files for the private Jetty probe")
+    unapproved = ssl.create_default_context(cafile=upstream["server_ca"])
+    approved = ssl.create_default_context(cafile=upstream["server_ca"])
+    approved.load_cert_chain(upstream["client_cert"], upstream["client_key"])
+    return port, unapproved, approved
+
+
+def verify_upstream_mtls(config):
+    port, unapproved, approved = upstream_tls(config)
+
+    def request(context):
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=8, context=context)
+        try:
+            conn.request("GET", "/readyz", headers={"Connection": "close"})
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    try:
+        request(unapproved)
+    except ssl.SSLError as error:
+        if error.reason not in ("TLSV13_ALERT_CERTIFICATE_REQUIRED", "SSLV3_ALERT_HANDSHAKE_FAILURE",
+                                "SSLV3_ALERT_BAD_CERTIFICATE"):
+            raise
+    else:
+        raise ValueError("Private Jetty returned HTTP without a client certificate")
+    if request(approved) != 200:
+        raise ValueError("Pinned ingress client did not reach private Jetty readiness")
 
 
 def launcher_env(config):
@@ -125,6 +164,7 @@ def gate_command(config, name, freeze):
 def reopen(work, site, freeze):
     config, _ = checked_handoff(work, site, freeze)
     gate_command(config, "verify_closed", freeze)
+    verify_upstream_mtls(config)
     # Uncertain outcomes consume this attempt. Never replay the mutation.
     with (work / "reopen-attempted").open("x") as out:
         out.write(freeze)
@@ -212,7 +252,8 @@ def supervise(label, site, jar, expected, timeout, *writers):
     deadline = time.monotonic() + int(timeout)
     receipt = dict(unit=f"{DOMAIN}/{label}", freeze=freeze, target_sha256=expected, writers=writers,
                    deadline=int(time.time()) + int(timeout), pid=os.getpid())
-    os.environ.update(KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site,
+    os.environ.update(KODEX_MAINTENANCE_DEADLINE=str(deadline),
+                      KODEX_MIGRATION_CLASSPATH=jar, FREEZE_ID=freeze, KODEX_SITE=site,
                       TARGET_SHA256=expected, WRITER_LABEL=writers[0])
     driver = [sys.executable, str(EXPORTER.with_name("site-v11.py"))]
 

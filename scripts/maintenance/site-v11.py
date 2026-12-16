@@ -5,6 +5,8 @@ import json
 import os
 import plistlib
 from pathlib import Path
+from functools import lru_cache
+import re
 import runpy
 import shutil
 import subprocess as sp
@@ -42,6 +44,13 @@ redis_db = int(redis.path.lstrip("/") or "0")
 scope = [config["host"], config["port"], db, schema, redis.hostname, redis.port or 6379,
          redis_db, prefix, terminal]
 psql = ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1"]
+V9_TURN_ADMISSION_MAX_MS = 86_400_000
+V9_FRONTEND_NONCE_MAX_MS = 135_001
+
+
+@lru_cache(maxsize=1)
+def redis_auditor():
+    return runpy.run_path(str(EXPORTER))["Resp2Client"]
 
 
 def require(ok, what):
@@ -120,6 +129,11 @@ def request_drain():
 
 
 def drain():
+    # A live sample is an estimate, never the admission fence. Do not take the
+    # site offline when that estimate alone cannot fit this window.
+    state = h2_redis_state()
+    print("v9 H2 estimates before ingress close (count/max ms):", state, flush=True)
+    check_h2_budget(state)
     # Keep the actual site ingress fence in place even on failure. No automatic reopen.
     sp.run(config["close_ingress"], check=True)
     sp.run(config["verify_closed"], check=True)
@@ -130,19 +144,22 @@ def drain():
             lock.stdin.flush()
             require(lock.stdout.readline().strip() == "1", "Could not fence schedule claims")
             while True:
+                state = h2_redis_state()
+                check_h2_budget(state)
                 result = export(check=True)
-                if result == 0:
+                if result == 0 and h2_empty(state) and h2_due_outbox_empty():
                     break
-                if result != 2:
+                if result not in (0, 2):
                     raise sp.CalledProcessError(result, "export")
-                time.sleep(2)
+                time.sleep(2 if result == 2 or state["controls"] else 10)
             require(lock.poll() is None, "Lost schedule fence")
             # Store quiescence cannot establish that a v9 JVM has no dispatch
             # or unfinished file transfers. Probe the site while it is alive.
             request_drain()
             sp.run(config["verify_drained"], check=True)
             sp.run(config["verify_closed"], check=True)
-            require(export(check=True) == 0, "New obligation during external drain probe")
+            require(export(check=True) == 0 and h2_due_outbox_empty(), "New obligation during external drain probe")
+            require(h2_empty(h2_redis_state()), "H2 controls or old admission state appeared during drain")
             drain_directory()  # The acknowledgement cannot survive a writer restart.
             Path("gate-drain").write_text(FREEZE)
             Path("drained").touch()
@@ -184,6 +201,77 @@ def controls(sock=None):
     return result
 
 
+def h2_site():
+    # Both stores are shared by the old writers. The site's old namespace is
+    # observed from their launch configuration, not inferred from v11 owners.
+    namespace = config["old_command_admission_namespace"]
+    reserve = config["h2_cutover_reserve_seconds"]
+    require(config["old_version"] == "0.14.4" and
+            isinstance(namespace, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", namespace)
+            and type(reserve) is int and reserve > 0,
+            "Expected pinned 0.14.4 writer namespace and positive H2 cutover reserve")
+    require(prefix and prefix == prefix.rstrip(":") and not any(c in prefix for c in "\\*?[]"),
+            "TurnStore prefix must be the normalized, literal v9 prefix")
+    return namespace, reserve
+
+
+def h2_redis_state():
+    namespace, _ = h2_site()
+    state = dict(controls=0, client=[0, 0], legacy=[0, 0], nonce=[0, 0])
+    admission = re.compile(re.escape(prefix) + r":\{[1-9][0-9]*\}:admission:(.+)", re.DOTALL)
+    nonce_prefix = f"kodex:frontend-command-admission:v1:{namespace}:"
+    # Reuse the migration auditor's RESP reader: do not log Redis key names,
+    # parse line-separated keys, or retrieve payloads/fingerprint values.
+    resp = redis_auditor()
+    with resp(config["redis_url"]) as client:
+        for key in client.scan_keys(prefix + ":{*}:controls"):
+            size = client.command("LLEN", key)
+            require(type(size) is int and size >= 0, "Could not count old controls")
+            state["controls"] += size
+
+        def count(key, domain, maximum):
+            ttl = client.command("PTTL", key)
+            if ttl == -2:  # It expired between SCAN and PTTL.
+                return
+            require(type(ttl) is int and 0 <= ttl <= maximum,
+                    f"Unexpected expiry in v9 {domain} admission domain")
+            state[domain][0] += 1
+            state[domain][1] = max(state[domain][1], ttl)
+
+        for key in client.scan_keys(prefix + ":{*}:admission:*"):
+            match = admission.fullmatch(key)
+            require(match is not None, "Unrecognized v9 TurnStore admission key")
+            command = match[1]
+            if command.startswith("system:"):
+                continue  # Stable event/recovery payloads never encode a reconfiguration.
+            count(key, "client" if command.startswith("client:") else "legacy", V9_TURN_ADMISSION_MAX_MS)
+        for key in client.scan_keys(nonce_prefix + "*"):
+            if re.fullmatch(r"[0-9a-f]{64}", key[len(nonce_prefix):]):
+                count(key, "nonce", V9_FRONTEND_NONCE_MAX_MS)
+    return state
+
+
+def h2_empty(state):
+    return not any((state["controls"], *(state[domain][0] for domain in ("client", "legacy", "nonce"))))
+
+
+def h2_due_outbox_empty():
+    # The exporter classifies immediate work regardless of its deadline and
+    # audits each future timeout. This additional check is stricter than its
+    # generic migration allowance for independently audited undelivered rows.
+    result = sql("SELECT NOT EXISTS (SELECT FROM pg_wakeup_outbox WHERE deliver_after <= statement_timestamp());")
+    require(result in ("t", "f"), "Unknown old outbox drain state")
+    return result == "t"
+
+
+def check_h2_budget(state):
+    _, reserve = h2_site()
+    remaining = float(os.environ["KODEX_MAINTENANCE_DEADLINE"]) - time.monotonic()
+    max_ttl_s = max(state[domain][1] for domain in ("client", "legacy", "nonce")) / 1000
+    require(remaining > reserve + max_ttl_s,
+            f"v9 admission TTL cannot fit maintenance deadline (count/max ms): {state}")
+
+
 def catalog(env=pg):
     # Include owned sequences, views, effective schema owner and per-object ACLs.
     return json.loads(sql("""
@@ -216,7 +304,8 @@ def exclusive():
 def frozen():
     exclusive()
     require(version() == 9, "Unexpected source version")
-    require(export(check=True) == 0, "Undrained PG or Redis obligations")
+    require(export(check=True) == 0 and h2_due_outbox_empty(), "Undrained PG or Redis obligations")
+    require(h2_empty(h2_redis_state()), "Frozen H2 controls or old admission state remain")
 
 
 def backup():
@@ -510,8 +599,10 @@ def activate(phase):
         os.fsync(dst.fileno())
     require(digest(staged) == (config["old_sha256"] if rollback else os.environ["TARGET_SHA256"]),
             "Staged JAR changed")
-    staged.replace(live)
     exclusive()
+    if not rollback:
+        require(h2_empty(h2_redis_state()), "H2 controls or old admission state before new writer")
+    staged.replace(live)
     # Startup itself may write, even with ingress closed. Persist the boundary
     # before launchctl can accept a request whose response might be lost.
     with Path("writer-attempted").open("x") as marker:
@@ -520,15 +611,19 @@ def activate(phase):
         os.fsync(marker.fileno())
     bootstrap(config["backend_plist"])
     cli = verify_backend(expected)
+    WATCH["verify_upstream_mtls"](config)
     sp.run(config["verify_closed"], check=True)
     write("backend-verified.json", dict(freeze=FREEZE, action=phase, version=expected["version"],
-                                       protocol=expected["business_protocol"], generations=generations, cli=cli))
+                                       protocol=expected["business_protocol"], generations=generations,
+                                       upstream_mtls_verified=True, cli=cli))
     Path("gate-restart-closed").write_text(FREEZE)
 
 
 def main(phase):
     if phase == "preflight":
+        print("v9 H2 estimates (count/max ms):", h2_redis_state(), flush=True)
         WATCH["validate_gate"](config)
+        WATCH["upstream_tls"](config)
         WATCH["launcher_env"](config)  # Resolve only; no requests to a draining JVM.
         require(not os.path.lexists(drain_directory() / "request"), "Prior JVM drain request exists")
         for name in ("psql", "pg_dump", "pg_restore", "createdb", "dropdb", "redis-cli", "redis-server"):

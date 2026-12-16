@@ -172,14 +172,22 @@ backend instance before and after `close_ingress`, `verify_closed`, `reopen`,
 `verify_open`. During closure it returned a marked 503. This checks transport
 admission, not JVM drain. WSS was verified only in the earlier plain TCP run.
 
-For F4, port the pin and `needClientAuth` setup into the new version's own
-`CloudBusinessJetty.kt` (`configureCloudJetty`, before `onServerConfigured`).
-Require it in the private deployment mode reached by `CloudBackendServerImpl.kt`
-and provision the same endpoint contract on restart and rollback. Never use
-the v9 class on another version: F4 changes this Jetty configuration. The
-drain overlay edits `CloudBackendServerImpl.kt`, not the Jetty class; their
-combined startup is covered below. An already-running direct JVM is unaffected
-and requires separate initial handover.
+For the new binary, set `KODEX_INGRESS_CERT` to the front door's public,
+non-CA client certificate (clientAuth EKU), and use `--host 127.0.0.1`,
+`--tls-cert` and `--tls-key` without `--insecure-http`.
+`CloudBackendConfig.ingressClientCertificatePath` enables the new binary's
+own certificate pinning; `CloudBusinessJetty.kt` requires one IPv4 loopback
+TLS connector and enables mandatory client authentication. Never copy the
+v9 Jetty class into the new binary. Rollback needs the pinned v9 binary with
+its own v9 mTLS overlay and matching private endpoint; `KODEX_INGRESS_CERT`
+alone does not retrofit an unpatched v9 release. Hand over an already-running
+direct JVM separately before using this maintenance procedure.
+
+A successful `/readyz` through Apache proves readiness, not upstream mTLS.
+On activation, rollback and immediately before reopening, the supervisor
+checks the configured private listener directly: a TLS request without a
+client certificate must be rejected and the approved client must receive
+200. The earlier v9 rehearsal is not evidence for a new binary.
 
 ### Closed restart and joint v9 rehearsal
 
