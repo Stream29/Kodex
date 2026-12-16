@@ -85,6 +85,33 @@ def export(check=False):
                   env=dict(pg, KODEX_MIGRATION_REDIS_URL=config["redis_url"])).returncode
 
 
+def drain_directory():
+    python, verifier, directory, generation = config["verify_drained"]
+    directory = Path(directory)
+    require(Path(python).is_absolute() and Path(verifier).is_absolute()
+            and Path(verifier).is_file() and directory.is_absolute()
+            and directory.is_dir() and not directory.is_symlink()
+            and not directory.stat().st_mode & 0o077, "Expected a private JVM drain directory")
+    for token in (generation, FREEZE):
+        require(len(token) == 32 and all(c in "0123456789abcdef" for c in token),
+                "Invalid JVM generation or freeze ID")
+    return directory
+
+
+def request_drain():
+    directory = drain_directory()
+    # Publish complete bytes without replacing a prior request, even on a race.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".request-", delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(FREEZE.encode("ascii"))
+            out.flush()
+            os.fsync(out.fileno())
+            os.link(tmp, directory / "request")
+        finally:
+            tmp.unlink()
+
+
 def drain():
     # Keep the actual site ingress fence in place even on failure. No automatic reopen.
     sp.run(config["close_ingress"], check=True)
@@ -105,6 +132,7 @@ def drain():
             require(lock.poll() is None, "Lost schedule fence")
             # Store quiescence cannot establish that a v9 JVM has no dispatch
             # or unfinished file transfers. Probe the site while it is alive.
+            request_drain()
             sp.run(config["verify_drained"], check=True)
             sp.run(config["verify_closed"], check=True)
             require(export(check=True) == 0, "New obligation during external drain probe")
@@ -424,6 +452,7 @@ def activate(phase):
 def main(phase):
     if phase == "preflight":
         WATCH["validate_gate"](config)
+        require(not os.path.lexists(drain_directory() / "request"), "Prior JVM drain request exists")
         for name in ("psql", "pg_dump", "pg_restore", "createdb", "dropdb", "redis-cli", "redis-server"):
             require(shutil.which(name), "Missing " + name)
         for name in ("close_ingress", "verify_closed", "verify_drained"):
