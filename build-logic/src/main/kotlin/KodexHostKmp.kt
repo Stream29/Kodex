@@ -69,5 +69,10 @@ internal fun KotlinMultiplatformExtension.configureCommonTests(project: Project)
         implementation(project.dependencies.kotlin("test"))
         implementation(libs.findLibrary("test-balloon-framework-core").get())
     }
+    sourceSets.matching { it.name == "wasmJsTest" }.configureEach {
+        dependencies {
+            implementation(libs.findLibrary("atomicfu").get())
+        }
+    }
     project.configureSafeKmpTestExecution()
 }

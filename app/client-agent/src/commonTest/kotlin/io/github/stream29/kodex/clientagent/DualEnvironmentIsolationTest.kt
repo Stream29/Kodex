@@ -90,7 +90,7 @@ class DualEnvironmentIsolationTest {
                 fileSystem = VirtualRootCoroutineFileSystem(winHostRoot, OsPlatform.Windows),
             )
 
-            val daemonLinux = ClientAgentDaemon(
+            val daemonLinux = virtualFileDaemon(
                 config = ClientAgentConfig(
                     backendUrl = baseUrl,
                     token = "token-linux",
@@ -100,9 +100,8 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = linuxExecutor,
-                protocolVersion = TestDaemonProtocolVersion,
             )
-            val daemonWin = ClientAgentDaemon(
+            val daemonWin = virtualFileDaemon(
                 config = ClientAgentConfig(
                     backendUrl = baseUrl,
                     token = "token-win",
@@ -112,7 +111,6 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = winExecutor,
-                protocolVersion = TestDaemonProtocolVersion,
             )
 
             daemonLinux.start()
@@ -205,7 +203,7 @@ class DualEnvironmentIsolationTest {
                 fileSystem = VirtualRootCoroutineFileSystem(winHostRoot, OsPlatform.Windows),
             )
 
-            val daemonLinux = ClientAgentDaemon(
+            val daemonLinux = virtualFileDaemon(
                 config = ClientAgentConfig(
                     backendUrl = baseUrl,
                     token = "dir-linux-token",
@@ -215,9 +213,8 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = linuxExecutor,
-                protocolVersion = TestDaemonProtocolVersion,
             )
-            val daemonWin = ClientAgentDaemon(
+            val daemonWin = virtualFileDaemon(
                 config = ClientAgentConfig(
                     backendUrl = baseUrl,
                     token = "dir-win-token",
@@ -227,7 +224,6 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = winExecutor,
-                protocolVersion = TestDaemonProtocolVersion,
             )
 
             daemonLinux.start()
@@ -337,12 +333,22 @@ class DualEnvironmentIsolationTest {
 
                 val hookACall = ExecutionCallId("hook-a")
                 val hookBCall = ExecutionCallId("hook-b")
+                val shell = testDirectShellSpec()
+                fun captureStdin(directory: Path, exitCode: Int): String {
+                    val output = Path(directory, "hook-output.json").toString()
+                    return if (shell.kind == io.github.stream29.kodex.utils.shellclient.ShellKind.PowerShell) {
+                        "\$ErrorActionPreference = 'Stop'; " +
+                            "[IO.File]::WriteAllText('${output.replace("'", "''")}', [Console]::In.ReadToEnd()); exit $exitCode"
+                    } else {
+                        "cat > '${output.replace("'", "'\\''")}' && exit $exitCode"
+                    }
+                }
                 server.dispatch(
                     envA,
                     hookACall,
                     EnvironmentOperation.InvokeEnvironmentHook(
                         hookName = "on_turn_complete",
-                        command = "cd '$dirA' && cat > hook-output.json",
+                        command = captureStdin(dirA, exitCode = 0),
                         payloadJson = """{"event":"turn_complete","env":"A"}""",
                     ),
                 )
@@ -351,7 +357,7 @@ class DualEnvironmentIsolationTest {
                     hookBCall,
                     EnvironmentOperation.InvokeEnvironmentHook(
                         hookName = "on_turn_complete",
-                        command = "cd '$dirB' && cat > hook-output.json && exit 3",
+                        command = captureStdin(dirB, exitCode = 3),
                         payloadJson = """{"event":"turn_complete","env":"B"}""",
                     ),
                 )

@@ -81,7 +81,12 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                     }
                 }
                 awaitSseState { fixture.subscriptions.snapshot().open == 1 }
-                client.openLocal(fixture, localModels, 2).use { assertEquals("event: snapshot\ndata: []\n\n", it.nextEvent()) }
+                val pendingWrite = fixture.holdWriteUntilReset("replacement")
+                client.openLocal(fixture, localModels, 2, track = "replacement").use {
+                    assertEquals(HttpClient.Version.HTTP_2, it.response.version())
+                    assertEquals("event: snapshot\ndata: []\n\n", it.nextEvent())
+                    withTimeout(4.seconds) { pendingWrite.await() }
+                }
             }
             awaitSseState { fixture.subscriptions.isIdle() }
             assertEquals(2, fixture.subscriptions.snapshot().peakTotal)

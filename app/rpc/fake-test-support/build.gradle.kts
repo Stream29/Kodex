@@ -40,5 +40,10 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
         }
+        val hostMain = create("hostMain") {
+            dependsOn(commonMain.get())
+        }
+        named("nativeMain") { dependsOn(hostMain) }
+        jvmMain.get().dependsOn(hostMain)
     }
 }
