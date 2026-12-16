@@ -18,14 +18,20 @@ internal data class WorkspacePath(
         val urlPath = reference.urlPath()
         val resolved = if (urlPath.startsWith("file:", ignoreCase = true)) {
             if (!urlPath.startsWith("file:///", ignoreCase = true) || '\\' in urlPath) return null
-            val decoded = localPath(urlPath.drop(7)) ?: return null
+            val decoded = localPath(urlPath.drop(7).withoutLineNumber()) ?: return null
             val absolute = if (windows && decoded.length >= 4 &&
                 decoded[0] == '/' && decoded[1].isAsciiLetter() && decoded[2] == ':' && decoded[3] == '/'
             ) decoded.drop(1) else decoded
             parse(absolute)
         } else {
-            val path = localPath(urlPath) ?: return null
-            parse(path) ?: resolveRelative(path, segments, floor = 0)
+            val pathWithoutLine = urlPath.withoutLineNumber()
+            // A bare "Main.kt:42" looks like a URI scheme. Admit only that filename form;
+            // for an ambiguous literal colon in a relative filename, use "./" or "%3A".
+            val bareFilenameWithLine = pathWithoutLine != urlPath && '.' in pathWithoutLine &&
+                !pathWithoutLine.hasUriScheme()
+            if (urlPath.hasUriScheme() && !urlPath.hasDrivePrefix() && !bareFilenameWithLine) return null
+            val path = localPath(pathWithoutLine) ?: return null
+            parse(path) ?: resolveRelative(path, segments, floor = 0, allowColon = !windows)
         }
         return resolved?.takeIf {
             it.windows == windows && it.segments.isNotEmpty() && !it.toString().equals(toString(), ignoreCase = windows)
@@ -42,13 +48,29 @@ internal data class WorkspacePath(
             ?.takeIf { it.segments.size > segments.size }?.toString()
     }
 
-    private fun resolveRelative(path: String, base: List<String>, floor: Int): WorkspacePath? {
-        if (path.startsWith('/') || path.startsWith('\\') || ':' in path || (!windows && '\\' in path)) return null
+    private fun resolveRelative(path: String, base: List<String>, floor: Int, allowColon: Boolean = false): WorkspacePath? {
+        if (path.startsWith('/') || path.startsWith('\\') || (!allowColon && ':' in path) || (!windows && '\\' in path)) return null
         val resolved = normalize(base, if (windows) path.replace('\\', '/') else path, floor) ?: return null
         return copy(segments = resolved)
     }
 
     private fun String.urlPath() = trim().substringBefore('#').substringBefore('?')
+
+    private fun String.withoutLineNumber(): String {
+        val colon = lastIndexOf(':')
+        // Split the literal location delimiter before decoding: %3A can be part of a filename.
+        if (colon <= maxOf(lastIndexOf('/'), lastIndexOf('\\')) + 1 || colon == lastIndex) return this
+        return if (substring(colon + 1).all { it in '0'..'9' }) substring(0, colon) else this
+    }
+
+    private fun String.hasUriScheme(): Boolean {
+        val colon = indexOf(':')
+        return colon > 0 && first().isAsciiLetter() &&
+            take(colon).all { it.isAsciiLetter() || it in '0'..'9' || it in "+-." }
+    }
+
+    private fun String.hasDrivePrefix(): Boolean =
+        length >= 3 && this[0].isAsciiLetter() && this[1] == ':' && this[2] in "/\\"
 
     private fun localPath(urlPath: String): String? {
         if (urlPath.isBlank() || urlPath.startsWithNetworkPath()) return null

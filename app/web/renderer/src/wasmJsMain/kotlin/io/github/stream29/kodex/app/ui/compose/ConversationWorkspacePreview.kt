@@ -32,6 +32,7 @@ internal class ConversationWorkspacePreview(
     val loadingPatchIndex: Int?,
     val failure: Pair<Int, String>?,
     val saving: Boolean = false,
+    val referenceRoot: String? = null,
 )
 
 @Composable
@@ -48,6 +49,7 @@ internal fun WithWorkspaceConversationPreview(
         return
     }
     val title by tab.name.collectAsState()
+    val settings by agent.settings.collectAsState()
     val scope = rememberCoroutineScope()
     var request by remember(agent) { mutableStateOf<Job?>(null) }
     var pending by remember(agent) { mutableStateOf<Pair<Int, Any>?>(null) }
@@ -123,6 +125,7 @@ internal fun WithWorkspaceConversationPreview(
         loadingPatchIndex = pending?.first,
         failure = failure,
         saving = previewState.isSaving(),
+        referenceRoot = settings.cwd.path,
     )
     CompositionLocalProvider(LocalWorkspaceConversationPreview provides actions, content = content)
 }
