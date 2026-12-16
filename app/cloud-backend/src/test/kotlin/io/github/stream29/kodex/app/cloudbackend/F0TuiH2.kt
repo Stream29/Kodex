@@ -54,8 +54,15 @@ internal object F0TuiH2 {
     fun main(args: Array<String>) {
         // JavaExec owns this JVM. Finish all structured cleanup before reporting its status.
         val failure = runCatching { runBlocking { runFixture(args) } }.exceptionOrNull()
-        failure?.printStackTrace()
-        exitProcess(if (failure == null) 0 else 1)
+        if (failure != null) {
+            failure.printStackTrace()
+            System.out.flush()
+            System.err.flush()
+            // The fixture owns this JavaExec process. Its cleanup has run; a stalled shutdown
+            // hook must not turn a reported failure into a 45-minute hosted-runner timeout.
+            Runtime.getRuntime().halt(1)
+        }
+        exitProcess(0)
     }
 
     private suspend fun kotlinx.coroutines.CoroutineScope.runFixture(args: Array<String>) {
@@ -179,7 +186,7 @@ internal object F0TuiH2 {
                 }
             }
         }) {
-            check(temp.toFile().deleteRecursively()) { "Failed to remove F0 fixture directory" }
+            check(temp.toFile().deleteRecursively() && Files.notExists(temp)) { "Failed to remove F0 fixture directory" }
             println("F0 TUI removed fixture directory")
         }
     }

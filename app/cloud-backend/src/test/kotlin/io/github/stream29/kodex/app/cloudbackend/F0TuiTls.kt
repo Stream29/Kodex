@@ -51,38 +51,13 @@ internal fun createF0Tls(dir: Path): CloudTlsConfig {
     return CloudTlsConfig(certificatePath = cert, privateKeyPath = key)
 }
 
-// Only on the disposable hosted Mac. remove-trusted-cert can wait for authorization UI;
-// delete-certificate -t only clears user trust. Edit the current admin export by CA hash
-// and check that every other entry survives the import.
-private fun removeF0AdminTrust(dir: Path, thumbprint: String) {
-    val settings = dir.resolve("admin.plist").toString()
-    val verified = dir.resolve("verified.plist").toString()
-    tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", settings)
-    // The admin exports are root-only. Keep both files private through edit and verification.
-    tlsCommand("sudo", "-n", "plutil", "-remove", "trustList.$thumbprint", settings)
-    tlsCommand("sudo", "-n", "security", "trust-settings-import", "-d", settings)
-    tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", verified)
-    tlsCommand("sudo", "-n", "/usr/bin/python3", "-I", "-c", """
-        import plistlib, sys
-        def entries(path):
-            with open(path, "rb") as f:
-                return plistlib.load(f)["trustList"]
-        expected, actual = map(entries, sys.argv[1:3])
-        if sys.argv[3] in actual or expected != actual:
-            sys.exit("F0 admin trust cleanup mismatch")
-    """.trimIndent(), settings, verified, thumbprint)
-}
-
 internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String>) -> Unit) {
     val root = dir.resolve("root.crt")
     val command = listOf(cli.toString(), "tui")
-    // OS trust-store tools identify certificates by SHA-1 thumbprint (not the signature algorithm).
-    val thumbprint = Files.newInputStream(root).use {
-        val ca = CertificateFactory.getInstance("X.509").generateCertificate(it)
-        HexFormat.of().withUpperCase().formatHex(MessageDigest.getInstance("SHA-1").digest(ca.encoded))
-    }
+    val ca = Files.newInputStream(root).use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
     when (System.getenv("RUNNER_OS")) {
         "Windows" -> {
+            val thumbprint = HexFormat.of().withUpperCase().formatHex(MessageDigest.getInstance("SHA-1").digest(ca.encoded))
             // CurrentUser Root prompts on the interactive desktop. The disposable hosted
             // runner is elevated; certutil defaults to LocalMachine.
             AutoCloseable { tlsCommand("certutil", "-delstore", "Root", thumbprint) }.use {
@@ -91,13 +66,16 @@ internal suspend fun withF0Trust(dir: Path, cli: Path, run: suspend (List<String
             }
         }
         "macOS" -> {
-            val keychain = "/Library/Keychains/System.keychain"
-            AutoCloseable { tlsCommand("sudo", "-n", "security", "delete-certificate", "-Z", thumbprint, keychain) }.use {
-                AutoCloseable { removeF0AdminTrust(dir, thumbprint) }.use {
-                    tlsCommand("sudo", "-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot",
-                        "-p", "ssl", "-s", "127.0.0.1", "-k", keychain, root.toString())
-                    run(command)
-                }
+            // Only the F0 build reads this anchor, in the child process's private working directory.
+            val anchor = Files.write(dir.resolve("f0-ca.der"), ca.encoded)
+            AutoCloseable {
+                Files.delete(anchor)
+                check(Files.notExists(anchor))
+                println("F0 TLS removed process-local Darwin anchor")
+            }.use {
+                run(command)
+                check(Files.readString(dir.resolve("tui.log")).contains("F0 Darwin verified loopback chain"))
+                println("F0 TLS verified process-local Darwin anchor")
             }
         }
         "Linux" -> {

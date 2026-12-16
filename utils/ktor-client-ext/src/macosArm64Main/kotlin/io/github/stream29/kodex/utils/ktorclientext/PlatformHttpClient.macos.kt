@@ -56,6 +56,7 @@ public actual fun createPlatformHttpClient(
     var installedTracker: DarwinWebSocketUpgradeStatusTracker? = null
     val client = HttpClient(Darwin) {
         engine {
+            configureDarwinTrust()
             configureSession {
                 setHTTPMaximumConnectionsPerHost(DarwinMaxConnectionsPerHost)
             }
