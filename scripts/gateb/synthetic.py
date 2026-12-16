@@ -70,8 +70,8 @@ def reject(overflow):
     return 400, "application/json", json.dumps({"error": error}).encode()
 
 
-def verify_image(items):
-    calls = [i for i in items if i.get("call_id") == "gateb_media"]
+def verify_image(items, call_id="gateb_media"):
+    calls = [i for i in items if i.get("call_id") == call_id]
     require([i["type"] for i in calls] == ["function_call", "function_call_output"]
             and calls[0]["name"] == "read_media", "media_pair")
     images = [p for p in calls[1]["output"] if p["type"] == "input_image"]
@@ -80,6 +80,13 @@ def verify_image(items):
 
 
 class Journey:
+    prompt = READ
+    title = TITLE
+    timeout = 45
+
+    def submission(self, step):
+        return "Synthetic " + step
+
     def catalog(self):
         return json.dumps({"models": [dict(slug=SMALL, display_name="Small local model",
                           default_reasoning_level="low", supported_reasoning_levels=[
@@ -186,29 +193,41 @@ class Journey:
         require(cmd("settings", "get")["sessionTitle"]["providerId"] == provider, "title_settings")
         receipt = cmd("session", "spawn", "--provider", provider, "--model", FLASH, "--reasoning-effort", "low",
                       "--request-user-input-mode", "no_question", "--cwd", "gateb:" + str(self.work),
-                      "--message", READ)
+                      "--message", self.prompt)
         agent = int(receipt["root_agent_id"])
         self.agent = agent
         require(agent > 1 and receipt["submitted"], "media_spawn")
         target = ("--agent", str(agent))
 
-        def ready(step, model=FLASH):
+        def ready(step, model=FLASH, expected_provider=provider):
             state = cmd("agent", "status", *target)
+            if state["has_error"] and step != "ordinary_400" and not state["running"] and step in self.seen:
+                report["failed_step"] = step
+                report["commits"] = sql(
+                    f"SELECT type FROM agent_commits WHERE agent_id={agent} ORDER BY commit_index DESC LIMIT 8"
+                ).decode().splitlines()
+                report["error_kinds"] = sql(
+                    "SELECT DISTINCT (regexp_matches(payload_json, '[A-Za-z0-9_.]+(?:Exception|Error)', 'g'))[1] "
+                    f"FROM agent_commits WHERE agent_id={agent} ORDER BY 1 LIMIT 12"
+                ).decode().splitlines()
+                require(False, "agent_error")
             if state["running"] or step not in self.seen:
                 return False
-            require(state["model"] == model and state["provider_id"] == provider
+            require(state["model"] == model and state["provider_id"] == expected_provider
                     and state["has_error"] == (step == "ordinary_400"), "turn_result")
             return True
 
-        def submit(step, expected=None, model=FLASH):
+        def submit(step, expected=None, model=FLASH, expected_provider=provider):
             report["stage"] = self.next = step
-            cmd("agent", "submit", *target, "--message", "Synthetic " + step)
-            until(lambda: ready(expected or step, model))
+            cmd("agent", "submit", *target, "--message", self.submission(step))
+            until(lambda: ready(expected or step, model, expected_provider), self.timeout)
             done.append(expected or step)
 
-        until(lambda: ready("tool_result") and "title" in self.seen and sql(
-            f"SELECT name FROM session_catalog_view WHERE root_agent_id={agent};") == TITLE.encode())
-        done.extend(["title", "read_media", "tool_result"])
+        until(lambda: ready("tool_result"), self.timeout)
+        done.extend(["read_media", "tool_result"])
+        until(lambda: "title" in self.seen and sql(
+            f"SELECT name FROM session_catalog_view WHERE root_agent_id={agent};") == self.title.encode(), self.timeout)
+        done.append("title")
         restart()
         for step, model in (("pro", PRO), ("flash", FLASH)):
             cmd("agent", "config", "set", *target, "--provider", provider, "--model", model,
@@ -221,13 +240,17 @@ class Journey:
         report["stage"] = self.next = "manual"
         cmd("agent", "compact", *target)
         until(lambda: ready("manual") and sql(
-            f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} AND type='summary_compaction';") == b"1")
+            f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} AND type='summary_compaction';") == b"1",
+            self.timeout)
         done.append("manual")
         submit("growth")
         submit("overflow", "retry")
         require(sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
                     "AND type='summary_compaction';") == b"2", "automatic_checkpoint")
         done.append("automatic")
+        self.finish(cmd, sql, agent, target, done, restart, submit, report, provider, until, gateway)
+
+    def finish(self, cmd, sql, agent, target, done, restart, submit, report, provider, until, gateway):
         submit("ordinary_400")
         report["stage"] = "acp"
         self.cli = cmd
@@ -248,7 +271,7 @@ class Journey:
         require(refresh["status"]["source"] == "remote" and refresh["status"]["modelCount"] == 1, "small_catalog")
         cmd("agent", "config", "set", *target, "--provider", provider, "--model", SMALL)
         until(lambda: cmd("agent", "status", *target).get("model") == SMALL)
-        submit("preflight", model=SMALL)
+        submit("preflight", model=SMALL, expected_provider=provider)
         done.append("acp_to_codex_sql")
         provider = original
         report["stage"] = "codex_to_deepseek"

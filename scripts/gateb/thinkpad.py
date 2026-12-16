@@ -1,4 +1,4 @@
-"""Gate B case protocol. Only the SSH child on thinkpad-ubuntu opens the official connection."""
+"""Gate B case protocol. Only the child on thinkpad-ubuntu opens the official connection."""
 import base64
 import json
 import os
@@ -16,7 +16,7 @@ MODELS = {FLASH: "DeepSeek-V4.1-Flash", PRO: "DeepSeek-V4-Pro"}
 QUERY = "RFC 8259 JSON syntax"
 ANSWER = "GATEB_OK"
 PROMPT = f"Without calling tools or browsing, reply with exactly {ANSWER} and nothing else."
-MAX_FEN = 2980  # Upper bound of the proposed #12 scope, never a default balance.
+MAX_FEN = 2970  # #12: 3000 fen less 30 reserved for Gate A; includes unknown outcomes.
 LIMIT = {"catalog": (2, 0), "session": (1, 422), "search": (4, 8)}
 SEARCH = ("shared-global-q", "shared-agent-json", "only-global-json", "only-agent-q")
 MAX_REPLY = 4 * 1024 * 1024
@@ -103,7 +103,7 @@ def official():
                    "Accept": "text/event-stream" if path == "/responses" else "application/json"}
         body = None
         if payload is not None:
-            body = json.dumps(payload).encode()
+            body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         conn = HTTPSConnection("api.deepseek.com", 443, timeout=45)
         try:
@@ -119,6 +119,29 @@ def official():
         finally:
             conn.close()
     return send
+
+
+def product(path, packed):
+    """One authorized, already reserved product request. No retries, no caller-supplied host."""
+    import zlib
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    signal.alarm(60)
+    for name in ("SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+        os.environ.pop(name, None)
+    require(path in ("/models", "/responses", "/alpha/search"), "path")
+    body = zlib.decompress(base64.b64decode(packed, validate=True))
+    if path == "/models":
+        require(not body, "catalog_body")
+    else:
+        req = json.loads(body)
+        require(req["model"] in MODELS and len(body) <= MAX_REPLY, "request")
+        if path == "/alpha/search":
+            require(req["commands"] in [commands(c) for c in SEARCH] and req["model"] == FLASH, "search")
+        else:
+            require(req["stream"] is True and not req.get("store") and
+                    all(t["type"] in ("function", "custom") for t in req.get("tools", [])), "responses")
+    status, kind, data = official()(path, body or None)
+    print(json.dumps([status, kind, base64.b64encode(zlib.compress(data)).decode()]))
 
 
 def serve(selection, remaining, source, sink, send):

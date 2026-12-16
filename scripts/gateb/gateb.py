@@ -224,15 +224,22 @@ def ledger(stack, remaining):
             and info.st_nlink == 1 and not (info.st_mode & 0o077), "ledger_file")
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     old = f.read(65536)
-    balances = old.splitlines()
-    require(f.read(1) == "" and (not old or old.endswith("\n")
-            and all(b.isascii() and b.isdecimal() for b in balances)
-            and all(int(a) >= int(b) for a, b in zip(balances, balances[1:]))
-            and remaining <= int(balances[-1])),
-            "remaining_exceeds_ledger")
+    require(f.read(1) == "" and (not old or old.endswith("\n")), "partial_ledger")
+    from thinkpad import MAX_FEN
+    balance, pending = MAX_FEN, None
+    for line in old.splitlines():
+        op, _, value = line.rpartition(":")
+        require(value.isascii() and value.isdecimal(), "ledger_line")
+        if op == "settle":
+            require(pending is not None and balance <= int(value) < pending, "ledger_settle")
+        else:
+            require(op in ("", "hold") and int(value) <= balance, "ledger_hold")
+        pending = balance if op == "hold" else None
+        balance = int(value)
+    require(0 <= remaining <= balance, "remaining_exceeds_ledger")
 
-    def record(balance):
-        f.write(f"{balance}\n")
+    def record(balance, op=""):
+        f.write(f"{op}{balance}\n")
         f.flush()
         os.fsync(fd)
     record(remaining)
@@ -363,8 +370,11 @@ class Handler(BaseHTTPRequestHandler):
         require(self.headers.get_all("User-Agent") == ["Kodex"], "user_agent")
         method = (self.command, self.path)
         if relay.stage == "journey":
-            if method == ("GET", "/models") and relay.synthetic:
-                status, kind, data = relay.forward("catalog", ticket)
+            if method == ("GET", "/models"):
+                if relay.synthetic:
+                    status, kind, data = relay.forward("catalog", ticket)
+                else:
+                    status, kind, data = relay.journey.cached_catalog
                 require(status == 200, "restart_catalog")
                 validate_catalog(data)
                 relay.journey.seen.append("catalog_refresh")
@@ -373,9 +383,15 @@ class Handler(BaseHTTPRequestHandler):
                     and len(self.headers.get_all("Content-Length", [])) == 1, "journey_endpoint")
             size = int(self.headers["Content-Length"])
             require(0 < size <= MAX_REPLY, "journey_size")
-            request = json.loads(self.rfile.read(size), object_pairs_hook=unique)
-            self.status, mime, data = relay.journey.reply(request)
+            body = self.rfile.read(size)
+            require(len(body) == size, "short_read")
+            request = json.loads(body, object_pairs_hook=unique)
+            if relay.synthetic:
+                self.status, mime, data = relay.journey.reply(request)
+            else:
+                self.status, mime, data = relay.journey.reply(request, body)
             return data, mime
+        body = b""
         if method == ("GET", "/models"):
             require(self.headers.get_all("Content-Length") in (None, ["0"]), "catalog_body")
             row = relay.reserve("catalog", {"route": scope})
@@ -390,13 +406,19 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(body.decode("utf-8"), object_pairs_hook=unique)
             validate_payload(case, req, relay.cwd)
             if self.path == "/responses":
+                require(not getattr(relay, "product", False), "unexpected_session")
                 row = relay.reserve("session", {"model": FLASH, "effort": "low", "route": scope})
             else:
                 require(relay.expected == case, "search_default")
                 relay.expected = None
                 row = relay.reserve("search", {"model": FLASH, "effort": "high", "case": case, "route": scope})
         row["state"] = "outcome_unknown"
-        status, kind, data = relay.forward(case, ticket)
+        if getattr(relay, "product", False):
+            status, kind, data = relay.journey.send(self.path, body, row)
+            if case == "catalog":
+                relay.journey.cached_catalog = status, kind, data
+        else:
+            status, kind, data = relay.forward(case, ticket)
         row["state"] = "reply_received"
         row["http"] = status
         require(status == 200, "upstream_http")
@@ -454,6 +476,8 @@ def run(opts, stack):
            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh"}
     relay = Relay((HOST, 0), Handler)
     relay.synthetic = opts.synthetic
+    relay.product = opts.product
+    require(not opts.product or opts.approved_gate_b, "authorization")
     stack.callback(relay.server_close)
     relay.cwd = "gateb:" + str(work)
     if opts.synthetic:
@@ -537,7 +561,7 @@ def run(opts, stack):
     config = {"KODEX_PG_HOST": HOST, "KODEX_PG_PORT": str(pg), "KODEX_PG_DATABASE": "postgres",
               "KODEX_PG_USER": "gateb", "KODEX_PG_PASSWORD": dbpass, "KODEX_REDIS_PASSWORD": redispass,
               "KODEX_REDIS_URI": f"redis://{HOST}:{redis}"}
-    if opts.synthetic:
+    if opts.synthetic or opts.product:
         ropass = secrets.token_hex(24)
         sql(f"CREATE ROLE gateb_ro LOGIN PASSWORD '{ropass}'; ALTER ROLE gateb_ro SET default_transaction_read_only = on;")
         config.update(KODEX_PG_RO_USER="gateb_ro", KODEX_PG_RO_PASSWORD=ropass)
@@ -589,7 +613,12 @@ def run(opts, stack):
         call(cli + ["daemon", "run", "--allow-insecure-local"], daemon=True)
         until(lambda: any(r["env_name"] == "gateb" and r["status"] == "online"
                           for r in cmd("environment", "list")))
-    if not opts.synthetic:
+    if opts.product:
+        import product
+        REPORT["mode"] = "product"
+        relay.tickets = {key: "synthetic-" + secrets.token_hex(24) for key in scopes(plan)}
+        relay.journey = product.Journey(work, relay, REPORT, opts.resume_at)
+    elif not opts.synthetic:
         REPORT["stage"] = "thinkpad_channel"
         connect(stack, opts, relay, plan)
     thread = Thread(target=relay.serve_forever, daemon=True)
@@ -626,14 +655,15 @@ def run(opts, stack):
     call(cli + ["settings", "set", "--stdin"], json.dumps(settings).encode())
     verify_context(cmd("settings", "get"))
     do_llm = "session" in plan
-    if do_llm:
+    first_message = do_llm and not opts.product
+    if first_message:
         relay.stage = REPORT["stage"] = "session"
     result = cmd("session", "spawn", "--provider", provider, "--model", FLASH,
                  "--reasoning-effort", "low", "--cwd", "gateb:" + str(work),
-                 "--request-user-input-mode", "no_question", *(["--message", PROMPT] if do_llm else []))
+                 "--request-user-input-mode", "no_question", *(["--message", PROMPT] if first_message else []))
     agent = int(result["root_agent_id"])
-    require(agent == 1 and result["submitted"] == do_llm, "spawn_receipt")
-    if do_llm:
+    require(agent == 1 and result["submitted"] == first_message, "spawn_receipt")
+    if first_message:
         def committed():
             state = cmd("agent", "status", "--agent", str(agent))
             require(not state["has_error"] and state["provider_id"] == provider
@@ -649,9 +679,16 @@ def run(opts, stack):
 
         until(committed, 80)
         require(REPORT["requests"][-1].get("checked"), "missing_usage")
+        if opts.synthetic:
+            require(sql(f"""SELECT count(*)=1 AND bool_and(
+                payload_json::jsonb #>> '{{item,content,0,type}}'='reasoning_text' AND
+                payload_json::jsonb #>> '{{item,content,0,text}}'='synthetic')
+                FROM agent_commits WHERE agent_id={agent} AND type='reasoning';""") == b"t",
+                "reasoning_commit")
+            REPORT["completed"].append("reasoning_commit_once")
         REPORT["completed"].append("session")
         relay.stage = "closed"
-    if opts.synthetic and do_llm:
+    if (opts.synthetic or opts.product) and do_llm:
         def restart():
             nonlocal server
             children.remove(server)
@@ -721,6 +758,9 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--synthetic", action="store_true", help="Loopback only; no SSH, real key or paid ledger")
     mode.add_argument("--approved-gate-b", action="store_true", help="Only after explicit approval of #12")
+    parser.add_argument("--product", action="store_true", help="Forward isolated product bodies using ThinkPad")
+    parser.add_argument("--resume-at", choices=("media", "pro", "flash", "manual", "automatic", "retry"),
+                        default="media", help="Use loopback fixtures for completed steps before this one")
     parser.add_argument("--remaining-fen", type=int)
     parser.add_argument("--confirm-peak-rates", action="store_true")
     opts = parser.parse_args()
@@ -736,7 +776,7 @@ def main():
         REPORT["stage"] = "finished"
     except BaseException as exc:
         REPORT["failure"] = str(exc) if isinstance(exc, Stop) else type(exc).__name__
-        if opts.synthetic:
+        if opts.synthetic or opts.product:
             import traceback
             REPORT["location"] = [f"{Path(f.filename).name}:{f.lineno}" for f in traceback.extract_tb(exc.__traceback__)]
     if opts.synthetic:

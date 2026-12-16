@@ -1,6 +1,6 @@
 # DeepSeek Gate B：合成入口与受限的官方请求
 
-在 Kodex 工作树进入 `scripts/gateb`。#12 待答复。以下默认走离线入口：
+在 Kodex 工作树进入 `scripts/gateb`。#12 用户已答复「两阶段合计不超 30 元」。Gate A 按峰时预留 ¥0.30，Gate B 最多 ¥29.70，包含所有未知结果的预留。仅 #3355 在本轮授权内执行；以下默认走离线入口：
 
 ```sh
 uv run --offline --no-project --no-python-downloads python -I -B offline.py
@@ -37,9 +37,17 @@ uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
 - `agent-state/core/.../SwitchLlmTest.kt:53,95,140,391,505`：剪辑、可用摘要与回读、Steer 后首次明确超窗、离线 ACP 源、结算与漂移。第 140 行的长旧输入与新增输入可用于重现首发恢复。`app/cloud-backend/.../SwitchLlmEndToEndTest.kt:694,939` 已有队列 Patch/Target 和 ACP 互切入口。
 - 全流程使用临时本机 ACP 与 CodexApi，并非真实 agy、code4ai 或 OAuth 账户。`--synthetic` 不验证这些外部服务及真实计费。
 
-## 官方请求子集（#12 待答复）
+## 本轮官方验收：完整产品请求
 
-仅在获得明确授权并核实费率后，将上述命令的 `--synthetic` 替换成 `--approved-gate-b --remaining-fen "$REMAINING_FEN" --confirm-peak-rates`。`REMAINING_FEN` 是已扣除其他已用或在途费用的整数分，不超过实际授权余额且最多 2980。参数是操作者对授权和计价的确认，不自行授权。旧临时目录若有 `.remaining-fen`，须先对账并取更低余额，绝不同时启动旧入口。
+在隔离产品命令中用 `--approved-gate-b --product --confirm-peak-rates --remaining-fen "$REMAINING_FEN"` 替换 `--synthetic`，单独选 `--stage search` 或 `--stage session`。参数不授予新的付费权限，已完成的样本不重发。首次确认官方余额、既有账本和[模型价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)、[Codex Alpha Search 计费](https://api-docs.deepseek.com/zh-cn/guides/search/)。客户端与后端复用集成版，Mac 隔离服务只访问回环；受控中继使用 `kodex terminal spawn --env thinkpad-ubuntu --no-tty`，ThinkPad 子进程只向官方端点发送请求，使用本机既有配置。中继核对产品票据和头部，保留原始请求体，响应完整检查后交给实例。只允许模型调用一次本轮合成 PNG 的 `read_media`，其余工具不执行。不能证明直连、真实 Key 入库或流式延迟。
+
+`search` 保留完整 `id` 和命令，核对四例 CLI 输出与禁用路由。`session` 从空会话进入媒体旅程，跳过已完成计费的单轮 Flash。`--resume-at pro|flash|manual|automatic|retry` 用合成响应重建指定步骤以前的历史；只在核账后选择下一项，不能据此宣称从原实例恢复。`fixture_steps` 及重启时的缓存目录刷新不计作官方调用。增长长文与 A4 错误由本地注入，自动摘要和重投分别核实。`requests` 才是上游调用，`completed` 为产品侧确认，HTTP 200 不能代替落库证明。
+
+同一账本中模型每次先同步写入 `hold:余额`，按 1,048,576 输入和 393,216 输出、峰时全未命中预留 Flash 525 分、Pro 2006 分。仅在完整终态核对 usage 后写 `settle:余额`，按每百万 token Flash ¥2/8，Pro ¥9/27 逐请求向上取整至分；搜索每例预留 2 分，官方成功价 ¥0.005。未结算预留不退，停止后先核账；无余额重置入口。`reserved_fen` 总额是已结算上界与未释放预留之和，单行是调用前上界，不能将两者相加。
+
+## 固定样本（不带 `--product`，本轮未使用）
+
+仅在获得明确授权并核实费率后，将上述命令的 `--synthetic` 替换成 `--approved-gate-b --remaining-fen "$REMAINING_FEN" --confirm-peak-rates`。`REMAINING_FEN` 是已扣除其他已用或在途费用的整数分，不超过实际授权余额且最多 2970。参数是操作者对授权和计价的确认，不自行授权。旧临时目录若有 `.remaining-fen`，须先对账并取更低余额，绝不同时启动旧入口。
 
 Mac 必须已有指向 `thinkpad-ubuntu` 的可信非交互 SSH 连接和已登记的主机密钥。远端要求 Linux、主机短名 `thinkpad-ubuntu`、非 root 和 Python 3.10+。Mac 脚本自己创建私有管道，以 `ssh -T` 把 `thinkpad.py` 送入远端 Python 内存，不安装文件、不开远端监听端口。不要传 Key、重定向 env 文件、开启 shell 跟踪或手工执行中继。ThinkPad 仅在本机按登录用户目录只读 `~/ACodeSpace/deepseek.env`，要求非符号链接、本人所有，单个 `DEEPSEEK_API_KEY=…`，允许 `export` 和成对引号，不做 shell 展开。路径、字段或主机名不符时停止。真实 Key 只由 ThinkPad 发往固定的 `https://api.deepseek.com`，不跟随重定向、不走环境代理、不重试。
 
@@ -58,6 +66,6 @@ Mac 新建临时 Home、合成目录、回环 PG17、Redis、后端、Native CLI
 | `search` | 目录 + 空会话；合用和仅搜索各两次，交叉覆盖全局/Agent、`-q`/JSON、high、请求头与输出；关闭后两入口均须报告未配置且无中继连接 | 6 | ¥0.08 |
 | `all` | 在同一隔离实例上合并上述子集 | 7 | ¥4.30 |
 
-工作树共用 `~/.kodex-deepseek-gateb-2020.fen`，独占锁下只追加非增整数余额；每次计费调用前先写入并同步，断连不退。跨主机与外部费用仍须集中核账。保留 stdout 单行 JSON：`stage` 为停止位置，`completed` 为消费端已核实项，`requests` 含路由、预留、`outcome_unknown` 或 `reply_received`、可见 usage；`ceiling_fen` 为估算上界。结果未知先对账，不重发。正常退出、失败和 SIGTERM/SIGINT 均清理本次临时实例和管道；强杀或断电后先核对残留及账本。
+工作树共用 `~/.kodex-deepseek-gateb-2020.fen`，独占锁下追加余额；每次计费调用前先写入并同步，断连不退。跨主机与外部费用仍须集中核账。保留 stdout 单行 JSON：`stage` 为停止位置，`completed` 为消费端已核实项，`requests` 含路由、预留、`outcome_unknown` 或 `reply_received`、可见 usage；`ceiling_fen` 为估算上界。结果未知先对账，不重发。正常退出、失败和 SIGTERM/SIGINT 均清理本次临时实例和管道；强杀或断电后先核对残留及账本。
 
-待集中确认：SSH 与远端环境格式、实际费率、沙箱和产品启动、真实 API、CLI 报错形式、SSE 及落库。`all` 只覆盖表中子集，不证明官方 URL 直连、真实 Key 入库、原始请求全量透传、实时流延迟、标题、多轮工具、媒体、手动/自动摘要、模型及跨协议切换或重启重读。扩展场景前须另核固定合成样本和费用。
+本轮 Mac → ThinkPad SSH 不可用，正式收据来自上面的完整产品入口。固定样本 `all` 只覆盖表中子集。
