@@ -39,6 +39,16 @@ import kotlin.time.Duration.Companion.seconds
 
 /** TUI startup opens a separate business client after preflight, before Mosaic takes the TTY. */
 internal object F0TuiH2 {
+    private inline fun runAndClose(block: () -> Unit, close: () -> Unit) {
+        val result = runCatching(block)
+        val cleanup = runCatching(close)
+        result.exceptionOrNull()?.let { failure ->
+            cleanup.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        cleanup.getOrThrow()
+    }
+
     @JvmStatic
     fun main(args: Array<String>) = runBlocking<Unit> {
         check(System.getenv("RUNNER_ENVIRONMENT") == "github-hosted" &&
@@ -48,7 +58,7 @@ internal object F0TuiH2 {
         val cli = Path.of(args.single())
         check(Files.isExecutable(cli)) { "Missing native CLI: $cli" }
         val temp = Files.createTempDirectory(Path.of(System.getenv("RUNNER_TEMP")), "f0-tui-")
-        try {
+        runAndClose({
             val tls = loadPemKeyStore(createF0Tls(temp))
             val token = UUID.randomUUID().toString()
             val version = TestBusinessProtocolVersion
@@ -102,7 +112,7 @@ internal object F0TuiH2 {
                     }
                 }
             }
-            try {
+            runAndClose({
                 server.startSuspend(wait = false)
                 val port = server.engine.resolvedConnectors().single().port
                 withF0Trust(temp, cli) { command ->
@@ -117,23 +127,26 @@ internal object F0TuiH2 {
                         redirectErrorStream(true)
                         redirectOutput(temp.resolve("tui.log").toFile())
                     }.start()
-                    try {
+                    runAndClose({
                         process.onExit().thenAccept {
                             val failure = IllegalStateException("TUI exited before G84 and settings were ready: ${it.exitValue()}")
                             result.completeExceptionally(failure)
                             settingsReady.completeExceptionally(failure)
                         }
-                        withTimeout(45.seconds) {
+                        try {
+                            withTimeout(45.seconds) {
                             val event = result.await()
                             println("F0 TUI ${event.operation} ${event.route}: ${event.status} ${event.outcome} proto=${event.proto}")
                             check(event.outcome == BusinessOutcome.Ok && event.status == 200 && event.proto == "h2")
                             settingsReady.await()
-                            println("F0 TUI startup settings: all six subscription snapshots produced")
+                                println("F0 TUI startup settings: all six subscription snapshots produced")
+                            }
+                        } catch (failure: Throwable) {
+                            runCatching { println(Files.readString(temp.resolve("tui.log")).replace(token, "[redacted]")) }
+                                .exceptionOrNull()?.let(failure::addSuppressed)
+                            throw failure
                         }
-                    } catch (failure: Throwable) {
-                        println(Files.readAllBytes(temp.resolve("tui.log")).decodeToString().replace(token, "[redacted]"))
-                        throw failure
-                    } finally {
+                    }) {
                         println("F0 TUI stopping native process; alive=${process.isAlive}")
                         if (process.isAlive) {
                             process.destroy()
@@ -145,19 +158,19 @@ internal object F0TuiH2 {
                         println("F0 TUI native process exited: ${process.exitValue()}")
                     }
                 }
-            } finally {
+            }) {
                 withContext(NonCancellable) {
-                    try {
+                    runAndClose({
                         println("F0 TUI stopping subscriptions")
-                        withTimeout(10.seconds) { subscriptions.stop() }
-                    } finally {
+                        subscriptions.stop()
+                    }) {
                         println("F0 TUI stopping Jetty")
                         server.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
                         println("F0 TUI Jetty stopped")
                     }
                 }
             }
-        } finally {
+        }) {
             check(temp.toFile().deleteRecursively()) { "Failed to remove F0 fixture directory" }
             println("F0 TUI removed fixture directory")
         }
