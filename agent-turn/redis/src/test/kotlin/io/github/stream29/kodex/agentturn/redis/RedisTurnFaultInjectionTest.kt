@@ -66,7 +66,7 @@ private fun openFaultRedisClient(): SharedRedisClient {
 private fun faultKeys(): RedisTurnKeys = RedisTurnKeys("kodex:q05c:turn:${UUID.randomUUID()}")
 
 private suspend fun cleanupAgentKeys(client: SharedRedisClient, keys: RedisTurnKeys, agents: List<AgentId>) {
-    client.connectStrings().use { conn ->
+    client.connectStrings().let { conn ->
         val toDelete = buildList {
             add(keys.watchdogKey)
             add(keys.watchdogStatesKey)
@@ -99,7 +99,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val second = faultSteer("cmd-before-2", RevertClock(1))
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get).use { store ->
                     assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, first))
@@ -340,7 +340,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val blockedAgent = AgentId(307)
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get).use { store ->
                     val s1 = faultSteer("s1")
@@ -403,12 +403,12 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 val cmd = faultSteer("survives-drop")
                 assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, cmd))
 
-                // Force-drop all other normal client connections on Redis 7 (including the store's connection).
-                client.connectStrings().use { admin ->
+                val storeId = client.connectStrings().async().clientId().awaitRedisCancellable()
+                client.connectDedicatedStrings().use { admin ->
                     val killed = admin.async()
-                        .clientKill(KillArgs.Builder.typeNormal().skipme())
+                        .clientKill(KillArgs.Builder.id(storeId))
                         .awaitRedisCancellable()
-                    assertTrue(killed >= 1L, "Expected at least one Redis client connection to be killed, got $killed")
+                    assertEquals(1L, killed)
                 }
 
                 // Store must reconnect transparently and preserve exact lease and queue state.
@@ -450,7 +450,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val clear = TurnControl.FailTurn("fail-turn", epoch, "Turn cancelled.")
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(
                     client, keys.prefix, keys.wakeupStreamKey,
@@ -511,7 +511,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val epoch = RevertClock(9)
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(
                     client, keys.prefix, keys.wakeupStreamKey,
@@ -590,7 +590,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val badJson = """{"type":"builtin_await_event","commandId":"wait:9007199254740999","await_id":"9007199254740999","corrupt":1}"""
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     raw.rpush(keys.controlsKey(agent), badJson).awaitRedisCancellable()
@@ -681,7 +681,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val wakeupChannel = "$streamKey:wakeup"
 
         try {
-            client.connectStrings().use { conn ->
+            client.connectStrings().let { conn ->
                 val raw = conn.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     store.startTurn(agent, lease)
@@ -721,7 +721,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 }
             }
         } finally {
-            client.connectStrings().use { conn -> conn.async().del(streamKey).awaitRedisCancellable() }
+            client.connectStrings().async().del(streamKey).awaitRedisCancellable()
             cleanupAgentKeys(client, keys, listOf(agent))
         }
     }

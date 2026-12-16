@@ -8,14 +8,17 @@ import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,7 +58,7 @@ public interface RedisPubSubConnectionHandle {
 }
 
 /**
- * Single-connection reference-counted Redis Pub/Sub bus scoped exclusively for `RedisTurnStore`.
+ * Single-connection reference-counted Redis Pub/Sub bus owned by [SharedRedisClient].
  *
  * Guarantees:
  * - Netty callbacks only emit non-blocking signals (`trySend`); no blocking/suspending work runs on I/O threads.
@@ -67,8 +70,8 @@ public interface RedisPubSubConnectionHandle {
 public class RedisPubSubBus internal constructor(
     private val openConnection: suspend () -> RedisPubSubConnectionHandle,
     private val wireConfirmTimeoutMs: Long = DEFAULT_WIRE_CONFIRM_TIMEOUT_MS,
-) : AutoCloseable {
-    public constructor(
+) {
+    internal constructor(
         sharedClient: SharedRedisClient,
         wireConfirmTimeoutMs: Long = DEFAULT_WIRE_CONFIRM_TIMEOUT_MS,
     ) : this(
@@ -90,7 +93,8 @@ public class RedisPubSubBus internal constructor(
     private val generationCounter = AtomicLong(0L)
     private val subscribersByChannel = ConcurrentHashMap<String, CopyOnWriteArraySet<Channel<RedisPubSubEvent>>>()
     private val reconnectSignals = Channel<Long>(capacity = Channel.CONFLATED)
-    private val supervisorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val supervisor = SupervisorJob()
+    private val supervisorScope = CoroutineScope(supervisor + Dispatchers.IO)
 
     @Volatile
     private var activeConnection: ManagedConnection? = null
@@ -127,80 +131,56 @@ public class RedisPubSubBus internal constructor(
     /**
      * Subscribes to [channelName] (issuing Redis `SUBSCRIBE` only when refcount transitions 0 -> 1),
      * awaits wire confirmation before invoking [block], and unsubscribes on exit (1 -> 0).
+     * Completing [until] ends this local receive channel without affecting other subscribers.
      */
     public suspend fun <T> withSubscription(
         channelName: String,
         capacity: Int = 64,
         onBufferOverflow: BufferOverflow = BufferOverflow.DROP_OLDEST,
+        until: Job? = null,
         block: suspend (ReceiveChannel<RedisPubSubEvent>) -> T,
     ): T {
         checkNotClosed()
         val localChannel = Channel<RedisPubSubEvent>(capacity = capacity, onBufferOverflow = onBufferOverflow)
-        mutex.withLock {
-            checkNotClosed()
-            val managed = ensureConnectionLocked()
-            val bucket = subscribersByChannel.computeIfAbsent(channelName) { CopyOnWriteArraySet() }
-            val wasEmpty = bucket.isEmpty()
-            bucket.add(localChannel)
-            if (wasEmpty) {
-                try {
-                    withTimeout(wireConfirmTimeoutMs) {
-                        managed.handle.subscribe(channelName)
-                    }
-                } catch (error: Throwable) {
-                    withContext(NonCancellable) {
-                        bucket.remove(localChannel)
-                        localChannel.close()
-                        if (bucket.isEmpty()) {
+        val stop = until?.invokeOnCompletion { localChannel.close() }
+        return try {
+            // Keep wire operations off the collector's dispatcher. Synchronous client shutdown
+            // can then wait for the mutex even when called from a single-threaded owner.
+            withContext(Dispatchers.IO) {
+                mutex.withLock {
+                    checkNotClosed()
+                    val managed = ensureConnectionLocked()
+                    val bucket = subscribersByChannel.computeIfAbsent(channelName) { CopyOnWriteArraySet() }
+                    bucket.add(localChannel)
+                    if (bucket.size == 1) {
+                        try {
+                            withTimeout(wireConfirmTimeoutMs) { managed.handle.subscribe(channelName) }
+                        } catch (error: Throwable) {
                             subscribersByChannel.remove(channelName, bucket)
-                        }
-                        if (error is TimeoutCancellationException || !managed.handle.isOpen) {
-                            rebuildConnectionLocked(failedGeneration = managed.generation, notifyDirty = true)
-                        } else if (bucket.isEmpty() && managed.handle.isOpen && !closed.get()) {
-                            runCatching {
-                                withTimeout(wireConfirmTimeoutMs) {
-                                    managed.handle.unsubscribe(channelName)
+                            withContext(NonCancellable) {
+                                if (error is TimeoutCancellationException || !managed.handle.isOpen) {
+                                    rebuildConnectionLocked(managed.generation)
+                                } else {
+                                    unsubscribeLocked(channelName)
                                 }
                             }
+                            throw error
                         }
                     }
-                    throw error
                 }
             }
-        }
-
-        return try {
+            checkNotClosed()
             block(localChannel)
         } finally {
+            stop?.dispose()
             localChannel.close()
             if (!closed.get()) {
-                withContext(NonCancellable) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     mutex.withLock {
-                        if (!closed.get()) {
-                            val bucket = subscribersByChannel[channelName]
-                            if (bucket != null) {
-                                bucket.remove(localChannel)
-                                if (bucket.isEmpty()) {
-                                    subscribersByChannel.remove(channelName, bucket)
-                                    val managed = activeConnection
-                                    if (managed != null && managed.handle.isOpen) {
-                                        val unsubResult = runCatching {
-                                            withTimeout(wireConfirmTimeoutMs) {
-                                                managed.handle.unsubscribe(channelName)
-                                            }
-                                        }
-                                        if (unsubResult.isFailure) {
-                                            pubSubLogger.warn(unsubResult.exceptionOrNull()) {
-                                                "RedisPubSubBus unsubscribe failed/timed out for $channelName; rebuilding"
-                                            }
-                                            rebuildConnectionLocked(
-                                                failedGeneration = managed.generation,
-                                                notifyDirty = true,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        val bucket = subscribersByChannel[channelName]
+                        if (bucket != null && bucket.remove(localChannel) && bucket.isEmpty()) {
+                            subscribersByChannel.remove(channelName, bucket)
+                            unsubscribeLocked(channelName)
                         }
                     }
                 }
@@ -208,10 +188,25 @@ public class RedisPubSubBus internal constructor(
         }
     }
 
+    private suspend fun unsubscribeLocked(channelName: String) {
+        val managed = activeConnection ?: return
+        if (closed.get()) return
+        try {
+            withTimeout(wireConfirmTimeoutMs) { managed.handle.unsubscribe(channelName) }
+        } catch (error: Exception) {
+            pubSubLogger.warn(error) { "RedisPubSubBus unsubscribe failed for $channelName; rebuilding" }
+            rebuildConnectionLocked(managed.generation)
+        }
+    }
+
     private suspend fun handleReconnectSignal(signaledGeneration: Long) {
         mutex.withLock {
             if (closed.get()) return
-            val managed = activeConnection ?: return
+            val managed = activeConnection
+            if (managed == null) {
+                if (generationCounter.get() == signaledGeneration) rebuildConnectionLocked(signaledGeneration)
+                return
+            }
             if (managed.generation != signaledGeneration) return
             val channels = subscribersByChannel.keys.toTypedArray()
             if (channels.isNotEmpty()) {
@@ -224,7 +219,7 @@ public class RedisPubSubBus internal constructor(
                     pubSubLogger.warn(reconfirmResult.exceptionOrNull()) {
                         "RedisPubSubBus reconnect re-confirm failed/timed out on gen=$signaledGeneration; rebuilding"
                     }
-                    rebuildConnectionLocked(failedGeneration = signaledGeneration, notifyDirty = true)
+                    rebuildConnectionLocked(signaledGeneration)
                     return
                 }
             }
@@ -233,44 +228,64 @@ public class RedisPubSubBus internal constructor(
     }
 
     private suspend fun ensureConnectionLocked(): ManagedConnection {
-        activeConnection?.takeIf { it.handle.isOpen }?.let { return it }
+        val current = activeConnection
+        if (current != null && current.handle.isOpen) return current
+        retireConnectionLocked()
         return openAndInstallConnectionLocked()
     }
 
-    private suspend fun rebuildConnectionLocked(
-        failedGeneration: Long,
-        notifyDirty: Boolean,
-    ) {
-        if (closed.get()) return
+    private fun retireConnectionLocked() {
         val current = activeConnection
-        if (current != null && current.generation != failedGeneration) {
-            return
-        }
         generationCounter.incrementAndGet() // Fence callbacks before closing the retired handle.
         activeConnection = null
-        current?.handle?.let { old -> runCatching { old.closeAsync() } }
+        current?.handle?.closeAsync()
+    }
+
+    private suspend fun rebuildConnectionLocked(failedGeneration: Long) {
+        if (closed.get() || generationCounter.get() != failedGeneration) return
+        retireConnectionLocked()
         if (subscribersByChannel.isEmpty()) return
         try {
             openAndInstallConnectionLocked()
-            if (notifyDirty) {
-                notifyAllSubscribersDirty()
-            }
-        } catch (e: Throwable) {
-            if (e is CancellationException) throw e
-            pubSubLogger.warn(e) { "RedisPubSubBus rebuild failed; will retry on next subscription or signal" }
-            if (notifyDirty) {
-                notifyAllSubscribersDirty()
-            }
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            pubSubLogger.warn(e) { "RedisPubSubBus rebuild failed; retrying active subscriptions" }
         }
     }
 
     private suspend fun openAndInstallConnectionLocked(): ManagedConnection {
         val generation = generationCounter.incrementAndGet()
-        val handle = withTimeout(wireConfirmTimeoutMs) { openConnection() }
-        if (closed.get()) {
-            runCatching { handle.closeAsync() }
-            throw IllegalStateException("RedisPubSubBus is closed.")
+        var opened: RedisPubSubConnectionHandle? = null
+        try {
+            // Retain the handle even if the timeout wins after acquisition but before return.
+            withTimeout(wireConfirmTimeoutMs) { opened = openConnection() }
+            checkNotClosed()
+            val handle = checkNotNull(opened)
+            installCallbacks(handle, generation)
+            val existingChannels = subscribersByChannel.keys.toTypedArray()
+            if (existingChannels.isNotEmpty()) {
+                withTimeout(wireConfirmTimeoutMs) { handle.subscribe(*existingChannels) }
+            }
+            checkNotClosed()
+            val managed = ManagedConnection(generation, handle)
+            activeConnection = managed
+            if (existingChannels.isNotEmpty()) notifyAllSubscribersDirty()
+            return managed
+        } catch (error: Throwable) {
+            opened?.closeAsync()
+            // A new subscriber can be cancelled during a rebuild. The established subscribers
+            // still need their wire subscriptions restored even if no new requests arrive.
+            if (subscribersByChannel.isNotEmpty() && !closed.get()) {
+                supervisorScope.launch {
+                    delay(1_000)
+                    if (generation == generationCounter.get()) reconnectSignals.trySend(generation)
+                }
+            }
+            throw error
         }
+    }
+
+    private fun installCallbacks(handle: RedisPubSubConnectionHandle, generation: Long) {
         // The new generation can receive messages while its subscriptions are being installed.
         fun acceptsCallbacks(): Boolean = !closed.get() && handle.isOpen && generationCounter.get() == generation
 
@@ -291,20 +306,6 @@ public class RedisPubSubBus internal constructor(
                 }
             },
         )
-        val existingChannels = subscribersByChannel.keys.toTypedArray()
-        if (existingChannels.isNotEmpty()) {
-            try {
-                withTimeout(wireConfirmTimeoutMs) {
-                    handle.subscribe(*existingChannels)
-                }
-            } catch (error: Throwable) {
-                runCatching { handle.closeAsync() }
-                throw error
-            }
-        }
-        val managed = ManagedConnection(generation = generation, handle = handle)
-        activeConnection = managed
-        return managed
     }
 
     private fun notifyAllSubscribersDirty() {
@@ -315,22 +316,18 @@ public class RedisPubSubBus internal constructor(
         }
     }
 
-    public override fun close() {
+    internal fun close() {
         if (!closed.compareAndSet(false, true)) return
         reconnectSignals.close()
-        supervisorScope.cancel()
-        val allBuckets = subscribersByChannel.values.toList()
-        subscribersByChannel.clear()
-        for (bucket in allBuckets) {
-            for (channel in bucket) {
-                channel.close()
+        runBlocking {
+            supervisor.cancelAndJoin()
+            mutex.withLock {
+                for (bucket in subscribersByChannel.values) {
+                    for (channel in bucket) channel.close()
+                }
+                subscribersByChannel.clear()
+                retireConnectionLocked()
             }
-            bucket.clear()
-        }
-        val managed = activeConnection
-        activeConnection = null
-        if (managed != null) {
-            runCatching { managed.handle.closeAsync() }
         }
     }
 
@@ -351,8 +348,6 @@ private class LettucePubSubConnectionHandle(
 
     @Volatile
     private var stateListener: RedisConnectionStateAdapter? = null
-
-    private val hasConnectedOnce = AtomicBoolean(false)
 
     override val isOpen: Boolean
         get() = connection.isOpen
@@ -378,10 +373,8 @@ private class LettucePubSubConnectionHandle(
         }
         val connAdapter = object : RedisConnectionStateAdapter() {
             override fun onRedisConnected(connection: RedisChannelHandler<*, *>, socketAddress: SocketAddress) {
-                // First connect happens during initial handshake; only subsequent connects are reconnects.
-                if (!hasConnectedOnce.compareAndSet(false, true)) {
-                    onReconnected()
-                }
+                // This listener was installed after connectPubSubAsync completed.
+                onReconnected()
             }
         }
         messageListener = msgAdapter
@@ -393,8 +386,7 @@ private class LettucePubSubConnectionHandle(
     override fun closeAsync() {
         messageListener?.let { runCatching { connection.removeListener(it) } }
         stateListener?.let { runCatching { connection.removeListener(it) } }
-        if (connection.isOpen) {
-            runCatching { connection.closeAsync() }
-        }
+        // A disconnected connection may still have a live reconnect watchdog.
+        connection.closeAsync()
     }
 }

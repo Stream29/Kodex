@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 
 import kotlin.time.Clock
 
@@ -332,6 +334,13 @@ public interface TurnStore : AutoCloseable {
 
     /** Subscribe before reading the latest published Head, if any; resync on reconnect. */
     public fun subscribeHead(agentId: AgentId): Flow<TimelineHead>
+
+    /**
+     * Wake a durable reader even when no Head has been published. Remote stores signal after
+     * subscription confirmation and on every reconnect, including an unchanged cached Head.
+     */
+    public fun headInvalidations(agentId: AgentId): Flow<Unit> =
+        subscribeHead(agentId).map { Unit }.onStart { emit(Unit) }
 
     /** Clear the coalescing marker before checking work at the wakeup consumer. */
     public suspend fun clearPendingWakeup(agentId: AgentId) {}

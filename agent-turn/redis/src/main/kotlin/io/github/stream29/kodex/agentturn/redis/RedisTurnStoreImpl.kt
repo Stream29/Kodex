@@ -31,7 +31,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -43,6 +42,7 @@ import io.lettuce.core.ScanCursor
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -50,11 +50,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
 
@@ -73,10 +70,8 @@ internal class RedisTurnStoreImpl(
     private val dedupTtlMs: Long,
     private val nowMs: (() -> Long)?,
 ) : RedisTurnStoreHandle, MultiplexedRedisTurnStore {
-    private val closed = AtomicBoolean(false)
-    private val connectionMutex = Mutex()
-    private val connection = AtomicReference<StatefulRedisConnection<String, String>?>()
-    private val pubSubBus = RedisPubSubBus(sharedClient)
+    private val closed = CompletableDeferred<Unit>()
+    private val pubSubBus = sharedClient.bus
 
     override val activePubSubConnectionCount: Int get() = pubSubBus.activeConnectionCount
     override val activeSubscribedChannelCount: Int get() = pubSubBus.activeChannelCount
@@ -512,10 +507,12 @@ internal class RedisTurnStoreImpl(
     }
 
     override fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError> = flow {
+        checkOpen()
         pubSubBus.withSubscription(
             keys.errorChannel(agentId),
             TURN_ERROR_CHANNEL_CAPACITY,
             BufferOverflow.DROP_OLDEST,
+            until = closed,
         ) { events ->
             for (event in events) {
                 if (event is RedisPubSubEvent.Message) {
@@ -538,12 +535,22 @@ internal class RedisTurnStoreImpl(
             commands().get(keys.headKey(agentId)).awaitRedisCancellable()?.let(::decodeHead)
         }
 
+    override fun headInvalidations(agentId: AgentId): Flow<Unit> = flow {
+        checkOpen()
+        pubSubBus.withSubscription(keys.headChannel(agentId), capacity = 1, until = closed) { events ->
+            emit(Unit)
+            for (event in events) emit(Unit)
+        }
+    }
+
     // Notifications are invalidations, not a replay log. Always read after subscribing and on reconnect.
     private fun <T : Any> subscribeSnapshot(channel: String, distinct: Boolean = true, read: suspend () -> T?): Flow<T> = flow {
-        val capacity = if (distinct) Channel.CONFLATED else Channel.UNLIMITED
-        pubSubBus.withSubscription(channel, capacity, BufferOverflow.SUSPEND) { events ->
-            read()?.let { emit(it) }
-            for (event in events) read()?.let { emit(it) }
+        checkOpen()
+        pubSubBus.withSubscription(channel, Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { events ->
+            while (!closed.isCompleted) {
+                read()?.let { emit(it) }
+                if (withTimeoutOrNull(30_000L) { events.receiveCatching() }?.isClosed == true) break
+            }
         }
     }.let { if (distinct) it.distinctUntilChanged() else it }
 
@@ -588,11 +595,6 @@ internal class RedisTurnStoreImpl(
             entry.agentId, LUA_RESOLVE_WATCHDOG, ScriptOutputType.INTEGER,
             entry.claimId, entry.expectedDeadlineMs.toString(), mode,
         ) == 1L
-
-    override suspend fun reconcileLegacyStateOnStartup() {
-        checkOpen()
-        sharedClient.cleanupLegacyStreamKeys()
-    }
 
     override suspend fun drainLegacyCompletionClearPending(
         batchSize: Long,
@@ -753,35 +755,15 @@ internal class RedisTurnStoreImpl(
 
     private suspend fun getConnection(): StatefulRedisConnection<String, String> {
         checkOpen()
-        connection.get()?.takeIf { it.isOpen }?.let { return it }
-        return connectionMutex.withLock {
-            checkOpen()
-            connection.get()?.takeIf { it.isOpen }?.let { return@withLock it }
-            val opened = sharedClient.connectStrings()
-            connection.set(opened)
-            if (closed.get()) {
-                if (connection.compareAndSet(opened, null)) opened.closeAsync()
-                checkOpen()
-            }
-            opened
-        }
+        return sharedClient.connectStrings()
     }
 
     private fun checkOpen() {
-        check(!closed.get()) { "RedisTurnStore is closed." }
+        check(!closed.isCompleted) { "RedisTurnStore is closed." }
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        try {
-            pubSubBus.close()
-        } finally {
-            try {
-                connection.getAndSet(null)?.closeAsync()
-            } finally {
-                if (ownsClient) sharedClient.close()
-            }
-        }
+        if (closed.complete(Unit) && ownsClient) sharedClient.close()
     }
 }
 

@@ -5,14 +5,15 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.lettuce.core.RedisCommandTimeoutException
 import io.lettuce.core.RedisConnectionException
-import io.lettuce.core.pubsub.RedisPubSubAdapter
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.buffer
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
@@ -32,12 +33,7 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
             return
         }
         withTimeoutOrNull(WIRE_CONFIRM_TIMEOUT_MS) {
-            val connection = redis.connectStrings()
-            try {
-                connection.async().publish(SessionCatalogNotifier.Channel, "").awaitRedisCancellable()
-            } finally {
-                connection.closeAsync()
-            }
+            redis.connectStrings().async().publish(SessionCatalogNotifier.Channel, "").awaitRedisCancellable()
         } ?: throw RedisCommandTimeoutException("Timed out publishing catalog invalidation.")
     }
 
@@ -48,32 +44,17 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
      */
     public override fun subscribeChanges(): Flow<Unit> {
         val client = redis ?: return checkNotNull(localRevision).transform { emit(Unit) }
-        return callbackFlow {
-            val connection = client.connectPubSubStrings()
-            val listener = object : RedisPubSubAdapter<String, String>() {
-                override fun subscribed(channel: String, count: Long) {
-                    // Lettuce automatically resubscribes; Redis's ACK is the read barrier both times.
-                    if (channel == SessionCatalogNotifier.Channel) trySend(Unit)
-                }
-
-                override fun message(channel: String, message: String) {
-                    if (channel == SessionCatalogNotifier.Channel) trySend(Unit)
-                }
+        return flow {
+            client.bus.withSubscription(SessionCatalogNotifier.Channel, Channel.CONFLATED, BufferOverflow.SUSPEND) { events ->
+                do {
+                    emit(Unit)
+                } while (withTimeoutOrNull(30_000L) { events.receiveCatching() }?.isClosed != true)
             }
-            try {
-                connection.addListener(listener)
-                withTimeoutOrNull(WIRE_CONFIRM_TIMEOUT_MS) {
-                    connection.async().subscribe(SessionCatalogNotifier.Channel).awaitRedisCancellable()
-                    true
-                } ?: throw RedisCommandTimeoutException("Timed out subscribing to catalog invalidations.")
-                awaitClose()
-            } finally {
-                connection.removeListener(listener)
-                connection.closeAsync()
-            }
-        }.buffer(Channel.CONFLATED).retryWhen { cause, attempt ->
+        }.retryWhen { cause, attempt ->
             // Lettuce handles an established subscription's reconnect; retry transient setup failures.
-            if (client.isClosed || (cause !is RedisConnectionException && cause !is RedisCommandTimeoutException)) {
+            currentCoroutineContext().ensureActive()
+            if (client.isClosed || (cause !is RedisConnectionException && cause !is RedisCommandTimeoutException &&
+                    cause !is TimeoutCancellationException)) {
                 false
             } else {
                 delay(minOf(attempt + 1, 5) * 1_000)

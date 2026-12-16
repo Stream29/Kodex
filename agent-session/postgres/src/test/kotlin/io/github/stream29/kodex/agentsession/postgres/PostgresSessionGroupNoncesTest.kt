@@ -53,7 +53,7 @@ val postgresSessionGroupNoncesRedisTest by testSuite(compartment = { TestCompart
         val subscriberUri = RedisURI.create(uri).apply { clientName = subscriberName }.toURI().toString()
         SharedRedisClient.open(config).use { publisher ->
             SharedRedisClient.open(config.copy(uri = subscriberUri)).use { subscriber ->
-                publisher.connectStrings().use { admin ->
+                publisher.connectStrings().let { admin ->
                     val commands = admin.async()
                     coroutineScope {
                         val signals = Channel<Unit>(Channel.UNLIMITED)
@@ -65,8 +65,22 @@ val postgresSessionGroupNoncesRedisTest by testSuite(compartment = { TestCompart
                                 signals.receive()
                                 val initialId = assertNotNull(commands.catalogSubscriberId(subscriberName))
 
-                                publishingTransport.publishChange()
-                                signals.receive()
+                                val publisherId = commands.clientId().awaitRedisCancellable()
+                                val second = launch { subscribingTransport.subscribeChanges().collect { signals.send(Unit) } }
+                                try {
+                                    signals.receive()
+                                    assertEquals(2, subscriber.bus.activeSubscriberCount)
+                                    assertEquals(1, subscriber.bus.activeChannelCount)
+                                    repeat(10) {
+                                        publishingTransport.publishChange()
+                                        signals.receive()
+                                        signals.receive()
+                                    }
+                                    assertEquals(publisherId, publisher.connectStrings().async().clientId().awaitRedisCancellable())
+                                    assertEquals(initialId, commands.catalogSubscriberId(subscriberName))
+                                } finally {
+                                    second.cancelAndJoin()
+                                }
 
                                 // Drop only this subscription, without restarting Redis or touching other tests.
                                 assertEquals(1L, commands.clientKill(KillArgs.Builder.id(initialId)).awaitRedisCancellable())

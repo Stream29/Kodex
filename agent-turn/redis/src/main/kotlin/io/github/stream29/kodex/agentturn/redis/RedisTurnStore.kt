@@ -40,9 +40,6 @@ public sealed interface RedisTurnStreamAppendResult {
  * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore {
-    /** Removes retired `kodex:stream:*` keys; does not rearm parked queues or migrate old leases. */
-    public suspend fun reconcileLegacyStateOnStartup()
-
     /**
      * Drains retired v8 completion-cleanup `ClearPending` entries (`type == "clear_pending"` and JSON
      * boolean `from_completion == true`) from `<prefix>:{*}:controls` lists during v8 -> v9 cutover.
@@ -155,7 +152,7 @@ public fun RedisTurnStore(
 /**
  * Creates a Lettuce-backed pure-Redis [RedisTurnStoreHandle] borrowing an existing [SharedRedisClient].
  *
- * Closing the returned store releases only its own connections and does not shut down [client].
+ * Closing the returned store ends its subscriptions without shutting down [client] or its bus.
  */
 public fun RedisTurnStore(
     client: SharedRedisClient,
@@ -194,7 +191,5 @@ public suspend fun drainLegacyCompletionClearPending(
     require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
     require(batchSize > 0L) { "batchSize must be positive, got $batchSize." }
     val keys = RedisTurnKeys(keyPrefix)
-    return client.connectStrings().use { connection ->
-        drainLegacyCompletionClearPendingOnConnection(connection, keys, batchSize)
-    }
+    return drainLegacyCompletionClearPendingOnConnection(client.connectStrings(), keys, batchSize)
 }
