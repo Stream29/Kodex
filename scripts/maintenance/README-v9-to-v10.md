@@ -21,9 +21,28 @@ Choose the target before stopping writers:
 
 ---
 
+## Stage the v11 upgrade before the outage
+
+Use the verified **target** all-in-one backend JAR, not the installed v9 JAR. From the product repository, export the maintenance files from the same pinned commit as the JAR. Keep the directory structure for `\ir` in `v10-to-v11.sql`. Use a private directory outside the checkout that survives loss of the operating terminal.
+
+```bash
+set -euo pipefail
+umask 077
+stage=$(mktemp -d "${MAINTENANCE_ROOT:?}/upgrade.XXXXXXXX")
+git archive "${RELEASE_COMMIT:?}" scripts/maintenance/{export-v9-migration-manifest.py,v9-to-v10.sql,v10-to-v11.sql} \
+    agent-storage/postgres/src/main/resources/cloud-v11.sql | tar -xf - -C "$stage"
+export KODEX_MIGRATION_CLASSPATH="${VERIFIED_TARGET_JAR:?}" # absolute path, Java 25 via JAVA_HOME
+cd "$stage"
+python3 scripts/maintenance/export-v9-migration-manifest.py --preflight-v11
+```
+
+This standalone check reads the three SQL inputs and invokes both JVM bridges with synthetic input, without opening either store. It does not validate SQL semantics or the freeze. Rehearse the two transactions using the staged files and a restored, anonymized pair. Repeat preflight from the supervisor's actual execution context before closing ingress.
+
 ## 1. Stop-Writer Freeze Sequence (Mandatory L1 Evidence Rules)
 
 For a live cutover, start an independent supervisor outside the Kodex Home being stopped. It must be able to monitor the outage and restore both stores even if the backend and all managed terminals exit. Disable automatic restarts of old instances. A successful drill or closed ingress alone does not establish a live freeze.
+
+Use an externally managed service (e.g. a transient launchd unit), never a child of a managed terminal. Obtain a takeover acknowledgement with the unit identity, release digest, maintenance directory, phase, deadline and independent status destination. Confirm it can observe the backend going away and still report through that destination, access both restore tools and fence the old writers without invoking Kodex. Record phase changes outside both stores. A working CLI or a live PID alone is insufficient.
 
 1. **Close ingress and old schedule claiming first**, while keeping v9 runners and `WakeupOutboxWorker` alive long enough to drain:
    - active turns, environment terminals (`<terminalPrefix>:leases` and `running` terminals) and `<terminalPrefix>:terminal-event-outbox`,
@@ -33,6 +52,10 @@ For a live cutover, start an independent supervisor outside the Kodex Home being
 2. **Stop all v9 `WakeupOutboxWorker` processes**, wait for in-flight DB claims to roll back or commit and for queued Redis `await_timeout` / `fail_turn` commands and runners to finish settling. Stop every backend replica and remaining worker. Verify they stay down and no application can write to PostgreSQL or Redis. Keep both stores available for maintenance.
 3. **Preserve ordinary queued Redis `:controls` in original FIFO order**; verify zero live `:turn` leases, zero Watchdog `claims`/`turn_states`/`active_turns`, zero queued `await_timeout` or `fail_turn` controls, and zero active terminals.
 4. **Take a matched quiescent backup** of PostgreSQL (v9, including sequences and ACLs) and Redis for this Home. Record both backup IDs against the same freeze point and verify the restore path before proceeding. If writers resume, repeat the freeze, backups and manifest export.
+
+Bind both digests to one freeze ID, database/schema, Redis database and prefixes, source version and old binary digest in the external receipt. Verify the pair against that receipt **before** restoring either member. Restore into isolated targets and compare schema version, ownership, ACLs, identity watermarks, row counts, ordered controls and pending obligations against the freeze, accounting for Redis expiration. A valid digest alone does not establish a usable pair. Reject mismatches and keep ingress closed.
+
+The supervisor must stop on nonzero exit, timeout, lost worker or missing checkpoint. Capture the failed phase and exit status; do not run the next command from a cleanup trap. Fence any surviving worker, check for a transaction still in flight, then read the committed version from a fresh connection. If v10 or v11 committed, never start the v9 binary against it. Before any new writes or external effects, recover the verified pair and validate v9 before starting a **fresh** instance of the pinned old binary. If recovery is uncertain, leave writers down and report externally; see the rollback limits below.
 
 ---
 
@@ -44,10 +67,10 @@ Regenerate the manifest with this exporter. The migration requires manifest vers
 
 For recurring schedules, use the **original v9 deployment's IANA timezone**. The example assumes `Asia/Shanghai`; change it to the actual deployment zone. There is no UTC fallback. Use `--schedule-zone 42=Europe/Berlin` for a specific schedule. Omit `--default-timezone` only if every recurring schedule has an explicit override or all schedules are one-shot.
 
-Set `JAVA_HOME` to the target backend JVM and `KODEX_MIGRATION_CLASSPATH` to its full v10 runtime classpath (including agent-storage-postgres, clean models, agent-turn-contract, scheduler-contract and their runtime dependencies). With a distribution containing `lib/*.jar`, use the wildcard below. `V9MigrationPayloadAudit` decodes the original bytes of all active `unstable_snapshot` arrays and every `pg_wakeup_outbox` control in one JVM batch, even if there are no recurring schedules. `V9ScheduleAudit` separately checks recurring schedules against the target scheduler and timezone database. Missing classes, incomplete replies or any codec failure block export.
+Keep the target JVM and classpath from staging. `V9MigrationPayloadAudit` decodes original snapshot and control bytes. `V9ScheduleAudit` checks recurring schedules against the target scheduler and timezone database. Missing classes, incomplete replies or codec failures block export. Use a fresh private output directory for each attempt and never consume files from a failed or interrupted export.
 
 ```sh
-export KODEX_MIGRATION_CLASSPATH="$KODEX_V10_HOME/lib/*"
+freeze=$(mktemp -d "$stage/freeze.XXXXXXXX")
 python3 scripts/maintenance/export-v9-migration-manifest.py \
     --database-url "$DATABASE_URL" \
     --schema kodex \
@@ -55,8 +78,8 @@ python3 scripts/maintenance/export-v9-migration-manifest.py \
     --redis-turn-prefix kodex:turn \
     --redis-terminal-prefix kodex:env-terminal:v1 \
     --default-timezone Asia/Shanghai \
-    --manifest-json /tmp/kodex-v9-manifest.json \
-    --staging-sql /tmp/kodex-v9-manifest.pg_temp.sql
+    --manifest-json "$freeze/manifest.json" \
+    --staging-sql "$freeze/manifest.pg_temp.sql"
 ```
 
 ### Blocking Conditions Checked by the Exporter
@@ -100,7 +123,7 @@ Omit `app_role` only when the backend runs as owner. For a separate writer pass 
 psql -X "$DATABASE_URL" \
     -v target_schema=kodex \
     -v read_only_role=kodex_sql_ro \
-    -v manifest_sql=/tmp/kodex-v9-manifest.pg_temp.sql \
+    -v manifest_sql="$freeze/manifest.pg_temp.sql" \
     -f scripts/maintenance/v9-to-v10.sql
 ```
 
@@ -111,7 +134,7 @@ psql -X "$OWNER_DATABASE_URL" \
     -v target_schema=kodex \
     -v app_role=kodex_app \
     -v read_only_role=kodex_sql_ro \
-    -v manifest_sql=/tmp/kodex-v9-manifest.pg_temp.sql \
+    -v manifest_sql="$freeze/manifest.pg_temp.sql" \
     -f scripts/maintenance/v9-to-v10.sql
 ```
 
