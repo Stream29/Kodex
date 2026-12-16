@@ -2,8 +2,12 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
+import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
+import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -18,12 +22,18 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
@@ -44,6 +54,7 @@ internal object F0TuiH2 {
             val version = TestBusinessProtocolVersion
             val identity = CloudBusinessIdentity(BusinessCaller.OperatorBearer, sseTestCredential("f0"))
             val result = CompletableDeferred<BusinessObservationEvent>()
+            val settingsReady = CompletableDeferred<Unit>()
             val preflight = CompletableDeferred<Unit>()
             fun RoutingCall.authorized(): Boolean =
                 request.headers.getAll(BusinessProtocolHeader) == listOf(version) &&
@@ -86,13 +97,8 @@ internal object F0TuiH2 {
                         },
                     ) {
                         unary(G.listSessionGroupHeads) { _, _ -> emptyList() }
-                        // These reads race G84 during cold startup; a 404 would cancel the startup scope.
-                        unary(G.getFrontendSettings) { _, _ -> CliFrontendSettings() }
-                        unary(G.getSettings) { _, _ -> defaultBackendSettings() }
-                        unary(G.listProviders) { _, _ -> emptyList() }
-                        unary(G.getProviderCatalogs) { _, _ -> emptyList() }
-                        unary(G.getMcpServers) { _, _ -> emptyList() }
-                        unary(G.getEnvironments) { _, _ -> emptyList() }
+                        unary(G.listAcpClientConfigs) { _, _ -> emptyList() }
+                        startupSubscriptions(settingsReady)
                     }
                 }
             }
@@ -113,11 +119,17 @@ internal object F0TuiH2 {
                     }.start()
                     try {
                         process.onExit().thenAccept {
-                            result.completeExceptionally(IllegalStateException("TUI exited before G84: ${it.exitValue()}"))
+                            val failure = IllegalStateException("TUI exited before G84 and settings were ready: ${it.exitValue()}")
+                            result.completeExceptionally(failure)
+                            settingsReady.completeExceptionally(failure)
                         }
-                        val event = withTimeout(45.seconds) { result.await() }
-                        println("F0 TUI ${event.operation} ${event.route}: ${event.status} ${event.outcome} proto=${event.proto}")
-                        check(event.outcome == BusinessOutcome.Ok && event.status == 200 && event.proto == "h2")
+                        withTimeout(45.seconds) {
+                            val event = result.await()
+                            println("F0 TUI ${event.operation} ${event.route}: ${event.status} ${event.outcome} proto=${event.proto}")
+                            check(event.outcome == BusinessOutcome.Ok && event.status == 200 && event.proto == "h2")
+                            settingsReady.await()
+                            println("F0 TUI startup settings: all six subscription snapshots produced")
+                        }
                     } catch (failure: Throwable) {
                         println(Files.readAllBytes(temp.resolve("tui.log")).decodeToString().replace(token, "[redacted]"))
                         throw failure
@@ -137,4 +149,63 @@ internal object F0TuiH2 {
         }
     }
 
+    // RpcGlobalSettings opens six watches concurrently with G84. The client may add some
+    // via G83 after receiving Opened. Keep the real SSE and per-subscription codecs.
+    private fun CloudBusinessRoutes.startupSubscriptions(ready: CompletableDeferred<Unit>) {
+        fun <T> watch(route: BusinessHttpRoute<Unit, Unit, T>, value: T) =
+            RegisteredBusinessStream(route) { _, _ -> MutableStateFlow(value) }
+        val watches = listOf(
+            watch(G.getFrontendSettingsFlow, CliFrontendSettings()),
+            watch(G.getSettingsFlow, defaultBackendSettings()),
+            watch(G.getProvidersFlow, emptyList()),
+            watch(G.getProviderCatalogsFlow, emptyList()),
+            watch(G.getMcpServersFlow, emptyList()),
+            watch(G.getEnvironmentsFlow, emptyList()),
+        ).associateBy { it.spec.id }
+        val pending = ConcurrentHashMap.newKeySet<String>().apply { addAll(watches.keys) }
+        val streams = watches + (G.unifiedSessionCatalogNonce.id to watch(G.unifiedSessionCatalogNonce, 0L))
+        val updates = ConcurrentHashMap<SubscriptionStreamRef, Channel<UpdateSubscriptionStreamRequest>>()
+        stream(G.openSubscriptionStream) { _, request ->
+            val context = this
+            channelFlow {
+                val ref = SubscriptionStreamRef(Base64.getUrlEncoder().withoutPadding().encodeToString(SecureRandom().generateSeed(16)))
+                val changes = Channel<UpdateSubscriptionStreamRequest>()
+                val items = request.subscriptions.associateByTo(ConcurrentHashMap()) { it.subId }
+                require(items.size == request.subscriptions.size)
+                val session = LocalMultiplexedSession(
+                    ref, "device:f0", this, context, streams::get,
+                    sendFrame = { frame ->
+                        send(frame)
+                        if (frame is SubscriptionStreamFrame.Snapshot) {
+                            items[frame.subId]?.let { pending.remove(it.target.routeId) }
+                            if (pending.isEmpty()) ready.complete(Unit)
+                        }
+                    },
+                    onSubCompletedInRedis = null,
+                )
+                updates[ref] = changes
+                try {
+                    send(SubscriptionStreamFrame.Opened(ref))
+                    var highest = items.keys.maxOrNull() ?: 0L
+                    suspend fun applyRevision(revision: Long) {
+                        session.reconcileFromRedis { RedisDesiredSnapshot(revision, items, highest) }
+                    }
+                    applyRevision(0L)
+                    for (update in changes) {
+                        update.unsubscribe.forEach { items.remove(it) }
+                        update.subscribe.associateByTo(items) { it.subId }
+                        highest = maxOf(highest, items.keys.maxOrNull() ?: 0L)
+                        applyRevision(update.revision)
+                    }
+                } finally {
+                    updates.remove(ref)
+                    changes.cancel()
+                }
+            }
+        }
+        unary(G.updateSubscriptionStream) { params, update ->
+            val changes = updates[params.ref] ?: rejectBusiness(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
+            changes.send(update)
+        }
+    }
 }
