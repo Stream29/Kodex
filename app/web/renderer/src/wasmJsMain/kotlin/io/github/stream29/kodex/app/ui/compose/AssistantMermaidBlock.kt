@@ -54,6 +54,15 @@ internal fun mermaidFenceSource(content: String, node: ASTNode): String? {
 
 internal enum class MermaidVisibility { Outside, Nearby, Visible }
 
+internal fun mermaidErrorMessage(code: String): String = when (code) {
+    "SYNTAX" -> "Invalid diagram"
+    "LIMIT" -> "Diagram too large"
+    "POLICY" -> "Diagram blocked by policy"
+    "RASTER" -> "Inline preview unavailable"
+    "TIMEOUT" -> "Rendering timed out"
+    else -> "Diagram unavailable"
+}
+
 @Composable
 internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: MermaidCache) {
     val colors = MaterialTheme.colorScheme
@@ -123,14 +132,7 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
             }
             if (error != null) {
                 Text(
-                    when (error) {
-                        "SYNTAX" -> "Invalid diagram"
-                        "LIMIT" -> "Diagram too large"
-                        "POLICY" -> "Diagram blocked by policy"
-                        "RASTER" -> "Inline preview unavailable"
-                        "TIMEOUT" -> "Rendering timed out"
-                        else -> "Diagram unavailable"
-                    },
+                    mermaidErrorMessage(error),
                     Modifier.padding(horizontal = 8.dp), color = colors.error, style = MaterialTheme.typography.bodyMedium,
                 )
             }

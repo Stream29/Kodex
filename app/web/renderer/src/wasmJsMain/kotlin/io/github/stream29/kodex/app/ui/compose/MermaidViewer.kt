@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -112,16 +111,8 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
         val failure = viewer.error
         if (failure != null) {
             Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    when (failure) {
-                        "SYNTAX" -> "Invalid diagram"
-                        "LIMIT" -> "Diagram too large"
-                        "TIMEOUT" -> "Rendering timed out"
-                        else -> "Diagram unavailable"
-                    },
-                    color = MaterialTheme.colorScheme.error,
-                )
-                if (failure !in listOf("SYNTAX", "LIMIT", "POLICY")) {
+                Text(mermaidErrorMessage(failure), color = MaterialTheme.colorScheme.error)
+                if (!isMermaidSourceError(failure)) {
                     CompactTextButton({
                         viewer.sourceMode = false
                         viewer.error = null
@@ -136,7 +127,7 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
                 if (!viewer.displayed) Text("Rendering diagram…", style = MaterialTheme.typography.bodySmall)
             }
         } else {
-            SelectionContainer {
+            KodexSelectionContainer {
                 Text(
                     viewer.source,
                     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
