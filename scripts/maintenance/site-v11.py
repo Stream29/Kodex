@@ -95,6 +95,15 @@ def drain_directory():
     for token in (generation, FREEZE):
         require(len(token) == 32 and all(c in "0123456789abcdef" for c in token),
                 "Invalid JVM generation or freeze ID")
+    instance = directory / "instance"
+    require(instance.is_file() and not instance.is_symlink(), "Missing JVM instance file")
+    unit = WATCH["DOMAIN"] + "/" + os.environ["WRITER_LABEL"]
+    details = sp.check_output([WATCH["LAUNCHCTL"], "print", unit])
+    pids = [line.split()[-1] for line in details.splitlines() if line.startswith(b"\tpid = ")]
+    require(len(pids) == 1 and pids[0].isdigit() and int(pids[0]) > 0,
+            "No unique running launchd writer PID")
+    require(instance.read_bytes() == generation.encode("ascii") + b" " + pids[0] + b"\n",
+            "JVM instance does not match the pinned generation and launchd writer PID")
     return directory
 
 
@@ -136,6 +145,7 @@ def drain():
             sp.run(config["verify_drained"], check=True)
             sp.run(config["verify_closed"], check=True)
             require(export(check=True) == 0, "New obligation during external drain probe")
+            drain_directory()  # The acknowledgement cannot survive a writer restart.
             Path("gate-drain").write_text(FREEZE)
             Path("drained").touch()
             while not Path("fenced").exists():
