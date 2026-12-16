@@ -147,6 +147,9 @@ public class PostgresAgentSql(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                // Hikari wraps the interrupt from runInterruptible in SQLException.
+                // Let the query deadline (or its caller) own the cancellation outcome.
+                currentCoroutineContext().ensureActive()
                 val diagnostic = postgresAgentSqlDiagnostic(error, database.secrets, acquiringConnection = true)
                 throw SqlRejection(diagnostic.code, diagnostic.message)
             }
