@@ -134,18 +134,32 @@ internal object F0TuiH2 {
                         println(Files.readAllBytes(temp.resolve("tui.log")).decodeToString().replace(token, "[redacted]"))
                         throw failure
                     } finally {
-                        process.destroy()
-                        if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
+                        println("F0 TUI stopping native process; alive=${process.isAlive}")
+                        if (process.isAlive) {
+                            process.destroy()
+                            if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                                process.destroyForcibly()
+                                check(process.waitFor(5, TimeUnit.SECONDS)) { "F0 TUI native process did not exit" }
+                            }
+                        }
+                        println("F0 TUI native process exited: ${process.exitValue()}")
                     }
                 }
             } finally {
                 withContext(NonCancellable) {
-                    subscriptions.stop()
-                    server.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                    try {
+                        println("F0 TUI stopping subscriptions")
+                        withTimeout(10.seconds) { subscriptions.stop() }
+                    } finally {
+                        println("F0 TUI stopping Jetty")
+                        server.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                        println("F0 TUI Jetty stopped")
+                    }
                 }
             }
         } finally {
             check(temp.toFile().deleteRecursively()) { "Failed to remove F0 fixture directory" }
+            println("F0 TUI removed fixture directory")
         }
     }
 
