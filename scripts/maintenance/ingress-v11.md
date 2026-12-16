@@ -102,7 +102,38 @@ an isolated home, no inherited site settings and four ephemeral loopback
 ports. PostgreSQL `public.schema_version` returned 9. `/readyz` reported
 `business_protocol=0.14.4`, PostgreSQL, Redis and turn wakeup worker ready.
 
-The v9 connector is TCP. For a separate JVM rehearsal use a new empty
+### Require a front-door certificate on the Jetty upstream
+
+The stock JAR does not request client certificates. For **new isolated v9
+maintenance processes only**, compile the single Jetty configuration class
+from the pinned release source in the checkout. Use Java 25 and the cached
+Kotlin compiler as for `verify-drained-v9`. Use a new absolute output path:
+
+```sh
+bash scripts/maintenance/ingress-v11-jetty.sh "$JAR" "$CLASSES"
+```
+
+Keep `CLASSES` private and separate from any drain classes. The overlay
+requires a single IPv4 loopback TLS connector and pins one unexpired
+non-CA clientAuth leaf from `KODEX_INGRESS_CERT` in Jetty's in-memory
+trust store. It does not modify the JVM or system trust store. The
+maintenance owner must ensure the correct overlay actually loaded by
+requiring negative handshakes and positive authenticated readiness.
+
+For a temporary rehearsal issue distinct local certificates. Keep host
+`cert.pem`/`key.pem` separate from upstream material. For the tested
+self-signed Jetty server leaf use EKU serverAuth and SAN
+`IP:127.0.0.1,DNS:127.0.0.1,DNS:localhost`. With only the IP and localhost,
+macOS Apache 2.4.66 rejected the name (`AH02411`). Do not disable verification.
+`upstream-ca.pem` contains that trusted leaf, `upstream-ca.key` its PKCS#8
+key. `front.pem` is the approved public clientAuth leaf; `front-client.pem`
+contains that leaf followed by the matching unencrypted traditional RSA key.
+Only Apache and the explicit reopen operator need this client key. **Do not
+share that identity with ordinary users or execution workloads.** A private
+directory cannot isolate processes of the same UID. The rehearsal used one
+temporary owner; deployment must separately restrict key and gate-state access.
+
+For a separate JVM rehearsal use a new empty
 temporary PG17 cluster (`isolated` role, database `postgres`, schema `public`)
 and Redis bound only to loopback. Set `GATE` to a new owner-only
 `/tmp/kodex-ingress-…` directory, `JAR` to the verified release JAR, `JAVA`
@@ -111,8 +142,10 @@ Use distinct ephemeral ports for `DB`, `RD`, `JETTY_PORT` and `PORT`.
 Start each foreground process under the rehearsal owner's supervision:
 
 ```sh
-env -i PATH=/usr/bin:/bin HOME="$GATE" TMPDIR="$GATE" \
-  "$JAVA" -Duser.home="$GATE" -Djava.io.tmpdir="$GATE" -jar "$JAR" serve \
+env -i PATH=/usr/bin:/bin HOME="$GATE" TMPDIR="$GATE" KODEX_INGRESS_CERT="$GATE/front.pem" \
+  "$JAVA" -Duser.home="$GATE" -Djava.io.tmpdir="$GATE" -cp "$CLASSES:$JAR" \
+  io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt serve \
+  --tls-cert "$GATE/upstream-ca.pem" --tls-key "$GATE/upstream-ca.key" \
   --host 127.0.0.1 --port "$JETTY_PORT" --trusted-proxies 127.0.0.1/32 \
   --public-base-url "https://127.0.0.1:$PORT" --cli-release-base-url= \
   --pg-host 127.0.0.1 --pg-port "$DB" --pg-user isolated \
@@ -127,6 +160,26 @@ Use the drill's temporary certificate and marker setup (include both
 in `JETTY_PORT`. Both the httpd define and environment value are required.
 Bootstrap `open` only once in a fresh isolated directory. The foreground
 commands above do not run the fixture or manage database lifetimes.
+
+In the TLS overlay run a direct request without a certificate failed with
+`TLSV13_ALERT_CERTIFICATE_REQUIRED`, and a separate unapproved client leaf
+failed with `SSLV3_ALERT_CERTIFICATE_UNKNOWN`. The approved client reached
+`/readyz` (200). Through Apache, `/api/v1/auth/session` returned 200 with
+the original authenticated frontend label, protocol 0.14.4 and the same
+backend instance before and after `close_ingress`, `verify_closed`, `reopen`,
+`verify_open`. During closure it returned a marked 503. This checks transport
+admission, not JVM drain. WSS was verified only in the earlier plain TCP run.
+
+For F4, port the pin and `needClientAuth` setup into the new version's own
+`CloudBusinessJetty.kt` (`configureCloudJetty`, before `onServerConfigured`).
+Require it in the private deployment mode reached by `CloudBackendServerImpl.kt`
+and provision the same endpoint contract on restart and rollback. Never use
+the v9 class on another version: F4 changes this Jetty configuration. The
+drain overlay edits `CloudBackendServerImpl.kt`, not the Jetty class; their
+combined startup still needs verification. An already-running direct JVM is
+unaffected and requires separate initial handover.
+
+### Earlier plain TCP baseline (historical, not the current config)
 
 | Anonymous request through Apache | Open | Closed |
 | --- | --- | --- |

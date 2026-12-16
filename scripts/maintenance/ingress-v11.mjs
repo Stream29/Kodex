@@ -125,9 +125,13 @@ async function operate(action, site) {
   if (action === 'verify_closed') return;
   assert.equal(action, 'reopen');
   // Check the private fixture first. Only an explicit operator call reaches this point.
-  const req = http.get(site.jettyPort
-    ? { host: '127.0.0.1', port: site.jettyPort, path: '/readyz' }
-    : { socketPath: `${site.dir}/backend.sock`, path: '/healthz' });
+  const identity = site.jettyPort && readFileSync(`${site.dir}/front-client.pem`);
+  const req = site.jettyPort
+    ? https.get({
+      host: '127.0.0.1', port: site.jettyPort, path: '/readyz', agent: false,
+      ca: readFileSync(`${site.dir}/upstream-ca.pem`), key: identity, cert: identity,
+    })
+    : http.get({ socketPath: `${site.dir}/backend.sock`, path: '/healthz' });
   const [res] = await once(req, 'response');
   for await (const _ of res) { /* require the entire readiness response */ }
   assert(res.complete);
