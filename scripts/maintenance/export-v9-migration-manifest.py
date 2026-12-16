@@ -2,7 +2,7 @@
 """
 Kodex PostgreSQL v9 -> v10 maintenance manifest exporter & pre-cutover auditor.
 
-Python 3.9+ stdlib, psql, and the target v10 JVM runtime for recurring schedules.
+Python 3.9+ stdlib, psql, and the target JVM runtime for payload and schedule audits.
 Implements L1 migration evidence gates 1-4 and parent spec §六:
   1. Single REPEATABLE READ READ ONLY MVCC snapshot of target v9 PostgreSQL schema.
   2. Strict v9 TurnControl codec decoding of every pg_wakeup_outbox row (never prefix-based):
@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import ssl
@@ -201,7 +202,7 @@ def decode_v8_terminal_seq(ref: str) -> Optional[int]:
 def run_jvm_audit(bridge: str, request: str, expected: int) -> List[str]:
     classpath = os.environ.get("KODEX_MIGRATION_CLASSPATH")
     if not classpath:
-        raise ValueError("Set KODEX_MIGRATION_CLASSPATH to the target v10 backend runtime classpath.")
+        raise ValueError("Set KODEX_MIGRATION_CLASSPATH to the target backend runtime classpath.")
     java_home = os.environ.get("JAVA_HOME")
     java = os.path.join(java_home, "bin", "java") if java_home else "java"
     result = subprocess.run(
@@ -1661,6 +1662,26 @@ def render_pg_temp_staging_sql(manifest: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def preflight_v11() -> None:
+    """Exercise both JVM bridges even if the eventual export has no waits or cron jobs."""
+    maintenance = Path(__file__).resolve().parent
+    for path in (
+        maintenance / "v9-to-v10.sql",
+        maintenance / "v10-to-v11.sql",
+        maintenance.parent.parent / "agent-storage/postgres/src/main/resources/cloud-v11.sql",
+    ):
+        with path.open("rb") as sql:
+            if not sql.read(1):
+                raise ValueError(f"Empty migration input: {path}")
+    errors = audit_payloads([("unstable_snapshot", "preflight", b"[]".hex())])
+    if errors:
+        raise ValueError(errors[0])
+    audit_cron_schedules([{
+        "schedule_id": 1, "spec_type": "cron", "zone_id": "Asia/Shanghai",
+        "scheduled_at": "2030-07-01T09:30:00Z", "cron": "30 9 * * 1-5",
+    }])
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Export and validate the Kodex PG v9 -> v10 migration manifest."
@@ -1710,12 +1731,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--manifest-json", help="Output path for deterministic JSON manifest/audit report")
     p.add_argument("--staging-sql", help="Output path for pg_temp staging SQL consumed by v9-to-v10.sql")
     p.add_argument("--check-only", action="store_true", help="Audit only; do not write --staging-sql")
+    p.add_argument("--preflight-v11", action="store_true",
+                   help="Check staged SQL inputs and run both JVM audit bridges offline; use alone")
     return p
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.preflight_v11:
+        if len(sys.argv[1:] if argv is None else argv) != 1:
+            parser.error("--preflight-v11 must be used alone; it does not export a manifest.")
+        try:
+            preflight_v11()
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print("Offline v11 preflight: SQL inputs readable; payload and schedule audits passed.")
+        return 0
 
     if bool(args.redis_url) == bool(args.redis_dump_json):
         parser.error("Specify exactly one of --redis-url or --redis-dump-json for mandatory Redis audit.")
