@@ -56,17 +56,20 @@ val processAcquisitionLifetimeTest by testSuite(compartment = { TestCompartment.
         coroutineScope {
             val returns = AcquisitionReturnDispatcher()
             val acquired = AcquisitionRawProcess()
+            val available = CompletableDeferred<ProcessSession>()
             val observed = CompletableDeferred<Throwable>()
-            val caller = launch(returns) {
+            val caller = launch(returns, start = CoroutineStart.UNDISPATCHED) {
                 try {
-                    CoroutineScope(currentCoroutineContext()).acquireProcessSession(Dispatchers.Default) { acquired }
+                    CoroutineScope(currentCoroutineContext()).acquireProcessSession(Dispatchers.Default) { available.await() }
                     error("Cancelled handoff returned its resource")
                 } catch (failure: CancellationException) {
                     observed.complete(failure)
                     throw failure
                 }
             }
-            withTimeout(3.seconds) { returns.pending.receive() }.run()
+            // A fast acquisition can otherwise finish before withContext suspends,
+            // leaving no return continuation for the test to intercept.
+            available.complete(acquired)
             val handoff = withTimeout(3.seconds) { returns.pending.receive() }
             val primary = CancellationException("fixture handoff cancellation")
             caller.cancel(primary)
@@ -96,17 +99,18 @@ val processAcquisitionLifetimeTest by testSuite(compartment = { TestCompartment.
             val returns = AcquisitionReturnDispatcher()
             val cleanup = IOException("fixture acquisition cleanup")
             val acquired = AcquisitionRawProcess(cleanup)
+            val available = CompletableDeferred<ProcessSession>()
             val observed = CompletableDeferred<Throwable>()
-            val caller = launch(returns) {
+            val caller = launch(returns, start = CoroutineStart.UNDISPATCHED) {
                 try {
-                    CoroutineScope(currentCoroutineContext()).acquireProcessSession(Dispatchers.Default) { acquired }
+                    CoroutineScope(currentCoroutineContext()).acquireProcessSession(Dispatchers.Default) { available.await() }
                     error("Cancelled handoff returned its resource")
                 } catch (failure: CancellationException) {
                     observed.complete(failure)
                     throw failure
                 }
             }
-            withTimeout(3.seconds) { returns.pending.receive() }.run()
+            available.complete(acquired)
             val handoff = withTimeout(3.seconds) { returns.pending.receive() }
             val primary = CancellationException("fixture handoff cancellation")
             caller.cancel(primary)
