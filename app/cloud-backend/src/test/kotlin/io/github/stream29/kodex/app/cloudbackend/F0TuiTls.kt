@@ -58,10 +58,11 @@ private fun removeF0AdminTrust(dir: Path, thumbprint: String) {
     val settings = dir.resolve("admin.plist").toString()
     val verified = dir.resolve("verified.plist").toString()
     tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", settings)
-    tlsCommand("plutil", "-remove", "trustList.$thumbprint", settings)
+    // The admin exports are root-only. Keep both files private through edit and verification.
+    tlsCommand("sudo", "-n", "plutil", "-remove", "trustList.$thumbprint", settings)
     tlsCommand("sudo", "-n", "security", "trust-settings-import", "-d", settings)
     tlsCommand("sudo", "-n", "security", "trust-settings-export", "-d", verified)
-    tlsCommand("/usr/bin/python3", "-I", "-c", """
+    tlsCommand("sudo", "-n", "/usr/bin/python3", "-I", "-c", """
         import plistlib, sys
         def entries(path):
             with open(path, "rb") as f:
