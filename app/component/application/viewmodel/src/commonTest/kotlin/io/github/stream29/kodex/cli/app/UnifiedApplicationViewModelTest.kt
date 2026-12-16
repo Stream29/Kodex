@@ -42,10 +42,8 @@ import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -325,7 +323,7 @@ class UnifiedApplicationViewModelTest {
             children = waiting.map {
                 it.copy(completionStatus = AgentCompletionOutcome.Success)
             }
-            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            port.frames.emit(SubagentsCatalogEvent.Refresh(2L))
             runCurrent()
             advanceTimeBy(250)
             runCurrent()
@@ -400,7 +398,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(second, empty.agentId)
             assertTrue(empty.groups.all { it.rows.isEmpty() })
             reconnecting = true
-            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            port.frames.emit(SubagentsCatalogEvent.Refresh(2L))
             advanceTimeBy(250)
             runCurrent()
             val interrupted = IllegalStateException("subscription down", IllegalArgumentException("catalog nonce unavailable"))
@@ -410,7 +408,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(interrupted, disconnected.cause)
             assertTrue("catalog nonce unavailable" in disconnected.message)
             reconnecting = false
-            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            port.frames.emit(SubagentsCatalogEvent.Refresh(3L))
             runCurrent()
             assertEquals(empty, sidebar.state.value)
             refreshing.complete(SubagentsSnapshot(listOf(subagent(9, parent = 2)), null))
@@ -777,18 +775,8 @@ class UnifiedApplicationViewModelTest {
         val catalogPort = object : ApplicationSessionCatalog {
             override val environments = testEnvironment()
             override fun unifiedSessionCatalogNonce(): Flow<Long> = catalogNonce
-            override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> = listOf(
-                UnifiedSessionGroupSummary(
-                    environmentId = "env-1",
-                    cwd = "/repo",
-                    partitions = mapOf(
-                        lifecycle.kind to UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = null),
-                    ),
-                ),
-            )
-            override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage =
-                UnifiedSessionGroupPage(
-                    environmentId = query.environmentId,
+            override suspend fun readCatalog(query: CatalogReadQuery) =
+                query.project(
                     entries = listOf(
                         UnifiedSessionEntry(
                             rootAgentId = rootId,
@@ -805,7 +793,6 @@ class UnifiedApplicationViewModelTest {
                             updatedAt = null,
                         ),
                     ),
-                    hiddenCount = 0,
                 )
             override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(emptyList())
             override suspend fun open(id: AgentId, name: String?, environmentId: String) = root
@@ -888,7 +875,7 @@ private class TestSubagentsPort(private val load: suspend (AgentId, SubagentsQue
     val frames = MutableSharedFlow<SubagentsCatalogEvent>()
     val reads = mutableListOf<AgentId>()
     val queries = mutableListOf<SubagentsQuery>()
-    override fun changes() = frames.onSubscription { emit(SubagentsCatalogEvent.Refresh) }
+    override fun changes() = frames.onSubscription { emit(SubagentsCatalogEvent.Refresh(1L)) }
     override suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery): SubagentsSnapshot {
         reads += agentId
         queries += query

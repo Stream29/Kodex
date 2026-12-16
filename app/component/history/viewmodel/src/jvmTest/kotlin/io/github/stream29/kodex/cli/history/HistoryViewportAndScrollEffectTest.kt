@@ -6,16 +6,17 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.Target
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -55,6 +56,19 @@ import kotlin.test.assertFailsWith
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
+private fun HistoryProjectionPort.gateSeek(
+    armed: MutableStateFlow<Boolean>, entered: CompletableDeferred<Unit>, release: CompletableDeferred<Unit>,
+): HistoryProjectionPort = object : HistoryProjectionPort by this {
+    override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+        val around = (query as? AgentHistoryQuery.Window)?.query as? InitialWindow.Around
+        if ((around?.target as? Target.ByRow)?.index == 7 && armed.compareAndSet(true, false)) {
+            entered.complete(Unit)
+            release.await()
+        }
+        return this@gateSeek.read(query)
+    }
+}
+
 val historyViewportAndScrollEffectTest by testSuite {
     test("a published exact anchor becomes ineligible before its renderer consumes it") {
         coroutineScope {
@@ -64,7 +78,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                 storage.commit(navigationMessage("anchor"))
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
+                AgentHistorySource(runtime.storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -100,23 +114,8 @@ val historyViewportAndScrollEffectTest by testSuite {
                 val entered = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
                 val armed = MutableStateFlow(false)
-                val original = runtime.storage
-                val storage = object : KodexAgentStorage by original {
-                    override suspend fun getFirstCommitsIn(
-                        range: IntRange,
-                        types: Set<AgentCommitType>,
-                        limit: Int,
-                        expectedRevertClock: RevertClock?,
-                    ): List<IndexedAgentCommit> {
-                        if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
-                            entered.complete(Unit)
-                            release.await()
-                        }
-                        return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-                    }
-                }
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(storage, runtime.latestIndex, runtime.state),
+                    AgentHistorySource(runtime.storage.projection.gateSeek(armed, entered, release)),
                     supervisorChildScope(), MutableStateFlow(false),
                 )
                 try {
@@ -155,34 +154,17 @@ val historyViewportAndScrollEffectTest by testSuite {
             val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
-                // UpdateLatestTurn's duration is a FIFO barrier after Invalidate, not a transient effect probe.
                 storage.commit(navigationMessage("1"), Clock.System.now())
                 for (index in 2..20) storage.commit(navigationMessage("$index"))
             }
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val armed = MutableStateFlow(false)
-            val original = runtime.storage
-            val storage = object : KodexAgentStorage by original {
-                override suspend fun getFirstCommitsIn(
-                    range: IntRange,
-                    types: Set<AgentCommitType>,
-                    limit: Int,
-                    expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
-                        entered.complete(Unit)
-                        release.await()
-                    }
-                    return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-                }
-            }
-            val nonce = MutableStateFlow(40L)
             val running = MutableStateFlow(false)
             val scheduler = TestCoroutineScheduler()
             val owner = Job(coroutineContext[Job])
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, runtime.latestIndex, runtime.state, nonce),
+                AgentHistorySource(runtime.storage.projection.gateSeek(armed, entered, release)),
                 CoroutineScope(coroutineContext + owner + StandardTestDispatcher(scheduler) + scheduler), running,
             )
             suspend fun settleUntil(condition: () -> Boolean) = withContext(Dispatchers.Default) {
@@ -206,9 +188,8 @@ val historyViewportAndScrollEffectTest by testSuite {
                     if (number % 2 == 0) model.requestScrollToLatest()
                     else model.requestScrollToStorageIndex(3)
                 }
-                nonce.value = 41
-                // The real nonce collector withdraws old navigation and suspends sending
-                // Invalidate into the full channel while getExact(7) still holds the read gate.
+                runtime.storage.revert(21)
+                runtime.storage.publishCore()
                 scheduler.runCurrent()
                 assertNull(model.pendingScrollEffect.value)
                 model.requestScrollToLatest()
@@ -221,11 +202,11 @@ val historyViewportAndScrollEffectTest by testSuite {
                 settleUntil { model.activeTurnDuration.value == null }
                 assertEquals(AgentHistoryLoadState.Ready, model.loadState.value)
                 val finalWindow = model.historyItems.value
-                assertEquals(41L, finalWindow.generation)
+                assertEquals(old.generation + 1, finalWindow.generation)
                 val finalChild = assertIs<MessageHistoryItemViewModel>(finalWindow.peek(0))
                 assertEquals(20, finalChild.index)
                 val finalEffect = assertIs<HistoryScrollEffect>(model.pendingScrollEffect.value)
-                assertEquals(41L, finalEffect.generation)
+                assertEquals(finalWindow.generation, finalEffect.generation)
                 assertEquals(HistoryScrollTarget.Latest, finalEffect.target)
                 assertTrue(model.followsLatest.value)
                 assertFalse(model.contains(old.generation, 20))
@@ -262,26 +243,6 @@ val historyViewportAndScrollEffectTest by testSuite {
                     val entered = CompletableDeferred<Unit>()
                     val release = CompletableDeferred<Unit>()
                     val armed = MutableStateFlow(false)
-                    val original = runtime.storage
-                    val storage = object : KodexAgentStorage by original {
-                        override suspend fun getFirstCommitsIn(
-                            range: IntRange,
-                            types: Set<AgentCommitType>,
-                            limit: Int,
-                            expectedRevertClock: RevertClock?,
-                        ): List<IndexedAgentCommit> {
-                            if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
-                                entered.complete(Unit)
-                                release.await()
-                            }
-                            return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-                        }
-                    }
-                    // Control delivery, not History behavior: real storage/runtime mutation below,
-                    // actual VM nonce/state collectors and bounded command channel throughout.
-                    val latest = MutableStateFlow(20)
-                    val state = MutableStateFlow<Boolean>(false)
-                    val nonce = MutableStateFlow(40L)
                     val running = MutableStateFlow(false)
                     val scheduler = TestCoroutineScheduler()
                     val owner = Job(coroutineContext[Job])
@@ -289,7 +250,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                         coroutineContext + owner + StandardTestDispatcher(scheduler) + scheduler,
                     )
                     val model = createAgentHistoryViewModel(
-                        AgentHistorySource(storage, latest, state, nonce), ownerScope, running,
+                        AgentHistorySource(runtime.storage.projection.gateSeek(armed, entered, release)), ownerScope, running,
                     )
                     suspend fun settleUntil(condition: () -> Boolean) = withContext(Dispatchers.Default) {
                         withTimeout(5.seconds) {
@@ -312,29 +273,24 @@ val historyViewportAndScrollEffectTest by testSuite {
                             if (number % 2 == 0) model.requestScrollToLatest()
                             else model.requestScrollToStorageIndex(3)
                         }
-                        state.value = true
-                        scheduler.runCurrent() // Capture the operation's start cursor, before mutation.
+                        scheduler.runCurrent()
                         val endIndex = if (rewrite) 20 else 3
                         runtime.modify {
                             it.revert(endIndex)
                             it.commit(navigationMessage("replacement"))
                         }
-                        assertEquals(endIndex, runtime.latestIndex.value)
-                        latest.value = endIndex
-                        nonce.value = 41
-                        scheduler.runCurrent() // Refresh/Invalidate senders wait behind saturated wakes.
-                        state.value = false
-                        scheduler.runCurrent() // Actual state collector queues ExternalWriteFinished.
+                        assertEquals(endIndex, runtime.storage.currentHead().headIndex)
+                        scheduler.runCurrent()
                         if (appendAfterCompletion) {
                             runtime.modify { it.commit(navigationMessage("appended")) }
-                            latest.value = endIndex + 1
-                            scheduler.runCurrent() // Completion's end is now stale, nonce is still 41.
+                            scheduler.runCurrent()
                         }
+                        runtime.storage.publishCore()
                         assertNull(model.pendingScrollEffect.value)
                         model.requestScrollToLatest()
                         val published = CompletableDeferred<Pair<HistoryScrollEffect, HistoryItemWindow>>()
                         ownerScope.launch(UnconfinedTestDispatcher(scheduler)) {
-                            val effect = model.pendingScrollEffect.first { it?.generation == 41L }!!
+                            val effect = model.pendingScrollEffect.first { it?.generation == old.generation + 1 }!!
                             // Capture at publication, not after drain: a second replacement must fail
                             // exact identity assertions even if it leaves an equivalent destination.
                             published.complete(effect to model.historyItems.value)
@@ -349,10 +305,10 @@ val historyViewportAndScrollEffectTest by testSuite {
                         assertSame(window, model.historyItems.value, "Completion must not replace the new window.")
                         assertSame(child, model.historyItems.value.peek(0))
                         assertSame(effect, model.pendingScrollEffect.value, "Completion must not withdraw the effect.")
-                        assertEquals(41L, window.generation)
-                        assertEquals(latest.value, child.index)
+                        assertEquals(old.generation + 1, window.generation)
+                        assertEquals(runtime.storage.currentHead().headIndex, child.index)
                         assertEquals(HistoryScrollTarget.Latest, effect.target)
-                        assertEquals(41L, effect.generation)
+                        assertEquals(window.generation, effect.generation)
                         assertFalse(window.hasNewer, "Captured end must not regress the actual latest cursor.")
                         assertTrue(model.followsLatest.value)
                         assertEquals(AgentHistoryLoadState.Ready, model.loadState.value)
@@ -394,13 +350,11 @@ val historyViewportAndScrollEffectTest by testSuite {
                 it.commit(navigationMessage("1"), Clock.System.now())
                 for (index in 2..8) it.commit(navigationMessage("$index"))
             }
-            val latest = MutableStateFlow(8)
-            val state = MutableStateFlow<Boolean>(false)
             val running = MutableStateFlow(false)
             val scheduler = TestCoroutineScheduler()
             val owner = Job(coroutineContext[Job])
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, latest, state),
+                AgentHistorySource(runtime.storage.projection),
                 CoroutineScope(coroutineContext + owner + StandardTestDispatcher(scheduler) + scheduler), running,
             )
             suspend fun settleUntil(condition: () -> Boolean) = withContext(Dispatchers.Default) {
@@ -417,15 +371,12 @@ val historyViewportAndScrollEffectTest by testSuite {
                 val old = model.historyItems.value
                 val oldChild = assertIs<MessageHistoryItemViewModel>(assertIs<HistoryScrollTarget.Item>(effect.target).item)
                 assertIs<MessageHistoryItemState.Ready>(oldChild.state.value)
-                state.value = true
-                scheduler.runCurrent()
                 runtime.modify {
                     it.revert(8)
                     it.commit(navigationMessage("rewritten without nonce"))
                 }
-                assertEquals(8, runtime.latestIndex.value)
-                // No cursor/nonce notification can perform this invalidation for the completion.
-                state.value = false
+                assertEquals(8, runtime.storage.currentHead().headIndex)
+                runtime.storage.publishCore()
                 scheduler.runCurrent()
                 running.value = true
                 scheduler.runCurrent()
@@ -480,8 +431,8 @@ val historyViewportAndScrollEffectTest by testSuite {
                 val first = model.awaitEffect()
                 val firstTarget = assertIs<HistoryScrollTarget.Item>(first.target).item
                 assertEquals(3, assertIs<MessageHistoryItemViewModel>(firstTarget).index)
-                assertSame(firstTarget, model.historyItems.value.peek(0))
-                assertTrue(model.historyItems.value.hasNewer)
+                assertSame(firstTarget, model.historyItems.value.peek(2))
+                assertFalse(model.historyItems.value.hasNewer)
                 assertFalse(model.followsLatest.value)
 
                 // No renderer/mount or acknowledgment has occurred.
@@ -522,9 +473,8 @@ val historyViewportAndScrollEffectTest by testSuite {
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..8) storage.commit(navigationMessage("$index"))
             }
-            val nonce = MutableStateFlow(40L)
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state, nonce),
+                AgentHistorySource(runtime.storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -532,10 +482,10 @@ val historyViewportAndScrollEffectTest by testSuite {
                 model.requestScrollToStorageIndex(3)
                 val effect = model.awaitEffect()
                 val old = model.historyItems.value
-                nonce.value = 41
+                runtime.storage.revert(9)
                 withContext(Dispatchers.Default) {
                     withTimeout(5.seconds) {
-                        model.historyItems.first { it.generation == 41L && it.size > 0 }
+                        model.historyItems.first { it.generation == old.generation + 1 && it.size > 0 }
                     }
                 }
                 model.awaitNavigationReady()
@@ -688,34 +638,17 @@ val historyViewportAndScrollEffectTest by testSuite {
                 ))
                 storage.commit(navigationMessage("turn 1"), Clock.System.now())
             }
-            var turnStartReads = 0
+            runtime.storage.publishCore()
+            val original = runtime.storage.projection
+            val seed = original.read(AgentHistoryQuery.Window(InitialWindow.Latest(HistoryPaging.InitialLoadSize)))
             var totalStorageReads = 0
-            val original = runtime.storage
-            val countingStorage = object : KodexAgentStorage by original {
-                override suspend fun getLastCommitsIn(
-                    range: IntRange,
-                    types: Set<AgentCommitType>,
-                    limit: Int,
-                    expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
+            val countingProjection = object : HistoryProjectionPort by original {
+                override val initialWindow = assertIs<AgentHistoryResult.Window>(seed)
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
                     totalStorageReads++
-                    if (types == AgentCommitType.TurnTerminalTypes) turnStartReads++
-                    return original.getLastCommitsIn(range, types, limit, expectedRevertClock)
-                }
-
-                override suspend fun getFirstCommitsIn(
-                    range: IntRange,
-                    types: Set<AgentCommitType>,
-                    limit: Int,
-                    expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    totalStorageReads++
-                    return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+                    return original.read(query)
                 }
             }
-            val latest = MutableStateFlow(1)
-            val state = MutableStateFlow(false)
-            val nonce = MutableStateFlow(10L)
             val running = MutableStateFlow(false)
             val scheduler = TestCoroutineScheduler()
             val owner = Job(coroutineContext[Job])
@@ -723,7 +656,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                 coroutineContext + owner + StandardTestDispatcher(scheduler) + scheduler,
             )
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(countingStorage, latest, state, nonce), ownerScope, running,
+                AgentHistorySource(countingProjection), ownerScope, running,
             )
             suspend fun settleUntil(condition: () -> Boolean) = withContext(Dispatchers.Default) {
                 withTimeout(5.seconds) {
@@ -732,15 +665,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 }
             }
             try {
-                // 1. Idle load & seek: 0 TurnTerminalTypes reads for activeTurnStart.
                 settleUntil { model.loadState.value == AgentHistoryLoadState.Ready }
                 assertNull(model.activeTurnDuration.value)
-                assertEquals(0, turnStartReads, "Idle history must not query active turn start")
+                assertEquals(0, totalStorageReads, "The Open window must not cause a second read")
 
-                // 2. Starting an active turn evaluates turn start once; 10 seconds of 1 Hz ticks issue 0 storage reads.
                 running.value = true
                 settleUntil { model.activeTurnDuration.value != null }
-                assertEquals(1, turnStartReads, "Active turn start must be evaluated once on turn activation")
+                assertEquals(0, totalStorageReads, "Turn activation uses published Core")
                 val readsAfterActivation = totalStorageReads
                 repeat(10) {
                     scheduler.advanceTimeBy(1_000)
@@ -751,14 +682,12 @@ val historyViewportAndScrollEffectTest by testSuite {
                     totalStorageReads,
                     "1 Hz active turn timer ticks must be local-only with zero storage reads",
                 )
-                assertEquals(1, turnStartReads)
                 assertTrue(model.activeTurnDuration.value != null)
 
-                // 3. Real head advance re-evaluates once; subsequent ticks stay at 0 reads.
                 runtime.modify { it.commit(navigationMessage("turn 1 follow-up"), Clock.System.now()) }
-                latest.value = 2
-                settleUntil { model.historyItems.value.size == 2 && turnStartReads == 2 }
-                assertEquals(2, turnStartReads)
+                runtime.storage.publishCore()
+                settleUntil { model.historyItems.value.size == 2 }
+                assertEquals(1, totalStorageReads, "Only the new window needs an A68 read")
                 val readsAfterHeadAdvance = totalStorageReads
                 repeat(5) {
                     scheduler.advanceTimeBy(1_000)

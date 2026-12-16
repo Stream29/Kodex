@@ -15,8 +15,8 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentHistoryQuery
-import io.github.stream29.kodex.rpc.models.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult

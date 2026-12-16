@@ -17,7 +17,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.cli.rpc.RpcProjectionFixture
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
@@ -72,7 +76,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Stateless
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -122,7 +125,7 @@ val httpFrontendAcpTest by testSuite {
                 route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
             ): R = when (route) {
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-                Global.listSessionGroupHeads -> emptyList<Nothing>()
+                Global.readCatalog -> (body as CatalogReadQuery).project(emptyList())
                 Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 Global.listAcpClientConfigs -> listOf(profile)
                 Global.upsertAcpClientConfig -> {
@@ -235,7 +238,7 @@ val httpFrontendAcpTest by testSuite {
                 route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
             ): R = when (route) {
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-                Global.listSessionGroupHeads -> emptyList<Nothing>()
+                Global.readCatalog -> (body as CatalogReadQuery).project(emptyList())
                 Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 Global.listAcpClientConfigs -> {
                     val gate = nextListGate
@@ -652,7 +655,7 @@ private suspend fun withExecutionFixture(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route.id) {
             Global.listDirectories.id -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-            Global.listSessionGroupHeads.id -> emptyList<Nothing>()
+            Global.readCatalog.id -> (body as CatalogReadQuery).project(emptyList())
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
             Global.listAcpClientConfigs.id -> listOf(profile)
             Global.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
@@ -661,7 +664,11 @@ private suspend fun withExecutionFixture(
             Stateless.reopenAgent.id -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as BusinessParameters.Agent).agentId, true,
             )
-            Stateless.stateAt.id -> AgentStateSnapshot.AssistantFinal
+            Agent.snapshot.id, Agent.history.id -> {
+                val projection = RpcProjectionFixture((parameters as BusinessParameters.Agent).agentId, fixture.head.value, allCommits)
+                if (route == Agent.snapshot) projection.snapshot(body as AgentSnapshotQuery)
+                else projection.history(body as AgentHistoryQuery)
+            }
             Stateless.submit.id -> {
                 val request = body as TurnControlRequests.Submit
                 fixture.submissions += request
@@ -686,23 +693,6 @@ private suspend fun withExecutionFixture(
                 fixture.head.value = TimelineHead(RevertClock(fixture.head.value.revertClock.value + 1), req.untilExclusive - 1)
                 TurnControlAccepted(req.commandId)
             }
-            Agent.countCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryCount
-                allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-            }
-            Agent.getFirstCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryPage
-                allCommits
-                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                    .take(req.limit)
-            }
-            Agent.getLastCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryPage
-                allCommits
-                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                    .takeLast(req.limit)
-            }
-            Agent.summarizeWorkIntervals.id -> emptyList<WorkIntervalSummary>()
             Global.forkAgentHistory.id -> {
                 val req = body as BusinessRequests.HistoryBoundary
                 fixture.forkedAt += req.untilExclusive to req.expectedCacheNonce
@@ -740,6 +730,8 @@ private suspend fun withExecutionFixture(
 
     withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
         val session = app.viewModel.openSession(agentId)
-        run(app, assertIs<RpcAgentViewModel>(session.agent.value), fixture)
+        val agent = assertIs<RpcAgentViewModel>(session.agent.value)
+        agent.coreSync.first { it == AgentCoreSyncState.Ready }
+        run(app, agent, fixture)
     }
 }

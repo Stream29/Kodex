@@ -8,11 +8,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.map
 
 internal class RpcSubagentsSidebar(
     private val list: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot,
-    private val nonce: () -> Flow<Long>,
+    private val revisions: SharedFlow<Long>,
     private val notifications: RpcReconnectNotifications,
     private val environments: Flow<List<EnvironmentDescriptor>>,
 ) : SubagentsCatalogPort {
@@ -25,6 +26,5 @@ internal class RpcSubagentsSidebar(
         throw failure
     }
 
-    // RpcCatalogReads owns reconnection. An equal nonce after reconnect still refreshes the sidebar.
-    override fun changes(): Flow<SubagentsCatalogEvent> = nonce().map { SubagentsCatalogEvent.Refresh }
+    override fun changes(): Flow<SubagentsCatalogEvent> = revisions.map { SubagentsCatalogEvent.Refresh(it) }
 }

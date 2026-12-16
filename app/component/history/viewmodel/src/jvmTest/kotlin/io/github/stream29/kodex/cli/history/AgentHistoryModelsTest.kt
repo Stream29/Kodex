@@ -7,8 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
@@ -36,15 +34,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -79,6 +75,9 @@ import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemVi
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.MessagePhase
@@ -127,31 +126,29 @@ val agentHistoryModelsTest by testSuite {
             val last = storage.appendMessageCommit("no actions")
             val end = storage.commit(userMessage("seal the group"))
             val reads = mutableListOf<IntRange>()
-            val summaries = mutableListOf<List<WorkIntervalRange>>()
+            val summaries = mutableListOf<IntRange>()
             val started = CompletableDeferred<Unit>()
             val cancelled = CompletableDeferred<Unit>()
             var holdActions = true
-            val proxy = object : KodexAgentStorage by storage {
-                override suspend fun getFirstCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (types == AgentCommitType.WorkTypes) {
+            val proxy = object : HistoryProjectionPort by storage.projection {
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+                    if (query is AgentHistoryQuery.MessageWork) {
+                        val range = query.range.toIntRange()
                         reads += range
                         if (range == a..b && holdActions) {
                             started.complete(Unit)
                             try { awaitCancellation() } finally { cancelled.complete(Unit) }
                         }
                     }
-                    return storage.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-                }
-
-                override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> {
-                    summaries += ranges
-                    return storage.summarizeWorkIntervals(ranges)
+                    return storage.projection.read(query).also { result ->
+                        if (result is AgentHistoryResult.Group) {
+                            summaries += result.messages.mapNotNull { it.workIndexRange?.toIntRange() }
+                        }
+                    }
                 }
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head), supervisorChildScope(), MutableStateFlow(false),
+                AgentHistorySource(proxy), supervisorChildScope(), MutableStateFlow(false),
             )
             try {
                 val window = model.awaitHistoryItems { it.size == 3 && it.keyAt(0) == HistoryRowKey(end, 0) }
@@ -163,8 +160,8 @@ val agentHistoryModelsTest by testSuite {
                 group.expand()
                 val expanded = assertIs<WorkGroupHistoryItemState.Expanded>(awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded })
                 assertEquals(listOf(last.index, first.index, leading), expanded.children.map { it.index })
-                assertEquals(listOf(leading..leading), reads)
-                assertEquals(listOf(WorkIntervalRange(a, b)), summaries.last())
+                assertEquals(emptyList(), reads)
+                assertEquals(listOf(a..b), summaries)
                 val leaf = assertIs<MessageCommitHistoryItemViewModel>(expanded.children.first())
                 leaf.toggle()
                 assertEquals(MessageCommitHistoryItemState.Leaf, leaf.state.value)
@@ -210,7 +207,7 @@ val agentHistoryModelsTest by testSuite {
                 session.storage.commit(listOf(userMsg), time + 1.seconds)
                 var current = true
                 val context = HistoryItemLoadContext(
-                    AgentHistorySource(session.storage, session.latestIndex, session.state),
+                    AgentHistorySource(session.storage.projection),
                     this, { current },
                 )
                 val item = MessageHistoryItemViewModelImpl(
@@ -248,7 +245,7 @@ val agentHistoryModelsTest by testSuite {
                     StableUserMessage(listOf(ContentItem.InputText("unexpected"))),
                 )
                 val context = HistoryItemLoadContext(
-                    AgentHistorySource(session.storage, session.latestIndex, session.state),
+                    AgentHistorySource(session.storage.projection),
                     this, { true },
                 )
                 val item = RequestUserInputHistoryItemViewModelImpl(99, descriptor, context)
@@ -887,9 +884,9 @@ val agentHistoryModelsTest by testSuite {
                 storage.commit(UnstableSnapshot(listOf(pending)))
                 storage.commit(settings.copy(name = "updated"))
             }
-            val latest = MutableStateFlow(runtime.storage.latestIndex())
+            runtime.storage.publishCore()
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, latest, MutableStateFlow(false)),
+                AgentHistorySource(runtime.storage.projection),
                 supervisorChildScope(),
                 MutableStateFlow(false),
             )
@@ -905,7 +902,7 @@ val agentHistoryModelsTest by testSuite {
                         UnstableSnapshot(emptyList()),
                     ))
                 }
-                latest.value = committedIndex
+                runtime.storage.publishCore()
                 val window = model.awaitHistoryItems { it.size > 0 && it.peek(0).storageIndex == committedIndex }
                 val committed = assertIs<ToolHistoryItemViewModel>(window.peek(0))
                 assertIs<ToolHistoryItemState.Expanded>(committed.state.value)
@@ -922,7 +919,7 @@ val agentHistoryModelsTest by testSuite {
             val storage = HistoryTestStorage()
             val note = storage.appendMessageCommit("pending tool transition", timestamp = Instant.fromEpochSeconds(10)).index
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head), supervisorChildScope(), MutableStateFlow(false),
+                AgentHistorySource(storage.projection), supervisorChildScope(), MutableStateFlow(false),
             )
             val first = PendingAcpToolCall("a", title = "First pending", kind = "execute")
             val second = PendingAcpToolCall("b", title = "Second pending", kind = "execute")
@@ -931,6 +928,7 @@ val agentHistoryModelsTest by testSuite {
                 val item = assertIs<MessageCommitHistoryItemViewModel>(initial.peek(0))
                 assertEquals(MessageCommitHistoryItemState.Leaf, item.state.value)
                 storage.commit(UnstableSnapshot(listOf(first)))
+                storage.publishCore()
                 suspend fun openState(predicate: (MessageCommitHistoryItemState.Open) -> Boolean) =
                     assertIs<MessageCommitHistoryItemState.Open>(awaitState(item.state) {
                         it is MessageCommitHistoryItemState.Open && predicate(it)
@@ -939,11 +937,13 @@ val agentHistoryModelsTest by testSuite {
                 item.toggle()
                 model.awaitHistoryItems { it.openMessageCommitTailState == OpenMessageCommitTailState.Collapsed }
                 storage.commit(UnstableSnapshot(listOf(first, second)))
+                storage.publishCore()
                 assertFalse(openState { it.pendingWorkCount == 2 }.expanded)
                 val work = storage.commit(listOf(
                     StableAcpToolCall(first.toolCallId, first.title, first.kind),
                     UnstableSnapshot(listOf(second)),
                 ), timestamp = Instant.fromEpochSeconds(12))
+                storage.publishCore()
                 val afterCommit = openState { it.committedWorkCount == 1 && it.pendingWorkCount == 1 }
                 assertFalse(afterCommit.expanded)
                 assertEquals(2.seconds, afterCommit.elapsed)
@@ -975,7 +975,7 @@ val agentHistoryModelsTest by testSuite {
             val finish = CompletableDeferred<Unit>()
             val model = createAgentHistoryViewModel(
                 AgentHistorySource(
-                    storage, storage.latestIndexFlow, head = storage.head,
+                    storage.projection,
                     streaming = HistoryStreamingSource(turn) { cursor ->
                         flow {
                             emit(StreamingContentFrame.Snapshot(cursor))
@@ -1037,7 +1037,7 @@ val agentHistoryModelsTest by testSuite {
                 storage.commit(StableTurnAborted(reason = TurnAbortReason.Interrupted, message = "Bridge restarted"))
             }
             val model = createAgentHistoryViewModel(
-                source = AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
+                source = AgentHistorySource(runtime.storage.projection),
                 ownerScope = supervisorChildScope(),
                 running = MutableStateFlow(false),
             )
@@ -1094,20 +1094,18 @@ val agentHistoryModelsTest by testSuite {
                 model.awaitReady(itemCount = 3, hasOlder = false)
 
                 model.requestScrollToStorageIndex(1)
-                val older = model.awaitHistoryItems { window ->
-                    window.hasNewer &&
-                        (0 until window.size).any { position ->
-                            window.peek(position).storageIndex == 1
-                        }
-                }
+                val effect = withTimeout(5.seconds) { model.pendingScrollEffect.first { it != null } }
+                val older = model.historyItems.value
+                assertSame(older.peek(2), assertIs<HistoryScrollTarget.Item>(checkNotNull(effect).target).item)
                 assertFalse(model.followsLatest.value)
-                assertEquals(1, older.peek(0).storageIndex)
+                assertEquals(1, older.peek(2).storageIndex)
+                assertFalse(older.hasNewer)
 
                 runtime.modify { storage ->
                     storage.commit(userMessage("four"))
                 }
                 model.awaitHistoryItems { window -> window.hasNewer }
-                assertEquals(1, model.historyItems.value.peek(0).storageIndex)
+                assertEquals(3, model.historyItems.value.peek(0).storageIndex)
 
                 model.requestScrollToStorageIndex(4)
                 val latest = model.awaitHistoryItems { window ->
@@ -1137,12 +1135,11 @@ val agentHistoryModelsTest by testSuite {
                 model.awaitReady(itemCount = 3, hasOlder = false)
 
                 model.requestScrollToStorageIndex(2)
-                val checkedOut = model.awaitHistoryItems { window ->
-                    window.hasNewer &&
-                        window.size > 0 &&
-                        window.peek(0) is ContextCompactionHistoryItemViewModel
-                }
-                assertEquals(2, checkedOut.peek(0).storageIndex)
+                val effect = withTimeout(5.seconds) { model.pendingScrollEffect.first { it != null } }
+                val target = assertIs<HistoryScrollTarget.Item>(checkNotNull(effect).target).item
+                assertIs<ContextCompactionHistoryItemViewModel>(target)
+                assertSame(target, model.historyItems.value.peek(1))
+                assertEquals(2, target.storageIndex)
                 assertFalse(model.followsLatest.value)
             } finally {
                 model.close()

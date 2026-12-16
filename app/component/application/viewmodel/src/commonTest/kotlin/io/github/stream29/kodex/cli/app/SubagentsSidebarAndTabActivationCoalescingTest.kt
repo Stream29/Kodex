@@ -70,9 +70,9 @@ import kotlin.time.Instant
 
 class SubagentsSidebarAndTabActivationCoalescingTest {
     @Test
-    fun sidebarDoesNotReadWithoutFrameStartsImmediatelyOnFirstFrameAndCoalescesSameConditionRefreshesAt250ms() = runTest {
+    fun sidebarReadsBeforeFirstFrameCoversTheGapAt250msAndReusesHotReplay() = runTest {
         val rootTab = TrackingAgentTab(AgentId(1))
-        val frames = MutableSharedFlow<SubagentsCatalogEvent>()
+        val frames = MutableSharedFlow<SubagentsCatalogEvent>(replay = 1)
         var inFlight = 0
         var maxConcurrency = 0
         var cancellations = 0
@@ -103,18 +103,13 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             sidebar.setVisible(true)
             runCurrent()
 
-            // No catalog frame yet -> must stay Loading with zero reads.
+            // G106 starts even if the subscription is still waiting for its first frame.
             assertEquals(SubagentsSidebarState.Loading, sidebar.state.value)
-            assertTrue(requests.isEmpty())
-
-            // First frame triggers immediate read.
-            frames.emit(SubagentsCatalogEvent.Refresh)
-            runCurrent()
             assertEquals(1, requests.size)
             assertEquals(1, inFlight)
 
             // Same-condition Refreshes during in-flight read do NOT cancel or overlap.
-            repeat(5) { frames.emit(SubagentsCatalogEvent.Refresh) }
+            repeat(5) { frames.emit(SubagentsCatalogEvent.Refresh(it + 1L)) }
             runCurrent()
             assertEquals(1, requests.size)
             assertEquals(1, maxConcurrency)
@@ -142,7 +137,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             assertEquals(setOf(collapsedKey), ready2.collapsedEnvironments)
 
             // Same query calls must NOT cancel an in-flight read or trigger a new read.
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(6L))
             advanceTimeBy(250.milliseconds)
             runCurrent()
             assertEquals(3, requests.size)
@@ -154,6 +149,21 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             gates.removeFirst().complete(SubagentsSnapshot(listOf(sampleChild(11, "Updated")), null))
             runCurrent()
             assertEquals(ready1.includeCompleted, assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).includeCompleted)
+            sidebar.setVisible(false)
+            runCurrent()
+            sidebar.setVisible(true)
+            assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            advanceTimeBy(251.milliseconds)
+            runCurrent()
+            assertEquals(3, requests.size)
+            sidebar.setVisible(false)
+            runCurrent()
+            frames.emit(SubagentsCatalogEvent.Refresh(7L))
+            sidebar.setVisible(true)
+            assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            runCurrent()
+            assertEquals(4, requests.size)
+            gates.removeFirst().complete(SubagentsSnapshot(emptyList(), null))
         } finally {
             vm.shutdown()
         }
@@ -191,19 +201,19 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             vm.openSession(tabA.agentId)
             sidebar.setVisible(true)
             runCurrent()
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(1L))
             runCurrent()
             val oldTabAGate = assertNotNull(activeGates[tabA.agentId to 20])
 
             // A -> B -> A: old A read finishing late (success) must NOT overwrite fresh A state.
             vm.openSession(tabB.agentId)
             runCurrent()
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(2L))
             runCurrent()
             val tabBGate = assertNotNull(activeGates[tabB.agentId to 20])
             vm.selectTab(tabA)
             runCurrent()
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(3L))
             runCurrent()
             val newTabAGate = assertNotNull(activeGates[tabA.agentId to 20])
             newTabAGate.complete(SubagentsSnapshot(listOf(sampleChild(100, "Fresh A")), null))
@@ -238,7 +248,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             )
 
             // Read failure surfaces in Ready.failure, and manual retry() skips 250ms window immediately.
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(4L))
             advanceTimeBy(250.milliseconds)
             runCurrent()
             val failingGate = assertNotNull(activeGates[tabA.agentId to 20])
@@ -256,12 +266,12 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             assertNull(recovered.failure)
             assertEquals(listOf(AgentId(102)), recovered.groups.flatMap { it.rows }.map { it.rootAgentId })
 
-            // Disconnect clears hasFrame; reconnecting Refresh triggers immediate read.
+            // Reconnection starts a new worker immediately.
             frames.emit(SubagentsCatalogEvent.Disconnected)
             runCurrent()
             assertNotNull(assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).failure)
             val callsBeforeReconnect = calls.size
-            frames.emit(SubagentsCatalogEvent.Refresh)
+            frames.emit(SubagentsCatalogEvent.Refresh(5L))
             runCurrent()
             assertEquals(callsBeforeReconnect + 1, calls.size, "First frame after disconnect must read immediately")
             assertNotNull(activeGates[tabA.agentId to 20]).complete(SubagentsSnapshot(listOf(sampleChild(103, "Reconnected")), null))
@@ -303,7 +313,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             cancelVm.openSession(tabA.agentId)
             sidebar.setVisible(true)
             runCurrent()
-            cancellableFrames.emit(SubagentsCatalogEvent.Refresh)
+            cancellableFrames.emit(SubagentsCatalogEvent.Refresh(1L))
             runCurrent()
             // 1. Tab switch cancels in-flight read.
             cancelVm.openSession(tabB.agentId)
@@ -311,7 +321,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             assertEquals(1, realCancellations)
 
             // 2. Real query change cancels in-flight read.
-            cancellableFrames.emit(SubagentsCatalogEvent.Refresh)
+            cancellableFrames.emit(SubagentsCatalogEvent.Refresh(2L))
             runCurrent()
             sidebar.showMoreIdle()
             runCurrent()
@@ -323,7 +333,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             assertEquals(3, realCancellations)
 
             // Hiding cancels in-flight read after reconnect.
-            cancellableFrames.emit(SubagentsCatalogEvent.Refresh)
+            cancellableFrames.emit(SubagentsCatalogEvent.Refresh(3L))
             runCurrent()
             sidebar.setVisible(false)
             runCurrent()

@@ -10,7 +10,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -32,7 +36,6 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.SystemTemporaryDirectory
@@ -576,27 +579,12 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
 private suspend fun readFirstUserMessage(services: RpcServices, agentId: AgentId): StableUserMessage =
     withTimeout(5.seconds) {
         while (true) {
-            try {
-                val nonce = services.runtime.getCacheNonce(agentId)
-                val latest = services.runtime.getLatestIndex(agentId)
-                val found = if (latest >= 0) {
-                    services.runtime.getFirstCommitsIn(
-                        agentId,
-                        nonce,
-                        0,
-                        latest,
-                        setOf(AgentCommitType.UserMessage),
-                        limit = 1,
-                    ).firstOrNull()
-                } else {
-                    null
-                }
-                if (found != null) {
-                    return@withTimeout assertIs<StableUserMessage>(found.commit)
-                }
-                delay(10)
-            } catch (_: CacheNonceMismatch) {
-            }
+            val query = AgentSnapshotQuery.Open(InitialWindow.Latest(HistoryPaging.InitialLoadSize))
+            val open = assertIs<AgentSnapshotResult.Open>(services.runtime.snapshot(agentId, query))
+            val user = open.window.items.filterIsInstance<UnitRow.Stable>()
+                .lastOrNull { it.row.commit is StableUserMessage }
+            if (user != null) return@withTimeout assertIs<StableUserMessage>(user.row.commit)
+            delay(10)
         }
         @Suppress("UNREACHABLE_CODE")
         error("Unreachable")

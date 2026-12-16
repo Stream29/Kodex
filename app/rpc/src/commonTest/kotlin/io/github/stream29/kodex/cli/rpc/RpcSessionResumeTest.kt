@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -22,7 +22,9 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -62,6 +64,7 @@ class RpcSessionResumeTest {
         )
         val agent = createRpcAgentViewModel(binding, backgroundScope, reportUnhandledError = { throw it })
 
+        binding.coreSync.first { it == AgentCoreSyncState.Ready }
         agent.resume()
         runCurrent()
         val first = http.resumes.single()
@@ -121,6 +124,7 @@ class RpcSessionResumeTest {
             runCurrent()
         }
 
+        binding.coreSync.first { it == AgentCoreSyncState.Ready }
         // Empty and non-compactable Error snapshots must not dispatch compact.
         agent.forceCompact()
         runCurrent()
@@ -184,11 +188,13 @@ private class ResumeHttpClient : BusinessHttpClient {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R = when (route.id) {
-        StatelessAgentRoutes.stateAt.id -> stateSnapshot
-        AgentBusinessRoutes.countCommitsIn.id -> compacts.size
-        AgentBusinessRoutes.getLastCommitsIn.id -> {
-            val page = body as BusinessRequests.HistoryPage
-            if (AgentCommitType.SettingsSnapshot in page.types) listOf(settings) else emptyList<IndexedAgentCommit>()
+        AgentBusinessRoutes.snapshot.id, AgentBusinessRoutes.history.id -> {
+            val fixture = RpcProjectionFixture(
+                (parameters as BusinessParameters.Agent).agentId, head.value, listOf(settings), stateSnapshot,
+                lastCompactionIndex = compactedAt,
+            )
+            if (route == AgentBusinessRoutes.snapshot) fixture.snapshot(body as AgentSnapshotQuery)
+            else fixture.history(body as AgentHistoryQuery)
         }
         StatelessAgentRoutes.resume.id -> {
             val request = body as TurnControlRequests.AtEpoch
@@ -198,10 +204,13 @@ private class ResumeHttpClient : BusinessHttpClient {
         StatelessAgentRoutes.compact.id -> {
             val request = body as TurnControlRequests.AtEpoch
             compacts += request
+            compactedAt = head.value.headIndex + 1
             TurnControlAccepted(request.commandId)
         }
         else -> error("Unexpected HTTP unary route: ${route.id}")
     } as R
+
+    private var compactedAt: Int? = null
 
     @Suppress("UNCHECKED_CAST")
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = when (route) {

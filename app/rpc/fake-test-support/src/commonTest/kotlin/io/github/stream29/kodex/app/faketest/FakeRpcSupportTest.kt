@@ -5,7 +5,12 @@ import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
@@ -13,14 +18,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -34,7 +37,7 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -136,7 +139,7 @@ class FakeRpcSupportTest {
             assertTrue(errored.hasError)
             assertEquals(TaskSessionStatus.Error, errored.taskStatus)
             assertEquals(SessionLifecycle.Active, errored.lifecycle)
-            val head = backend.global.listSessionGroupHeads().single()
+            val head = assertIs<CatalogReadResult.GroupsOnly>(backend.global.readCatalog(CatalogReadQuery.GroupsOnly)).groups.single()
             assertTrue(head.partitions.getValue(SessionLifecycleKind.Active).hasError)
 
             val archived = backend.session.archiveSession(id)
@@ -178,15 +181,15 @@ class FakeRpcSupportTest {
 
             assertEquals(
                 AgentStateSnapshot.Error(canResume = false, canCompact = false),
-                backend.agent.getStateAt(AgentStatePosition(root, epoch, emptyErr)),
+                backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, emptyErr))).core.state,
             )
             assertEquals(
                 AgentStateSnapshot.Error(canResume = false, canCompact = true),
-                backend.agent.getStateAt(AgentStatePosition(root, epoch, finalErr)),
+                backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, finalErr))).core.state,
             )
             assertEquals(
                 AgentStateSnapshot.Error(canResume = true, canCompact = true),
-                backend.agent.getStateAt(AgentStatePosition(root, epoch, compactedErr)),
+                backend.agent.snapshot(root, AgentSnapshotQuery.Core(TimelineHead(epoch, compactedErr))).core.state,
             )
             assertEquals(
                 BusinessErrorCode.INVALID_REQUEST,
@@ -243,17 +246,15 @@ class FakeRpcSupportTest {
             assertEquals(note.index, head.headIndex)
             assertEquals(frontier, storage.currentMainTrackFrontier())
 
-            val history = backend.agent
-            val range = WorkIntervalRange(note.index, note.index)
-            val summary = history.summarizeWorkIntervals(id, head.revertClock.value, listOf(range)).single()
-            assertEquals(0, summary.itemCount)
-            assertEquals(1, summary.messageCommitCount)
-            assertEquals(note.index, summary.firstIndex)
-            assertEquals(note.index, summary.lastIndex)
-            val row = history.getFirstCommitsIn(
-                id, head.revertClock.value, note.index, note.index, AgentCommitType.MessageCommitTypes,
-            ).single()
-            assertEquals(StableMessageCommit("One step"), row.commit)
+            val group = assertIs<AgentHistoryResult.Group>(
+                backend.agent.history(id, AgentHistoryQuery.Group(head, Span(note.index, note.index))),
+            )
+            assertEquals(head, group.head)
+            assertTrue(group.leadingWork.isEmpty())
+            val message = group.messages.single()
+            assertEquals(note.index, message.key.commitIndex)
+            assertEquals(0, message.workItemCount)
+            assertEquals("One step", message.message)
         }
     }
 

@@ -23,6 +23,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
@@ -34,7 +35,7 @@ val offscreenHistoryReadingAnchorTest by testSuite {
     test("the same visible text line stays in place when a scrolled-away streaming row grows") { offscreenTest {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(InMemoryKodexAgentStorage.empty(), MutableStateFlow(0)),
+            AgentHistorySource(InMemoryKodexAgentStorage.empty().historyProjection()),
             owner, MutableStateFlow(false),
         )
         val stream = TurnStream(RevertClock(0), TurnClock(1), "anchor-stream", 0)

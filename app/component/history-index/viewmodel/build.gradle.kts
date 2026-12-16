@@ -9,15 +9,16 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":app-component-history-viewmodel"))
             api(project(":agent-storage-core"))
             api(project(":agent-storage-clean-models"))
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {
-            implementation(project(":utils-rpc-exception"))
             implementation(project(":utils-coroutines"))
         }
         commonTest.dependencies {
+            implementation(project(":rpc-models"))
             implementation(project(":utils-coroutines"))
             implementation(libs.kotlinx.coroutines.test)
         }

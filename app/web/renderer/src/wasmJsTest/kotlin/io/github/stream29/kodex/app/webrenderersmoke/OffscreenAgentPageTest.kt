@@ -43,6 +43,7 @@ import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.agent.*
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SubmitKey
@@ -511,7 +512,7 @@ internal suspend fun pageAgent(name: String, runtime: RuntimeConfigurationViewMo
     )
     val historyScope = CoroutineScope(owner.coroutineContext + Job(owner.coroutineContext[Job]))
     val history = createAgentHistoryViewModel(
-        AgentHistorySource(stored, MutableStateFlow(1)),
+        AgentHistorySource(stored.historyProjection()),
         historyScope, MutableStateFlow(false),
     )
     return PageTestAgent(name, runtime, history, owner)

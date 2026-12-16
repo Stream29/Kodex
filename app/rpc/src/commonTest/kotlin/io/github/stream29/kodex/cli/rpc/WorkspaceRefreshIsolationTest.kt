@@ -19,12 +19,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
@@ -36,8 +40,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleSt
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -300,7 +302,8 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 }
                 val root = app.viewModel.openSession(WorkspaceTestSessionId)
                 assertEquals(initial, root.settings.value.cwd)
-                val group = http.unary(G.listSessionGroupHeads, Unit, Unit) { true }.single()
+                val groups = http.unary(G.readCatalog, Unit, CatalogReadQuery.GroupsOnly) { true }
+                val group = (groups as CatalogReadResult.GroupsOnly).groups.single()
                 assertEquals(initial.environmentId, group.environmentId)
                 assertEquals(initial.path, group.cwd)
             } finally {
@@ -448,6 +451,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 http.catalogChanges.emit(1L)
                 // The selected child refreshes its parent name in the same G121 read.
                 withTimeout(5.seconds) { failedReads.first { it >= 1 } }
+                assertTrue(http.tabReads.value.any { it.toSet() == setOf(WorkspaceTestChildId, WorkspaceTestSessionId) })
                 assertEquals("Persisted title", first.name.value)
                 assertSame(agent, first.agent.value)
                 assertEquals(PersistedSessionLifecycleState.Open, first.lifecycle.value)
@@ -548,7 +552,7 @@ private class WorkspaceFaultHttpClient(
     private val allCommits = listOf(settingsCommit, userCommit, assistantCommit, tokenCommit)
     private val rootCommits = MutableStateFlow(allCommits)
     private val childCommits = MutableStateFlow(allCommits)
-    private val childTail = MutableStateFlow(2)
+    private val childTail = MutableStateFlow(allCommits.last().index)
 
     fun commitWorkspace(cwd: AgentCwd, runner: AgentRunnerSettings) {
         val index = maxOf(4, childTail.value + 1)
@@ -560,7 +564,7 @@ private class WorkspaceFaultHttpClient(
     var executionHandler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
     var directoryValidation: (DirectoryQuery) -> DirectoryValidationResult = { DirectoryValidationResult.Directory(it.path) }
     val cacheNonceFlow = MutableStateFlow(100L)
-    val latestIndexFlow = MutableStateFlow(2)
+    val latestIndexFlow = MutableStateFlow(allCommits.last().index)
     val turnStateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
     val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     val controlsFlow = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
@@ -569,6 +573,7 @@ private class WorkspaceFaultHttpClient(
     private val routeCounts = MutableStateFlow<List<String>>(emptyList())
     val catalogChanges = MutableSharedFlow<Long>()
     val catalogOpens = MutableStateFlow(0)
+    val tabReads = MutableStateFlow<List<List<AgentId>>>(emptyList())
     val completions = MutableStateFlow<Map<AgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome>>(emptyMap())
     val lifecycles = MutableStateFlow<Map<AgentId, SessionLifecycle>>(emptyMap())
     val errors = MutableStateFlow<Map<AgentId, Boolean>>(emptyMap())
@@ -587,6 +592,20 @@ private class WorkspaceFaultHttpClient(
         routeCounts.update { it + route.id }
         val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
         val commits = if (isChild) childCommits.value else rootCommits.value
+        suspend fun tab(id: AgentId): TabLookup.Found {
+            val child = id == WorkspaceTestChildId
+            return TabLookup.Found(
+                agentId = id,
+                parentAgentId = WorkspaceTestSessionId.takeIf { child },
+                rootAgentId = if (child) WorkspaceTestSessionId else id,
+                name = if (child) "Worker" else sessionNames.value[id] ?: sessionNameRead(id),
+                cwd = initialWorkspace,
+                running = false,
+                completionStatus = if (child) completions.value[id] else null,
+                lifecycle = if (child) null else lifecycles.value[id] ?: SessionLifecycle.Active,
+                hasError = errors.value[id] == true,
+            )
+        }
         val result: Any = when (route.id) {
             G.listAcpClientConfigs.id -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
                 listOf(AcpClientConfig(
@@ -602,37 +621,25 @@ private class WorkspaceFaultHttpClient(
             "A66" -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
-            G.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
-                val child = id == WorkspaceTestChildId
-                TabLookup.Found(
-                    agentId = id,
-                    parentAgentId = WorkspaceTestSessionId.takeIf { child },
-                    rootAgentId = if (child) WorkspaceTestSessionId else id,
-                    name = if (child) "Worker" else sessionNames.value[id] ?: sessionNameRead(id),
-                    cwd = initialWorkspace,
-                    running = false,
-                    completionStatus = if (child) completions.value[id] else null,
-                    lifecycle = if (child) null else lifecycles.value[id] ?: SessionLifecycle.Active,
-                    hasError = errors.value[id] == true,
-                )
-            })
+            G.readTabs.id -> {
+                val ids = (body as TabsQuery).agentIds
+                tabReads.update { it + listOf(ids) }
+                TabsSnapshot(ids.map { tab(it) })
+            }
             A.renameSession.id -> {
                 val id = (parameters as BusinessParameters.Agent).agentId
                 sessionNames.update { it + (id to (body as BusinessRequests.RenameSession).name) }
             }
-            G.listSessionGroupHeads.id -> listOf(
-                UnifiedSessionGroupSummary(
+            G.readCatalog.id -> (body as CatalogReadQuery).project(listOf(
+                UnifiedSessionEntry(
+                    rootAgentId = WorkspaceTestSessionId, name = "Workspace Session",
                     environmentId = initialWorkspace.environmentId,
                     cwd = initialWorkspace.path,
-                    partitions = mapOf(
-                        SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
-                            hasRunning = false,
-                            hasError = false,
-                            latestUpdatedAt = ts,
-                        ),
-                    ),
+                    lifecycle = SessionLifecycle.Active, createdAt = ts, updatedAt = ts,
+                    running = false, hasError = false, hasPendingAsk = false, awaitingEvent = false,
+                    environmentOnline = true,
                 ),
-            )
+            ))
             G.spawnSession.id -> {
                 spawnRequest = body as SessionSpawnRequest
                 SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")
@@ -655,7 +662,16 @@ private class WorkspaceFaultHttpClient(
                 latestIndexFlow.value = nextIndex
                 TurnControlAccepted(req.commandId)
             }
-            S.stateAt.id -> stateFlow.value
+            A.snapshot.id, A.history.id -> {
+                val id = (parameters as BusinessParameters.Agent).agentId
+                val at = TimelineHead(RevertClock(cacheNonceFlow.value), if (isChild) childTail.value else latestIndexFlow.value)
+                val selected = if (body is AgentSnapshotQuery.Open) tab(id) else null
+                val fixture = RpcProjectionFixture(
+                    id, at, commits, stateFlow.value, selected, parentName = selected?.parentAgentId?.let { tab(it).name },
+                )
+                if (route == A.snapshot) fixture.snapshot(body as AgentSnapshotQuery)
+                else fixture.history(body as AgentHistoryQuery)
+            }
             S.switchLlm.id -> {
                 val req = body as TurnControlRequests.SwitchLlm
                 val targetCommits = if (isChild) childCommits else rootCommits
@@ -733,23 +749,6 @@ private class WorkspaceFaultHttpClient(
                     }
                 }
                 TurnControlAccepted(req.commandId)
-            }
-            A.summarizeWorkIntervals.id -> emptyList<WorkIntervalSummary>()
-            A.countCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryCount
-                commits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-            }
-            A.getFirstCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryPage
-                commits
-                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                    .take(req.limit)
-            }
-            A.getLastCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryPage
-                commits
-                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                    .takeLast(req.limit)
             }
             else -> error("Unexpected route ${route.id}")
         }

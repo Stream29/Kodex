@@ -2,7 +2,8 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
@@ -13,9 +14,10 @@ val agentHistoryActionTest by testSuite {
             val first = create("first")
             val second = create("second")
             val agent = requireNotNull(first.agent.value)
-            val nonce = first.current().storage.cacheNonce()
-            assertEquals(nonce, second.current().storage.cacheNonce())
-            val fork = agent.forkHistory(first.current().latestIndex.value + 1, nonce)
+            val head = first.current().head.value
+            val nonce = head.revertClock.value
+            assertEquals(nonce, second.current().head.value.revertClock.value)
+            val fork = agent.forkHistory(head.headIndex + 1, nonce)
             views.open(fork).name.first { it == "[fork] first" }
         }
     }
@@ -23,15 +25,17 @@ val agentHistoryActionTest by testSuite {
         frontend {
             val session = create("history")
             val binding = session.current()
+            binding.coreSync.first { it == AgentCoreSyncState.Ready }
             binding.submit(listOf(ContentItem.InputText("first")))
-            binding.state.first { it == AgentStateValue.AssistantMessage }
+            binding.state.first { it == AgentStateSnapshot.AssistantFinal }
             binding.running.first { !it }
-            val nonce = binding.storage.cacheNonce.value
+            val nonce = binding.head.value.revertClock.value
             val agent = requireNotNull(session.agent.value)
             // Keep initialization, discard all later events.
             agent.revertHistory(1, nonce)
-            binding.storage.cacheNonce.first { it != nonce }
-            binding.state.first { it != AgentStateValue.ExternalWrite }
+            val reverted = binding.head.first { it.revertClock.value != nonce }
+            binding.publishedCore.first { it?.head == reverted }
+            assertEquals(AgentStateSnapshot.Empty, binding.state.value)
             assertFailsWith<CacheNonceMismatch> { agent.forkHistory(1, nonce) }
             assertEquals(1, services.global.getSessionCatalog(true).size)
         }

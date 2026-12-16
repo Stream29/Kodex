@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.app.agent.contract
 
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -48,11 +48,12 @@ public interface AgentTimelineControls {
 /**
  * Reconciles one action at a time. The caller may stop waiting without cancelling the
  * Agent-owned operation; closing [owner] cancels observation, never the admitted backend work.
- * [submit] must send the original command ID and epoch to the v0.15 admission endpoint.
+ * [submit] must send the original command ID and epoch. [publishedCore] supplies the
+ * durable evidence for Compact and ClearPending independently of the live head stream.
  */
 public expect fun createAgentTimelineControls(
     owner: CoroutineScope,
     observations: AgentTurnObservations,
-    storage: KodexAgentStorage,
+    publishedCore: StateFlow<AgentSnapshotResult?>,
     submit: suspend (TurnControl) -> TurnControlAccepted,
 ): AgentTimelineControls

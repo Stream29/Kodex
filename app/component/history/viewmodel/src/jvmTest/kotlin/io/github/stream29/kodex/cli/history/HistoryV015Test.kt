@@ -2,8 +2,10 @@ package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
@@ -15,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -86,8 +87,9 @@ val historyV015Test by testSuite {
                 "spawn", arguments = args, terminalId = id, startedAt = startedAt, timeoutAt = deadline,
             )
             storage.commit(UnstableSnapshot(listOf(mailbox, terminal)), startedAt)
+            storage.publishCore()
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -101,6 +103,7 @@ val historyV015Test by testSuite {
                     ),
                 )
                 storage.commit(listOf(command, UnstableSnapshot(emptyList())), deadline)
+                storage.publishCore()
                 val window = withTimeout(5_000) { model.historyItems.first { it.size == 2 } }
                 withTimeout(5_000) { model.pendingTools.first { it.isEmpty() } }
                 val tool = assertIs<ToolHistoryItemViewModel>(window.peek(0))
@@ -116,31 +119,20 @@ val historyV015Test by testSuite {
         withContext(Dispatchers.Default) {
             val storage = HistoryTestStorage()
             storage.commit(user("readable message"))
-            val failure = IllegalStateException("pending snapshot unavailable", IllegalArgumentException("read timed out"))
-            val pendingFailure = MutableStateFlow<Throwable?>(failure)
-            val proxy = object : KodexAgentStorage by storage {
-                override suspend fun getLastCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (types == AgentCommitType.UnstableTypes) pendingFailure.value?.let { throw it }
-                    return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
-                }
-            }
-            val epoch = MutableStateFlow<Any?>(Any())
+            val pending = PendingAwait("await", arguments = AwaitEventArguments("Wait for work", 10),
+                timeoutAt = Instant.fromEpochSeconds(1010))
+            storage.commit(UnstableSnapshot(listOf(pending)))
+            // The binding owns the failure cause. History can still render while Core is unavailable.
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head, readEpoch = epoch),
+                AgentHistorySource(storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
-                val diagnostic = checkNotNull(model.pendingToolsFailure)
-                val failed = withTimeout(5_000) { checkNotNull(diagnostic.first { it != null }) }
-                assertEquals(failure.message, failed.cause.message)
-                assertTrue("read timed out" in failed.message)
-                assertEquals(1, withTimeout(5_000) { model.historyItems.first { it.size == 1 } }.size)
-                pendingFailure.value = null
-                epoch.value = Any()
-                withTimeout(5_000) { diagnostic.first { it == null } }
+                val window = withTimeout(5_000) { model.historyItems.first { it.size == 1 } }
                 assertTrue(model.pendingTools.value.isEmpty())
+                storage.publishCore()
+                withTimeout(5_000) { model.pendingTools.first { it == listOf(pending) } }
+                assertSame(window.peek(0), model.historyItems.value.peek(0))
             } finally {
                 model.close()
             }
@@ -153,13 +145,13 @@ val historyV015Test by testSuite {
         val records = List(HistoryPaging.PageSize + 2) { user("row $it") }
         storage.commit(records)
         storage.commit(user("newer"))
-        val newest = storage.readHistoryPage(2, 2, size = 1)
-        assertEquals(1, newest.nextOlderIndex)
-        val group = storage.readHistoryPage(1, 2, size = 1)
+        val newest = storage.olderWindow(2, size = 1)
+        assertEquals(1, newest.older.resumeIndex)
+        val group = storage.olderWindow(1, size = 1)
         assertEquals(records.size, group.items.size)
         assertEquals(records.indices.reversed().map { HistoryRowKey(1, it) }, group.items.map { it.rowKey })
-        assertEquals(0, group.nextOlderIndex)
-        assertEquals(group.items, storage.readNewerHistoryChunk(0, 2)?.items)
+        assertEquals(0, group.older.resumeIndex)
+        assertEquals(group.items, storage.newerWindow(0, size = 1).items)
     }
 
     test("same-index RevertClock change replaces cached children and preserves exact ordinal seeking") {
@@ -167,7 +159,7 @@ val historyV015Test by testSuite {
             val storage = HistoryTestStorage()
             storage.commit(listOf(user("older ordinal"), user("newer ordinal")))
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -198,7 +190,7 @@ val historyV015Test by testSuite {
             }
             val index = storage.commit(tools + StableAssistantMessage(listOf(ContentItem.OutputText("answer"))))
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(storage.projection),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -229,13 +221,13 @@ val historyV015Test by testSuite {
         )))
         val seal = storage.commit(StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer))
 
-        val page = storage.readHistoryPage(seal, seal)
+        val page = storage.olderWindow(seal)
         assertEquals(listOf(HistoryRowKey(seal, -1), HistoryRowKey(prompt, 0)), page.items.map { it.rowKey })
-        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items.first())
+        val group = assertIs<UnitRow.WorkGroup>(page.items.first())
         assertEquals(seal, group.anchorIndex)
-        assertEquals(tool..thought, group.indexRange)
+        assertEquals(tool..thought, group.indexRange.toIntRange())
         assertEquals(2, group.itemCount)
-        assertEquals(page.items.take(1), storage.readNewerHistoryPage(prompt, seal)?.items)
+        assertEquals(page.items.take(1), storage.newerWindow(prompt).items)
     }
 
     test("replay resumes at a gap and A/O commits keep the typed stream until persisted replacement") {
@@ -263,7 +255,7 @@ val historyV015Test by testSuite {
             val requests = mutableListOf<ULong>()
             val model = createAgentHistoryViewModel(
                 AgentHistorySource(
-                    storage, storage.latestIndexFlow, head = storage.head,
+                    storage.projection,
                     streaming = HistoryStreamingSource(turn) { cursor ->
                         flow {
                             requests += cursor.offset
@@ -340,16 +332,14 @@ val historyV015Test by testSuite {
             }
             storage.commit(tools + StableAssistantMessage(listOf(ContentItem.OutputText("answer"))), start + 3.seconds)
             val workFailure = MutableStateFlow<Throwable?>(IllegalStateException("work range unavailable"))
-            val proxy = object : KodexAgentStorage by storage {
-                override suspend fun getFirstCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (types == AgentCommitType.WorkTypes) workFailure.value?.let { throw it }
-                    return storage.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+            val proxy = object : HistoryProjectionPort by storage.projection {
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+                    if (query is AgentHistoryQuery.Group) workFailure.value?.let { throw it }
+                    return storage.projection.read(query)
                 }
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(proxy),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {
@@ -391,16 +381,14 @@ val historyV015Test by testSuite {
             storage.commit(user("prompt"))
             val rawFailure = RevertClockMismatchException(RevertClock(1), RevertClock(2))
             val readFailure = MutableStateFlow<Throwable?>(rawFailure)
-            val proxy = object : KodexAgentStorage by storage {
-                override suspend fun getLastCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (types != AgentCommitType.UnstableTypes) readFailure.value?.let { throw it }
-                    return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
+            val proxy = object : HistoryProjectionPort by storage.projection {
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+                    if (query is AgentHistoryQuery.Window) readFailure.value?.let { throw it }
+                    return storage.projection.read(query)
                 }
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(proxy, storage.latestIndexFlow),
+                AgentHistorySource(proxy),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             try {

@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
-public data class SessionGroupKey(public val environmentId: String, public val cwd: String?)
+public typealias SessionGroupKey = Key
 
 public inline val UnifiedSessionGroupSummary.key: SessionGroupKey
     get() = SessionGroupKey(environmentId, cwd)
@@ -40,13 +40,11 @@ public interface SessionGroupReads {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
 
     /**
-     * G87 (`StatelessSessionBusiness.observeSessionCatalog`): subscribe before reading snapshots.
-     * Each subscription and reconnection emits an initial signal. Values are opaque, so forward
-     * a reconnect's initial signal even when it equals the last value before disconnect.
+     * G87 frame revisions. The shared RPC source assigns each reconnect a fresh revision,
+     * even when its initial wire nonce repeats. Replayed revisions identify covered reads.
      */
     public fun unifiedSessionCatalogNonce(): Flow<Long>
-    public suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary>
-    public suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
+    public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
 }
 
@@ -116,33 +114,25 @@ public data class SessionGroupsState(
         SessionLifecycleKind.Archived -> showArchived
     }
 
-    public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.mapNotNull { summary ->
-        val visible = summary.visiblePartitions(includeScheduled = showScheduled, includeArchived = showArchived)
-        summary.takeIf { visible.isNotEmpty() }?.copy(partitions = visible)
-    }?.sortedWith(
-        compareBy<UnifiedSessionGroupSummary> { it.cwd == null }.thenByDescending { it.latestUpdatedAt }
-            .thenBy { it.environmentId }.thenBy { it.cwd },
+    public fun query(focusKey: SessionGroupKey?): CatalogReadQuery.View = CatalogReadQuery.View(
+        showArchived, showScheduled, focusKey,
+        manualEnvironmentExpansion.map { (id, expanded) -> EnvExpansion(id, expanded) },
+        manualExpansion.map { (key, expanded) -> Expansion(key, expanded) },
+        pageLimits.map { (key, limit) -> Limit(key, limit) },
     )
 
+    private val expansion = CatalogExpansion(groups.orEmpty(), query(null))
+    public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.let { expansion.visibleGroups }
     private val visibleKeys = visibleGroups.orEmpty().mapTo(hashSetOf()) { it.key }
-    private val defaultExpandedEnvironments: Set<String> = buildSet(2) {
-        for (group in visibleGroups.orEmpty()) {
-            add(group.environmentId)
-            if (size >= 2) break
-        }
-    }
-    private val defaultExpandedDirectories: Set<SessionGroupKey> = visibleGroups.orEmpty()
-        .take(2)
-        .mapTo(hashSetOf()) { it.key }
 
     public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
-        manualEnvironmentExpansion[environmentId] ?: (focus?.key?.environmentId == environmentId ||
-            environmentId in defaultExpandedEnvironments)
+        if (focus?.key?.environmentId == environmentId) manualEnvironmentExpansion[environmentId] ?: true
+        else expansion.isEnvironmentExpanded(environmentId)
 
     public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
-        manualExpansion[key] ?: (focus?.key == key || key in defaultExpandedDirectories)
+        if (focus?.key == key) manualExpansion[key] ?: true else expansion.isDirectoryExpanded(key)
 
-    public fun pageLimit(key: SessionGroupKey): Int = pageLimits[key] ?: 5
+    public fun pageLimit(key: SessionGroupKey): Int = pageLimits[key] ?: DefaultCatalogPageLimit
 
     public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogRow> {
         if (key !in visibleKeys) return emptyList()

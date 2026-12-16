@@ -1,11 +1,12 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -14,6 +15,10 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.rpc.models.AgentCoreView
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.coroutines.CoroutineScope
@@ -31,7 +36,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 val agentTimelineControlsTest by testSuite {
@@ -112,11 +116,13 @@ val agentTimelineControlsTest by testSuite {
             val compact = async { source.vm.compact() }
             runCurrent()
             assertIs<TurnControl.Compact>(source.submitted)
-            source.head.value = TimelineHead(RevertClock(2), 11)
+            source.publish(11, compactionAt = 10)
             runCurrent()
             assertFalse(compact.isCompleted)
-            source.compactionAt = 12
             source.head.value = TimelineHead(RevertClock(2), 12)
+            runCurrent()
+            assertFalse(compact.isCompleted)
+            source.publish(12, compactionAt = 12)
             compact.await()
             assertFalse(source.vm.inProgress.value)
         }
@@ -128,14 +134,12 @@ val agentTimelineControlsTest by testSuite {
             runCurrent()
             assertIs<TurnControl.ClearPending>(source.submitted)
             source.claim()
-            source.pendingSnapshot = IndexedAgentCommit(11, UnstableSnapshot(listOf(PendingReadMedia(
+            source.publish(11, pending = listOf(PendingReadMedia(
                 "tool", arguments = ReadMediaToolArguments(path = "/tmp/image.png"),
-            ))), Instant.fromEpochSeconds(1))
-            source.head.value = TimelineHead(RevertClock(2), 11)
+            )))
             runCurrent()
             assertFalse(clear.isCompleted)
-            source.pendingSnapshot = source.pendingSnapshot!!.copy(index = 12, commit = UnstableSnapshot(emptyList()))
-            source.head.value = TimelineHead(RevertClock(2), 12)
+            source.publish(12)
             clear.await()
             assertFalse(source.vm.inProgress.value)
         }
@@ -156,45 +160,64 @@ val agentTimelineControlsTest by testSuite {
     }
 }
 
-private class TimelineFixture(
+internal class TimelineFixture(
     owner: CoroutineScope,
     rejectDuringSubmission: Boolean = false,
     conflateQueue: Boolean = false,
-) : AgentTurnObservations, KodexAgentStorage {
+    initialTurn: TurnState = TurnState.NotActive,
+    initialQueueVersion: Long = 0L,
+    var wrongReceiptId: String? = null,
+) : AgentTurnObservations {
     override val head = MutableStateFlow(TimelineHead(RevertClock(2), 10))
-    override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
-    override val controls = MutableStateFlow(ControlsSnapshot(0, emptyList()))
+    override val turnState = MutableStateFlow(initialTurn)
+    override val controls = MutableStateFlow(ControlsSnapshot(initialQueueVersion, emptyList()))
     override val turnErrors = MutableSharedFlow<TurnError>()
     var submitted: TurnControl? = null
-    var compactionAt: Int? = null
-    var pendingSnapshot: IndexedAgentCommit? = null
-    val vm = createAgentTimelineControls(owner, this, this) { command ->
+    private val publishedCore = MutableStateFlow<AgentSnapshotResult?>(null)
+
+    init { publish(10) }
+
+    val vm = createAgentTimelineControls(owner, this, publishedCore) { command ->
         check(submitted == null)
         submitted = command
         if (rejectDuringSubmission) {
             turnErrors.emit(TurnError("unrelated", "revert", "OTHER", "Unrelated error"))
             turnErrors.emit(TurnError(command.commandId, "revert", "CONFLICT", "History changed"))
-        } else {
+        } else if (wrongReceiptId == null && initialQueueVersion == 0L) {
             controls.value = ControlsSnapshot(1, listOf(command))
             if (conflateQueue) claim()
         }
-        TurnControlAccepted(command.commandId)
+        TurnControlAccepted(wrongReceiptId ?: command.commandId)
     }
 
     fun claim() { controls.value = ControlsSnapshot(2, emptyList()) }
-    override suspend fun currentHead() = head.value
-    override suspend fun currentMainTrackFrontier() = error("Not used for timeline controls")
-    override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int {
-        assertEquals(AgentCommitType.CompactionCheckpointTypes, types)
-        assertEquals(head.value.revertClock, expectedRevertClock)
-        return if (compactionAt?.let { it in range } == true) 1 else 0
-    }
-    override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int,
-        expectedRevertClock: RevertClock?) = error("Not used for timeline controls")
-    override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int,
-        expectedRevertClock: RevertClock?): List<IndexedAgentCommit> {
-        assertEquals(AgentCommitType.UnstableTypes, types)
-        assertEquals(head.value.revertClock, expectedRevertClock)
-        return listOfNotNull(pendingSnapshot?.takeIf { it.index in range })
+
+    fun publish(
+        index: Int,
+        compactionAt: Int? = null,
+        pending: List<PendingRecord> = emptyList(),
+        coreClock: RevertClock = head.value.revertClock,
+    ) {
+        head.value = head.value.copy(headIndex = index)
+        publishedCore.value = AgentSnapshotResult.Core(
+            TimelineHead(coreClock, index),
+            AgentCoreView(
+                state = if (pending.isEmpty()) AgentStateSnapshot.Empty else AgentStateSnapshot.ToolPending(pending),
+                settings = KodexAgentSettings(
+                    cwd = AgentCwd("env-1", "/work"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("p1", OpenAiModelId("m1"))),
+                ),
+                settingsCommitIndex = 0,
+                previousSettingsCwd = null,
+                ask = null,
+                pending = pending,
+                llmRequestMeta = null,
+                latestResponseTpsSample = null,
+                lastStreamInvalidatingIndex = null,
+                lastCompactionIndex = compactionAt,
+                activeTurnStart = null,
+                updatedAt = null,
+            ),
+        )
     }
 }

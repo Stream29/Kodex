@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -16,7 +20,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -139,11 +142,21 @@ class BusinessErrorDiagnosticsTest {
     }
 
     @Test
-    fun historyPreservesTheOriginalCallAlongsideItsRecoveryType() {
-        val error = BusinessError(BusinessErrorCode.REVERT_CLOCK_MISMATCH, "history-request", details = details)
-        val original = BusinessCallException(BusinessCallFailure.Reported(error), StatelessAgentRoutes.stateAt.id)
-        val translated = assertIs<CacheNonceMismatch>(original.asHistoryFailure())
-        assertSame(original, translated.cause)
+    fun historyPreservesTheReportedClockMismatchAndRequestContext() = runTest {
+        lateinit var error: BusinessError
+        val history = transport { request ->
+            assertEquals("/api/agents/37/history", request.target)
+            error = BusinessError(BusinessErrorCode.REVERT_CLOCK_MISMATCH, request.requestId, BusinessEffect.NotApplied, details)
+            reply(request, BusinessJson.encode(BusinessError.serializer(), error), status = 409)
+        }
+        val client = httpAgentBusiness(businessHttpClient(TestBusinessProtocolVersion, history))
+        val failure = assertFailsWith<BusinessCallException> {
+            client.history(agent.agentId, AgentHistoryQuery.IndexPage(TimelineHead(RevertClock(2), 7), Span(1, 7), 1))
+        }
+        val reported = assertIs<BusinessCallFailure.Reported>(failure.failure)
+        assertEquals(error, reported.error)
+        assertSame(reported.error, failure.reportedError)
+        assertContains(failure.message.orEmpty(), "[A68]")
     }
 
     private fun transport(respond: (BusinessHttpRequest) -> BusinessHttpReply): BusinessHttpTransport =

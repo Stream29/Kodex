@@ -51,6 +51,7 @@ import io.github.stream29.kodex.cli.app.AgentPageRenderScope
 import io.github.stream29.kodex.cli.app.AgentPageRenderer
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.HistoryItemContent
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -73,7 +74,7 @@ val offscreenV015RendererTest by testSuite {
     test("typed single-stream renders reasoning, commentary, final answer, and tool call args vertically without overlap") { offscreenTest {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val base = createAgentHistoryViewModel(
-            AgentHistorySource(initializedTestStorage(), MutableStateFlow(0)),
+            AgentHistorySource(initializedTestStorage().historyProjection()),
             owner,
             MutableStateFlow(false),
         )

@@ -45,7 +45,13 @@ internal class WorkGroupHistoryItemViewModelImpl(
 
     override fun expand() = expand(mutableState.value)
 
-    private fun expand(previous: WorkGroupHistoryItemState) {
+    fun expandWith(children: () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>) =
+        expand(mutableState.value) { children() }
+
+    private fun expand(
+        previous: WorkGroupHistoryItemState,
+        load: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>> = childFactory,
+    ) {
         val elapsed = when (previous) {
             is WorkGroupHistoryItemState.Collapsed -> previous.elapsed
             is WorkGroupHistoryItemState.Failed -> previous.elapsed
@@ -57,7 +63,7 @@ internal class WorkGroupHistoryItemViewModelImpl(
             var children: List<WorkGroupChildHistoryItemViewModel> = emptyList()
             var retainedByExpandedState = false
             try {
-                val keyed = childFactory()
+                val keyed = load()
                 children = keyed.map { it.second }
                 val messages = children.filterIsInstance<MessageCommitHistoryItemViewModel>()
                 val workCount = messages.sumOf { it.workItemCount } + (children.size - messages.size)

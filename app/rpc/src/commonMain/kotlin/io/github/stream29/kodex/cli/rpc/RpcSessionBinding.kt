@@ -8,24 +8,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
-import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControls
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
-import io.github.stream29.kodex.app.agent.contract.defaultAgentCoreSyncState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
@@ -34,6 +29,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -46,12 +42,9 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,10 +52,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -87,8 +78,6 @@ internal data class TerminalSnapshot(
 
 public actual class RpcSessionBinding private constructor(
     public actual val agentId: AgentId,
-    public actual val storage: ObservableKodexAgentStorage,
-    public actual val latestIndex: StateFlow<Int>,
     private val agent: HttpBoundAgent,
     public actual val running: StateFlow<Boolean>,
     internal val terminalSnapshot: StateFlow<TerminalSnapshot>,
@@ -96,14 +85,15 @@ public actual class RpcSessionBinding private constructor(
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val controls: StateFlow<ControlsSnapshot>,
-    public actual val tokenCount: StateFlow<LlmRequestMeta?>,
-    public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
     private val owner: Job,
     private val actions: SessionBindingActions,
     private val onSessionRenamed: () -> Unit,
     private val invalidate: (Throwable) -> Unit,
 ) {
     private val core = agent.core
+    public actual val projection: HistoryProjectionPort = agent.projection
+    public actual val publishedCore: StateFlow<AgentSnapshotResult?> = agent.publishedCore
+    public actual val initialOpen: AgentSnapshotResult.Open = agent.initialOpen
     public actual val head: StateFlow<TimelineHead> = agent.subscriptions.head
     public actual val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
     public actual val state: StateFlow<AgentStateSnapshot> = agent.state
@@ -116,7 +106,11 @@ public actual class RpcSessionBinding private constructor(
     internal suspend fun submitAskUserAnswer(askId: AskId, request: BusinessRequests.SubmitAnswer) =
         command { agent.submitAskUserAnswer(askId, request) }
     internal suspend fun admitSubmit(request: TurnControlRequests.Submit) = command { agent.admitSubmit(request) }
-    public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = tokenCount
+    public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = publishedCore.projectState { it?.core?.llmRequestMeta }
+    public actual val tokenCount: StateFlow<LlmRequestMeta?> = llmRequestMeta
+    public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?> = publishedCore.projectState { snapshot ->
+        snapshot?.core?.latestResponseTpsSample?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds, it.timingScope) }
+    }
     public actual val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
 
     public actual fun ensureActive(): Unit = owner.ensureActive()
@@ -168,14 +162,11 @@ public actual class RpcSessionBinding private constructor(
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     public actual suspend fun readCreatedAt(): Instant? =
-        storage.getCommitAtOrBefore(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST }
+        initialOpen.metadata.selected.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
     public actual suspend fun readUpdatedAt(): Instant? =
-        latestIndex.value.takeIf { it >= 0 }?.let {
-            storage.getCommitAtOrBefore(it)?.createdAt?.takeIf { ts -> ts != Instant.DISTANT_PAST }
-        }
+        publishedCore.value?.core?.updatedAt?.takeUnless { it == Instant.DISTANT_PAST }
 
     internal companion object {
-        @OptIn(ExperimentalCoroutinesApi::class, kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
         suspend fun createFromHttp(
             global: GlobalBusiness,
             runtime: AgentBusiness,
@@ -201,8 +192,6 @@ public actual class RpcSessionBinding private constructor(
                 runtime = runtime,
             )
             val core = httpBinding.core
-            val storage = httpBinding.storage
-            val latest = storage.latestIndexFlow
             val terminals = MutableStateFlow(TerminalSnapshot())
             val terminalRefresh = MutableStateFlow(0L)
             val terminalRoute = GlobalBusinessRoutes.listEnvironmentTerminalsFlow
@@ -260,8 +249,6 @@ public actual class RpcSessionBinding private constructor(
             }
             return RpcSessionBinding(
                 agentId = agentId,
-                storage = storage,
-                latestIndex = latest,
                 agent = httpBinding,
                 running = core.subscriptions.turnState.projectState { it is TurnState.Active },
                 terminalSnapshot = terminals.asStateFlow(),
@@ -273,10 +260,6 @@ public actual class RpcSessionBinding private constructor(
                 },
                 pendingSteer = httpBinding.pendingSteer,
                 controls = core.subscriptions.controls,
-                tokenCount = scope.auxiliaryVisibleValue(core.subscriptions.head, core.sync, core.recoveryEpoch) { head ->
-                    if (head.headIndex >= 0) storage.getLlmRequestMetaAtOrNull(head.headIndex) else null
-                },
-                latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage, core.subscriptions.head, core.sync, core.recoveryEpoch),
                 owner = owner,
                 actions = actions,
                 onSessionRenamed = onSessionRenamed,
@@ -323,51 +306,3 @@ internal fun Throwable.toKnownSessionRejectionOrNull(): Throwable? {
 }
 
 internal fun Throwable.businessDetailOr(fallback: String): String = "$fallback ${frontendDiagnostic()}"
-
-/**
- * Loads the latest completed response or prompt turn with a speed sample.
- */
-private fun CoroutineScope.observeLatestResponseTpsSample(
-    storage: ObservableKodexAgentStorage,
-    head: StateFlow<TimelineHead>,
-    sync: StateFlow<AgentCoreSyncState>,
-    recoveryEpoch: StateFlow<Long>,
-): StateFlow<ResponseTpsSample?> = auxiliaryVisibleValue(head, sync, recoveryEpoch) { current ->
-    if (current.headIndex < 0) null
-    else (storage.getLastCommitsIn(
-        0..current.headIndex, setOf(AgentCommitType.LlmRequestMetaResponse), 1, current.revertClock,
-    ).lastOrNull()?.commit as? LlmRequestMeta.Response)
-        ?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds, it.timingScope) }
-}
-
-/**
- * Non-blocking, failure-isolated visible value for auxiliary projections (e.g. token count).
- * Starts as null while loading and never cancels the binding or fails the tab on auxiliary errors.
- */
-private fun <T> CoroutineScope.auxiliaryVisibleValue(
-    head: StateFlow<TimelineHead>,
-    sync: StateFlow<AgentCoreSyncState>,
-    recoveryEpoch: StateFlow<Long>,
-    read: suspend (TimelineHead) -> T?,
-): StateFlow<T?> {
-    val value = MutableStateFlow<T?>(null)
-    launch {
-        var lastLoaded: TimelineHead? = null
-        combine(head, sync, recoveryEpoch, ::Triple).collectLatest { (current, status, _) ->
-            if (lastLoaded?.revertClock != current.revertClock) value.value = null
-            if (status != AgentCoreSyncState.Ready || current == lastLoaded) return@collectLatest
-            try {
-                val loaded = read(current)
-                if (head.value == current) {
-                    value.value = loaded
-                    lastLoaded = current
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // An auxiliary read can fail without invalidating the core.
-            }
-        }
-    }
-    return value.asStateFlow()
-}

@@ -3,13 +3,13 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
-import io.github.stream29.kodex.rpc.models.AgentHistoryQuery
-import io.github.stream29.kodex.rpc.models.AgentHistoryResult
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import kotlinx.serialization.builtins.ListSerializer

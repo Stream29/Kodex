@@ -8,8 +8,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -23,7 +21,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
@@ -50,10 +50,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,20 +70,15 @@ val historyIndexViewModelTest by testSuite {
         val outage = IllegalStateException("history proxy returned 503")
         val ready = MutableStateFlow(true)
         val epoch = MutableStateFlow(0L)
-        val readStorage = object : KodexAgentStorage by backing {
-            override suspend fun getLastCommitsIn(
-                range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> {
+        val readProjection = object : HistoryProjectionPort by backing.projection {
+            override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
                 if (!ready.value) throw outage
-                return backing.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                return backing.projection.read(query)
             }
         }
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
-            override val storage = readStorage
-            override val latestIndex = backing.latestIndexFlow
-            override val cacheNonce = null
-            override val externalWrite = MutableStateFlow(false)
+            override val projection = readProjection
             override val recoverySignal = epoch
             override val coreReady = ready
             override val isRetryableFailure: (Throwable) -> Boolean = { it.message == outage.message }
@@ -131,7 +122,7 @@ val historyIndexViewModelTest by testSuite {
             status = StableTerminalExitedEvent.Status.Disconnected,
         ))
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
-        val model = storageIndex(storage, storage.latestIndexFlow, MutableStateFlow(false), scope, requestScroll = { error("Unexpected checkout") })
+        val model = storageIndex(storage, scope, requestScroll = { error("Unexpected checkout") })
         try {
             val window = model.awaitIndexes(listOf(prompt))
             assertNull(window.entryAtOrNull(note.index))
@@ -150,11 +141,7 @@ val historyIndexViewModelTest by testSuite {
         val requests = mutableListOf<Pair<Int, Int>>()
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
-            override val storage = storage
-            override val head = storage.head
-            override val latestIndex = storage.latestIndexFlow
-            override val cacheNonce = null
-            override val externalWrite = MutableStateFlow(false)
+            override val projection = storage.projection
             override fun requestScrollToStorageIndex(index: Int) = error("Expected an exact row request")
             override fun requestScrollToStorageRow(index: Int, ordinal: Int) { requests += index to ordinal }
         }, scope)
@@ -170,7 +157,7 @@ val historyIndexViewModelTest by testSuite {
             val full = withContext(Dispatchers.Default) { withTimeout(5_000) { model.window.first { it.indexes.size == 71 } } }
             assertEquals(70, full.entriesAt(group).size)
             storage.revert(group + 1)
-            val replacement = withContext(Dispatchers.Default) { withTimeout(5_000) { model.window.first { it.generation == 1L } } }
+            val replacement = withContext(Dispatchers.Default) { withTimeout(5_000) { model.window.first { it.generation == 1L && it.indexes.isNotEmpty() } } }
             assertFalse(model.checkOut(first.generation, group, 69))
             assertEquals(70, replacement.entriesAt(group).size)
         } finally {
@@ -189,7 +176,7 @@ val historyIndexViewModelTest by testSuite {
         val scrolled = mutableListOf<Int>()
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         val model = storageIndex(
-            storage, MutableStateFlow(completed), MutableStateFlow(false), scope,
+            storage, scope,
             requestScroll = { scrolled.add(it) },
         )
         try {
@@ -224,15 +211,12 @@ val historyIndexViewModelTest by testSuite {
         val time = kotlin.time.Instant.parse("2026-09-08T01:02:03Z")
         storage.commit(StableUserMessage(listOf(ContentItem.InputText("message"))), kotlin.time.Instant.DISTANT_PAST)
         storage.commit(StableContextCompaction(encryptedContent = "enc"), kotlin.time.Instant.DISTANT_PAST)
-        val latest = MutableStateFlow(2)
-        val state = MutableStateFlow<Boolean>(false)
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
-        val model = storageIndex(storage, latest, state, scope)
+        val model = storageIndex(storage, scope)
         try {
             val initialWindow = model.awaitIndexes(listOf(1, 2))
             assertNull(assertNotNull(initialWindow.entryAtOrNull(1)).timestamp)
             assertNull(assertNotNull(initialWindow.entryAtOrNull(2)).timestamp)
-            state.value = true
             storage.revert(1)
             storage.commit(
                 StableUserMessage(listOf(ContentItem.InputText("message"))),
@@ -242,16 +226,14 @@ val historyIndexViewModelTest by testSuite {
                 StableContextCompaction(encryptedContent = "enc"),
                 time + 2.seconds,
             )
-            state.value = false
             val refreshed = withContext(Dispatchers.Default.limitedParallelism(1)) {
                 withTimeout(5.seconds) {
-                    model.window.first { it.revision > initialWindow.revision }
+                    model.window.first { it.revision > initialWindow.revision && it.indexes == listOf(1, 2) }
                 }
             }
             assertEquals(time + 1.seconds, assertNotNull(refreshed.entryAtOrNull(1)).timestamp)
             assertEquals(time + 2.seconds, assertNotNull(refreshed.entryAtOrNull(2)).timestamp)
             storage.revert(1)
-            latest.value = 0
             model.awaitIndexes(emptyList())
             assertFalse(model.contains(refreshed.generation, 1))
         } finally {
@@ -265,9 +247,7 @@ val historyIndexViewModelTest by testSuite {
         storage.commit(StableUserMessage(listOf(ContentItem.InputText("caption"), ContentItem.InputImage("https://example.invalid/image"))))
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         try {
-            val model = storageIndex(
-                storage, MutableStateFlow(2), MutableStateFlow<Boolean>(false), scope,
-            )
+            val model = storageIndex(storage, scope)
             val window = model.awaitIndexes(listOf(1, 2))
             assertEquals("  line\n next ", window.entryAtOrNull(1)?.editableUserText)
             val image = assertNotNull(window.entryAtOrNull(2))
@@ -283,17 +263,8 @@ val historyIndexViewModelTest by testSuite {
             val storage = HistoryTestStorage(
                 testIndexSettings("test"),
             )
-            val latestIndex = MutableStateFlow(0)
-            val agentState = MutableStateFlow<Boolean>(false)
-            val cacheNonce = MutableStateFlow(11L)
             val childScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-            val viewModel = storageIndex(
-                storage = storage,
-                latestIndex = latestIndex,
-                agentState = agentState,
-                scope = childScope,
-                cacheNonce = cacheNonce,
-            )
+            val viewModel = storageIndex(storage, childScope)
             try {
                 assertEquals(emptyList(), viewModel.awaitIndexes(emptyList()).indexes)
 
@@ -304,7 +275,6 @@ val historyIndexViewModelTest by testSuite {
                     ),
                 )
                 storage.commit(StableTerminalExitedEvent(37, name = "Run pagination fixture", command = "./fixture", exitCode = 0))
-                latestIndex.value = 3
                 val firstWindow = viewModel.awaitIndexes(listOf(2))
                 assertNull(firstWindow.entryAtOrNull(3))
                 assertEquals(
@@ -320,7 +290,6 @@ val historyIndexViewModelTest by testSuite {
                         phase = MessagePhase.FinalAnswer,
                     ),
                 )
-                latestIndex.value = 5
                 val appended = viewModel.awaitIndexes(listOf(2, 5))
                 assertEquals(
                     HistoryIndexEntryKind.UserMessage,
@@ -333,10 +302,8 @@ val historyIndexViewModelTest by testSuite {
                 assertNull(appended.entryAtOrNull(5)?.editableUserText)
 
                 storage.revert(4)
-                latestIndex.value = 3
-                cacheNonce.value = 12L
-                val reverted = viewModel.awaitGenerationAtLeast(12)
-                assertEquals(12L, reverted.generation)
+                val reverted = viewModel.awaitGenerationAtLeast(1)
+                assertEquals(1L, reverted.generation)
                 assertEquals(listOf(2), reverted.indexes)
 
                 storage.revert(2)
@@ -346,8 +313,7 @@ val historyIndexViewModelTest by testSuite {
                     ),
                 )
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), kotlin.time.Instant.DISTANT_PAST)
-                cacheNonce.value = 13L
-                val refreshed = viewModel.awaitGenerationAtLeast(13)
+                val refreshed = viewModel.awaitGenerationAtLeast(2)
                 assertEquals(
                     "rewritten",
                     assertNotNull(refreshed.entryAtOrNull(2)).summary,
@@ -363,8 +329,6 @@ val historyIndexViewModelTest by testSuite {
             val storage = HistoryTestStorage(
                 testIndexSettings("test"),
             )
-            val latestIndex = MutableStateFlow(8)
-            val agentState = MutableStateFlow<Boolean>(false)
             storage.commit(StableContextCompaction(encryptedContent = "enc"))
             storage.commit(
                 StableDeveloperMessage(
@@ -442,12 +406,7 @@ val historyIndexViewModelTest by testSuite {
             )
 
             val childScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-            val viewModel = storageIndex(
-                storage = storage,
-                latestIndex = latestIndex,
-                agentState = agentState,
-                scope = childScope,
-            )
+            val viewModel = storageIndex(storage, childScope)
             try {
                 val window = viewModel.awaitIndexes((1..8).toList())
                 assertEquals("Context compacted", assertNotNull(window.entryAtOrNull(1)).summary)
@@ -488,21 +447,15 @@ val historyIndexViewModelTest by testSuite {
         val backing = HistoryTestStorage(testIndexSettings("hidden-index"))
         val first = backing.commit(StableUserMessage(listOf(ContentItem.InputText("first"))))
         var reads = 0
-        val countingStorage = object : KodexAgentStorage by backing {
-            override suspend fun getLastCommitsIn(
-                range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> {
+        val countingProjection = object : HistoryProjectionPort by backing.projection {
+            override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
                 reads++
-                return backing.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                return backing.projection.read(query)
             }
         }
         val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
-            override val storage = countingStorage
-            override val head = backing.head
-            override val latestIndex = backing.latestIndexFlow
-            override val cacheNonce = null
-            override val externalWrite = MutableStateFlow(false)
+            override val projection = countingProjection
             override fun requestScrollToStorageIndex(index: Int) = Unit
         }, scope)
         try {
@@ -556,23 +509,16 @@ private suspend fun HistoryIndexViewModel.awaitGenerationAtLeast(
     expected: Long,
 ) = withContext(Dispatchers.Default.limitedParallelism(1)) {
     withTimeout(5.seconds) {
-        window.first { state -> state.generation >= expected }
+        window.first { state -> state.generation >= expected && state.indexes.isNotEmpty() }
     }
 }
 
-/** Real in-memory storage with the old local-generation and production-nonce regression modes. */
 private fun storageIndex(
-    storage: KodexAgentStorage,
-    latestIndex: StateFlow<Int>,
-    agentState: StateFlow<Boolean>,
+    storage: HistoryTestStorage,
     scope: CoroutineScope,
-    cacheNonce: StateFlow<Long>? = null,
     requestScroll: (Int) -> Unit = {},
 ): HistoryIndexViewModel = createHistoryIndexViewModel(object : HistoryIndexDependencies {
-    override val storage = storage
-    override val latestIndex = latestIndex
-    override val cacheNonce = cacheNonce
-    override val externalWrite = agentState
+    override val projection = storage.projection
     override fun requestScrollToStorageIndex(index: Int) = requestScroll(index)
 }, scope)
 

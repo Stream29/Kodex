@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.agent
 import de.infix.testBalloon.framework.core.testSuite
 import de.infix.testBalloon.framework.core.TestCompartment
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
@@ -18,11 +17,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
+import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
@@ -36,7 +36,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -57,22 +56,22 @@ import kotlin.time.Instant
 
 val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("local sparse scan appends incrementally oldest first and invalidates on revert") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         deps.timeline.values[2] = message("question\nwith   spaces")
-        deps.latestIndex.value = 3
+        deps.publish(3)
         withIndex(deps) { vm ->
             val initial = vm.awaitWindow { it.indexes == listOf(2) }
             assertEquals(0L, initial.generation)
             assertEquals("question with spaces", assertNotNull(initial.entryAtOrNull(2)).summary)
             deps.timeline.values[5] = StableContextCompaction(encryptedContent = "enc")
-            deps.latestIndex.value = 5
+            deps.publish(5)
             val append = vm.awaitWindow { it.indexes == listOf(2, 5) }
             assertEquals(initial.generation, append.generation)
             assertEquals("Context compacted", assertNotNull(append.entryAtOrNull(5)).summary)
             assertEquals(listOf(0..3, 4..5), deps.timeline.ranges.value)
             deps.timeline.values.remove(5)
-            deps.latestIndex.value = 3
-            val reverted = vm.awaitWindow { it.generation == 1L }
+            deps.publish(3, 1)
+            val reverted = vm.awaitWindow { it.generation == 1L && it.indexes.isNotEmpty() }
             assertEquals(listOf(2), reverted.indexes)
             assertFalse(vm.contains(initial.generation, 2))
         }
@@ -99,9 +98,9 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
                 "Keep #42, 3.14, -5, a * b, x > y, [image], \\*escaped\\*, and *unclosed.",
             "Use `*literal*` and `[x](y)`." to "Use *literal* and [x](y).",
         )
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         cases.forEachIndexed { index, (source, _) -> deps.timeline.values[index + 1] = message(source) }
-        deps.latestIndex.value = cases.size
+        deps.publish(cases.size)
         withIndex(deps) { vm ->
             val window = vm.awaitWindow { it.indexes == (1..cases.size).toList() }
             cases.forEachIndexed { index, (source, expected) ->
@@ -112,68 +111,49 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
-    test("external equal boundary rescans local fallback and production without inventing nonce") {
-        for (production in listOf(false, true)) {
-            val deps = IndexPorts(production)
-            deps.timeline.values[2] = message("before")
-            deps.latestIndex.value = 2
-            withIndex(deps) { vm ->
-                val initial = vm.awaitInitial(production)
-                assertEquals("before", assertNotNull(initial.entryAtOrNull(2)).summary)
-                deps.externalWrite.value = true
-                deps.timeline.values[2] = message("after")
-                deps.externalWrite.value = false
-                val refreshed = vm.awaitWindow { it.revision > initial.revision }
-                assertEquals(if (production) 11L else initial.generation + 1, refreshed.generation)
-                assertEquals("after", assertNotNull(refreshed.entryAtOrNull(2)).summary)
-            }
-        }
-    }
-
-    test("nonce replacement keeps exact production nonce even when it decreases and indexes match") {
+    test("replacement at the same index uses the published revert clock and rejects stale checkout") {
         val deps = IndexPorts()
         deps.timeline.values[2] = message("before")
-        deps.latestIndex.value = 2
+        deps.publish(2, 11)
         withIndex(deps) { vm ->
-            val old = vm.awaitInitial(true)
+            val old = vm.awaitWindow { it.indexes == listOf(2) }
             deps.timeline.values[2] = message("replaced")
-            deps.cacheNonce!!.value = -75
+            deps.publish(2, 75)
             assertFalse(vm.checkOut(old.generation, 2))
-            // An overlapping initial scan can publish this nonce before its collector invalidates
-            // that revision. Wait for the action to accept the new window, not just its first emission.
-            val next = vm.awaitWindow { it.generation == -75L && vm.checkOut(it.generation, 2) }
+            val next = vm.awaitWindow { it.generation == 75L && vm.checkOut(it.generation, 2) }
+            assertTrue(next.revision > old.revision)
             assertEquals(listOf(2), next.indexes)
             assertEquals("replaced", assertNotNull(next.entryAtOrNull(2)).summary)
             assertEquals(listOf(2), deps.scrolled)
         }
     }
 
-    test("delayed scan cannot publish results captured under an old nonce") {
+    test("delayed scan cannot publish results captured under an old clock") {
         val deps = IndexPorts()
         deps.timeline.values[2] = message("base")
-        deps.latestIndex.value = 2
+        deps.publish(2, 11)
         withIndex(deps) { vm ->
             coroutineScope {
                 val observing = launch(Dispatchers.Unconfined) { vm.window.collect {} }
                 try {
-                    vm.awaitInitial(true)
+                    vm.awaitWindow { it.indexes == listOf(2) }
                     val started = CompletableDeferred<Unit>()
                     val finish = CompletableDeferred<Unit>()
-                    deps.timeline.rangeRead = { range ->
+                    deps.timeline.rangeRead = rangeRead@{ range ->
                         if (range.first == 3) {
                             started.complete(Unit)
                             finish.await()
-                            throw CacheNonceMismatch()
+                            return@rangeRead listOf(3)
                         }
                         deps.timeline.values.keys.filter { it in range }.sorted()
                     }
-                    deps.latestIndex.value = 5
+                    deps.publish(5)
                     withTimeout(5_000) { started.await() }
                     deps.timeline.values.clear()
                     deps.timeline.values[4] = message("replacement")
-                    deps.cacheNonce!!.value = 99
+                    deps.publish(5, 99)
                     finish.complete(Unit)
-                    val replaced = vm.awaitWindow { it.generation == 99L }
+                    val replaced = vm.awaitWindow { it.generation == 99L && it.indexes.isNotEmpty() }
                     assertEquals(listOf(4), replaced.indexes)
                     assertFalse(vm.contains(11, 2))
                 } finally {
@@ -184,11 +164,11 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("closing view model deactivates checkOut") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         deps.timeline.values[2] = message("shared")
-        deps.latestIndex.value = 2
+        deps.publish(2)
         withIndex(deps) { vm ->
-            val window = vm.awaitInitial(false)
+            val window = vm.awaitWindow { it.indexes == listOf(2) }
             assertEquals("shared", assertNotNull(window.entryAtOrNull(2)).summary)
             vm.close()
             assertFalse(vm.isActive)
@@ -197,7 +177,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("timestamp is taken from each index entry without a sparse floor fallback") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         val time = Instant.parse("2026-10-03T01:02:03Z")
         deps.timeline.values.putAll(mapOf(
             2 to message("message"),
@@ -205,7 +185,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             5 to StableContextCompaction(encryptedContent = "enc"),
         ))
         deps.timestamp.values.putAll(mapOf(2 to time, 5 to time))
-        deps.latestIndex.value = 5
+        deps.publish(5)
         withIndex(deps) { vm ->
             val window = vm.awaitWindow { it.indexes == listOf(2, 4, 5) }
             assertEquals(time, assertNotNull(window.entryAtOrNull(2)).timestamp)
@@ -215,10 +195,10 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("scan failure publishes recoverable loadFailure, preserves live subscription, and recovers on retry") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         val failure = IllegalStateException("scan failed")
         deps.timeline.values[3] = message("recovered")
-        deps.latestIndex.value = 3
+        deps.publish(3)
         deps.timeline.rangeRead = { throw failure }
         val uncaught = mutableListOf<Throwable>()
         val owner = SupervisorJob()
@@ -248,12 +228,12 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             // Live subscription stays alive after a failure when new commits arrive.
             deps.timeline.values[5] = message("after live update")
             deps.timeline.rangeRead = { throw IllegalStateException("transient append error") }
-            deps.latestIndex.value = 5
+            deps.publish(5)
             val appendFailure = withTimeout(5_000) { checkNotNull(vm.loadFailure.first { it != null }) }
             assertEquals("transient append error", appendFailure.message)
             deps.timeline.rangeRead = null
             deps.timeline.values[6] = message("latest")
-            deps.latestIndex.value = 6
+            deps.publish(6)
             val live = vm.awaitWindow { it.indexes == listOf(3, 5, 6) }
             assertEquals("latest", assertNotNull(live.entryAtOrNull(6)).summary)
             assertNull(vm.loadFailure.value)
@@ -261,11 +241,11 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("older-page scan failure stops visibility spam and recovers on retry") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         for (i in 1..100) {
             deps.timeline.values[i] = message("msg $i")
         }
-        deps.latestIndex.value = 100
+        deps.publish(100)
         withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
             val firstPage = vm.awaitWindow { it.indexes == (37..100).toList() }
             val olderFailure = IllegalStateException("older page unavailable")
@@ -297,7 +277,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("detail mapping keeps image encrypted placeholders complete plans and hidden secrets") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         deps.timeline.values.putAll(mapOf(
             1 to StableDeveloperMessage(listOf(ContentItem.InputText("developer"), ContentItem.InputImage("image"))),
             2 to StableAgentMessage("one", "two", listOf(
@@ -319,7 +299,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             ))),
             5 to message(" \n "),
         ))
-        deps.latestIndex.value = 5
+        deps.publish(5)
         withIndex(deps) { vm ->
             val window = vm.awaitWindow { it.indexes == (1..5).toList() }
             assertEquals("developer[image]", assertNotNull(window.entryAtOrNull(1)).summary)
@@ -335,11 +315,11 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("initial scan loads only latest page and lazily prepends older pages on top row visibility") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         for (i in 1..150) {
             deps.timeline.values[i] = message("msg $i")
         }
-        deps.latestIndex.value = 150
+        deps.publish(150)
         withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
             val firstPage = vm.awaitWindow { it.indexes == (87..150).toList() }
             assertEquals(listOf(0..150), deps.timeline.ranges.value)
@@ -364,11 +344,11 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("silent final is not a row but still advances the older-page boundary") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         for (i in 1..150) deps.timeline.values[i] = message("msg $i")
         val seal = 87
         deps.timeline.values[seal] = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
-        deps.latestIndex.value = 150
+        deps.publish(150)
         withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
             val first = vm.awaitWindow { it.indexes == (88..150).toList() }
             assertNull(first.entryAtOrNull(seal))
@@ -381,7 +361,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("unified index commits project summary compaction, ACP plan update, turn aborted, and runner gating") {
-        val deps = IndexPorts(production = false, canRevertAndFork = MutableStateFlow(false))
+        val deps = IndexPorts(canRevertAndFork = MutableStateFlow(false))
         deps.timeline.values.putAll(mapOf(
             1 to StableSummaryCompaction(summary = "Handoff summary for next window."),
             2 to StableAcpPlanUpdate(arguments = UpdatePlanArgs(
@@ -393,7 +373,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             )),
             3 to StableTurnAborted(reason = TurnAbortReason.Failed, message = "Upstream timeout"),
         ))
-        deps.latestIndex.value = 3
+        deps.publish(3)
         withIndex(deps) { vm ->
             assertFalse(vm.canRevertAndFork.value)
             val window = vm.awaitWindow { it.indexes == listOf(1, 2, 3) }
@@ -417,7 +397,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
     }
 
     test("schedule events, subagent-authored messages, and cancelled turns project aligned index metadata") {
-        val deps = IndexPorts(production = false)
+        val deps = IndexPorts()
         deps.timeline.values.putAll(mapOf(
             1 to StableScheduleEvent(scheduleId = 7L, description = "Run nightly verification"),
             2 to StableUserMessage(
@@ -428,7 +408,7 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             3 to StableTurnAborted(reason = TurnAbortReason.Failed, message = "Job was cancelled."),
             4 to StableTurnAborted(reason = TurnAbortReason.Cancelled, message = "ACP turn cancelled"),
         ))
-        deps.latestIndex.value = 4
+        deps.publish(4)
         withIndex(deps) { vm ->
             val window = vm.awaitWindow { it.indexes == listOf(1, 2, 3, 4) }
             val schedule = assertNotNull(window.entryAtOrNull(1))
@@ -455,42 +435,26 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
 private fun message(text: String): IndexCommit = StableUserMessage(listOf(ContentItem.InputText(text)))
 
 private class IndexPorts(
-    production: Boolean = true,
     override val canRevertAndFork: MutableStateFlow<Boolean> = MutableStateFlow(true),
 ) : HistoryIndexDependencies {
     val timeline = FakeTimeline<IndexCommit>()
     val timestamp = FakeTimeline<Instant>()
-    override val storage: KodexAgentStorage = object : KodexAgentStorage {
-        override suspend fun currentHead() = TimelineHead(RevertClock(cacheNonce()), latestIndex())
-        override suspend fun currentMainTrackFrontier() = MainTrackFrontier(RevertClock(cacheNonce()), TurnClock(0), latestIndex())
-        override suspend fun latestIndex(): Int = latestIndex.value
-        override suspend fun cacheNonce(): Long = 1L
-        override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int = 0
-        override suspend fun getFirstCommitsIn(
-            range: IntRange,
-            types: Set<AgentCommitType>,
-            limit: Int,
-            expectedRevertClock: RevertClock?,
-        ): List<IndexedAgentCommit> = emptyList()
-        override suspend fun getLastCommitsIn(
-            range: IntRange,
-            types: Set<AgentCommitType>,
-            limit: Int,
-            expectedRevertClock: RevertClock?,
-        ): List<IndexedAgentCommit> =
-            when (types) {
-                AgentCommitType.IndexTypes -> timeline.indexesIn(range).mapNotNull { idx ->
-                    timeline.values[idx]?.let { entry ->
-                        val createdAt = timestamp.values[idx] ?: Instant.DISTANT_PAST
-                        IndexedAgentCommit(idx, entry, createdAt)
-                    }
-                }.takeLast(limit)
-                else -> emptyList()
-            }
+    private val observed = MutableStateFlow(TimelineHead(RevertClock(0), -1))
+    fun publish(index: Int, clock: Long = observed.value.revertClock.value) {
+        observed.value = TimelineHead(RevertClock(clock), index)
     }
-    override val latestIndex = MutableStateFlow(-1)
-    override val cacheNonce = if (production) MutableStateFlow(11L) else null
-    override val externalWrite = MutableStateFlow(false)
+    override val projection = object : HistoryProjectionPort by HistoryTestStorage().projection {
+        override val head = observed
+        override fun currentHead() = observed.value
+        override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult.IndexPage {
+            require(query is AgentHistoryQuery.IndexPage)
+            val indexes = timeline.indexesIn(query.range.toIntRange())
+            val commits = indexes.takeLast(query.limit ?: indexes.size).mapNotNull { idx ->
+                timeline.values[idx]?.let { IndexedAgentCommit(idx, it, timestamp.values[idx] ?: Instant.DISTANT_PAST) }
+            }
+            return AgentHistoryResult.IndexPage(query.atHead, commits)
+        }
+    }
     val scrolled = mutableListOf<Int>()
     override fun requestScrollToStorageIndex(index: Int) { scrolled += index }
 }
@@ -518,6 +482,3 @@ private suspend fun withIndex(
 private suspend fun HistoryIndexViewModel.awaitWindow(
     predicate: (io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow) -> Boolean,
 ) = withTimeout(5_000) { window.first(predicate) }
-
-private suspend fun HistoryIndexViewModel.awaitInitial(production: Boolean) =
-    awaitWindow { it.indexes == listOf(2) && (!production || it.revision > 0) }

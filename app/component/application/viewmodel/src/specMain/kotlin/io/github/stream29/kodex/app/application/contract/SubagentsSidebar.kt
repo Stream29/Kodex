@@ -14,7 +14,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 
 public sealed interface SubagentsCatalogEvent {
-    public data object Refresh : SubagentsCatalogEvent
+    /** Shared G87 revision, stable across replay but fresh after reconnect even for equal wire nonces. */
+    public data class Refresh(public val revision: Long) : SubagentsCatalogEvent
     /** The subscription ended without an exception. */
     public data object Disconnected : SubagentsCatalogEvent
     /** The subscription was interrupted; recovery may emit [Refresh] on the same flow. */

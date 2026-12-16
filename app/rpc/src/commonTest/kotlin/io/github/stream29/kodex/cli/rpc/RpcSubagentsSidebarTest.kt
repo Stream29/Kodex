@@ -8,10 +8,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -36,19 +35,20 @@ class RpcSubagentsSidebarTest {
                 emit(5L)
                 awaitCancellation()
             }
-        }, notifications).shareIn(backgroundScope, SharingStarted.WhileSubscribed())
+        }, notifications).shareCatalogRevisions(backgroundScope)
         val catalog = RpcSubagentsSidebar(
             list = { id, query -> requested = id to query; SubagentsSnapshot(emptyList(), null, hiddenIdleCount = 2) },
-            nonce = { shared },
+            revisions = shared,
             notifications = notifications,
             environments = environments,
         )
         val events = catalog.changes()
         assertEquals(0, subscriptions)
         assertEquals(
-            List(3) { SubagentsCatalogEvent.Refresh },
+            (1L..3L).map { SubagentsCatalogEvent.Refresh(it) },
             events.take(3).toList(),
         )
+        assertEquals(SubagentsCatalogEvent.Refresh(3L), catalog.changes().first())
         assertEquals(2, subscriptions)
         assertEquals(null, requested)
         assertSame(environments, catalog.observeEnvironments())

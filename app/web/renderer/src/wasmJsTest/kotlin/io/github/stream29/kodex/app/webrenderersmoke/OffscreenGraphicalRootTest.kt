@@ -30,6 +30,8 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
@@ -59,13 +61,13 @@ val offscreenGraphicalRootTest by testSuite {
         val secondStorage = initializedTestStorage()
         firstStorage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("# Alpha heading\n\n**Alpha result**"))))
         secondStorage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("# Beta heading\n\n**Beta result**"))))
-        val firstMaximum = MutableStateFlow(1)
+        val firstHead = MutableStateFlow(firstStorage.currentHead())
         val firstHistory = createAgentHistoryViewModel(
-            AgentHistorySource(firstStorage, firstMaximum),
+            AgentHistorySource(InMemoryHistoryProjectionPort(firstStorage, firstHead)),
             owner, MutableStateFlow(false),
         )
         val secondHistory = createAgentHistoryViewModel(
-            AgentHistorySource(secondStorage, MutableStateFlow(1)),
+            AgentHistorySource(secondStorage.historyProjection()),
             owner, MutableStateFlow(false),
         )
         val streaming = MutableStateFlow<HistoryStreamingItem?>(null)
@@ -167,7 +169,7 @@ val offscreenGraphicalRootTest by testSuite {
             }
             streaming.value = null
             firstStorage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("# Fresh heading\n\n**Fresh result**"))))
-            firstMaximum.value = 2
+            firstHead.value = firstStorage.currentHead()
             scene.settle("committed message resets display mode") { scene.hasText("Fresh heading") && scene.hasText("Fresh result") }
             assertFalse(scene.hasText("# Fresh heading\n\n**Fresh result**"))
             assertTrue(failures.isEmpty())

@@ -21,8 +21,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
@@ -649,13 +647,6 @@ internal class FakeGlobalBackend(
                 query.project(unifiedEntries())
             }
             unary(G.readTabs) { _, query -> readTabs(query) }
-            unary(G.listSessionGroupHeads) { _, _ ->
-                (CatalogReadQuery.GroupsOnly.project(unifiedEntries()) as CatalogReadResult.GroupsOnly).groups
-            }
-            unary(G.listUnifiedSessionsInGroup) { _, b ->
-                if ((b.limit ?: 0) < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
-                (CatalogReadQuery.GroupPage(b).project(unifiedEntries()) as CatalogReadResult.GroupPage).page
-            }
             unary(G.listTaskSessions) { _, b ->
                 val limit = b.idleLimit ?: 20
                 if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
@@ -673,7 +664,6 @@ internal class FakeGlobalBackend(
             stream(G.unifiedSessionCatalogNonce) { _, _ -> observeSessionCatalog() }
             unary(G.listSubagents) { p, query -> listSubagents(p.agentId, query) }
 
-            unary(G.isRootAgent) { p, _ -> kernel.mutex.withLock { kernel.agents[p.agentId]?.rootAgentId == p.agentId } }
             unary(G.spawnSession) { _, b -> spawnSession(b) }
             unary(G.forkAgentHistory) { p, b -> forkAgent(p.agentId, b) }
             unary(G.deleteSession) { p, _ -> deleteSession(p.rootAgentId) }

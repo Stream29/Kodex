@@ -6,7 +6,6 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -14,8 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -44,13 +42,12 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -70,11 +67,11 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -295,7 +292,18 @@ class CatalogFanoutCoalescingTest {
 
     @Test
     fun g121TabsThrottleBackgroundReadsCoalesceAt300msFlushDirtyOnReturnForceRenameInBackgroundAndSurviveRebind() = runTest {
-        val catalogChanges = MutableSharedFlow<Long>(extraBufferCapacity = 16)
+        val upstream = MutableSharedFlow<Long>(extraBufferCapacity = 16)
+        var subscriptions = 0
+        val catalogHttp = object : BusinessHttpClient by stubNoopHttpClient() {
+            @Suppress("UNCHECKED_CAST")
+            override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
+                check(route.id == G.unifiedSessionCatalogNonce.id)
+                return upstream.onStart { subscriptions++ } as Flow<R>
+            }
+        }
+        val catalogChanges = RpcCatalogReads(
+            backgroundScope, httpGlobalBusiness(catalogHttp), MutableStateFlow(emptyList()),
+        ).unifiedSessionCatalogNonce()
         val readLog = mutableListOf<AgentId>()
         val activeReadGates = mutableMapOf<AgentId, CompletableDeferred<TabLookup>>()
         val batch = CompletableDeferred<TabsSnapshot>()
@@ -311,11 +319,14 @@ class CatalogFanoutCoalescingTest {
             override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
             override suspend fun reopenAgent(agentId: AgentId) = Unit
             override suspend fun readTabs(query: TabsQuery): TabsSnapshot {
-                if (query.agentIds.size > 1 && !batch.isCompleted) {
+                if (query.agentIds.size == 31) {
                     batches += query.agentIds
                     return batch.await()
                 }
-                readLog += query.agentIds
+                val activeId = query.agentIds.first()
+                val expected = if (activeId == AgentId(3)) listOf(activeId, AgentId(1)) else listOf(activeId)
+                assertEquals(expected, query.agentIds)
+                readLog += activeId
                 return TabsSnapshot(query.agentIds.map { id ->
                     readErrors[id]?.let { throw it }
                     activeReadGates.remove(id)?.await() ?: names[id]?.let {
@@ -334,14 +345,17 @@ class CatalogFanoutCoalescingTest {
                 onSessionRenamed: () -> Unit,
                 invalidate: (Throwable) -> Unit,
             ): RpcSessionBinding {
-                opens += agentId
                 renameHooks[agentId] = onSessionRenamed
-                return createTestSessionBinding(scope, agentId, stubClient, onSessionRenamed, invalidate)
+                return createTestSessionBinding(
+                    scope, metadataSnapshot(agentId, names.getValue(agentId), isRoot = agentId != AgentId(3)),
+                    stubClient, onSessionRenamed, invalidate, opens,
+                )
             }
         }
 
         val views = RpcSessionViews.createForTest(backgroundScope, backend, catalogChanges)
         try {
+            runCurrent()
             // SupervisorJob owns cancellation but does not itself run a coroutine.
             fun Job.coroutines(): Int = children.sumOf { child ->
                 child.coroutines() + if (child is CoroutineScope) 1 else 0
@@ -351,7 +365,7 @@ class CatalogFanoutCoalescingTest {
             val tabs = (1..32).map { views.dormant(AgentId(it)) }
             runCurrent()
             assertEquals(coroutinesBefore, owner.coroutines())
-            assertEquals(0, catalogChanges.subscriptionCount.value)
+            assertEquals(0, subscriptions)
             assertTrue(batches.isEmpty() && readLog.isEmpty() && opens.isEmpty())
             assertTrue(tabs.all { it.role.value == AgentTabRole.Resolving && it.agent.value == null })
 
@@ -366,7 +380,20 @@ class CatalogFanoutCoalescingTest {
             assertEquals(AgentTabRole.Root, root1.role.value)
             assertEquals(AgentTabRole.Resolving, root2.role.value)
             assertNull(child3.agent.value)
-            assertEquals(listOf(AgentId(1)), readLog)
+            assertTrue(readLog.isEmpty(), "A67.Open publishes the selected tab before either G87 or G121 returns")
+            assertEquals(1, subscriptions)
+            val sidebar = backgroundScope.launch { catalogChanges.collect {} }
+            runCurrent()
+            assertEquals(1, upstream.subscriptionCount.value)
+            advanceTimeBy(300.milliseconds)
+            runCurrent()
+            assertTrue(readLog.isEmpty(), "A67.Open must not queue a speculative G121 before G87 arrives")
+            upstream.emit(1L)
+            advanceTimeBy(300.milliseconds)
+            runCurrent()
+            assertEquals(listOf(AgentId(1)), readLog, "One calibration for a delayed first G87 frame")
+            assertEquals(1, catalogChanges.replayCache.size)
+            sidebar.cancelAndJoin()
 
             val closed = tabs[3]
             views.releaseAgent(closed)
@@ -378,7 +405,7 @@ class CatalogFanoutCoalescingTest {
             names[AgentId(1)] = "Root 1 v2"
             names[AgentId(2)] = "Root 2 v2"
             names[AgentId(3)] = "Child 3 v2"
-            repeat(5) { catalogChanges.emit(it.toLong() + 1L) }
+            repeat(5) { upstream.emit(1L) } // Equal server nonces after reconnect are still live frames.
             runCurrent()
             assertEquals(listOf(AgentId(1)), readLog)
 
@@ -399,7 +426,10 @@ class CatalogFanoutCoalescingTest {
             runCurrent()
             assertSame(root2, views.openAgent(AgentId(2)))
             assertEquals(listOf(AgentId(1), AgentId(2)), opens)
-            assertEquals(listOf(AgentId(1), AgentId(1), AgentId(2)), readLog)
+            advanceTimeBy(300.milliseconds)
+            runCurrent()
+            assertEquals(listOf(AgentId(1), AgentId(1)), readLog, "A hot replay does not re-read the new tab")
+            assertEquals(1, subscriptions)
             assertEquals("Root 2 v2", root2.name.value)
 
             // The late batch must neither remove the activated tab nor affect a reopened ID.
@@ -424,55 +454,55 @@ class CatalogFanoutCoalescingTest {
             root2.setActive(false)
             root1.setActive(true)
             runCurrent()
-            assertEquals(3, readLog.size, "Returning to a clean tab must not trigger a metadata read")
+            assertEquals(2, readLog.size, "Returning to a clean tab must not trigger a metadata read")
 
             // Switching away to No Selection (all background): catalog burst produces ZERO reads.
             root1.setActive(false)
-            catalogChanges.emit(100L)
+            upstream.emit(100L)
             advanceTimeBy(1_000.milliseconds)
             runCurrent()
-            assertEquals(3, readLog.size)
+            assertEquals(2, readLog.size)
 
             // Explicit rename on background root1 forces immediate refresh on root1 ONLY (root2 & child3 unaffected).
             names[AgentId(1)] = "Root 1 Renamed In BG"
             assertNotNull(renameHooks[AgentId(1)]).invoke()
             runCurrent()
-            assertEquals(listOf(AgentId(1), AgentId(1), AgentId(2), AgentId(1)), readLog)
+            assertEquals(List(3) { AgentId(1) }, readLog)
             assertEquals("Root 1 Renamed In BG", root1.name.value)
 
             // In-flight read is NOT cancelled when switching to background; rename arriving mid-read runs right after completion.
             root1.setActive(true)
             val inFlightGate = CompletableDeferred<TabLookup>()
             activeReadGates[AgentId(1)] = inFlightGate
-            catalogChanges.emit(101L)
+            upstream.emit(101L)
             advanceTimeBy(300.milliseconds)
             runCurrent()
-            assertEquals(5, readLog.size)
+            assertEquals(4, readLog.size)
             root1.setActive(false) // Must NOT cancel inFlightGate!
             assertFalse(inFlightGate.isCancelled)
             names[AgentId(1)] = "Root 1 After InFlight Rename"
             assertNotNull(renameHooks[AgentId(1)]).invoke()
             runCurrent()
-            assertEquals(5, readLog.size, "Rename must not preempt in-flight read")
+            assertEquals(4, readLog.size, "Rename must not preempt in-flight read")
             inFlightGate.complete(metadataSnapshot(AgentId(1), "Root 1 Mid", isRoot = true))
             runCurrent()
-            assertEquals(6, readLog.size, "Rename during in-flight read must run immediately upon completion")
+            assertEquals(5, readLog.size, "Rename during in-flight read must run immediately upon completion")
             assertEquals("Root 1 After InFlight Rename", root1.name.value)
 
             // Ordinary metadata failure retains last name and allows subsequent refresh to recover.
             root1.setActive(true)
             readErrors[AgentId(1)] = IllegalStateException("transient metadata read failure")
-            catalogChanges.emit(102L)
+            upstream.emit(102L)
             advanceTimeBy(300.milliseconds)
             runCurrent()
-            assertEquals(7, readLog.size)
+            assertEquals(6, readLog.size)
             assertEquals("Root 1 After InFlight Rename", root1.name.value)
             readErrors.remove(AgentId(1))
             names[AgentId(1)] = "Root 1 Recovered"
-            catalogChanges.emit(103L)
+            upstream.emit(103L)
             advanceTimeBy(300.milliseconds)
             runCurrent()
-            assertEquals(8, readLog.size)
+            assertEquals(7, readLog.size)
             assertEquals("Root 1 Recovered", root1.name.value)
 
             // Rebinding root1 preserves activeState (here set background before rebind) and never resurrects old tasks.
@@ -480,6 +510,7 @@ class CatalogFanoutCoalescingTest {
             val previousBinding = root1.current()
             root1.setActive(false)
             val readsBeforeRebind = readLog.size
+            names[AgentId(1)] = "Root 1 Rebound"
             previousBinding.failRecovery(BusinessTransportUnavailable("drop"))
             // Retry starts only after the old binding's children have finished shutting down.
             assertEquals(SessionViewStatus.Loading, root1.status.first { it != SessionViewStatus.Ready })
@@ -487,7 +518,17 @@ class CatalogFanoutCoalescingTest {
             assertNotSame(previousBinding, root1.current())
             runCurrent()
             assertEquals(readsBeforeRebind, readLog.size, "Rebound background tab must preserve inactive state and not auto-read")
-            // Activating rebound dirty root1 flushes once.
+            assertEquals(listOf(AgentId(1), AgentId(2), AgentId(1)), opens)
+            assertEquals("Root 1 Rebound", root1.name.value)
+            root1.setActive(true)
+            advanceTimeBy(300.milliseconds)
+            runCurrent()
+            assertEquals(readsBeforeRebind, readLog.size, "Reopening already refreshed metadata via A67.Open")
+            root1.setActive(false)
+            upstream.emit(104L)
+            advanceTimeBy(300.milliseconds)
+            runCurrent()
+            assertEquals(readsBeforeRebind, readLog.size)
             root1.setActive(true)
             runCurrent()
             assertEquals(listOf(AgentId(1)), readLog.drop(readsBeforeRebind))
@@ -500,204 +541,98 @@ class CatalogFanoutCoalescingTest {
             assertFalse(child3.running.value)
             assertEquals(AgentTabRole.Subagent(AgentId(1), AgentId(1)), child3.role.value)
             names.remove(AgentId(3))
-            catalogChanges.emit(199L)
+            upstream.emit(199L)
             assertEquals(SessionViewStatus.Missing, child3.status.first { it != SessionViewStatus.Ready })
             val childLifecycle = assertIs<PersistedSessionLifecycleState.Failed>(child3.lifecycle.value)
             assertFalse(childLifecycle.retryable)
             assertTrue(childLifecycle.notFound)
             assertEquals(SessionViewStatus.Ready, root1.status.value)
             val child3ReadsAfterNotFound = readLog.count { it == AgentId(3) }
-            catalogChanges.emit(200L)
+            assertEquals(1, child3ReadsAfterNotFound)
+            upstream.emit(200L)
             advanceTimeBy(5_000.milliseconds)
             runCurrent()
             assertEquals(child3ReadsAfterNotFound, readLog.count { it == AgentId(3) }, "Missing tab must not continue metadata reads")
 
             views.releaseAgent(child3)
+            assertEquals(1, subscriptions)
+            assertEquals(1, batches.size)
         } finally {
             views.shutdown()
         }
+        advanceTimeBy(4_999.milliseconds)
+        runCurrent()
+        assertEquals(1, upstream.subscriptionCount.value)
+        assertEquals(1, catalogChanges.replayCache.size)
+        advanceTimeBy(1.milliseconds)
+        runCurrent()
+        assertEquals(0, upstream.subscriptionCount.value)
+        assertTrue(catalogChanges.replayCache.isEmpty())
     }
 
-    // -------------------------------------------------------------------------
-    // A56 + 2xA10: BuiltInSessionCore derived state coalescing & 3 mismatch types
-    // -------------------------------------------------------------------------
+    @Test
+    fun a67OpenPublishesBeforeStreamFramesAndOnlyWritesWaitForAllThree() = runTest {
+        val runtime = SnapshotRuntime()
+        val core = runtime.start(backgroundScope)
+        val initial = async { core.awaitInitial() }
+        runCurrent()
+        assertTrue(initial.isCompleted)
+        assertIs<InitialWindow.Latest>(assertIs<AgentSnapshotQuery.Open>(runtime.requests.single()).window)
+        assertEquals(core.initialOpen, core.publishedCore.value)
+        assertEquals(core.initialOpen.window, core.projection.initialWindow?.window)
+        assertEquals(1, runtime.heads.subscriptionCount.value)
+        assertEquals(1, runtime.turns.subscriptionCount.value)
+        assertEquals(1, runtime.controls.subscriptionCount.value)
+        assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
+        runtime.heads.emit(core.initialOpen.head)
+        runCurrent()
+        assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
+        runtime.turns.emit(TurnState.NotActive)
+        runCurrent()
+        assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
+        runtime.controls.emit(ControlsSnapshot(0L, emptyList()))
+        advanceTimeBy(300.milliseconds)
+        runCurrent()
+        assertEquals(AgentCoreSyncState.Ready, core.sync.value)
+        assertEquals(1, runtime.requests.size)
+    }
 
     @Test
-    fun derivedReadsRun1xA56And2xA10CoalesceHeadAdvanceAt120msGateOnBarriersAndSkipReloadOnReturnToLoadedKey() = runTest {
-        val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 16)
-        val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 16)
-        val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 16)
-        var stateAtCalls = 0
-        var settingsCalls = 0
-        var askCalls = 0
-        val stateAtKeys = mutableListOf<TimelineHead>()
-        var stateGate: CompletableDeferred<AgentStateSnapshot>? = null
-        var stateAtCancelled = 0
-
-        val runtime = TestAgentRuntime(
-            headFlow = headFlow,
-            turnFlow = turnFlow,
-            controlsFlow = controlsFlow,
-            onStateAt = { pos ->
-                stateAtCalls++
-                stateAtKeys += TimelineHead(pos.revertClock, pos.commitIndex)
-                val gate = stateGate
-                if (gate != null) {
-                    stateGate = null
-                    try {
-                        gate.await()
-                    } catch (cancelled: CancellationException) {
-                        stateAtCancelled++
-                        throw cancelled
-                    }
-                } else {
-                    if (pos.commitIndex >= 3) AgentStateSnapshot.UserMessage else AgentStateSnapshot.AssistantFinal
-                }
-            },
-        )
-        val storage = TestObservableStorage(
-            onGetLast = { range, types, expected ->
-                when (types) {
-                    AgentCommitType.SettingsTypes -> {
-                        settingsCalls++
-                        listOf(
-                            IndexedAgentCommit(
-                                0,
-                                testAgentSettings("head-${expected?.value}-${range.last}"),
-                                Instant.DISTANT_PAST,
-                            ),
-                        )
-                    }
-                    AgentCommitType.AskUserTypes -> {
-                        askCalls++
-                        emptyList()
-                    }
-                    else -> emptyList()
-                }
-            },
-        )
-
+    fun a67SameGenerationProgressPublishesImmediatelyAndCoalescesToOneTrailingCore() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val runtime = SnapshotRuntime { if (it == 1) gate.await() }
         val owner = Job(backgroundScope.coroutineContext[Job])
-        val coreScope = CoroutineScope(backgroundScope.coroutineContext + owner)
-        val core = BuiltInSessionCore(
-            page = coreScope,
-            agentId = AgentId(7),
-            client = stubNoopHttpClient(),
-            invalidate = { throw it },
-            jitter = { 1.0 },
-            runtime = runtime,
-            storageFactory = { storage },
-        )
-
+        val core = runtime.start(CoroutineScope(backgroundScope.coroutineContext + owner))
         try {
             runCurrent()
-            val k1 = TimelineHead(RevertClock(1L), 1)
-            val k2 = TimelineHead(RevertClock(1L), 2)
-            val k3 = TimelineHead(RevertClock(1L), 3)
-
-            // First non-null head immediately launches 1xA56 + 2xA10 in parallel.
-            val firstGate = CompletableDeferred<AgentStateSnapshot>()
-            stateGate = firstGate
-            headFlow.emit(k1)
+            runtime.turns.emit(TurnState.NotActive)
+            runtime.controls.emit(ControlsSnapshot(0L, emptyList()))
+            for (index in 1..4) {
+                runtime.heads.emit(TimelineHead(RevertClock(1L), index))
+                advanceTimeBy(150.milliseconds)
+            }
+            assertIs<AgentSnapshotQuery.Open>(runtime.requests.single())
+            gate.complete(Unit)
             runCurrent()
-            assertEquals(1, stateAtCalls)
-            assertEquals(1, settingsCalls)
-            assertEquals(1, askCalls)
-            assertEquals(listOf(k1), stateAtKeys)
-
-            // Weak-network advance during in-flight k1: k1 is NOT cancelled!
-            headFlow.emit(k2)
-            headFlow.emit(k3)
-            runCurrent()
-            assertEquals(0, stateAtCancelled)
-            assertEquals(1, stateAtCalls)
-
-            // Release barriers and complete stale k1: k1 must be discarded (NOT Ready, derived NOT published).
-            turnFlow.emit(TurnState.NotActive)
-            controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-            firstGate.complete(AgentStateSnapshot.AssistantFinal)
-            runCurrent()
-            assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value, "Stale k1 must not mark core Ready")
-
-            // 119ms after k1 completes: still waiting; at 120ms: reads latest k3 once (1xA56 + 2xA10).
+            assertEquals(0, core.publishedCore.value?.head?.headIndex)
+            assertEquals(AgentCoreSyncState.Ready, core.sync.value)
+            val latest = TimelineHead(RevertClock(1L), 4)
+            assertEquals(latest, core.projection.currentHead())
             advanceTimeBy(119.milliseconds)
             runCurrent()
-            assertEquals(1, stateAtCalls)
+            assertEquals(1, runtime.requests.size)
             advanceTimeBy(1.milliseconds)
             runCurrent()
-            assertEquals(2, stateAtCalls)
-            assertEquals(2, settingsCalls)
-            assertEquals(2, askCalls)
-            assertEquals(listOf(k1, k3), stateAtKeys)
-            assertEquals(AgentCoreSyncState.Ready, core.sync.value)
-            assertEquals("head-1-3", core.settings.value.name)
-
-            // Returning to already-loaded key k3 inside the 120ms window skips redundant read.
-            headFlow.emit(k2)
-            advanceTimeBy(50.milliseconds)
-            headFlow.emit(k3)
+            assertEquals(AgentSnapshotQuery.Core(latest), runtime.requests.drop(1).single())
+            assertEquals(latest, core.publishedCore.value?.head)
+            runtime.heads.emit(latest)
             advanceTimeBy(200.milliseconds)
             runCurrent()
-            assertEquals(2, stateAtCalls, "Returning to already-loaded key must not issue another read")
-
-            // Disconnect / scope cancel cleans up cleanly without further reads.
-            owner.cancelAndJoin()
-            advanceTimeBy(1_000.milliseconds)
-            runCurrent()
-            assertEquals(2, stateAtCalls)
+            assertEquals(2, runtime.requests.size)
         } finally {
             owner.cancelAndJoin()
         }
-    }
-
-    @Test
-    fun derivedBarrierHoldsReadyUntilAllThreeStreamsArrive() = runTest {
-        val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 4)
-        val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
-        val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
-
-        val runtime = TestAgentRuntime(
-            headFlow = headFlow,
-            turnFlow = turnFlow,
-            controlsFlow = controlsFlow,
-            onStateAt = { AgentStateSnapshot.AssistantFinal },
-        )
-        val storage = TestObservableStorage(
-            onGetLast = { _, types, _ ->
-                if (types == AgentCommitType.SettingsTypes) {
-                    listOf(IndexedAgentCommit(0, testAgentSettings("barrier-ok"), Instant.DISTANT_PAST))
-                } else {
-                    emptyList()
-                }
-            },
-        )
-        val owner = Job(backgroundScope.coroutineContext[Job])
-        val core = BuiltInSessionCore(
-            page = CoroutineScope(backgroundScope.coroutineContext + owner),
-            agentId = AgentId(8),
-            client = stubNoopHttpClient(),
-            invalidate = { throw it },
-            jitter = { 1.0 },
-            runtime = runtime,
-            storageFactory = { storage },
-        )
-        try {
-            runCurrent()
-            headFlow.emit(TimelineHead(RevertClock(1L), 0))
-            runCurrent()
-            assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
-
-            turnFlow.emit(TurnState.NotActive)
-            runCurrent()
-            assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
-
-            controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-            runCurrent()
-            assertEquals(AgentCoreSyncState.Ready, core.sync.value)
-            assertEquals("barrier-ok", core.settings.value.name)
-        } finally {
-            owner.cancelAndJoin()
-        }
+        assertEquals(0, runtime.heads.subscriptionCount.value)
     }
 
     @Test
@@ -709,238 +644,69 @@ class CatalogFanoutCoalescingTest {
                 BusinessCallFailure.Reported(
                     BusinessError(BusinessErrorCode.REVERT_CLOCK_MISMATCH, "req-mismatch", BusinessEffect.NotApplied),
                 ),
-                S.stateAt.id,
+                A.snapshot.id,
             ),
         )
 
-        // 1. Each of the 3 mismatch types retries immediately once (0ms, skipping 120ms) and succeeds.
         for ((label, mismatchError) in mismatchCases) {
-            val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 8)
-            val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
-            val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
-            var stateCalls = 0
-            var settingsCalls = 0
-            val runtime = TestAgentRuntime(
-                headFlow = headFlow,
-                turnFlow = turnFlow,
-                controlsFlow = controlsFlow,
-                onStateAt = {
-                    val call = ++stateCalls
-                    if (call == 1 && mismatchError is BusinessCallException) throw mismatchError
-                    AgentStateSnapshot.AssistantFinal
-                },
-            )
-            val storage = TestObservableStorage(
-                onGetLast = { _, types, _ ->
-                    if (types == AgentCommitType.SettingsTypes) {
-                        val call = ++settingsCalls
-                        if (call == 1 && mismatchError !is BusinessCallException) throw mismatchError
-                        listOf(IndexedAgentCommit(0, testAgentSettings("ok-$label"), Instant.DISTANT_PAST))
-                    } else {
-                        emptyList()
-                    }
-                },
-            )
+            val runtime = SnapshotRuntime { if (it == 1) throw mismatchError }
             val owner = Job(backgroundScope.coroutineContext[Job])
-            val core = BuiltInSessionCore(
-                page = CoroutineScope(backgroundScope.coroutineContext + owner),
-                agentId = AgentId(10),
-                client = stubNoopHttpClient(),
-                invalidate = { throw it },
-                jitter = { 1.0 },
-                runtime = runtime,
-                storageFactory = { storage },
-            )
+            val core = runtime.start(CoroutineScope(backgroundScope.coroutineContext + owner))
             try {
                 runCurrent()
-                turnFlow.emit(TurnState.NotActive)
-                controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-                headFlow.emit(TimelineHead(RevertClock(1L), 0))
-                // Immediate retry happens at 0ms without advancing 120ms!
-                runCurrent()
-                assertEquals(2, stateCalls, "Expected immediate retry (stateAt) for $label")
-                assertEquals(AgentCoreSyncState.Ready, core.sync.value, "Expected Ready for $label")
-                assertEquals("ok-$label", core.settings.value.name)
+                assertEquals(2, runtime.requests.size, "Expected one immediate A67 retry for $label")
+                assertEquals(core.initialOpen, core.publishedCore.value)
             } finally {
                 owner.cancelAndJoin()
             }
         }
 
-        // 2. Consecutive cross-type mismatches share ONE immediate retry budget -> no recursive busy loop;
-        //    subsequent head update recovers normally; non-mismatch transient error enters RoundFailure recovery.
-        run {
-            val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 8)
-            val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
-            val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
-            var stateAtAttempts = 0
-            var failAllOnClock1 = true
-            var transientOnClock3 = true
-            var roundSubscriptions = 0
-
-            val runtime = TestAgentRuntime(
-                headFlow = headFlow,
-                turnFlow = turnFlow,
-                controlsFlow = controlsFlow,
-                onObserveHead = { roundSubscriptions++ },
-                onStateAt = { pos ->
-                    stateAtAttempts++
-                    if (pos.revertClock == RevertClock(1L) && failAllOnClock1) {
-                        if (stateAtAttempts == 1) {
-                            throw BusinessCallException(
-                                BusinessCallFailure.Reported(
-                                    BusinessError(BusinessErrorCode.REVERT_CLOCK_MISMATCH, "req-1", BusinessEffect.NotApplied),
-                                ),
-                                S.stateAt.id,
-                            )
-                        }
-                    }
-                    if (pos.revertClock == RevertClock(3L) && transientOnClock3) {
-                        transientOnClock3 = false
-                        throw BusinessTransportUnavailable("state snapshot network error")
-                    }
-                    AgentStateSnapshot.AssistantFinal
-                },
-            )
-            val storage = TestObservableStorage(
-                onGetLast = { _, types, expected ->
-                    if (types == AgentCommitType.SettingsTypes) {
-                        if (expected == RevertClock(1L) && failAllOnClock1) {
-                            throw CacheNonceMismatch()
-                        }
-                        listOf(IndexedAgentCommit(0, testAgentSettings("clock-${expected?.value}"), Instant.DISTANT_PAST))
-                    } else {
-                        emptyList()
-                    }
-                },
-            )
-            val owner = Job(backgroundScope.coroutineContext[Job])
-            val core = BuiltInSessionCore(
-                page = CoroutineScope(backgroundScope.coroutineContext + owner),
-                agentId = AgentId(11),
-                client = stubNoopHttpClient(),
-                invalidate = { throw it },
-                jitter = { 1.0 },
-                runtime = runtime,
-                storageFactory = { storage },
-            )
-            try {
-                runCurrent()
-                turnFlow.emit(TurnState.NotActive)
-                controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-                headFlow.emit(TimelineHead(RevertClock(1L), 0))
-                runCurrent()
-                // Attempt 1 (BusinessCallException REVERT_CLOCK_MISMATCH) + Attempt 2 (CacheNonceMismatch) = 2 total, then STOP.
-                assertEquals(2, stateAtAttempts)
-                assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
-
-                // Advancing virtual time must NOT busy-loop on the same mismatched key.
-                advanceTimeBy(10_000.milliseconds)
-                runCurrent()
-                assertEquals(2, stateAtAttempts)
-
-                // A new head update recovers via the normal 120ms trailing window.
-                failAllOnClock1 = false
-                headFlow.emit(TimelineHead(RevertClock(2L), 1))
-                runCurrent()
-                assertEquals(2, stateAtAttempts)
-                advanceTimeBy(120.milliseconds)
-                runCurrent()
-                assertEquals(3, stateAtAttempts)
-                assertEquals(AgentCoreSyncState.Ready, core.sync.value)
-                assertEquals("clock-2", core.settings.value.name)
-
-                // Non-mismatch error enters RoundFailure("state snapshot", ...) recovery and reconnects on next round.
-                val roundsBeforeFailure = roundSubscriptions
-                headFlow.emit(TimelineHead(RevertClock(3L), 2))
-                advanceTimeBy(120.milliseconds)
-                runCurrent()
-                assertEquals(AgentCoreSyncState.Reconnecting, core.sync.value)
-
-                advanceTimeBy(1_500.milliseconds)
-                runCurrent()
-                assertTrue(roundSubscriptions > roundsBeforeFailure, "Expected round recovery after non-mismatch failure")
-                turnFlow.emit(TurnState.NotActive)
-                controlsFlow.emit(ControlsSnapshot(1L, emptyList()))
-                headFlow.emit(TimelineHead(RevertClock(3L), 2))
-                runCurrent()
-                assertEquals(AgentCoreSyncState.Ready, core.sync.value)
-                assertEquals("clock-3", core.settings.value.name)
-            } finally {
-                owner.cancelAndJoin()
+        val runtime = SnapshotRuntime { attempt ->
+            when (attempt) {
+                1 -> throw mismatchCases.last().second
+                2 -> throw CacheNonceMismatch()
+                3 -> throw BusinessTransportUnavailable("snapshot disconnected")
             }
         }
+        val core = runtime.start(backgroundScope)
+        runCurrent()
+        assertEquals(2, runtime.requests.size)
+        assertNull(core.publishedCore.value)
+        advanceTimeBy(10_000.milliseconds)
+        runCurrent()
+        assertEquals(4, runtime.requests.size, "Retry across rounds without waiting for another head")
+        assertEquals(core.initialOpen, core.publishedCore.value)
+    }
 
-        // 3. When a new head arrives during the second consecutive mismatch, the new key uses the normal 120ms window (not immediate).
-        run {
-            val headFlow = MutableSharedFlow<TimelineHead>(extraBufferCapacity = 8)
-            val turnFlow = MutableSharedFlow<TurnState>(extraBufferCapacity = 4)
-            val controlsFlow = MutableSharedFlow<ControlsSnapshot>(extraBufferCapacity = 4)
-            var stateCalls = 0
-            val secondMismatchGate = CompletableDeferred<Unit>()
-            val secondMismatchEntered = CompletableDeferred<Unit>()
-            val runtime = TestAgentRuntime(
-                headFlow = headFlow,
-                turnFlow = turnFlow,
-                controlsFlow = controlsFlow,
-                onStateAt = { pos ->
-                    val call = ++stateCalls
-                    when (call) {
-                        1 -> throw RevertClockMismatchException(pos.revertClock, RevertClock(2L))
-                        2 -> {
-                            secondMismatchEntered.complete(Unit)
-                            secondMismatchGate.await()
-                            throw CacheNonceMismatch()
-                        }
-                        else -> AgentStateSnapshot.AssistantFinal
-                    }
-                },
-            )
-            val storage = TestObservableStorage(
-                onGetLast = { _, types, expected ->
-                    if (types == AgentCommitType.SettingsTypes) {
-                        listOf(IndexedAgentCommit(0, testAgentSettings("window-${expected?.value}"), Instant.DISTANT_PAST))
-                    } else {
-                        emptyList()
-                    }
-                },
-            )
-            val owner = Job(backgroundScope.coroutineContext[Job])
-            val core = BuiltInSessionCore(
-                page = CoroutineScope(backgroundScope.coroutineContext + owner),
-                agentId = AgentId(12),
-                client = stubNoopHttpClient(),
-                invalidate = { throw it },
-                jitter = { 1.0 },
-                runtime = runtime,
-                storageFactory = { storage },
-            )
-            try {
-                runCurrent()
-                turnFlow.emit(TurnState.NotActive)
-                controlsFlow.emit(ControlsSnapshot(0L, emptyList()))
-                headFlow.emit(TimelineHead(RevertClock(1L), 0))
-                runCurrent()
-                assertTrue(secondMismatchEntered.isCompleted)
-                assertEquals(2, stateCalls)
-
-                // New head arrives while the second mismatch is still in flight.
-                headFlow.emit(TimelineHead(RevertClock(2L), 1))
-                secondMismatchGate.complete(Unit)
-                runCurrent()
-                // Must NOT immediately retry a third time at 0ms; must wait the normal 120ms trailing window.
-                assertEquals(2, stateCalls)
-                advanceTimeBy(119.milliseconds)
-                runCurrent()
-                assertEquals(2, stateCalls)
-                advanceTimeBy(1.milliseconds)
-                runCurrent()
-                assertEquals(3, stateCalls)
-                assertEquals(AgentCoreSyncState.Ready, core.sync.value)
-                assertEquals("window-2", core.settings.value.name)
-            } finally {
-                owner.cancelAndJoin()
+    @Test
+    fun secondCoreMismatchWithANewerHeadUsesTheTrailingSlot() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val runtime = SnapshotRuntime { attempt ->
+            when (attempt) {
+                2 -> throw RevertClockMismatchException(RevertClock(1L), RevertClock(2L))
+                3 -> {
+                    gate.await()
+                    throw CacheNonceMismatch()
+                }
             }
         }
+        val core = runtime.start(backgroundScope)
+        runCurrent()
+        runtime.heads.emit(TimelineHead(RevertClock(1L), 1))
+        advanceTimeBy(120.milliseconds)
+        runCurrent()
+        assertEquals(3, runtime.requests.size)
+        val next = TimelineHead(RevertClock(2L), 1)
+        runtime.heads.emit(next)
+        runCurrent()
+        gate.complete(Unit)
+        advanceTimeBy(119.milliseconds)
+        runCurrent()
+        assertEquals(3, runtime.requests.size)
+        advanceTimeBy(1.milliseconds)
+        runCurrent()
+        assertEquals(AgentSnapshotQuery.Core(next), runtime.requests.drop(3).single())
+        assertEquals(next, core.publishedCore.value?.head)
     }
 }
 
@@ -1012,11 +778,13 @@ internal fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpCli
 
 private suspend fun createTestSessionBinding(
     scope: CoroutineScope,
-    agentId: AgentId,
+    tab: TabLookup.Found,
     client: BusinessHttpClient,
     onSessionRenamed: () -> Unit,
     invalidate: (Throwable) -> Unit,
+    opens: MutableList<AgentId>,
 ): RpcSessionBinding {
+    val agentId = tab.agentId
     val head = TimelineHead(RevertClock(1L), 0)
     val bindingClient = object : BusinessHttpClient by client {
         @Suppress("UNCHECKED_CAST")
@@ -1026,16 +794,11 @@ private suspend fun createTestSessionBinding(
             body: B,
             mayRetry: () -> Boolean,
         ): R = when (route.id) {
-            S.stateAt.id -> AgentStateSnapshot.AssistantFinal
-            A.countCommitsIn.id -> 0
-            A.getFirstCommitsIn.id -> emptyList<IndexedAgentCommit>()
-            A.getLastCommitsIn.id -> {
-                val req = body as BusinessRequests.HistoryPage
-                if (AgentCommitType.SettingsSnapshot in req.types) {
-                    listOf(IndexedAgentCommit(0, testAgentSettings("binding-${agentId.value}"), Instant.DISTANT_PAST))
-                } else {
-                    emptyList<IndexedAgentCommit>()
-                }
+            A.snapshot.id -> {
+                opens += agentId
+                val settings = testAgentSettings(checkNotNull(tab.name))
+                RpcProjectionFixture(agentId, head, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)), tab = tab)
+                    .snapshot(assertIs<AgentSnapshotQuery.Open>(body))
             }
             else -> error("Unexpected unary ${route.id}")
         } as R
@@ -1062,39 +825,29 @@ private suspend fun createTestSessionBinding(
     )
 }
 
-private class TestAgentRuntime(
-    private val headFlow: Flow<TimelineHead>,
-    private val turnFlow: Flow<TurnState>,
-    private val controlsFlow: Flow<ControlsSnapshot>,
-    private val onObserveHead: () -> Unit = {},
-    private val onStateAt: suspend (AgentStatePosition) -> AgentStateSnapshot,
+private class SnapshotRuntime(
+    private val beforeSnapshot: suspend (Int) -> Unit = {},
 ) : AgentBusiness by httpAgentBusiness(stubNoopHttpClient()) {
-    override suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = onStateAt(position)
-    override fun observeHead(agentId: AgentId): Flow<TimelineHead> = headFlow.onStart { onObserveHead() }
-    override fun observeTurnState(agentId: AgentId): Flow<TurnState> = turnFlow
-    override fun observeControlsSnapshot(agentId: AgentId): Flow<ControlsSnapshot> = controlsFlow
+    val heads = MutableSharedFlow<TimelineHead>()
+    val turns = MutableSharedFlow<TurnState>()
+    val controls = MutableSharedFlow<ControlsSnapshot>()
+    val requests = mutableListOf<AgentSnapshotQuery>()
 
-}
+    fun start(scope: CoroutineScope) = BuiltInSessionCore(
+        page = scope, agentId = AgentId(7), client = stubNoopHttpClient(),
+        invalidate = { throw it }, jitter = { 1.0 }, runtime = this,
+    )
 
-private class TestObservableStorage(
-    private val onGetLast: suspend (IntRange, Set<AgentCommitType>, RevertClock?) -> List<IndexedAgentCommit>,
-) : ObservableKodexAgentStorage {
-    override val cacheNonce: StateFlow<Long> = MutableStateFlow(1L)
-    override val latestIndexFlow: StateFlow<Int> = MutableStateFlow(0)
-    override suspend fun currentHead(): TimelineHead = TimelineHead(RevertClock(1L), 0)
-    override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("Unused")
-    override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int = error("Unused")
-    override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = error("Unused")
+    override suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult {
+        requests += query
+        beforeSnapshot(requests.size)
+        val head = (query as? AgentSnapshotQuery.Core)?.atHead ?: TimelineHead(RevertClock(1L), 0)
+        val settings = testAgentSettings("head-${head.revertClock.value}-${head.headIndex}")
+        return RpcProjectionFixture(agentId, head, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
+            .snapshot(query)
+    }
 
-    override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = onGetLast(range, types, expectedRevertClock)
+    override fun observeHead(agentId: AgentId) = heads
+    override fun observeTurnState(agentId: AgentId) = turns
+    override fun observeControlsSnapshot(agentId: AgentId) = controls
 }

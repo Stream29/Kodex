@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -40,11 +40,10 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -57,6 +56,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.test.advanceTimeBy
@@ -129,7 +129,7 @@ class BuiltInSessionCoreRecoveryTest {
     }
 
     @Test fun proxyFailuresOnCoreStreamsAndDerivedReadsRecoverWithoutInvalidation() = runTest {
-        for (path in listOf("history/head/changes", "turn/state/changes", "controls/changes", "history/state", "history/last")) {
+        for (path in listOf("history/head/changes", "turn/state/changes", "controls/changes", "snapshot")) {
             val http = CoreTransport()
             val owner = Job(backgroundScope.coroutineContext[Job])
             val page = http.bind(CoroutineScope(backgroundScope.coroutineContext + owner), 1)
@@ -138,7 +138,7 @@ class BuiltInSessionCoreRecoveryTest {
             }
             composer.update("keep this draft", 15)
             http.proxyPath = path
-            if (path == "history/state" || path == "history/last") http.nonces[1] = 101L
+            if (path == "snapshot") http.nonces[1] = 101L
             http.disconnect(1, if (path.endsWith("/changes")) path else "history/head/changes")
             advanceTimeBy(45_000)
             runCurrent()
@@ -150,6 +150,7 @@ class BuiltInSessionCoreRecoveryTest {
             assertEquals(AgentCoreSyncState.Ready, page.coreSync.value, "path=$path")
             assertEquals(1L, page.recoveryEpoch.value, "path=$path")
             assertEquals(3, http.active(1), "path=$path")
+            assertEquals(page.head.value, page.publishedCore.value?.head)
             assertEquals("keep this draft", composer.state.value.text)
             owner.cancelAndJoin()
         }
@@ -211,14 +212,15 @@ class BuiltInSessionCoreRecoveryTest {
         assertEquals(0, http.active(1) + http.active(2))
 
         http.busy = false
-        http.nonces[2] = 7 // A smaller revert clock is still a completely new history.
+        http.nonces[2] = 107
         advanceTimeBy(40_000)
         runCurrent()
         assertEquals(AgentCoreSyncState.Ready, left.coreSync.value)
         assertEquals(AgentCoreSyncState.Ready, right.coreSync.value)
         assertEquals(RevertClock(100L), left.head.value.revertClock)
-        assertEquals(RevertClock(7L), right.head.value.revertClock)
-        assertEquals("Settings for nonce 7", right.settings.value.name)
+        assertEquals(RevertClock(107L), right.head.value.revertClock)
+        assertEquals("Settings for nonce 107", right.settings.value.name)
+        assertEquals(right.head.value, right.publishedCore.value?.head)
         assertEquals("edited offline", composer.state.value.text)
         assertEquals(0, http.count(1, "messages"))
         composer.submit(offlineEdit)
@@ -293,7 +295,7 @@ private class CoreTransport : BusinessHttpTransport {
             scope = scope,
             agentId = AgentId(id),
             invalidate = onInvalid,
-        )
+        ).also { binding -> binding.coreSync.first { it == AgentCoreSyncState.Ready } }
 
     fun count(id: Int, path: String) = seen.count { it.target == "/api/agents/$id/$path" }
     fun active(id: Int) = streams.keys.count { it.startsWith("/api/agents/$id/") }
@@ -344,7 +346,6 @@ private class CoreTransport : BusinessHttpTransport {
             "history/head/changes" -> stream(S.headChanges, TimelineHead(RevertClock(nonce), 0))
             "turn/state/changes" -> stream(S.turnState, initialTurn)
             "controls/changes" -> stream(S.controlsSnapshot, ControlsSnapshot(0L, emptyList()))
-            "history/state" -> value(S.stateAt, AgentStateSnapshot.AssistantFinal)
             "turn/resume" -> {
                 val req = BusinessJson.decode(TurnControlRequests.AtEpoch.serializer(), checkNotNull(request.body))
                 raw(BusinessJson.encode(TurnControlAccepted.serializer(), onResume(req)), BusinessJsonContentType, 202)
@@ -353,9 +354,7 @@ private class CoreTransport : BusinessHttpTransport {
                 val req = BusinessJson.decode(TurnControlRequests.Submit.serializer(), checkNotNull(request.body))
                 raw(BusinessJson.encode(TurnControlAccepted.serializer(), TurnControlAccepted(req.commandId)), BusinessJsonContentType, 202)
             }
-            "history/last" -> {
-                val body = BusinessJson.decode(BusinessRequests.HistoryPage.serializer(), checkNotNull(request.body))
-                if (AgentCommitType.SettingsSnapshot !in body.types) return value(A.getLastCommitsIn, emptyList())
+            "snapshot", "history" -> {
                 val settings = KodexAgentSettings(
                     cwd = AgentCwd("local", "/fixture"),
                     name = "Settings for nonce $nonce",
@@ -363,7 +362,16 @@ private class CoreTransport : BusinessHttpTransport {
                         AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")),
                     ),
                 )
-                value(A.getLastCommitsIn, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
+                val fixture = RpcProjectionFixture(
+                    AgentId(checkNotNull(id)), TimelineHead(RevertClock(nonce), 0),
+                    listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)),
+                )
+                val body = checkNotNull(request.body)
+                if (operation == "snapshot") {
+                    value(A.snapshot, fixture.snapshot(BusinessJson.decode(AgentSnapshotQuery.serializer(), body)))
+                } else {
+                    value(A.history, fixture.history(BusinessJson.decode(AgentHistoryQuery.serializer(), body)))
+                }
             }
             "/api/environments/terminals/list/changes" -> error(BusinessErrorCode.BUSY)
             else -> error("Unexpected fixture path: ${request.target}")

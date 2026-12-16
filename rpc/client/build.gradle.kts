@@ -32,7 +32,6 @@ kotlin {
         }
         commonMain.dependencies {
             api(project(":utils-rpc-exception"))
-            implementation(libs.cache4k)
             implementation(libs.kotlinx.io.core)
         }
         nativeTest.dependencies {

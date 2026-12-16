@@ -129,11 +129,8 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     stream(G.unifiedSessionCatalogNonce) { _, _ -> global.unifiedSessionCatalogNonce() }
     unary(G.readCatalog) { _, query -> global.readCatalog(query) }
     unary(G.readTabs) { _, query -> global.readTabs(query) }
-    unary(G.listSessionGroupHeads) { _, _ -> global.listSessionGroupHeads() }
-    unary(G.listUnifiedSessionsInGroup) { _, body -> global.listUnifiedSessionsInGroup(body) }
     unary(G.listTaskSessions) { _, body -> global.listTaskSessions(body) }
     unary(G.listSubagents) { p, query -> global.listSubagents(p.agentId, query) }
-    unary(G.isRootAgent) { p, _ -> global.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, body -> global.spawnSession(body) }
     unary(G.forkAgentHistory) { p, body -> global.forkAgentHistory(p.agentId, body.untilExclusive, body.expectedCacheNonce) }
     unary(G.deleteSession) { p, _ -> global.deleteSession(p.rootAgentId) }
@@ -171,7 +168,6 @@ private fun InMemoryBusinessRouter.registerAgentRoutes(backend: BackendServices)
     // Stateless reads
     unary(A.snapshot) { p, query -> agent.snapshot(p.agentId, query) }
     unary(A.history) { p, query -> agent.history(p.agentId, query) }
-    unary(S.stateAt) { p, _ -> agent.getStateAt(p) }
 
     // Agent streams
     stream(S.headChanges) { p, _ -> agent.observeHead(p.agentId) }
@@ -193,10 +189,6 @@ private fun InMemoryBusinessRouter.registerAgentRoutes(backend: BackendServices)
     unary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
     unary(S.stop) { p, body -> agent.stop(p.agentId, body) }
 
-    unary(A.countCommitsIn) { p, body -> agent.countCommitsIn(p.agentId, body) }
-    unary(A.getFirstCommitsIn) { p, body -> agent.getFirstCommitsIn(p.agentId, body) }
-    unary(A.getLastCommitsIn) { p, body -> agent.getLastCommitsIn(p.agentId, body) }
-    unary(A.summarizeWorkIntervals) { p, body -> agent.summarizeWorkIntervals(p.agentId, body) }
     unary(A.compareAndSetSettings) { p, body -> agent.compareAndSetSettings(p.agentId, body.expect, body.update) }
     unary(A.renameSession) { p, body -> agent.renameSession(p.agentId, body.name) }
     stream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }

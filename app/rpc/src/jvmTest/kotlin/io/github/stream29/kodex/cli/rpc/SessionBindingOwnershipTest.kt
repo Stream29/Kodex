@@ -78,7 +78,7 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
                 assertNotSame(firstAgent, nextAgent)
                 assertSame(session.current().settings, nextAgent.settings)
                 assertFailsWith<kotlinx.coroutines.CancellationException> {
-                    firstAgent.forkHistory(1, session.current().storage.cacheNonce.value)
+                    firstAgent.forkHistory(1, session.current().head.value.revertClock.value)
                 }
                 session.rename("current")
                 session.name.first { it == "current" }

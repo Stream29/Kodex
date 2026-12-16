@@ -29,6 +29,7 @@ private abstract class CatalogOwner(
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
     private val refresh = MutableStateFlow(0L)
+    private var lastFrame: CatalogFrame? = null
     protected abstract fun row(rootAgentId: AgentId): SessionCatalogRow?
 
     protected fun invalidate() = refresh.update { it + 1 }
@@ -42,8 +43,7 @@ private abstract class CatalogOwner(
         }
     }
 
-    /** Reconnection belongs to the G87 transport. Either a local query or a new frame supersedes a read. */
-    @OptIn(ExperimentalCoroutinesApi::class)
+    /** Local choices supersede a read. G87 invalidations queue just the latest follow-up. */
     protected suspend fun <Q> observe(
         queries: Flow<Q>,
         onFailure: (Throwable) -> Unit,
@@ -51,32 +51,33 @@ private abstract class CatalogOwner(
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
-                var nextRevision = 0L
-                val broadcastRevision = MutableStateFlow<Long?>(null)
-                launch {
+                val frame = MutableStateFlow(CatalogFrame(null))
+                launch(start = CoroutineStart.UNDISPATCHED) {
                     var subscription: Job? = null
                     refresh.collect {
                         // A terminal source can be retried explicitly; live reconnect backoff stays in RPC.
                         if (subscription?.isActive == true) return@collect
-                        subscription = launch {
+                        subscription = launch(start = CoroutineStart.UNDISPATCHED) {
                             report(onFailure) {
-                                reads.unifiedSessionCatalogNonce().collect {
-                                    // Reconnects may deliver the same wire value, or a lower one.
-                                    broadcastRevision.value = ++nextRevision
+                                val source = reads.unifiedSessionCatalogNonce()
+                                var replay = (source as? SharedFlow<Long>)?.replayCache?.lastOrNull()
+                                source.collect { revision ->
+                                    val next = lastFrame?.takeIf { it.revision == revision && revision == replay }
+                                        ?: CatalogFrame(revision)
+                                    replay = null
+                                    lastFrame = next
+                                    frame.value = next
                                 }
                                 error("Session catalog subscription ended unexpectedly (EOF)")
                             }
-                            broadcastRevision.value = null
+                            lastFrame = null
                         }
                     }
                 }
-                var currentRead: Job? = null
-                combine(queries.distinctUntilChanged(), broadcastRevision, refresh) { query, revision, refreshCount ->
-                    Triple(query, revision, refreshCount)
-                }.conflate().collect { (query, revision, refreshCount) ->
-                    currentRead?.cancel()
-                    currentRead = if (revision == null) null else launch {
-                        report(onFailure) { load(query, CatalogEpoch(revision, refreshCount)) }
+                queries.distinctUntilChanged().collectLatest { query ->
+                    // A cold read need not wait for G87. Its first frame covers any subscription gap.
+                    combine(frame, refresh, ::CatalogEpoch).conflate().collect { epoch ->
+                        report(onFailure) { load(query, epoch) }
                     }
                 }
             }
@@ -102,6 +103,7 @@ private abstract class CatalogOwner(
 private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
     CatalogOwner(scope, reads, actions), SessionGroupsViewModel {
     private val model = MutableStateFlow(SessionGroupsState())
+    private var loaded: LoadedGroups? = null
     override val state = model.asStateFlow()
     override val environments = reads.environments
 
@@ -147,129 +149,71 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
 
     override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) {
         val latestFocusKey = MutableStateFlow<SessionGroupKey?>(null)
-        var loadedEpoch: CatalogEpoch? = null
-        var loadedGroups: List<UnifiedSessionGroupSummary>? = null
-        var loadedFilters: GroupFilterFlags? = null
-        var loadedPages: Map<SessionGroupKey, LoadedGroupPage> = emptyMap()
-
         val focusKeys = focus.map { it?.key }.distinctUntilChanged().onEach { latestFocusKey.value = it }
-        observe(combine(state, focusKeys) { snapshot, focusKey -> snapshot.requestKey(focusKey) }, {
+        observe(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
         }) { query, epoch ->
-            val current = state.value
-            val filters = GroupFilterFlags(current.showArchived, current.showScheduled)
-            val groupsRefreshRequired = loadedEpoch != epoch || loadedGroups == null
-            val groups = if (groupsRefreshRequired) {
-                reads.listSessionGroups().also { currentCoroutineContext().ensureActive() }
-            } else {
-                checkNotNull(loadedGroups)
-            }
-            val effectiveSnapshot = if (groupsRefreshRequired) current.copy(groups = groups) else current
-            if (groupsRefreshRequired && effectiveSnapshot.choices() != state.value.choices()) return@observe
-            val focusKey = latestFocusKey.value
-            val expectedLimits = effectiveSnapshot.expandedLimits(focusKey)
-            val reusablePages = if (!groupsRefreshRequired && loadedFilters == filters) loadedPages else emptyMap()
-            val missing = expectedLimits.filter { (key, limit) ->
-                val cached = reusablePages[key]
-                cached == null || cached.limit < limit
-            }
-            if (!groupsRefreshRequired && missing.isEmpty()) {
-                val nextPages = expectedLimits.keys.mapNotNull { key ->
-                    reusablePages[key]?.let { key to it.rows }
-                }.toMap()
-                model.update { snapshot ->
-                    if (snapshot.requestKey(latestFocusKey.value) == query &&
-                        (snapshot.pages != nextPages || snapshot.failure != null)
-                    ) {
-                        snapshot.copy(pages = nextPages, failure = null)
-                    } else snapshot
-                }
-                return@observe
-            }
-            val fetched = coroutineScope {
-                missing.entries.map { (key, limit) ->
-                    async {
-                        val page = reads.listSessionsInGroup(UnifiedSessionGroupQuery(
-                            key.environmentId, key.cwd, effectiveSnapshot.showArchived, effectiveSnapshot.showScheduled,
-                            limit,
-                        ))
-                        check(page.environmentId == key.environmentId &&
-                            page.entries.all { it.environmentId == key.environmentId && it.cwd == key.cwd })
-                        key to LoadedGroupPage(limit, SessionGroupRows(page.entries.map { it.toCatalogRow() }, page.hiddenCount))
-                    }
-                }.awaitAll().toMap()
-            }
+            val next = loadGroups(query, epoch)
             currentCoroutineContext().ensureActive()
-            val mergedLoaded = reusablePages + fetched
-            val publishedPages = expectedLimits.keys.mapNotNull { key ->
-                mergedLoaded[key]?.let { key to it.rows }
-            }.toMap()
-            var published = false
-            model.update { snapshot ->
-                val targetSnapshot = snapshot.copy(groups = groups)
-                val sameTarget = snapshot.showArchived == effectiveSnapshot.showArchived &&
-                    snapshot.showScheduled == effectiveSnapshot.showScheduled &&
-                    targetSnapshot.expandedLimits(latestFocusKey.value) == expectedLimits
-                if (sameTarget) {
-                    published = true
-                    snapshot.copy(groups = groups, pages = publishedPages, failure = null)
-                } else snapshot
+            val pages = next.pages.mapValues { it.value.rows }
+            model.update { current ->
+                if (current.query(latestFocusKey.value) != query) current
+                else current.copy(groups = next.groups, pages = pages, failure = null)
             }
-            if (published) {
-                loadedEpoch = epoch
-                loadedGroups = groups
-                loadedFilters = filters
-                loadedPages = mergedLoaded
+            loaded = next
+        }
+    }
+
+    private suspend fun loadGroups(query: CatalogReadQuery.View, epoch: CatalogEpoch): LoadedGroups {
+        val previous = loaded?.takeIf {
+            it.epoch == epoch && it.query.showArchived == query.showArchived &&
+                it.query.showScheduled == query.showScheduled
+        }
+        if (previous != null) {
+            val limits = query.expandedLimits(previous.groups)
+            val missing = limits.filter { (key, limit) -> (previous.pages[key]?.limit ?: -1) < limit }
+            if (missing.size <= 1) {
+                val pages = previous.pages.filterKeys { it in limits }.toMutableMap()
+                for ((key, limit) in missing) {
+                    val request = UnifiedSessionGroupQuery(
+                        key.environmentId, key.cwd, query.showArchived, query.showScheduled, limit,
+                    )
+                    val result = reads.readCatalog(CatalogReadQuery.GroupPage(request)) as CatalogReadResult.GroupPage
+                    pages[key] = result.page.loaded(key, limit)
+                }
+                return previous.copy(query = query, pages = pages)
             }
         }
+        val view = reads.readCatalog(query) as CatalogReadResult.View
+        val limits = query.expandedLimits(view.groups)
+        check(view.pages.size == limits.size && view.pages.map { it.key }.toSet() == limits.keys)
+        val pages = view.pages.associate { (key, page) -> key to page.loaded(key, limits.getValue(key)) }
+        return LoadedGroups(epoch, query, view.groups, pages)
     }
 }
 
-private val FocusKeyAgentId = AgentId(0)
-
-private data class CatalogEpoch(val revision: Long, val refresh: Long)
-
-private data class GroupFilterFlags(val showArchived: Boolean, val showScheduled: Boolean)
+private class CatalogFrame(val revision: Long?)
+private data class CatalogEpoch(val frame: CatalogFrame, val refresh: Long)
 
 private data class LoadedGroupPage(val limit: Int, val rows: SessionGroupRows)
 
-private data class GroupChoices(
-    val archived: Boolean, val scheduled: Boolean, val expanded: Map<SessionGroupKey, Boolean>,
-    val environments: Map<String, Boolean>, val limits: Map<SessionGroupKey, Int>,
+private data class LoadedGroups(
+    val epoch: CatalogEpoch,
+    val query: CatalogReadQuery.View,
+    val groups: List<UnifiedSessionGroupSummary>,
+    val pages: Map<SessionGroupKey, LoadedGroupPage>,
 )
 
-private sealed interface GroupRequestKey {
-    data class Pending(val choices: GroupChoices, val focusKey: SessionGroupKey?) : GroupRequestKey
-    data class Resolved(
-        val showArchived: Boolean,
-        val showScheduled: Boolean,
-        val expandedLimits: Map<SessionGroupKey, Int>,
-    ) : GroupRequestKey
+private fun UnifiedSessionGroupPage.loaded(key: Key, limit: Int): LoadedGroupPage {
+    check(environmentId == key.environmentId && entries.all { it.environmentId == key.environmentId && it.cwd == key.cwd })
+    return LoadedGroupPage(limit, SessionGroupRows(entries.map { it.toCatalogRow() }, hiddenCount))
 }
-
-private fun SessionGroupsState.choices() =
-    GroupChoices(showArchived, showScheduled, manualExpansion, manualEnvironmentExpansion, pageLimits)
-
-private fun SessionGroupsState.expandedLimits(focusKey: SessionGroupKey?): Map<SessionGroupKey, Int> {
-    val focus = focusKey?.let { SessionGroupFocus(it, FocusKeyAgentId) }
-    return buildMap {
-        for (group in visibleGroups.orEmpty()) {
-            val key = group.key
-            if (isEnvironmentExpanded(key.environmentId, focus) && isDirectoryExpanded(key, focus)) {
-                put(key, pageLimit(key))
-            }
-        }
-    }
-}
-
-private fun SessionGroupsState.requestKey(focusKey: SessionGroupKey?): GroupRequestKey =
-    if (groups == null) GroupRequestKey.Pending(choices(), focusKey)
-    else GroupRequestKey.Resolved(showArchived, showScheduled, expandedLimits(focusKey))
 
 private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
     CatalogOwner(scope, reads, actions), TasksCatalogViewModel {
     private val model = MutableStateFlow(TasksCatalogState())
+    private var loaded: Pair<UnifiedTasksQuery, CatalogEpoch>? = null
     override val state = model.asStateFlow()
     override val environments = reads.environments
     override fun refresh() = invalidate()
@@ -290,17 +234,19 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
         observe(state.map { it.query() }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, _ ->
+        }) { query, epoch ->
+            if (loaded == (query to epoch) && state.value.failure == null) return@observe
             val snapshot = reads.listTaskSessions(query)
             val entries = snapshot.entries.groupBy { it.taskStatus }
             val groups = TaskSessionStatus.entries.map { status ->
                 TaskSessionGroup(status, entries[status].orEmpty().map { it.toCatalogRow() })
             }
             currentCoroutineContext().ensureActive()
-            model.update {
-                if (it.query() == query) it.copy(groups = groups, hiddenIdleCount = snapshot.hiddenIdleCount, failure = null)
-                else it
+            model.update { current ->
+                if (current.query() == query) current.copy(groups = groups, hiddenIdleCount = snapshot.hiddenIdleCount, failure = null)
+                else current
             }
+            if (state.value.query() == query) loaded = query to epoch
         }
 }
 

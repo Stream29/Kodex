@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.contract.acpHistoryCallId
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.isOrdinaryHistoryToolEvent
@@ -66,14 +67,3 @@ internal class ToolHistoryItemViewModelImpl(
 }
 
 internal fun ExpandableToolCommit.isOrdinaryHistoryTool(): Boolean = isOrdinaryHistoryToolEvent
-
-private fun ExpandableToolCommit.acpHistoryCallId(): String? = when (this) {
-    is StableAcpToolCall -> toolCallId
-    is StableAwait -> callId
-    is StableSpawnTerminal -> callId
-    is StableFallbackJsonTool -> callId
-    is StableInvalidToolCall -> callId
-    is StablePatch -> callId
-    is StableReadMedia -> callId
-    is StableImageGenerationCall, is StableServerToolSearch, is StableWebSearchCall -> null
-}

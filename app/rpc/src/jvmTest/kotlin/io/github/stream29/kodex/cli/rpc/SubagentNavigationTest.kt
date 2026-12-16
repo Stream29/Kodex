@@ -3,7 +3,9 @@ package io.github.stream29.kodex.cli.rpc
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.Target
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -215,7 +217,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(root.rootAgentId, rootTab.agentId)
             val childTab = application.openAgent(child)
             assertEquals(child, childTab.agentId)
-            assertEquals(0, catalogCalls, "openAgent must use O(1) isRootAgent instead of scanning the full session catalog")
+            assertEquals(0, catalogCalls, "openAgent must resolve the role from Open without scanning the catalog")
         }
     }
 
@@ -278,8 +280,8 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend(response = { awaitCancellation() }, decorate = { client ->
             object : RpcClient by client {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (gate && call.callableName == "getLastCommitsIn" &&
-                        call.parameters.any { it == setOf(AgentCommitType.EventSubagentCreated) }
+                    if (gate && call.callableName == "history" &&
+                        call.parameters.any { ((it as? AgentHistoryQuery.Window)?.query as? InitialWindow.Around)?.target is Target.ByChild }
                     ) {
                         entered.complete(Unit)
                         proceed.await()

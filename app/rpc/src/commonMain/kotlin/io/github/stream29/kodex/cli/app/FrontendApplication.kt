@@ -125,7 +125,7 @@ public actual fun httpFrontendServices(
             reportFrontendError = global::reportFrontendError,
             schedules = RpcSchedulesCatalog(global, context.rpcReconnectNotifications()),
             subagents = RpcSubagentsSidebar(
-                global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications(), catalog.environments,
+                global::listSubagents, domains.catalogChanges, context.rpcReconnectNotifications(), catalog.environments,
             ),
             turnErrors = { tab -> liveErrors.forAgent(tab.agentId) },
             workspaceFilesPort = workspaceFiles?.invoke(global, observer),

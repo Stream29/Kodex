@@ -33,7 +33,7 @@ val historyItemReleaseTest by testSuite {
                 try {
                     val session = initializedHistoryTestBinding()
                     val context = HistoryItemLoadContext(
-                        AgentHistorySource(session.storage, session.latestIndex, session.state),
+                        AgentHistorySource(session.storage.projection),
                         itemOwner, { true },
                     )
                     val event = when (kind) {

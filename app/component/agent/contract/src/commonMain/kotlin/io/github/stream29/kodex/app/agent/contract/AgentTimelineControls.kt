@@ -1,14 +1,12 @@
 package io.github.stream29.kodex.app.agent.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -35,14 +33,14 @@ import kotlin.uuid.Uuid
 public actual fun createAgentTimelineControls(
     owner: CoroutineScope,
     observations: AgentTurnObservations,
-    storage: KodexAgentStorage,
+    publishedCore: StateFlow<AgentSnapshotResult?>,
     submit: suspend (TurnControl) -> TurnControlAccepted,
-): AgentTimelineControls = ObservedTimelineControls(owner, observations, storage, submit)
+): AgentTimelineControls = ObservedTimelineControls(owner, observations, publishedCore, submit)
 
 private class ObservedTimelineControls(
     private val owner: CoroutineScope,
     private val observations: AgentTurnObservations,
-    private val storage: KodexAgentStorage,
+    private val publishedCore: StateFlow<AgentSnapshotResult?>,
     private val submit: suspend (TurnControl) -> TurnControlAccepted,
 ) : AgentTimelineControls {
     private val busy = MutableStateFlow(false)
@@ -122,46 +120,47 @@ private class ObservedTimelineControls(
         queueBefore: Long,
     ) {
         var seenQueued = false
-        combine(observations.head, observations.controls, observations.turnState) { head, queue, turn ->
+        combine(observations.head, observations.controls, observations.turnState, publishedCore) { head, queue, turn, snapshot ->
             val queued = queue.commands.any { it.commandId == command.commandId }
             seenQueued = seenQueued || queued
             // The state flow may conflate enqueue + claim, which each advance the queue version.
             val removed = !queued && (seenQueued || queue.version < queueBefore || queue.version - queueBefore >= 2)
             val idle = turn == TurnState.NotActive
-            if (removed && (command is TurnControl.Revert || idle)) head to idle else null
-        }.distinctUntilChanged().transformLatest { snapshot ->
-            val (head, idle) = snapshot ?: return@transformLatest
-            if (hasEffect(command, before, head)) {
+            when {
+                !removed || !idle && command !is TurnControl.Revert -> null
+                hasEffect(command, before, head, snapshot) -> true
+                idle -> false
+                else -> null
+            }
+        }.distinctUntilChanged().transformLatest { applied ->
+            if (applied == true) {
                 emit(Unit)
-            } else if (idle) {
-                // Queue claim precedes execution. Head and errors can also arrive after the idle
-                // snapshot on independent streams. Unknown is deliberately not a failure receipt.
+            } else if (applied == false) {
+                // Head, core and errors can arrive independently after idle. Unrelated updates
+                // must not restart the grace period indefinitely.
                 delay(2.seconds)
                 throw AgentTimelineControlOutcomeUnknown(command.commandId)
             }
         }.first()
     }
 
-    private suspend fun hasEffect(command: TurnControl, before: TimelineHead, head: TimelineHead): Boolean {
+    private fun hasEffect(
+        command: TurnControl,
+        before: TimelineHead,
+        head: TimelineHead,
+        snapshot: AgentSnapshotResult?,
+    ): Boolean {
         if (command is TurnControl.Revert) {
             return head.revertClock.value > before.revertClock.value &&
                 head.revertClock.value - before.revertClock.value == 1L && head.headIndex < command.untilExclusive
         }
-        if (head.revertClock != before.revertClock || head.headIndex <= before.headIndex) return false
-        val range = before.headIndex + 1..head.headIndex
-        return try {
-            when (command) {
-                is TurnControl.Compact -> storage.countCommitsIn(
-                    range, AgentCommitType.CompactionCheckpointTypes, head.revertClock,
-                ) > 0
-                is TurnControl.ClearPending -> (storage.getLastCommitsIn(
-                    range, AgentCommitType.UnstableTypes, limit = 1, expectedRevertClock = head.revertClock,
-                ).lastOrNull()?.commit as? UnstableSnapshot)?.events?.isEmpty() == true
-                else -> error("Not a timeline command.")
-            }
-        } catch (_: RevertClockMismatchException) {
-            // A newer head superseded this read; it cannot establish an effect in the old epoch.
-            false
+        if (snapshot == null || head.revertClock != before.revertClock ||
+            snapshot.head.revertClock != before.revertClock || snapshot.head.headIndex <= before.headIndex
+        ) return false
+        return when (command) {
+            is TurnControl.Compact -> snapshot.core.lastCompactionIndex?.let { it > before.headIndex } == true
+            is TurnControl.ClearPending -> snapshot.core.pending.isEmpty()
+            else -> error("Not a timeline command.")
         }
     }
 }

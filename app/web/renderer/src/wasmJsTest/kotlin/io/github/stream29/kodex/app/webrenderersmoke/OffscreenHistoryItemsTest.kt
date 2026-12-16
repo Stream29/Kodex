@@ -54,6 +54,7 @@ import io.github.stream29.kodex.app.ui.compose.LocalHistoryNestingDepth
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.*
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
@@ -895,7 +896,7 @@ val offscreenHistoryItemsTest by testSuite {
         )
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(4)),
+            AgentHistorySource(stored.historyProjection()),
             owner, MutableStateFlow(false),
         )
         var scene: OffscreenScene? = null
@@ -1128,7 +1129,7 @@ val offscreenHistoryItemsTest by testSuite {
 
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())),
+            AgentHistorySource(stored.historyProjection()),
             owner, MutableStateFlow(false),
         )
         val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()

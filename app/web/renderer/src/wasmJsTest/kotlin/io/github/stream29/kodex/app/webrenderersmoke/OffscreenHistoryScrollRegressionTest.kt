@@ -7,12 +7,14 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.WindowQuery
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
@@ -52,7 +54,7 @@ val offscreenHistoryScrollRegressionTest by testSuite {
             storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText(markdown))))
         }
 
-        withScrollHistory(storage) { model ->
+        withScrollHistory(storage.historyProjection()) { model ->
             val state = ComposeHistoryViewState()
             renderScrollHistory(model, state).use { scene ->
                 scene.settle("newest Markdown at the bottom") { scene.hasText(newer.last()) }
@@ -140,7 +142,7 @@ val offscreenHistoryScrollRegressionTest by testSuite {
     }
 
     test("an exact seek queued during the final newer read owns the resulting viewport") {
-        withDelayedNewerHistory { model, state, scene, storage, firstPage, finalPage, acknowledgments ->
+        withDelayedNewerHistory { model, state, scene, _, firstPage, finalPage, acknowledgments ->
             firstPage.release.complete(Unit)
             scene.settle("intermediate window published") { model.windowHead() == IntermediateWindowHead }
             scene.wheelToLoadedEnd(state, IntermediateWindowHead)
@@ -151,28 +153,28 @@ val offscreenHistoryScrollRegressionTest by testSuite {
             assertFalse(model.followsLatest.value)
 
             val destination = OlderWindowHead - 9
-            val afterSeek = storage.holdForwardPageAfter(destination)
             model.requestScrollToStorageIndex(destination)
             finalPage.release.complete(Unit)
-            scene.settle("seek destination measured while its own newer prefetch is held") {
-                afterSeek.entered.isCompleted && model.windowHead() == destination &&
+            scene.settle("seek destination measured inside its two-sided window") {
+                model.windowHead() == destination + AroundNewerSize &&
                     acknowledgments.size == 2 && model.pendingScrollEffect.value == null && scene.visibleEntry(destination)
             }
             assertFalse(scene.visibleEntry(IntermediateWindowHead))
             assertFalse(scene.visibleEntry(LatestHistoryIndex))
             assertFalse(model.followsLatest.value, "The wheel return from the old window cannot supersede the seek")
-            val target = assertIs<MessageHistoryItemViewModel>(model.historyItems.value.peek(0))
+            val target = assertIs<MessageHistoryItemViewModel>(model.historyItems.value.peek(AroundNewerSize))
             assertEquals(destination, target.index)
             assertSame(target, assertIs<HistoryScrollTarget.Item>(acknowledgments.last().target).item)
-            assertFalse(state.list.canScrollBackward, "The exact seek must reach the destination window's end")
+            assertTrue(state.list.canScrollBackward, "The seek preserves newer rows above the destination")
         }
     }
 }
 
 private const val HistoryViewportHeight = 300
 private const val LatestHistoryIndex = 640
-private const val IntermediateWindowHead = LatestHistoryIndex - 64
-private const val OlderWindowHead = IntermediateWindowHead - 64
+private const val IntermediateWindowHead = LatestHistoryIndex - HistoryPaging.PageSize
+private const val OlderWindowHead = IntermediateWindowHead - HistoryPaging.PageSize
+private const val AroundNewerSize = HistoryPaging.InitialLoadSize / 2
 
 private suspend fun withDelayedNewerHistory(
     block: suspend (
@@ -184,7 +186,7 @@ private suspend fun withDelayedNewerHistory(
     for (index in 1..LatestHistoryIndex) {
         stored.commit(StableUserMessage(listOf(ContentItem.InputText("Paging message $index"))))
     }
-    val storage = DelayedNewerStorage(stored)
+    val storage = DelayedNewerStorage(stored.historyProjection())
     val firstPage = storage.holdForwardPageAfter(OlderWindowHead)
     val finalPage = storage.holdForwardPageAfter(IntermediateWindowHead)
     withScrollHistory(storage) { model ->
@@ -199,12 +201,15 @@ private suspend fun withDelayedNewerHistory(
         val state = ComposeHistoryViewState()
         renderScrollHistory(observed, state).use { scene ->
             scene.settle("initial real Latest") { scene.visibleEntry(LatestHistoryIndex) }
-            model.requestScrollToStorageIndex(OlderWindowHead)
-            scene.settle("old seek applied and first forward read blocked") {
-                firstPage.entered.isCompleted && acknowledgments.size == 1 && scene.visibleEntry(OlderWindowHead)
+            val anchor = OlderWindowHead - AroundNewerSize
+            model.requestScrollToStorageIndex(anchor)
+            scene.settle("old seek applied") {
+                acknowledgments.size == 1 && scene.visibleEntry(anchor) && model.windowHead() == OlderWindowHead
             }
             val firstTarget = assertIs<HistoryScrollTarget.Item>(acknowledgments.single().target)
-            assertEquals(OlderWindowHead, assertIs<MessageHistoryItemViewModel>(firstTarget.item).index)
+            assertEquals(anchor, assertIs<MessageHistoryItemViewModel>(firstTarget.item).index)
+            scene.wheelToLoadedEnd(state, OlderWindowHead)
+            scene.settle("first forward read blocked") { firstPage.entered.isCompleted }
             assertEquals(AgentHistoryLoadState.LoadingNewer, model.loadState.value)
             assertTrue(model.historyItems.value.hasNewer)
             assertFalse(model.followsLatest.value)
@@ -218,34 +223,28 @@ private class PageGate {
     val release = CompletableDeferred<Unit>()
 }
 
-private class DelayedNewerStorage(private val stored: KodexAgentStorage) : KodexAgentStorage by stored {
+private class DelayedNewerStorage(private val stored: HistoryProjectionPort) : HistoryProjectionPort by stored {
     private val pages = mutableMapOf<Int, PageGate>()
 
-    fun holdForwardPageAfter(index: Int) = PageGate().also { pages[index + 1] = it }
+    fun holdForwardPageAfter(index: Int) = PageGate().also { pages[index] = it }
 
-    override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        // A seek probes for a single newer group before publishing its destination. Only gate
-        // the subsequent page read, not the probe or the exact index lookup.
-        if (range.last == LatestHistoryIndex && limit > 2 && types.containsAll(AgentCommitType.IndexTypes)) {
-            pages.remove(range.first)?.let { gate ->
+    override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+        val page = (query as? AgentHistoryQuery.Window)?.query
+        if (page is WindowQuery.Newer) {
+            pages.remove(page.afterExclusive)?.let { gate ->
                 gate.entered.complete(Unit)
                 gate.release.await()
             }
         }
-        return stored.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+        return stored.read(query)
     }
 }
 
-private suspend fun withScrollHistory(storage: KodexAgentStorage, block: suspend (AgentHistoryViewModel) -> Unit) {
+private suspend fun withScrollHistory(storage: HistoryProjectionPort, block: suspend (AgentHistoryViewModel) -> Unit) {
     val context = currentCoroutineContext()
     val owner = CoroutineScope(context + Job(context[Job]))
     val model = createAgentHistoryViewModel(
-        AgentHistorySource(storage, MutableStateFlow(storage.latestIndex())),
+        AgentHistorySource(storage),
         owner, MutableStateFlow(false),
     )
     try {

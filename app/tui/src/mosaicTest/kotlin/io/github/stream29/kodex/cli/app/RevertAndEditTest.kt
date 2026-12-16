@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -76,7 +75,6 @@ val revertAndEditTest by testSuite {
         try {
             val session = fixture.rpc.views.open(checkNotNull(seededRootAgentId))
             val other = fixture.persistedSession("other")
-            val binding = session.current()
             val seededHead = withContext(Dispatchers.Default) { fixture.rpc.agentBusiness.observeHead(session.agentId).first() }
             val userIndex = seededHead.headIndex
             assertEquals(1, userIndex)
@@ -95,7 +93,12 @@ val revertAndEditTest by testSuite {
             withContext(Dispatchers.Default) {
                 revertAndEdit(agent, userIndex, generation, text)
                 assertTrue(agent.head.value.revertClock != seededHead.revertClock)
-                assertEquals(0, binding.storage.countCommitsIn(userIndex..userIndex, AgentCommitType.IndexTypes))
+                assertEquals(0, agent.head.value.headIndex)
+                withTimeout(5.seconds) {
+                    agent.history.historyItems.first {
+                        it.generation == agent.head.value.revertClock.value && it.size == 0
+                    }
+                }
             }
             assertEquals(text, agent.composer.state.value.text)
             assertEquals(text.length, agent.composer.state.value.cursorOffset)

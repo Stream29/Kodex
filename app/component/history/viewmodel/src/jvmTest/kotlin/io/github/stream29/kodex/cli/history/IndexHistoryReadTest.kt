@@ -20,6 +20,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
+import io.github.stream29.kodex.agentstorage.contract.MessageSummary
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
+import io.github.stream29.kodex.agentstorage.contract.findTurnStartCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
@@ -44,31 +48,31 @@ val indexHistoryReadTest by testSuite {
         fun at(seconds: Long) = Instant.fromEpochSeconds(seconds)
         val note = storage.appendMessageCommit("opening", timestamp = at(10)).index
         val observed = CountingHistoryStorage(storage)
-        assertEquals(OpenMessageCommitSummary(note, 0, Duration.ZERO), observed.readHistoryPage(note, note).openMessageSummary)
+        assertEquals(MessageSummary(note, 0, Duration.ZERO), observed.olderWindow(note).openBoundary.openMessageSummary)
         assertEquals(0, observed.summarizeWorkIntervalsCalls)
 
         val first = storage.commit(historyWork(1), timestamp = at(12))
         storage.commit(StableRetry(1, "independent"), timestamp = at(13))
         val second = storage.commit(historyWork(2), timestamp = at(15))
-        val increment = assertNotNull(observed.readNewerHistoryPage(first, second, previousOpenMessage = note))
-        assertEquals(OpenMessageCommitSummary(note, 2, 5.seconds), increment.openMessageSummary)
+        val increment = observed.newerWindow(first, previousOpenMessage = note)
+        assertEquals(MessageSummary(note, 2, 5.seconds), increment.openBoundary.openMessageSummary)
         assertEquals(1, observed.summarizeWorkIntervalsCalls)
         assertEquals(listOf(WorkIntervalRange(note + 1, second)), observed.summaryBatches.single())
 
         val successor = storage.appendMessageCommit("successor", timestamp = at(16)).index
         val last = storage.commit(historyWork(3), timestamp = at(17))
-        val folded = assertNotNull(observed.readNewerHistoryPage(second, last, previousOpenMessage = note))
-        val sealed = folded.items.filterIsInstance<HistoryProjectionItem.MessageCommitGroup>().single()
+        val folded = observed.newerWindow(second, previousOpenMessage = note)
+        val sealed = folded.items.filterIsInstance<UnitRow.MessageGroup>().single()
         assertEquals(2, sealed.workItemCount)
         assertEquals(5.seconds, sealed.elapsed)
-        assertEquals(OpenMessageCommitSummary(successor, 1, 1.seconds), folded.openMessageSummary)
+        assertEquals(MessageSummary(successor, 1, 1.seconds), folded.openBoundary.openMessageSummary)
         assertEquals(2, observed.summarizeWorkIntervalsCalls)
         assertEquals(
             listOf(WorkIntervalRange(note + 1, successor - 1), WorkIntervalRange(successor + 1, last)),
             observed.summaryBatches.last(),
         )
         val end = storage.commit(historyAssistant("done"), timestamp = at(18))
-        assertNull(observed.readHistoryPage(end, end).openMessageSummary)
+        assertNull(observed.olderWindow(end).openBoundary.openMessageSummary)
         assertEquals(3, observed.summarizeWorkIntervalsCalls)
     }
 
@@ -83,33 +87,19 @@ val indexHistoryReadTest by testSuite {
         val error = storage.commit(StableRetry(2, "second retry"))
         val trailing = storage.commit(historyWork(3))
         val counted = CountingHistoryStorage(storage)
-        val full = counted.readHistoryPage(trailing, trailing)
+        val full = counted.olderWindow(trailing)
         assertEquals(listOf(trailing, error, last, empty, retry, first, leading), full.items.map { it.rowKey.commitIndex })
-        val group = assertIs<HistoryProjectionItem.MessageCommitGroup>(full.items[5])
+        val group = assertIs<UnitRow.MessageGroup>(full.items[5])
         assertEquals("first\nfull text", group.message)
-        assertEquals(action..retry, group.workIndexRange)
+        assertEquals(action..retry, group.workIndexRange?.toIntRange())
         assertEquals(1, group.workItemCount)
-        assertEquals(0, assertIs<HistoryProjectionItem.MessageCommitGroup>(full.items[3]).workItemCount)
-        assertIs<StableMessageCommit>(assertIs<HistoryProjectionItem.Stable>(full.items[2]).descriptor.event)
+        assertEquals(0, assertIs<UnitRow.MessageGroup>(full.items[3]).workItemCount)
+        assertIs<StableMessageCommit>(assertIs<UnitRow.Stable>(full.items[2]).row.commit)
         assertEquals(2, counted.workTimeline.valuesReturned)
         assertEquals(1, counted.summarizeWorkIntervalsCalls)
 
-        val backward = mutableListOf<HistoryProjectionItem>()
-        var cursor: Int? = trailing
-        while (cursor != null) {
-            val page = storage.readHistoryPage(cursor, trailing, size = 1)
-            backward += page.items
-            cursor = page.nextOlderIndex
-        }
-        assertEquals(full.items, backward)
-        val forward = mutableListOf<HistoryProjectionItem>()
-        var after = 0
-        while (true) {
-            val page = storage.readNewerHistoryChunk(after, trailing) ?: break
-            forward.addAll(0, page.items)
-            after = page.items.first().rowKey.commitIndex
-        }
-        assertEquals(full.items, forward)
+        assertEquals(full.items, storage.readBackward(trailing, size = 1))
+        assertEquals(full.items, storage.readForward(size = 1))
     }
 
     test("a sealing index emits a group even when only message commits are present") {
@@ -117,9 +107,9 @@ val indexHistoryReadTest by testSuite {
         val first = storage.appendMessageCommit("one").index
         val last = storage.appendMessageCommit("two").index
         val anchor = storage.commit(historyAssistant("done"))
-        val page = storage.readHistoryPage(anchor, anchor)
-        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items[1])
-        assertEquals(first..last, group.indexRange)
+        val page = storage.olderWindow(anchor)
+        val group = assertIs<UnitRow.WorkGroup>(page.items[1])
+        assertEquals(first..last, group.indexRange.toIntRange())
         assertEquals(anchor, group.anchorIndex)
         assertEquals(0, group.itemCount)
         assertEquals(2, group.messageCommitCount)
@@ -136,25 +126,9 @@ val indexHistoryReadTest by testSuite {
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.fromEpochSeconds(0))
             }
         }
-        val expected = storage.readAllHistory(2_100).items
-        val backward = mutableListOf<HistoryProjectionItem>()
-        var cursor: Int? = 2_100
-        while (cursor != null) {
-            val page = storage.readHistoryPage(cursor, 2_100)
-            backward += page.items
-            cursor = page.nextOlderIndex
-        }
-        assertEquals(expected, backward)
-
-        var forward = emptyList<HistoryProjectionItem>()
-        var after = 0
-        while (after < 2_100) {
-            val page = storage.readNewerHistoryPage(after, 2_100) ?: break
-            assertTrue(page.items.first().newestStorageIndex > after)
-            forward = page.items + forward.filter { it.newestStorageIndex < page.items.last().oldestStorageIndex }
-            after = page.items.first().newestStorageIndex
-        }
-        assertEquals(expected, forward)
+        val expected = storage.readBackward(2_100, size = 1)
+        assertEquals(expected, storage.readBackward(2_100, HistoryPaging.PageSize))
+        assertEquals(expected, storage.readForward(HistoryPaging.PageSize))
     }
 
     test("open work page batches payloads and timestamps without crossing its cursor") {
@@ -164,26 +138,27 @@ val indexHistoryReadTest by testSuite {
             mutable.commit(historyWork(index), Instant.fromEpochSeconds(index.toLong()))
         }
         val counted = CountingHistoryStorage(mutable)
-        val page = counted.readHistoryPage(fromInclusive = 200, snapshotIndex = 200)
+        val page = counted.olderWindow(200)
         assertEquals(HistoryPaging.PageSize, page.items.size)
-        assertEquals(200, page.items.first().newestStorageIndex)
-        assertEquals(137, page.items.last().oldestStorageIndex)
-        assertEquals(136, page.nextOlderIndex)
+        assertEquals(200, page.items.first().rowKey.commitIndex)
+        assertEquals(137, page.items.last().rowKey.commitIndex)
+        assertEquals(136, page.older.resumeIndex)
         assertEquals(HistoryPaging.PageSize + 1, counted.workTimeline.valuesReturned)
         assertEquals(1, counted.workTimeline.valueReads)
         assertEquals(0, counted.workTimeline.exactReads)
-        page.items.forEach { assertEquals(1.seconds, assertIs<HistoryProjectionItem.Stable>(it).descriptor.elapsed) }
+        page.items.forEach { assertEquals(1.seconds, assertIs<UnitRow.Stable>(it).elapsed) }
 
-        val newer = counted.readNewerHistoryPage(afterExclusive = 100, snapshotIndex = 200)!!
+        val newer = counted.newerWindow(100)
         assertEquals(HistoryPaging.PageSize, newer.items.size)
-        assertEquals(164, newer.items.first().newestStorageIndex)
-        assertEquals(101, newer.items.last().oldestStorageIndex)
+        assertEquals(164, newer.items.first().rowKey.commitIndex)
+        assertEquals(101, newer.items.last().rowKey.commitIndex)
         assertEquals(2, counted.workTimeline.valueReads)
 
-        val tail = counted.readNewerHistoryPage(afterExclusive = 180, snapshotIndex = 200)!!
+        val tail = counted.newerWindow(180)
         assertEquals(20, tail.items.size, "A short newer page must not reread the already loaded suffix.")
-        assertEquals(181, tail.items.last().oldestStorageIndex)
-        assertEquals(180, tail.nextOlderIndex)
+        assertEquals(181, tail.items.last().rowKey.commitIndex)
+        assertEquals(181, tail.scannedRange?.firstInclusive)
+        assertNull(tail.newer.resumeIndex)
     }
 
     test("a singleton sealed work interval is still one work group") {
@@ -192,13 +167,13 @@ val indexHistoryReadTest by testSuite {
         mutable.commit(historyWork(2))
         mutable.commit(historyAssistant("done"))
 
-        val page = mutable.readHistoryChunk(fromInclusive = 3)
+        val page = mutable.olderWindow(3, size = 1)
 
         assertEquals(2, page.items.size)
-        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items[1])
-        assertEquals(2..2, group.indexRange)
+        val group = assertIs<UnitRow.WorkGroup>(page.items[1])
+        assertEquals(2..2, group.indexRange.toIntRange())
         assertEquals(1, group.itemCount)
-        assertEquals(1, page.nextOlderIndex)
+        assertEquals(1, page.older.resumeIndex)
     }
 
     test("an anchor and its sealed work group are not split across pages") {
@@ -207,12 +182,12 @@ val indexHistoryReadTest by testSuite {
         mutable.commit(historyWork(2))
         mutable.commit(historyAssistant("done"))
 
-        val page = mutable.readHistoryChunk(fromInclusive = 3)
+        val page = mutable.olderWindow(3, size = 1)
 
         assertEquals(2, page.items.size)
-        assertIs<HistoryProjectionItem.Stable>(page.items[0])
-        assertIs<HistoryProjectionItem.WorkGroup>(page.items[1])
-        assertEquals(1, page.nextOlderIndex)
+        assertIs<UnitRow.Stable>(page.items[0])
+        assertIs<UnitRow.WorkGroup>(page.items[1])
+        assertEquals(1, page.older.resumeIndex)
     }
 
     test("compaction commit forms one index item outside the work group") {
@@ -223,27 +198,26 @@ val indexHistoryReadTest by testSuite {
         mutable.commit(historyAssistant("done"))
         val counted = CountingHistoryStorage(mutable)
 
-        val page = counted.readAllHistory(fromInclusive = 4)
+        val page = counted.olderWindow(4)
 
         assertEquals(4, page.items.size)
         assertEquals(
             listOf(4, 3, 2, 1),
             page.items.map { item ->
                 when (item) {
-                    is HistoryProjectionItem.Stable -> item.descriptor.index
-                    is HistoryProjectionItem.WorkGroup -> item.indexRange.last
-                    is HistoryProjectionItem.MessageCommitGroup -> item.key.commitIndex
+                    is UnitRow.Stable -> item.row.index
+                    is UnitRow.WorkGroup -> item.indexRange.lastInclusive
+                    is UnitRow.MessageGroup -> item.key.commitIndex
                 }
             },
         )
-        assertEquals(3..3, assertIs<HistoryProjectionItem.WorkGroup>(page.items[1]).indexRange)
+        assertEquals(3..3, assertIs<UnitRow.WorkGroup>(page.items[1]).indexRange.toIntRange())
         assertEquals(
             HistoryItemKind.ContextCompaction,
-            assertIs<HistoryProjectionItem.Stable>(page.items[2]).descriptor.kind,
+            assertIs<UnitRow.Stable>(page.items[2]).descriptor().kind,
         )
         assertEquals(0, counted.workTimeline.valuesReturned)
-        // Each anchor checks its own index too: the compaction group may also contain Work.
-        assertEquals(3, counted.summarizeWorkIntervalsCalls)
+        assertEquals(3, counted.summaryBatches.single().size)
     }
 
     test("one sealed work interval is one top-level item without payload reads") {
@@ -258,19 +232,19 @@ val indexHistoryReadTest by testSuite {
 
         val counted = CountingHistoryStorage(mutable)
         val started = TimeSource.Monotonic.markNow()
-        val page = counted.readAllHistory(fromInclusive = finalIndex)
+        val page = counted.olderWindow(finalIndex)
         val elapsed = started.elapsedNow()
 
         assertEquals(3, page.items.size)
-        assertEquals(null, page.nextOlderIndex)
-        assertIs<HistoryProjectionItem.Stable>(page.items[0])
-        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items[1])
-        assertEquals(2..(workCount + 1), group.indexRange)
+        assertNull(page.older.resumeIndex)
+        assertIs<UnitRow.Stable>(page.items[0])
+        val group = assertIs<UnitRow.WorkGroup>(page.items[1])
+        assertEquals(2..(workCount + 1), group.indexRange.toIntRange())
         assertEquals(workCount, group.itemCount)
-        assertIs<HistoryProjectionItem.Stable>(page.items[2])
+        assertIs<UnitRow.Stable>(page.items[2])
         assertEquals(0, counted.workTimeline.exactReads)
         assertEquals(0, counted.workTimeline.valuesReturned)
-        assertEquals(2, counted.summarizeWorkIntervalsCalls)
+        assertEquals(2, counted.summaryBatches.single().size)
         assertTrue(
             elapsed < 5.seconds,
             "Index-only projection of $workCount work items took $elapsed.",
@@ -287,11 +261,11 @@ val indexHistoryReadTest by testSuite {
         }
         val counted = CountingHistoryStorage(mutable)
 
-        val page = counted.readHistoryChunk(fromInclusive = workCount + 1)
+        val page = counted.olderWindow(workCount + 1, size = 1)
 
         assertEquals(1, page.items.size)
-        assertNotNull(page.nextOlderIndex)
-        assertTrue(page.items.all { item -> item is HistoryProjectionItem.Stable })
+        assertNotNull(page.older.resumeIndex)
+        assertTrue(page.items.all { item -> item is UnitRow.Stable })
         assertEquals(0, counted.workTimeline.exactReads)
         assertEquals(2, counted.workTimeline.valuesReturned)
     }
@@ -304,14 +278,14 @@ val indexHistoryReadTest by testSuite {
         }
         val counted = CountingHistoryStorage(mutable)
 
-        val page = counted.readHistoryChunk(fromInclusive = 10_000)
+        val page = counted.olderWindow(10_000, size = 1)
 
         assertEquals(1, page.items.size)
         assertEquals(
             10_000,
-            assertIs<HistoryProjectionItem.Stable>(page.items.first()).descriptor.index,
+            assertIs<UnitRow.Stable>(page.items.first()).row.index,
         )
-        assertEquals(9_999, page.nextOlderIndex)
+        assertEquals(9_999, page.older.resumeIndex)
         assertTrue(counted.indexTimeline.exactReads <= 2)
         assertEquals(0, counted.workTimeline.valuesReturned)
     }
@@ -328,22 +302,17 @@ val indexHistoryReadTest by testSuite {
         val counted = CountingHistoryStorage(mutable)
 
         val started = TimeSource.Monotonic.markNow()
-        val chunk = assertNotNull(
-            counted.readNewerHistoryChunk(
-                afterExclusive = 1,
-                snapshotIndex = finalIndex,
-            ),
-        )
+        val chunk = counted.newerWindow(1, size = 1)
         val elapsed = started.elapsedNow()
 
         assertEquals(2, chunk.items.size)
         assertEquals(
             finalIndex,
-            assertIs<HistoryProjectionItem.Stable>(chunk.items[0]).descriptor.index,
+            assertIs<UnitRow.Stable>(chunk.items[0]).row.index,
         )
         assertEquals(
             2..(workCount + 1),
-            assertIs<HistoryProjectionItem.WorkGroup>(chunk.items[1]).indexRange,
+            assertIs<UnitRow.WorkGroup>(chunk.items[1]).indexRange.toIntRange(),
         )
         assertEquals(0, counted.workTimeline.exactReads)
         assertEquals(0, counted.workTimeline.valuesReturned)
@@ -366,13 +335,13 @@ val indexHistoryReadTest by testSuite {
         val latest = mutable.latestIndex()
 
         val backwardCounted = CountingHistoryStorage(mutable)
-        val backwardPage = backwardCounted.readHistoryPage(fromInclusive = latest, snapshotIndex = latest, size = 192)
+        val backwardPage = backwardCounted.olderWindow(latest, HistoryPaging.InitialLoadSize)
         assertEquals(60, backwardPage.items.size)
         assertEquals(1, backwardCounted.summarizeWorkIntervalsCalls)
         assertEquals(0, backwardCounted.workTimeline.valueReads)
 
         val forwardCounted = CountingHistoryStorage(mutable)
-        val forwardPage = assertNotNull(forwardCounted.readNewerHistoryPage(afterExclusive = 0, snapshotIndex = latest))
+        val forwardPage = forwardCounted.newerWindow(0)
         assertEquals(60, forwardPage.items.size)
         assertEquals(1, forwardCounted.summarizeWorkIntervalsCalls)
         assertEquals(0, forwardCounted.workTimeline.valueReads)
@@ -386,28 +355,36 @@ val indexHistoryReadTest by testSuite {
         mutable.commit(historyUser("completed turn user"), t0 + 50.seconds)
         mutable.commit(historyAssistant("done"), t0 + 65.seconds)
 
-        val page = mutable.readHistoryPage(fromInclusive = 4, snapshotIndex = 4)
-        val finalItem = assertIs<HistoryProjectionItem.Stable>(page.items.first())
-        assertEquals(15.seconds, finalItem.descriptor.turnDuration)
-
-        val resolver = HistoryTurnDurationResolver(mutable)
-        assertEquals(15.seconds, resolver.finalDuration(finalIndex = 4, finalCreatedAt = t0 + 65.seconds))
-        assertEquals(t0 + 50.seconds, resolver.activeTurnStartTimestamp(atIndex = 3))
-        assertEquals(null, resolver.activeTurnStartTimestamp(atIndex = 2))
+        val page = mutable.olderWindow(4)
+        assertEquals(15.seconds, assertIs<UnitRow.Stable>(page.items.first()).turnDuration)
+        val clock = mutable.currentHead().revertClock
+        assertEquals(t0 + 50.seconds, mutable.findTurnStartCommit(3, clock)?.createdAt)
+        assertNull(mutable.findTurnStartCommit(2, clock))
     }
 }
 
-private suspend fun KodexAgentStorage.readAllHistory(
-    fromInclusive: Int,
-): LoadedHistoryChunk {
-    val items = mutableListOf<HistoryProjectionItem>()
-    var nextIndex: Int? = fromInclusive
-    while (nextIndex != null) {
-        val chunk = readHistoryChunk(nextIndex)
-        items += chunk.items
-        nextIndex = chunk.nextOlderIndex
+private suspend fun KodexAgentStorage.readBackward(from: Int, size: Int): List<UnitRow> {
+    val items = mutableListOf<UnitRow>()
+    var before = from
+    while (true) {
+        val page = olderWindow(before, size)
+        items += page.items
+        val next = page.older.resumeIndex ?: return items
+        assertTrue(next < before)
+        before = next
     }
-    return LoadedHistoryChunk(items, null)
+}
+
+private suspend fun KodexAgentStorage.readForward(size: Int): List<UnitRow> {
+    val items = mutableListOf<UnitRow>()
+    var after = 0
+    while (true) {
+        val page = newerWindow(after, size)
+        items.addAll(0, page.items)
+        val next = page.newer.resumeIndex ?: return items
+        assertTrue(next > after)
+        after = next
+    }
 }
 
 private class CountingHistoryTimeline {

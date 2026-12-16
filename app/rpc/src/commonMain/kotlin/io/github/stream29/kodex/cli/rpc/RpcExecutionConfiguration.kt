@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -77,27 +76,21 @@ internal suspend fun BuiltInSessionCore.switchExecution(
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
             runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent))
         }, extraObservation = acpConfigOptions.takeIf { liveOption != null }) { before, now, _ ->
-            if (now.headIndex > before.headIndex) {
-                val range = (before.headIndex + 1)..now.headIndex
-                val row = storage.getLastCommitsIn(range, AgentCommitType.SettingsTypes, 1, now.revertClock).lastOrNull()
-                val observed = row?.commit as? KodexAgentSettings
-                val matches = observed?.matchesExecution(intent, validateDirectory) {
-                    (storage.getLastCommitsIn(
-                        0 until row.index, AgentCommitType.SettingsTypes, 1, now.revertClock,
-                    ).lastOrNull()?.commit as? KodexAgentSettings)?.cwd
-                }
-                if (observed != null && matches == true) {
-                    applied = ReconfigureAgentExecutionResult.Updated(
-                        row.index, observed.cwd, observed.runner,
-                        storage.countCommitsIn(range, AgentCommitType.CompactionCheckpointTypes, now.revertClock) > 0,
-                    )
-                    return@observeCommand true
-                }
+            val view = publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }?.core
+                ?: return@observeCommand false
+            val observed = view.settings
+            if (view.settingsCommitIndex > before.headIndex &&
+                observed.matchesExecution(intent, validateDirectory, view.previousSettingsCwd)
+            ) {
+                applied = ReconfigureAgentExecutionResult.Updated(
+                    view.settingsCommitIndex, observed.cwd, observed.runner,
+                    view.lastCompactionIndex?.let { it > before.headIndex } == true,
+                )
+                return@observeCommand true
             }
             if (liveOption != null && acpConfigOptions.value != optionsBefore &&
                 acpConfigOptions.value.any { it.id == liveOption.id && it.currentValue == liveOption.value }
             ) {
-                val observed = settings.value
                 applied = ReconfigureAgentExecutionResult.Updated(now.headIndex, observed.cwd, observed.runner)
                 true
             } else false
@@ -131,7 +124,7 @@ internal fun ExecutionConfigurationIntent.acpOverrideChanges(): Map<String, Stri
 private suspend fun KodexAgentSettings.matchesExecution(
     intent: ExecutionConfigurationIntent,
     validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
-    previousCwd: suspend () -> AgentCwd?,
+    previousCwd: AgentCwd?,
 ): Boolean {
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
@@ -161,13 +154,13 @@ private suspend fun KodexAgentSettings.matchesExecution(
     }
     return when (intent) {
         is ExecutionConfigurationIntent.Target -> matchesRunner(intent.runner) &&
-            (cwd == intent.cwd || previousCwd()?.let { matchesDirectory(intent.cwd, it) } == true)
+            (cwd == intent.cwd || previousCwd?.let { matchesDirectory(intent.cwd, it) } == true)
         is Patch.WorkingDirectory -> {
-            val base = previousCwd() ?: return false
+            val base = previousCwd ?: return false
             matchesDirectory(base.copy(path = intent.value), base)
         }
         is Patch.Workspace -> {
-            val base = previousCwd() ?: return false
+            val base = previousCwd ?: return false
             (acp == null || base.environmentId == intent.cwd.environmentId) && matchesDirectory(intent.cwd, base)
         }
         is Patch.Runner -> matchesRunner(intent.value)
@@ -178,7 +171,7 @@ private suspend fun KodexAgentSettings.matchesExecution(
                 (intent.model == null || selected.model == intent.model) &&
                 (intent.reasoningEffort == null || selected.reasoningEffort == intent.reasoningEffort) &&
                 (intent.serviceTier == null || selected.serviceTier == intent.serviceTier) &&
-                (requestedCwd == null || cwd == requestedCwd || previousCwd()?.let { matchesDirectory(requestedCwd, it) } == true)
+                (requestedCwd == null || cwd == requestedCwd || previousCwd?.let { matchesDirectory(requestedCwd, it) } == true)
         }
         is Patch.Model -> responses?.providerConfig?.model == intent.value
         is Patch.Provider -> responses != null && (intent.value == null || responses.providerConfig.providerId == intent.value)

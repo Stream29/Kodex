@@ -3,7 +3,9 @@ package io.github.stream29.kodex.app.test
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -56,11 +58,10 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 agent.turnState.first { it == TurnState.NotActive }
 
                 val head = services.agent.observeHead(persisted.agentId).first()
-                val nonce = head.revertClock.value
-                val latest = head.headIndex
-                val firstUser = services.agent.getFirstCommitsIn(
-                    persisted.agentId, nonce, 0, latest, setOf(AgentCommitType.UserMessage), limit = 1,
-                ).single()
+                val page = assertIs<AgentHistoryResult.IndexPage>(
+                    services.agent.history(persisted.agentId, AgentHistoryQuery.IndexPage(head, Span(0, head.headIndex), null)),
+                )
+                val firstUser = page.commits.single { it.commit is StableUserMessage }
                 assertEquals(
                     StableUserMessage(listOf(ContentItem.InputText("hello from frontend fixture"))),
                     firstUser.commit,

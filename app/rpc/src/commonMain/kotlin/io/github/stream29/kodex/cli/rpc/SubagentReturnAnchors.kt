@@ -1,110 +1,103 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
+import io.github.stream29.kodex.agentstorage.contract.ChildMatch
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.Row
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 
 internal sealed interface SubagentReturnAnchorResult {
-    data class Found(val index: Int, val revertClock: RevertClock) : SubagentReturnAnchorResult
-    data object Missing : SubagentReturnAnchorResult
+    data class Found(val index: Int, val revertClock: RevertClock, val ordinal: Int) : SubagentReturnAnchorResult
+    data class Missing(val checkedThrough: Int) : SubagentReturnAnchorResult
     data object Invalidated : SubagentReturnAnchorResult
     data class ReadFailed(val cause: Throwable) : SubagentReturnAnchorResult
 }
 
-/** Resolves a record on the supplied parent only. The caller revalidates the binding and clock before scrolling. */
+/** Every continuation belongs to the same parent, clock and upper boundary. */
 internal suspend fun findSubagentReturnAnchor(
-    storage: KodexAgentStorage, head: StateFlow<TimelineHead>, childAgentId: AgentId, type: AgentCommitType,
-    range: IntRange = 0..Int.MAX_VALUE,
+    projection: HistoryProjectionPort, childAgentId: AgentId, event: ChildKind,
+    atHead: TimelineHead = projection.currentHead(), afterExclusive: Int = -1,
     isBound: () -> Boolean,
 ): SubagentReturnAnchorResult {
-    require(type == AgentCommitType.EventSubagentCreated || type == AgentCommitType.EventSubagentCompleted)
-    val position = head.value
-    val clock = position.revertClock
-    suspend fun isCurrent(): Boolean {
+    suspend fun current(): Boolean {
         currentCoroutineContext().ensureActive()
-        return isBound() && head.value.revertClock == clock
+        return isBound() && projection.currentHead().revertClock == atHead.revertClock
     }
-
-    return try {
-        if (!isCurrent()) return SubagentReturnAnchorResult.Invalidated
-        val types = setOf(type)
-        var last = minOf(position.headIndex, range.last)
-        while (last >= range.first) {
-            val page = storage.getLastCommitsIn(range.first..last, types, AnchorPageSize, clock)
-            if (!isCurrent()) return SubagentReturnAnchorResult.Invalidated
-            if (page.isEmpty()) break
-            val match = page.lastOrNull { row ->
-                when (val commit = row.commit) {
-                    is StableSubagentCreatedEvent -> type == AgentCommitType.EventSubagentCreated && commit.childAgentId == childAgentId
-                    is StableSubagentCompletedEvent -> type == AgentCommitType.EventSubagentCompleted && commit.childAgentId == childAgentId
-                    else -> false
+    try {
+        if (!current()) return SubagentReturnAnchorResult.Invalidated
+        if (atHead.headIndex <= afterExclusive) return SubagentReturnAnchorResult.Missing(afterExclusive)
+        var before: Row? = null
+        while (true) {
+            val result = projection.read(
+                AgentHistoryQuery.ChildEvent(atHead, childAgentId, event, afterExclusive, before),
+            ) as AgentHistoryResult.ChildEvent
+            if (!current()) return SubagentReturnAnchorResult.Invalidated
+            check(result.head == atHead) { "Child event returned a different history boundary." }
+            val last = before?.commitIndex?.minus(1) ?: atHead.headIndex
+            when (val match = result.match) {
+                is ChildMatch.Matched -> return SubagentReturnAnchorResult.Found(
+                    match.row.index, atHead.revertClock, match.row.ordinal,
+                )
+                is ChildMatch.ScanBudgetReached -> {
+                    check(match.resumeCursor > afterExclusive && match.resumeCursor <= last &&
+                        result.checkedThrough == afterExclusive) { "Invalid child event continuation." }
+                    before = Row(match.resumeCursor, 0)
+                }
+                ChildMatch.NotFound -> {
+                    check(result.checkedThrough == last) { "Incomplete child event prefix." }
+                    // Exhausting the prefix also closes every already checked suffix.
+                    return SubagentReturnAnchorResult.Missing(atHead.headIndex)
                 }
             }
-            if (match != null) return SubagentReturnAnchorResult.Found(match.index, clock)
-            if (page.asSequence().map { it.index }.distinct().count() < AnchorPageSize) break
-            val oldest = page.first().index
-            check(oldest in range.first..last) { "The parent history page did not advance." }
-            last = oldest - 1
         }
-        SubagentReturnAnchorResult.Missing
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: RevertClockMismatchException) {
-        SubagentReturnAnchorResult.Invalidated
-    } catch (_: CacheNonceMismatch) {
-        // Some transports still map the wire mismatch to the old exception.
-        SubagentReturnAnchorResult.Invalidated
+        return SubagentReturnAnchorResult.Invalidated
     } catch (_: AgentNotFound) {
-        SubagentReturnAnchorResult.Invalidated
+        return SubagentReturnAnchorResult.Invalidated
     } catch (failure: Throwable) {
-        // Native kRPC can carry an untyped remote failure as a bare Throwable.
         if (failure is Error) throw failure
-        if (!isCurrent()) SubagentReturnAnchorResult.Invalidated else SubagentReturnAnchorResult.ReadFailed(failure)
+        return if (!current()) SubagentReturnAnchorResult.Invalidated else SubagentReturnAnchorResult.ReadFailed(failure)
     }
 }
 
-internal fun KodexAgentStorage.observeSubagentCompletionAnchor(
-    head: StateFlow<TimelineHead>, childAgentId: AgentId, isBound: () -> Boolean,
+internal fun HistoryProjectionPort.observeSubagentCompletionAnchor(
+    childAgentId: AgentId, isBound: () -> Boolean,
 ): Flow<Boolean> = flow {
     var observedClock: RevertClock? = null
     var checkedThrough = -1
     var found = false
-    head.collect { (clock, latest) ->
-        if (clock != observedClock) {
-            observedClock = clock
+    head.collect { position ->
+        if (position.revertClock != observedClock) {
+            observedClock = position.revertClock
             checkedThrough = -1
             found = false
             emit(false)
         }
-        if (!found && latest > checkedThrough) {
+        if (!found && position.headIndex > checkedThrough) {
             when (val result = findSubagentReturnAnchor(
-                this@observeSubagentCompletionAnchor, head, childAgentId, AgentCommitType.EventSubagentCompleted,
-                range = (checkedThrough + 1)..latest,
-                isBound = { head.value.revertClock == clock && isBound() },
+                this@observeSubagentCompletionAnchor, childAgentId, ChildKind.Completion, position, checkedThrough, isBound,
             )) {
                 is SubagentReturnAnchorResult.Found -> {
-                    found = result.revertClock == head.value.revertClock && isBound()
+                    found = result.revertClock == currentHead().revertClock && isBound()
                     emit(found)
                 }
-                SubagentReturnAnchorResult.Missing -> checkedThrough = latest
+                is SubagentReturnAnchorResult.Missing -> checkedThrough = result.checkedThrough
                 else -> Unit
             }
         }
     }
 }.distinctUntilChanged()
-
-private const val AnchorPageSize = 64

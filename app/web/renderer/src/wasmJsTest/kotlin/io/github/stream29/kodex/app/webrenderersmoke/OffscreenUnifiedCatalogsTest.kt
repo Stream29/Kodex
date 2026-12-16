@@ -475,28 +475,7 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     private val nonce = MutableStateFlow(1L)
     fun bumpNonce() { nonce.value += 1 }
     override fun unifiedSessionCatalogNonce() = nonce
-    override suspend fun listSessionGroups() = entries.groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
-        UnifiedSessionGroupSummary(
-            environmentId = key.first,
-            cwd = key.second,
-            partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, partition) ->
-                UnifiedSessionGroupPartition(
-                    hasRunning = partition.any { it.running },
-                    hasError = partition.any { it.hasError },
-                    latestUpdatedAt = partition.mapNotNull { it.updatedAt }.maxOrNull(),
-                )
-            },
-        )
-    }
-
-    override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-        val matching = entries.filter {
-            it.environmentId == query.environmentId && it.cwd == query.cwd &&
-                isVisible(it.lifecycle.kind, query.includeArchived, query.includeScheduled)
-        }
-        val visible = matching.take(query.limit ?: 5)
-        return UnifiedSessionGroupPage(query.environmentId, visible, matching.size - visible.size)
-    }
+    override suspend fun readCatalog(query: CatalogReadQuery) = query.project(entries)
 
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         val matching = entries.filter { isVisible(it.lifecycle.kind, query.includeArchived, query.includeScheduled) }

@@ -3,10 +3,11 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -108,11 +109,10 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertTrue(a.requestUserInput.updateFreeForm(pending.askId, "q", "Only A"))
                 val edited = assertIs<RequestUserInputState.Pending>(a.requestUserInput.state.value)
                 a.requestUserInput.submit(edited.askId, edited.revision)
-                a.head.first { position -> a.binding.storage.getAskUsersAt(position.headIndex).single().answer != null }
+                a.binding.publishedCore.first { it?.core?.ask?.entries?.singleOrNull()?.answer != null }
                 a.requestUserInput.state.first { it == RequestUserInputState.Idle }
-                val bStorage = b.binding.storage
-                assertNull(bStorage.getAskUsersAt(b.head.value.headIndex).single().answer)
                 val pendingB = b.requestUserInput.state.filterIsInstance<RequestUserInputState.Pending>().first()
+                assertNull(checkNotNull(b.binding.publishedCore.value?.core?.ask).entries.single().answer)
                 assertTrue(b.requestUserInput.updateFreeForm(pendingB.askId, "q", "Only B"))
                 val editedB = assertIs<RequestUserInputState.Pending>(b.requestUserInput.state.value)
                 b.requestUserInput.submit(editedB.askId, editedB.revision)
@@ -137,16 +137,16 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 sent.await()
                 assertEquals("", a.composer.state.value.text)
                 a.head.first { position ->
-                    a.binding.storage.getLastCommitsIn(
-                        0..position.headIndex, setOf(AgentCommitType.UserMessage), 1, position.revertClock,
-                    )
+                    val query = AgentHistoryQuery.IndexPage(position, Span(0, position.headIndex), null)
+                    assertIs<AgentHistoryResult.IndexPage>(a.binding.projection.read(query)).commits
                         .any { (it.commit as? StableUserMessage)?.content == listOf(ContentItem.InputText("send to A")) }
                 }
                 assertEquals("keep B", b.composer.state.value.text)
                 assertEquals("keep root", rootAgent.composer.state.value.text)
-                val bNonce = services.runtime.getCacheNonce(bid)
-                assertTrue(services.runtime.getFirstCommitsIn(bid, bNonce, 0, Int.MAX_VALUE, setOf(AgentCommitType.UserMessage))
-                    .none { it.commit.toString().contains("send to A") })
+                val bHead = b.binding.head.value
+                val query = AgentHistoryQuery.IndexPage(bHead, Span(0, bHead.headIndex), null)
+                assertTrue(assertIs<AgentHistoryResult.IndexPage>(b.binding.projection.read(query)).commits
+                    .none { (it.commit as? StableUserMessage)?.content == listOf(ContentItem.InputText("send to A")) })
                 val snapshot = settings.state.value as? SessionSettingsDataState.Available
                 if (snapshot != null) {
                     assertIs<ReconfigureAgentExecutionResult.Rejected>(
@@ -162,12 +162,11 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals(cwdA, a.settings.value.cwd.path)
                 services.runtime.cancelRunningTurn(aid)
                 a.turnState.first { it == TurnState.NotActive }
-                val nonce = services.runtime.getCacheNonce(aid)
-                val aTail = services.runtime.getLatestIndex(aid)
-                val bTail = services.runtime.getLatestIndex(bid)
-                a.revertHistory(aTail - 1, nonce)
-                assertTrue(services.runtime.getLatestIndex(aid) < aTail)
-                assertEquals(bTail, services.runtime.getLatestIndex(bid))
+                val before = a.binding.head.value
+                val other = b.binding.head.value
+                a.revertHistory(before.headIndex - 1, before.revertClock.value)
+                assertTrue(a.binding.head.first { it.revertClock != before.revertClock }.headIndex < before.headIndex)
+                assertEquals(other, b.binding.head.value)
                 services.runtime.completeAgent(aid)
                 a.binding.submit(listOf(ContentItem.InputText("Follow-up after completion.")))
                 a.turnState.first { it is TurnState.Active }

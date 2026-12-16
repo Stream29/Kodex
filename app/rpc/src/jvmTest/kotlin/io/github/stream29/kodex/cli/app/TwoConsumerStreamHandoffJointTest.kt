@@ -6,7 +6,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.cli.rpc.RpcProjectionFixture
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -55,7 +55,6 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Statel
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport.Response
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
@@ -399,7 +398,7 @@ private class HandoffBackend {
         respond(side, request.target, request.method.name, request.requestId, request.body.orEmpty())
     })
 
-    private fun respond(side: String, target: String, method: String, requestId: String, body: String): Response {
+    private suspend fun respond(side: String, target: String, method: String, requestId: String, body: String): Response {
         fun <T> json(route: BusinessHttpRoute<*, *, T>, value: T) =
             Response(200, BusinessJsonContentType, requestId, flowOf(route.encodeValue(value).encodeToByteArray()))
         fun <T> sse(route: BusinessHttpRoute<*, *, T>, values: Flow<T>) =
@@ -409,8 +408,7 @@ private class HandoffBackend {
                     emit(BusinessSse.frame(checkNotNull(route.response.event), route.responseSerializer, it).encodeToByteArray())
                 }
             })
-        fun commits(from: Int, through: Int, types: Set<AgentCommitType>) =
-            timeline.value.commits.filter { it.index in from..through && it.commit.commitType in types }
+        fun projection() = timeline.value.let { RpcProjectionFixture(agentId, it.head, it.commits) }
         fun <B, R> BusinessHttpRoute<*, B, R>.decode() = BusinessJson.decode(checkNotNull(requestSerializer), body)
         fun BusinessHttpRoute<*, *, *>.path() = pathTemplate.replace("{agentId}", agentId.value.toString())
         val path = target.substringBefore('?')
@@ -424,20 +422,8 @@ private class HandoffBackend {
                 assertTrue(attempts.getValue(side).trySend(attempt).isSuccess)
                 sse(Stateless.streamingContent, flow { for (frame in attempt.frames) emit(frame) })
             }
-            Stateless.stateAt.path() -> json(Stateless.stateAt, AgentStateSnapshot.AssistantFinal)
-            Agent.countCommitsIn.path() -> {
-                val req = Agent.countCommitsIn.decode()
-                json(Agent.countCommitsIn, commits(req.fromInclusive, req.toInclusive, req.types).size)
-            }
-            Agent.getFirstCommitsIn.path(), Agent.getLastCommitsIn.path() -> {
-                val first = path == Agent.getFirstCommitsIn.path()
-                val route = if (first) Agent.getFirstCommitsIn else Agent.getLastCommitsIn
-                val req = route.decode()
-                json(route, commits(req.fromInclusive, req.toInclusive, req.types).let {
-                    if (first) it.take(req.limit) else it.takeLast(req.limit)
-                })
-            }
-            Agent.summarizeWorkIntervals.path() -> json(Agent.summarizeWorkIntervals, emptyList())
+            Agent.snapshot.path() -> json(Agent.snapshot, projection().snapshot(Agent.snapshot.decode()))
+            Agent.history.path() -> json(Agent.history, projection().history(Agent.history.decode()))
             Global.listEnvironmentTerminalsFlow.path() -> sse(Global.listEnvironmentTerminalsFlow, flow {
                 emit(emptyList())
                 awaitCancellation()
@@ -475,9 +461,11 @@ private class HandoffBackend {
                 val headers = exchange.requestHeaders
                 val side = headers.getFirst("Authorization").removePrefix("Bearer ")
                 val requestId = headers.getFirst("X-Request-Id")
-                val response = respond(side, exchange.requestURI.toString(), exchange.requestMethod, requestId,
-                    exchange.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() },
-                )
+                val response = runBlocking(handlers) {
+                    respond(side, exchange.requestURI.toString(), exchange.requestMethod, requestId,
+                        exchange.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() },
+                    )
+                }
                 exchange.responseHeaders.set("Content-Type", response.contentType)
                 exchange.responseHeaders.set("X-Request-Id", response.requestId)
                 // Closing a scripted SSE attempt also closes its underlying connection.

@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.history.testing.historyProjection
+
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -373,11 +375,9 @@ val offscreenHistoryIndexTest by testSuite {
             }
         }
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
+        val indexProjection = stored.historyProjection()
         val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
-            override val storage = stored
-            override val latestIndex = MutableStateFlow(8)
-            override val cacheNonce = null
-            override val externalWrite = MutableStateFlow(false)
+            override val projection = indexProjection
             override fun requestScrollToStorageIndex(index: Int) = Unit
         }, owner)
         var left by mutableStateOf(true)

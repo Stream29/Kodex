@@ -9,7 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.first
@@ -39,7 +39,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val revision = draft.composer.update("first message")
                 val view = assertNotNull(draft.submit(revision, views::open))
                 val binding = view.current()
-                binding.state.first { it == AgentStateValue.AssistantMessage }
+                binding.state.first { it == AgentStateSnapshot.AssistantFinal }
                 binding.running.first { !it }
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)
                 assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
@@ -87,7 +87,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 agent.composer.submit(agent.composer.update("test response"))
                 started.await()
                 finish.complete(Unit)
-                binding.state.first { it == AgentStateValue.AssistantMessage }
+                binding.state.first { it == AgentStateSnapshot.AssistantFinal }
                 binding.running.first { !it }
                 agent.updateServiceTier(ServiceTier.Default)
                 binding.settings.first { it.responses().providerConfig.serviceTier == ServiceTier.Default }
@@ -164,7 +164,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val binding = view.current()
                 val agent = requireNotNull(view.agent.value)
                 agent.composer.submit(agent.composer.update("test response"))
-                binding.state.first { it == AgentStateValue.AssistantMessage }
+                binding.state.first { it == AgentStateSnapshot.AssistantFinal }
                 binding.running.first { !it }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)

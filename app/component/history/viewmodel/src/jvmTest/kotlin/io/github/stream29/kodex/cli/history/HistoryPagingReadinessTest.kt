@@ -4,10 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -37,18 +35,16 @@ val historyPagingReadinessTest by testSuite {
             repeat(300) { storage.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }
             val outage = IllegalStateException("HTTP 503 reading history")
             val failOnce = MutableStateFlow(true)
-            val readStorage = object : KodexAgentStorage by storage {
-                override suspend fun getLastCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    if (AgentCommitType.UserMessage in types && failOnce.compareAndSet(true, false)) throw outage
-                    return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
+            val readPort = object : HistoryProjectionPort by storage.projection {
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+                    if (query is AgentHistoryQuery.Window && failOnce.compareAndSet(true, false)) throw outage
+                    return storage.projection.read(query)
                 }
             }
             val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
             val model = createAgentHistoryViewModel(
                 AgentHistorySource(
-                    readStorage, storage.latestIndexFlow, head = storage.head,
+                    readPort,
                     coreReady = MutableStateFlow(true), recoverySignal = MutableStateFlow(0L),
                     isRetryableFailure = { it.message == outage.message },
                 ),
@@ -104,7 +100,7 @@ val historyPagingReadinessTest by testSuite {
                                 model.requestScrollToStorageIndex(1)
                                 model.historyItems.first { window ->
                                     window.size > 0 && window.hasNewer &&
-                                        (window.peek(0) as MessageHistoryItemViewModel).index == 1
+                                        (window.peek(window.size - 1) as MessageHistoryItemViewModel).index == 1
                                 }
                                 model.loadState.first { it == AgentHistoryLoadState.Ready }
                             }

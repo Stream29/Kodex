@@ -410,8 +410,14 @@ private class GroupingReads(
     val taskQueries = mutableListOf<UnifiedTasksQuery>()
 
     override fun unifiedSessionCatalogNonce(): Flow<Long> = customNonceFlow ?: signal
-    override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> = summaries
-    override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+    override suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult = when (query) {
+        is CatalogReadQuery.View -> CatalogReadResult.View(summaries, query.expandedLimits(summaries).map { (key, limit) ->
+            Page(key, page(UnifiedSessionGroupQuery(key.environmentId, key.cwd, query.showArchived, query.showScheduled, limit)))
+        })
+        is CatalogReadQuery.GroupPage -> CatalogReadResult.GroupPage(page(query.query))
+        CatalogReadQuery.GroupsOnly -> CatalogReadResult.GroupsOnly(summaries)
+    }
+    private fun page(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         pageQueries += query
         pageOverride?.let { return it }
         val matched = entries.filter { it.environmentId == query.environmentId && it.cwd == query.cwd }

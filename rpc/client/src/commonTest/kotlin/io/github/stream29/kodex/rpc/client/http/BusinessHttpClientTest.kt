@@ -2,23 +2,24 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
-import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.*
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
@@ -49,7 +50,6 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
@@ -132,64 +132,27 @@ class BusinessHttpClientTest {
         assertEquals(1, script.seen.size)
     }
 
-    @Test fun messagePagesAndWorkSpansKeepSeparateCacheEntriesAndSummariesStayLive() = runTest {
-        val routes = AgentBusinessRoutes
-        val head = MutableStateFlow(TimelineHead(RevertClock(13), 2))
-        val message = IndexedAgentCommit(2, StableMessageCommit("Start work"))
+    @Test fun historyReadsSendOneBoundedProjectionPerQueryAndKeepTheResultHead() = runTest {
+        val route = AgentBusinessRoutes.history
+        val head = TimelineHead(RevertClock(9007199254740997L), 3)
+        val message = IndexedAgentCommit(2, StableUserMessage(listOf(ContentItem.InputText("Start work"))))
         val work = IndexedAgentCommit(3, StableFallbackJsonTool("work-1", name = "example", arguments = JsonNull, result = JsonNull))
-        val ranges = listOf(WorkIntervalRange(1, 3), WorkIntervalRange(4, 4))
-        val clock = head.value.revertClock
-        val messageTypes = AgentCommitType.MessageCommitTypes
-        val spanTypes = AgentCommitType.WorkSpanTypes
-        val summaries = listOf(
-            WorkIntervalSummary(2, 2, lastCreatedAt = message.createdAt, messageCommitCount = 1),
-            WorkIntervalSummary(),
+        val reads = listOf(
+            AgentHistoryQuery.IndexPage(head, Span(1, 3), limit = 1) to AgentHistoryResult.IndexPage(head, listOf(message)),
+            AgentHistoryQuery.MessageWork(head, Span(3, 3)) to AgentHistoryResult.MessageWork(head, listOf(work)),
         )
         val script = Script { index, request ->
-            when (index) {
-                0, 1 -> {
-                    assertEquals("/api/agents/37/history/first", request.target)
-                    val page = BusinessJson.decode(checkNotNull(routes.getFirstCommitsIn.requestSerializer), checkNotNull(request.body))
-                    assertEquals(
-                        if (index == 0) BusinessRequests.HistoryPage(clock.value, 1, 3, messageTypes, 1)
-                        else BusinessRequests.HistoryPage(clock.value, 2, 2, spanTypes),
-                        page,
-                    )
-                    reply(request, routes.getFirstCommitsIn.encodeValue(listOf(message)))
-                }
-                2, 3 -> {
-                    assertEquals("/api/agents/37/history/summarize-work-intervals", request.target)
-                    val requestBody = BusinessJson.decode(
-                        checkNotNull(routes.summarizeWorkIntervals.requestSerializer), checkNotNull(request.body),
-                    )
-                    assertEquals(BusinessRequests.WorkIntervals(clock.value, ranges), requestBody)
-                    val result = if (index == 2) summaries else listOf(
-                        summaries.first().copy(lastIndex = work.index, itemCount = 1),
-                        WorkIntervalSummary(),
-                    )
-                    reply(request, routes.summarizeWorkIntervals.encodeValue(result))
-                }
-                4 -> {
-                    assertEquals("/api/agents/37/history/first", request.target)
-                    val page = BusinessJson.decode(checkNotNull(routes.getFirstCommitsIn.requestSerializer), checkNotNull(request.body))
-                    assertEquals(BusinessRequests.HistoryPage(clock.value, 1, 3, spanTypes), page)
-                    reply(request, routes.getFirstCommitsIn.encodeValue(listOf(message, work)))
-                }
-                else -> error("Unexpected history request")
-            }
+            val (query, result) = reads[index]
+            assertEquals(BusinessHttpMethod.POST, request.method)
+            assertEquals("/api/agents/37/history", request.target)
+            assertNull(request.commandNonce)
+            assertEquals(query, BusinessJson.decode(checkNotNull(route.requestSerializer), checkNotNull(request.body)))
+            reply(request, route.encodeValue(result))
         }
-        val epoch = Any()
-        val storage = backgroundScope.httpCachedAgentStorage(id.agentId, script.http, head) { epoch }
-        assertEquals(listOf(message), storage.getFirstCommitsIn(1..3, messageTypes, limit = 1))
-        assertEquals(listOf(message), storage.getFirstCommitsIn(2..2, messageTypes))
-        assertEquals(listOf(message), storage.getFirstCommitsIn(2..2, spanTypes))
-        assertEquals(listOf(message), storage.getFirstCommitsIn(2..2, spanTypes))
-        assertEquals(summaries, storage.summarizeWorkIntervals(ranges))
-        head.value = head.value.copy(headIndex = work.index)
-        assertEquals(listOf(summaries.first().copy(lastIndex = work.index, itemCount = 1), WorkIntervalSummary()), storage.summarizeWorkIntervals(ranges))
-        assertEquals(listOf(message, work), storage.getFirstCommitsIn(1..3, spanTypes))
-        assertEquals(listOf(work), storage.getFirstCommitsIn(3..3, spanTypes))
-        assertEquals(5, script.seen.size)
+        val agent = httpAgentBusiness(script.http)
+        for ((query, result) in reads) assertEquals(result, agent.history(id.agentId, query))
+        assertEquals(reads.size, script.seen.size)
+        assertTrue(script.replies.all { it.closed })
     }
 
     @Test fun statelessSubscriptionsDecodeTheirOwnPayloadsAndErrorsNeverReplay() = runTest {

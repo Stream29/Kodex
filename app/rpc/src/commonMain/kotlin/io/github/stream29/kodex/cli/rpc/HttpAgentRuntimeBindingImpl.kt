@@ -4,9 +4,7 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
@@ -63,12 +61,14 @@ internal class HttpBoundAgent(
 ) : HttpAgentRuntimeBinding {
     private val runtime = core.runtime
     override val subscriptions = core.subscriptions
-    override val storage = core.storage
+    override val projection = core.projection
+    override val publishedCore = core.publishedCore
+    override val initialOpen = core.initialOpen
     override val state = core.state
     override val pendingSteer = subscriptions.controls.projectState { snapshot ->
         snapshot.commands.filterIsInstance<TurnControl.Steer>().flatMap(TurnControl.Steer::events)
     }
-    override val timelineControls = createAgentTimelineControls(owner, subscriptions, storage) { command ->
+    override val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
         core.admit {
             when (command) {
                 is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
@@ -86,15 +86,7 @@ internal class HttpBoundAgent(
     override fun close() { owner.coroutineContext.job.cancel() }
 
     override suspend fun submit(content: List<ContentItem>) {
-        val id = Uuid.random().toString()
-        core.observeCommand(id, { before ->
-            runtime.submit(agentId, TurnControlRequests.Submit(id, content, before.revertClock))
-        }) { before, head, _ ->
-            head.headIndex > before.headIndex && storage.getFirstCommitsIn(
-                (before.headIndex + 1)..head.headIndex, setOf(AgentCommitType.UserMessage),
-                expectedRevertClock = head.revertClock,
-            ).any { it.commit == StableUserMessage(content) }
-        }
+        admitSubmit(TurnControlRequests.Submit(Uuid.random().toString(), content))
     }
 
     override suspend fun resume() {
@@ -103,11 +95,10 @@ internal class HttpBoundAgent(
         core.observeCommand(id, { before ->
             priorTurn = core.lastActiveTurnClock.value
             runtime.resume(agentId, TurnControlRequests.AtEpoch(id, before.revertClock))
-        }, extraObservation = core.lastActiveTurnClock) { before, head, _ ->
+        }, extraObservation = core.lastActiveTurnClock) { before, _, _ ->
             core.lastActiveTurnClock.value?.let { it != priorTurn } == true ||
-                (head.headIndex > before.headIndex && storage.countCommitsIn(
-                    (before.headIndex + 1)..head.headIndex, ResumeEvidenceTypes, head.revertClock,
-                ) > 0)
+                publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }
+                    ?.core?.lastStreamInvalidatingIndex?.let { it > before.headIndex } == true
         }
     }
 
@@ -123,7 +114,6 @@ internal class HttpBoundAgent(
 
     suspend fun admitSubmit(request: TurnControlRequests.Submit): TurnControlAccepted = core.admit {
         runtime.submit(agentId, request.copy(targetEpoch = request.targetEpoch ?: subscriptions.head.value.revertClock))
+            .also { check(it.commandId == request.commandId) { "Admission returned a different command ID." } }
     }
 }
-
-private val ResumeEvidenceTypes = AgentCommitType.All.filterTo(mutableSetOf()) { it.track.invalidatesDisplayStream }

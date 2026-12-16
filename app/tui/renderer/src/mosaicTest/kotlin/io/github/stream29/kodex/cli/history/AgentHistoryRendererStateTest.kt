@@ -35,7 +35,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
-import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.OpenMessageCommitTailState
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
@@ -173,7 +172,6 @@ val agentHistoryRendererStateTest by testSuite {
         val windows = MutableStateFlow<HistoryItemWindow>(window(OpenMessageCommitTailState.Expanded))
         val model = object : AgentHistoryViewModel by seed {
             override val historyItems = windows
-            override val pendingToolsFailure = MutableStateFlow(HistoryReadFailure(IllegalStateException("read diagnostic")))
         }
         val stream = TurnStream(RevertClock(0), TurnClock(1), "final-mosaic", 0)
         runMosaicTest {
@@ -185,7 +183,6 @@ val agentHistoryRendererStateTest by testSuite {
             val opened = settleRendererFrames() ?: initial
             assertTrue("│ Starting response…" in opened, opened)
             assertTrue("│ > Pending work" in opened, opened)
-            assertTrue(opened.lines().any { it.startsWith("Could not read pending tools: read diagnostic") }, opened)
 
             windows.value = window(OpenMessageCommitTailState.Collapsed)
             streaming.value = HistoryStreamingItem.Output(
@@ -199,7 +196,6 @@ val agentHistoryRendererStateTest by testSuite {
             }
             assertTrue(closed.lines().none { it.startsWith("│") }, closed)
             assertFalse("Starting response…" in closed, closed)
-            assertTrue("read diagnostic" in closed, closed)
         }
     }
 

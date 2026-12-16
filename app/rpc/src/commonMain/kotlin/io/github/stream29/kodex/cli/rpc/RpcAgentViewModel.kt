@@ -80,7 +80,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.runningFold
@@ -219,9 +218,7 @@ internal class RpcAgentViewModel(
     }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
         AgentHistorySource(
-            storage = binding.storage,
-            latestIndex = binding.latestIndex,
-            head = head,
+            projection = binding.projection,
             recoverySignal = binding.recoveryEpoch,
             coreReady = coreReady,
             isRetryableFailure = Throwable::isRetryableRpcRead,
@@ -243,14 +240,10 @@ internal class RpcAgentViewModel(
     )
     override val historyIndex: HistoryIndexViewModel = createHistoryIndexViewModel(
         dependencies = object : HistoryIndexDependencies {
-            override val storage = binding.storage
-            override val latestIndex = binding.latestIndex
-            override val head = this@RpcAgentViewModel.head
+            override val projection = binding.projection
             override val recoverySignal = binding.recoveryEpoch
             override val coreReady = this@RpcAgentViewModel.coreReady
             override val isRetryableFailure = Throwable::isRetryableRpcRead
-            override val cacheNonce = null
-            override val externalWrite: StateFlow<Boolean> = notExternallyWriting
             override val canRevertAndFork: StateFlow<Boolean> = this@RpcAgentViewModel.canRevertAndFork
             override fun requestScrollToStorageIndex(index: Int) {
                 binding.ensureActive()
@@ -491,9 +484,6 @@ internal class RpcAgentViewModel(
     ): RuntimeConfigurationResult = when (val result = binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive)) {
         is ReconfigureAgentExecutionResult.Updated -> {
             owner.ensureActive()
-            if (binding.latestIndex.value < result.commitIndex) {
-                binding.latestIndex.first { it >= result.commitIndex }
-            }
             RuntimeConfigurationResult.Applied
         }
         is ReconfigureAgentExecutionResult.Rejected ->
@@ -545,18 +535,15 @@ internal class RpcAgentViewModel(
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
         )
-        return awaitExecutionCommit(binding.reconfigureExecution(request))
+        return checkedExecutionResult(binding.reconfigureExecution(request))
     }
 
-    private suspend fun awaitExecutionCommit(
+    private suspend fun checkedExecutionResult(
         result: ReconfigureAgentExecutionResult,
     ): ReconfigureAgentExecutionResult {
         currentCoroutineContext().ensureActive()
         owner.ensureActive()
         binding.ensureActive()
-        if (result is ReconfigureAgentExecutionResult.Updated && binding.latestIndex.value < result.commitIndex) {
-            binding.latestIndex.first { it >= result.commitIndex }
-        }
         return result
     }
 
@@ -608,7 +595,7 @@ internal class RpcAgentViewModel(
     private suspend fun updateWorkspaceThroughControl(
         patch: ExecutionConfigurationIntent.Patch,
         target: AgentCwd,
-    ): AgentCwd = when (val result = awaitExecutionCommit(
+    ): AgentCwd = when (val result = checkedExecutionResult(
         binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive),
     )) {
         is ReconfigureAgentExecutionResult.Updated -> result.workspace
@@ -702,8 +689,6 @@ internal class RpcAgentViewModel(
         }
     }
 }
-
-private val notExternallyWriting: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
 
 private fun AgentStateSnapshot.canForceCompact(): Boolean = when (this) {
     AgentStateSnapshot.Empty, AgentStateSnapshot.Compacted,

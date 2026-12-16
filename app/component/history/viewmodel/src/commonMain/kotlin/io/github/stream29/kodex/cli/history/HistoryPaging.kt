@@ -1,46 +1,47 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Continuation
+import io.github.stream29.kodex.agentstorage.contract.Row
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
+import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 
-/**
- * Page limits count distinct logical indexes; viewport budgets count rendered rows.
- * The retention budget includes both prefetch directions and at least one loading page.
- */
-internal object HistoryPaging {
-    const val PageSize = 64
-    const val InitialLoadSize = 3 * PageSize
-    const val PrefetchDistance = PageSize
-    const val MaxSize = 4 * PageSize
-
-    init {
-        require(MaxSize >= PageSize + 2 * PrefetchDistance)
-    }
+internal suspend fun HistoryProjectionPort.readAt(query: AgentHistoryQuery): AgentHistoryResult {
+    val head = checkNotNull(query.atHead)
+    currentHead().requireHistoryBoundary(head)
+    val result = read(query)
+    check(result.head == head) { "Expected history at $head, received ${result.head}." }
+    currentHead().requireHistoryBoundary(head)
+    return result
 }
 
-internal val HistoryProjectionItem.oldestStorageIndex: Int
+internal val Continuation.cursorOrNull: Int?
     get() = when (this) {
-        is HistoryProjectionItem.Stable -> descriptor.index
-        is HistoryProjectionItem.WorkGroup -> indexRange.first
-        is HistoryProjectionItem.MessageCommitGroup -> key.commitIndex
+        Continuation.Exhausted -> null
+        is Continuation.MoreVisible -> cursor
+        is Continuation.ScanBudgetReached -> cursor
     }
 
-internal val HistoryProjectionItem.newestStorageIndex: Int
+internal fun Row.toHistoryRowKey(): HistoryRowKey = HistoryRowKey(commitIndex, ordinal)
+
+internal val UnitRow.rowKey: HistoryRowKey
     get() = when (this) {
-        is HistoryProjectionItem.Stable -> descriptor.index
-        is HistoryProjectionItem.WorkGroup -> indexRange.last
-        is HistoryProjectionItem.MessageCommitGroup -> workIndexRange.last.takeUnless { workIndexRange.isEmpty() } ?: key.commitIndex
+        is UnitRow.Stable -> HistoryRowKey(row.index, row.ordinal)
+        is UnitRow.WorkGroup -> HistoryRowKey(anchorIndex, -1)
+        is UnitRow.MessageGroup -> key.toHistoryRowKey()
     }
 
-internal val HistoryProjectionItem.rowKey: HistoryRowKey
-    get() = when (this) {
-        is HistoryProjectionItem.Stable -> descriptor.key
-        is HistoryProjectionItem.WorkGroup -> HistoryRowKey(anchorIndex, -1)
-        is HistoryProjectionItem.MessageCommitGroup -> key
-    }
+internal val UnitRow.isWork: Boolean
+    get() = this is UnitRow.Stable && row.commit.commitType in AgentCommitType.WorkTypes
 
-internal val HistoryProjectionItem.isOpenWorkSpanRow: Boolean
-    get() = when (this) {
-        is HistoryProjectionItem.Stable -> descriptor.source == HistoryItemSource.Work || descriptor.kind == HistoryItemKind.MessageCommit
-        is HistoryProjectionItem.MessageCommitGroup -> true
-        is HistoryProjectionItem.WorkGroup -> false
-    }
+internal val UnitRow.isOpenWorkSpanRow: Boolean
+    get() = isWork || this is UnitRow.MessageGroup || this is UnitRow.Stable && row.commit is StableMessageCommit
+
+internal fun UnitRow.Stable.descriptor(): HistoryItemDescriptor = row.commit.toHistoryItemDescriptor(
+    row.index, if (isWork) HistoryItemSource.Work else HistoryItemSource.Index,
+    elapsed, row.createdAt, turnDuration, row.ordinal,
+)

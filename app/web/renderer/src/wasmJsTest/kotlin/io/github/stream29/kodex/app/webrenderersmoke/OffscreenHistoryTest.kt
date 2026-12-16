@@ -19,16 +19,18 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.UnitRow
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
+import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
@@ -77,7 +79,7 @@ val offscreenHistoryTest by testSuite {
 
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())), owner, MutableStateFlow(false),
+            AgentHistorySource(stored.historyProjection()), owner, MutableStateFlow(false),
         )
         val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()
         val menuActions = mutableListOf<Pair<String, Int>>()
@@ -221,7 +223,7 @@ val offscreenHistoryTest by testSuite {
         stored.commit(StableRetry(1, "Independent retry"))
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val base = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())), owner, MutableStateFlow(false),
+            AgentHistorySource(stored.historyProjection()), owner, MutableStateFlow(false),
         )
         val stream = TurnStream(RevertClock(0), TurnClock(1), "open-note", note.index)
         val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Started)
@@ -231,9 +233,6 @@ val offscreenHistoryTest by testSuite {
             override val pendingTools = MutableStateFlow<List<PendingRecord>>(
                 listOf(PendingAcpToolCall("pending", title = "Pending action", kind = "execute")),
             )
-            override val pendingToolsFailure = MutableStateFlow(
-                HistoryReadFailure(IllegalStateException("Read diagnostic")),
-            )
         }
         var scene: OffscreenScene? = null
         try {
@@ -242,24 +241,21 @@ val offscreenHistoryTest by testSuite {
                 AgentHistoryContent(displayed, rememberComposeHistoryListRenderer(remember { ComposeHistoryViewState() }))
             }.also { scene = it }
             val description = "History commit: Current step"
-            val diagnostic = "Could not read pending tools: Read diagnostic"
             val pending = "History tool: Pending action"
             fun guides() = rendered.nodes().filter {
                 it.config.getOrNull(SemanticsProperties.TestTag) == "history-open-commit-guide"
             }.map { it.id }.toSet()
             fun hasGuide(value: String) = generateSequence(rendered.text(value)) { it.parent }.any { it.id in guides() }
             rendered.settle { rendered.hasText("Starting response…") && rendered.hasDescription(pending) &&
-                rendered.hasText(diagnostic) && rendered.hasText("Independent retry") && rendered.hasText("Stored action") }
+                rendered.hasText("Independent retry") && rendered.hasText("Stored action") }
             assertEquals(3, guides().size)
             assertTrue(hasGuide("Stored action"))
             assertTrue(hasGuide("Starting response…"))
             assertFalse(hasGuide("Independent retry"))
-            assertFalse(hasGuide(diagnostic))
             rendered.clickDescription(description)
             rendered.settle { !rendered.hasText("Stored action") && !rendered.hasDescription(pending) &&
                 !rendered.hasText("Starting response…") }
             assertTrue(rendered.hasText("Independent retry"))
-            assertTrue(rendered.hasText(diagnostic))
             assertEquals(0, guides().size)
 
             streaming.value = HistoryStreamingItem.Output(
@@ -295,32 +291,18 @@ val offscreenHistoryTest by testSuite {
             )
         }
         val reads = mutableListOf<Int>()
-        val source = object : KodexAgentStorage by stored {
-            override suspend fun getFirstCommitsIn(
-                range: IntRange,
-                types: Set<AgentCommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = stored.getFirstCommitsIn(range, types, limit, expectedRevertClock).also { result ->
-                if (types == AgentCommitType.IndexTypes) {
-                    reads += result.map { it.index }
+        val projection = stored.historyProjection()
+        val source = object : HistoryProjectionPort by projection {
+            override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult =
+                projection.read(query).also { result ->
+                    if (result is AgentHistoryResult.Window) {
+                        reads += result.window.items.filterIsInstance<UnitRow.Stable>().map { it.row.index }
+                    }
                 }
-            }
-
-            override suspend fun getLastCommitsIn(
-                range: IntRange,
-                types: Set<AgentCommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = stored.getLastCommitsIn(range, types, limit, expectedRevertClock).also { result ->
-                if (types == AgentCommitType.IndexTypes) {
-                    reads += result.map { it.index }
-                }
-            }
         }
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(source, MutableStateFlow(640)),
+            AgentHistorySource(source),
             owner, MutableStateFlow(false),
         )
         var visible = emptyList<HistoryItemViewModel>()
@@ -419,10 +401,10 @@ val offscreenHistoryTest by testSuite {
             StableUserMessage(listOf(ContentItem.InputText("Committed row"))),
             timestamp = Instant.fromEpochMilliseconds(1_000),
         )
-        val latest = MutableStateFlow(1)
+        val head = MutableStateFlow(stored.currentHead())
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, latest), owner, MutableStateFlow(false),
+            AgentHistorySource(InMemoryHistoryProjectionPort(stored, head)), owner, MutableStateFlow(false),
         )
         val pending = MutableStateFlow<List<PendingRecord>>(listOf(
             PendingAcpToolCall("first", title = "Running first", kind = "first"),
@@ -456,7 +438,7 @@ val offscreenHistoryTest by testSuite {
             scene.settle { !scene.hasText("Starting response…") && !scene.hasDescription("History tool: Running first") }
             val generation = model.historyItems.value.generation
             stored.revert(1)
-            latest.value = 0
+            head.value = stored.currentHead()
             scene.settle("replacement uses a new bounded window") {
                 model.loadState.value == AgentHistoryLoadState.Ready && model.historyItems.value.generation > generation &&
                     scene.hasText("No conversation history items")

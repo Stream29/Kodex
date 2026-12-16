@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -43,6 +42,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
+import io.github.stream29.kodex.cli.history.HistoryProjectionPort
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -55,6 +55,7 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -127,8 +128,9 @@ public expect fun RpcNewSessionSettings(
 /** A disposable frontend read/command binding. It is neither AgentRuntime nor AgentState. */
 public expect class RpcSessionBinding {
     public val agentId: AgentId
-    public val storage: ObservableKodexAgentStorage
-    public val latestIndex: StateFlow<Int>
+    public val projection: HistoryProjectionPort
+    public val publishedCore: StateFlow<AgentSnapshotResult?>
+    public val initialOpen: AgentSnapshotResult.Open
     public val head: StateFlow<TimelineHead>
     public val turnState: StateFlow<TurnState>
     public val state: StateFlow<AgentStateSnapshot>
@@ -141,6 +143,7 @@ public expect class RpcSessionBinding {
     public val acpConfigOptions: StateFlow<List<AcpConfigOption>>
     public val latestResponseTpsSample: StateFlow<ResponseTpsSample?>
     public fun ensureActive(): Unit
+    /** Returns on admission, not completion of the turn. */
     public suspend fun submit(content: List<ContentItem>): Unit
     public suspend fun resume(): Unit
     public suspend fun stop(): Unit

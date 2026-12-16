@@ -5,6 +5,8 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependenc
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
@@ -39,7 +41,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         }
         val groupHeadsDeferred = async {
             try {
-                global.listSessionGroupHeads()
+                (global.readCatalog(CatalogReadQuery.GroupsOnly) as CatalogReadResult.GroupsOnly).groups
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -50,7 +52,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         onClose { opened.close() }
         opened to groupHeadsDeferred.await()
     }
-    val reads = RpcCatalogReads(scope, global, settings.environments, notifications, initialGroupHeads)
+    val reads = RpcCatalogReads(scope, global, settings.environments, notifications)
     val accessBackendUrl = backendUrl?.let { url ->
         try {
             validateBackendEndpoint(url).httpBaseUrl

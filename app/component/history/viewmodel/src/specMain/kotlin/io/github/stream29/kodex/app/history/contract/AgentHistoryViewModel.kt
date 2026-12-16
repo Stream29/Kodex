@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.history.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -189,9 +190,7 @@ public sealed interface HistoryScrollTarget {
  * instances. The renderer executes against [generation] and the exact child (if any), then
  * acknowledges this instance. Unmounting does not consume it. Superseding navigation, generation
  * invalidation of its generation, destination eviction and owner close withdraw it. A delayed
- * invalidation of an older generation cannot withdraw newer navigation. When an authoritative
- * cache nonce is supplied, delayed external-write completion for an already reconciled nonce
- * is not a second invalidation: it cannot release the current destination or consume this effect.
+ * invalidation of an older generation cannot withdraw newer navigation.
  * No retry or journal is implied.
  */
 public class HistoryScrollEffect(
@@ -327,10 +326,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /**
      * Restores follow intent and loads the latest bounded window before publishing a Latest
      * effect. Requests coalesce to the newest pending navigation even while reads are blocked
-     * and the bounded command buffer is full. Cache-nonce invalidation precedes navigation for
+     * and the bounded command buffer is full. Generation invalidation precedes navigation for
      * that new generation, preserving a request already made for it; old-generation commands
-     * cannot revive withdrawn destinations. Delayed completion of the write that produced the
-     * same nonce must not withdraw the loaded window/effect. No-op after close; load failures
+     * cannot revive withdrawn destinations. No-op after close; load failures
      * publish Failed, not an effect; cancellation of the owner stops loading. No synchronous throws.
      */
     public fun requestScrollToLatest()
@@ -341,8 +339,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
      * The renderer retains the stable row anchor when paging displaces the opposite edge.
      * Repeated targets are distinct intents; the newest accepted navigation supersedes older
      * pending/in-flight navigation, including under bounded-buffer pressure.
-     * Missing/unreadable targets publish Failed, not a successful
-     * scroll. No-op after close; no synchronous throws.
+     * A missing target falls back to the latest window; unreadable targets publish Failed. No-op after close; no synchronous throws.
      */
     public fun requestScrollToStorageIndex(storageIndex: Int)
 
@@ -354,7 +351,22 @@ public interface AgentHistoryViewModel : AutoCloseable {
         if (historyItems.value.generation == generation && isCurrent()) requestScrollToStorageIndex(storageIndex)
     }
 
-    /** Retries the latest failed structural load, paging step, navigation, or pending-tool read. */
+    /** Locate and materialize a child event in the same read. Static histories can search their visible rows. */
+    public fun requestScrollToChild(childId: AgentId, event: ChildKind, generation: Long, isCurrent: () -> Boolean) {
+        val window = historyItems.value
+        if (window.generation != generation || !isCurrent()) return
+        for (position in 0 until window.size) {
+            val message = window.peek(position) as? MessageHistoryItemViewModel ?: continue
+            val commit = (message.state.value as? MessageHistoryItemState.Ready)?.event ?: continue
+            val matches = when (event) {
+                ChildKind.Creation -> commit is StableSubagentCreatedEvent && commit.childAgentId == childId
+                ChildKind.Completion -> commit is StableSubagentCompletedEvent && commit.childAgentId == childId
+            }
+            if (matches) return requestScrollToRow(message.rowKey)
+        }
+    }
+
+    /** Retries the latest failed structural load, paging step or navigation. */
     public fun retry(): Unit {}
 
     /**

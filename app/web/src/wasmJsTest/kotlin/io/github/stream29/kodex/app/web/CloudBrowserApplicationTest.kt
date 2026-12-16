@@ -120,6 +120,8 @@ internal val cloudBrowserApplicationTest by testSuite {
                     fixtureEditor(surface)?.value == draft && agent.coreSync.value == AgentCoreSyncState.Ready &&
                         observed.all { subscriptionFixtureCount(wire, it) == 1 }
                 }
+                assertEquals(1, subscriptionFixtureCount(wire, "A67.open"))
+                assertEquals(0, subscriptionFixtureCount(wire, "A67.core"))
 
                 fun assertWorkspaceMounted() {
                     assertSame(app, host.app)
@@ -201,10 +203,13 @@ internal val cloudBrowserApplicationTest by testSuite {
                 scene.await { scene.has("Copy agent ID") && scene.has("Environment: Unknown") }
                 assertFalse(scene.has("Actions") || scene.has("fixture-internal-child"))
                 publishFixtureChild(wire, "Refreshed child")
-                scene.await { scene.count("Refreshed child") == 2 }
+                scene.await { scene.count("Refreshed child") == 2 && subscriptionFixtureCount(wire, "G121") > 0 }
                 assertTrue(scene.has("Copy agent ID") && scene.has("Agent #38") && scene.has("Status: Open"))
                 assertFalse(scene.has("Archive") || scene.has("Rename"))
                 assertEquals(0, subscriptionFixtureCount(wire, "reopens"))
+                assertEquals(1, subscriptionFixtureCount(wire, "G120.groups_only"))
+                assertEquals(1, subscriptionFixtureCount(wire, "A67.open"))
+                assertEquals(0, subscriptionFixtureCount(wire, "A67.core"))
                 assertEquals(1, subscriptionFixtureCount(wire, "G87"))
                 assertEquals(0, subscriptionFixtureCount(wire, "unexpected"), "No legacy catalog or other unexpected requests")
             }
@@ -894,11 +899,27 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
         environmentId: 'fixture', displayName: 'Fixture environment', osPlatform: 'Linux',
         hostname: 'fixture', capabilities: {}, status: 'Online', connectionGeneration: '1',
     }];
-    const commit = {
-        index: 0, commit: {
-            type: 'settings', cwd, name: 'Disconnect fixture session',
-            runner: { type: 'responses', providerConfig: { providerId: 'fixture', model: 'fixture-model' } },
-        },
+    const head = { revertClock: '0', headIndex: 0 };
+    const lifecycle = { type: 'active' };
+    const providerConfig = { providerId: 'fixture', model: 'fixture-model' };
+    const selected = {
+        agentId: 37, parentAgentId: null, rootAgentId: 37, name: 'Disconnect fixture session',
+        cwd, providerConfig: { type: 'responses', ...providerConfig },
+        running: false, completionStatus: null, updatedAt: null, online: true,
+        hasPendingAsk: false, awaitingEvent: false, hasError: false,
+    };
+    const core = {
+        state: { type: 'empty' },
+        settings: { cwd, name: selected.name, runner: { type: 'responses', providerConfig } },
+        settingsCommitIndex: 0, previousSettingsCwd: null, ask: null, pending: [],
+        llmRequestMeta: null, latestResponseTpsSample: null, lastStreamInvalidatingIndex: null,
+        lastCompactionIndex: null, activeTurnStart: null, updatedAt: null,
+    };
+    const initialWindow = {
+        items: [], scannedRange: { firstInclusive: 0, lastInclusive: 0 },
+        older: { type: 'exhausted' }, newer: { type: 'exhausted' },
+        openBoundary: { openMessageIndex: null, sealedThrough: 0, openMessageSummary: null },
+        targetResolution: null, subagentCreations: [], expandedGroups: [],
     };
     const routes = {
         'GET /api/settings/frontend/changes': ['G12', () => ({ newLineKey: state.newLineKey })],
@@ -910,7 +931,7 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
         'POST /api/environments/terminals/list/changes': ['G71', () => []],
         'GET /api/schedules/changes': ['G73', () => []],
         'GET /api/session-catalog/changes': ['G87', () => String(state.nonce)],
-        'GET /api/agents/37/history/head/changes': ['A50', () => ({ revertClock: '0', headIndex: 0 })],
+        'GET /api/agents/37/history/head/changes': ['A50', () => head],
         'GET /api/agents/37/turn/state/changes': ['A51', () => ({ type: 'not_active' })],
         'GET /api/agents/37/controls/changes': ['A52', () => ({ version: '0', commands: [] })],
         'GET /api/turn/errors': ['A54'], // Global live tap, no initial snapshot.
@@ -969,38 +990,64 @@ private fun installSubscriptionFixture(): JsAny = installSubscriptionFixture(
             });
             return new Response(body, { headers: { ...headers, 'Content-Type': contentType } });
         }
+        const count = key => { state[key] = (state[key] ?? 0) + 1; };
+        const query = () => {
+            if (init.method !== 'POST') throw new Error('Expected POST ' + target);
+            return JSON.parse(init.body);
+        };
         switch (target) {
             case '/api/directories/validate': return json({ type: 'directory', path: '/fixture' });
             case '/api/providers':
             case '/api/acp/clients':
             case '/api/schedules':
-            case '/api/session-catalog/groups':
-            case '/api/environments/terminals/list':
-            case '/api/agents/37/history/first': return json([]);
-            case '/api/agents/37/is-root': return json(true);
-            case '/api/agents/37/session-name': return json({ name: 'Disconnect fixture session' });
+            case '/api/environments/terminals/list': return json([]);
+            case '/api/agents/37/snapshot': {
+                const { type, window, atHead } = query();
+                count('A67.' + type);
+                if (type === 'open' && window.type === 'latest') return json({
+                    type, head, core, window: initialWindow,
+                    metadata: { selected, parent: null, selectedSessionLifecycle: lifecycle },
+                });
+                if (type === 'core' && atHead.revertClock === head.revertClock && atHead.headIndex === head.headIndex) {
+                    return json({ type, head, core });
+                }
+                break;
+            }
+            case '/api/session-catalog/read': {
+                const request = query();
+                const type = request.type;
+                count('G120.' + type);
+                if (type === 'groups_only') return json({ type, groups: [] });
+                if (type === 'view') return json({ type, groups: [], pages: [] });
+                if (type === 'group_page') return json({
+                    type, page: { environmentId: request.query.environmentId, entries: [], hiddenCount: 0 },
+                });
+                break;
+            }
+            case '/api/session-catalog/tabs': {
+                const { agentIds } = query();
+                if (agentIds.length !== 1 || agentIds[0] !== selected.agentId) break;
+                count('G121');
+                const { agentId, rootAgentId, parentAgentId, name, completionStatus, running, hasError } = selected;
+                return json({ entries: [{
+                    type: 'found', agentId, rootAgentId, parentAgentId, name, cwd, lifecycle,
+                    completionStatus, running, hasError,
+                }] });
+            }
             case '/api/session-catalog/agents/37/subagents': {
-                const query = JSON.parse(init.body ?? '{}');
-                const children = query.metadataOnly || state.childName == null ? [] : [{
-                    agentId: 38, parentAgentId: 37, rootAgentId: 37, name: state.childName,
+                count('G106');
+                const children = state.childName == null ? [] : [{
+                    ...selected, agentId: 38, parentAgentId: 37, name: state.childName,
                     cwd: { environmentId: 'fixture-internal-child', path: '/fixture-child' },
-                    providerConfig: { type: 'responses', providerId: 'fixture', model: 'fixture-model' },
-                    running: false, completionStatus: null, updatedAt: null, online: true,
-                    hasPendingAsk: false, awaitingEvent: false, hasError: false,
                 }];
-                return json({ children, parent: null, selectedSessionLifecycle: { type: 'active' } });
+                return json({ children, parent: null });
             }
             case '/api/frontend-errors': return json('admitted');
             case '/api/sessions/37/unarchive': state.reopens++; return json({ rootAgentId: 37, lifecycle: { type: 'active' }, changed: false });
             case '/api/agents/37/reopen': state.reopens++; return json({ agentId: 37, reopened: true });
-            case '/api/agents/37/workspace': return json(cwd);
-            case '/api/agents/37/history/state': return json({ type: 'empty' });
-            case '/api/agents/37/history/count': return json(0);
-            case '/api/agents/37/history/last': return json(JSON.parse(init.body).types.includes('settings_snapshot') ? [commit] : []);
-            default:
-                state.unexpected++;
-                throw new Error('Unexpected test request ' + target);
         }
+        state.unexpected++;
+        throw new Error('Unexpected test request ' + target);
     };
     globalThis.fetch = fetch;
     state.restore = () => {

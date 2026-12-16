@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -19,14 +18,12 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
@@ -51,7 +48,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -88,20 +85,21 @@ class HttpAgentRuntimeBindingTest {
         val errors = MutableSharedFlow<AgentTurnError>()
         val opening = async { backgroundScope.bindHttpAgentRuntime(AgentId(7), http, errors) { throw it } }
         runCurrent()
-        assertFalse(opening.isCompleted)
-        http.queueReady.complete(Unit)
+        assertTrue(opening.isCompleted)
         val binding = opening.await()
+        assertEquals(binding.initialOpen, binding.publishedCore.value)
+        assertFailsWith<IllegalStateException> { binding.submit(listOf(ContentItem.InputText("blocked"))) }
+        assertTrue(http.requests.isEmpty())
+        http.queueReady.complete(Unit)
+        runCurrent()
         http.onSubmit = { request ->
             errors.emit(AgentTurnError(AgentId(8), TurnError(request.commandId, "steer", "OTHER", "Another agent")))
             errors.emit(AgentTurnError(AgentId(7), TurnError("other", "steer", "OTHER", "Another command")))
             errors.emit(AgentTurnError(AgentId(7), TurnError(request.commandId, "steer", "REJECTED", "Not applied")))
         }
-        val failure = assertFailsWith<AgentTimelineControlRejected> {
-            binding.submit(listOf(ContentItem.InputText("hello")))
-        }
+        // A54 can arrive before the 202; it does not turn admission into an execution receipt.
+        binding.submit(listOf(ContentItem.InputText("hello")))
         val request = http.requests.single()
-        assertEquals(request.commandId, failure.error.commandId)
-        assertEquals("REJECTED", failure.error.code)
         assertEquals(RevertClock(7), request.targetEpoch)
         binding.close()
     }
@@ -110,11 +108,12 @@ class HttpAgentRuntimeBindingTest {
         val http = SessionKernelFixture()
         http.queueReady.complete(Unit)
         val binding = backgroundScope.bindHttpAgentRuntime(AgentId(7), http) { throw it }
+        runCurrent()
         http.onSubmit = { http.queue.value = ControlsSnapshot(2, emptyList()) }
-        val failure = assertFailsWith<AgentTimelineControlOutcomeUnknown> {
-            binding.submit(listOf(ContentItem.InputText("hello")))
-        }
-        assertEquals(http.requests.single().commandId, failure.commandId)
+        binding.submit(listOf(ContentItem.InputText("hello")))
+        runCurrent()
+        assertEquals(1, http.requests.size)
+        assertEquals(binding.initialOpen.head, binding.projection.currentHead())
         binding.close()
     }
 
@@ -122,6 +121,7 @@ class HttpAgentRuntimeBindingTest {
         val http = SessionKernelFixture()
         http.queueReady.complete(Unit)
         val binding = backgroundScope.bindHttpAgentRuntime(AgentId(7), http) { throw it }
+        runCurrent()
         http.onResume = {
             http.turn.value = TurnState.Active(TurnLeaseId("resume"), TurnClock(1))
             yield()
@@ -160,17 +160,9 @@ private class SessionKernelFixture : BusinessHttpClient {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R = when (route.id) {
-        StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
-        AgentBusinessRoutes.getLastCommitsIn.id -> {
-            val page = body as BusinessRequests.HistoryPage
-            when {
-                AgentCommitType.SettingsSnapshot in page.types -> listOf(IndexedAgentCommit(0, settings))
-                page.types == AgentCommitType.AskUserTypes -> asks
-                    .filter { it.index in page.fromInclusive..page.toInclusive }
-                    .takeLast(page.limit)
-                else -> emptyList()
-            }
-        }
+        AgentBusinessRoutes.snapshot.id -> RpcProjectionFixture(
+            AgentId(7), head.value, listOf(IndexedAgentCommit(0, settings)) + asks, AgentStateSnapshot.Empty,
+        ).snapshot(body as AgentSnapshotQuery)
         StatelessAgentRoutes.submit.id -> {
             val request = body as TurnControlRequests.Submit
             requests += request

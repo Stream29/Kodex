@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.rpc.RpcCall
@@ -40,7 +40,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             assertTrue(services.global.getSessionCatalog(true).single().running)
             finish.complete(Unit)
             val fresh = views.open(session.agentId)
-            requireNotNull(fresh.agent.value).state.first { it == AgentStateValue.AssistantMessage }
+            requireNotNull(fresh.agent.value).state.first { it == AgentStateSnapshot.AssistantFinal }
         }
     }
     test("create, archived open and fork never issue Reopen") {

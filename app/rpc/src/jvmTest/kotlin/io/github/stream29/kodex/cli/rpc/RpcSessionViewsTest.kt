@@ -14,8 +14,12 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
@@ -44,7 +48,6 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Kernel
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
@@ -129,7 +132,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertNotSame(oldAgent, view.agent.value)
                     assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
                     assertSame(view, views.open(view.agentId))
-                    assertEquals(AgentStateSnapshot.AssistantFinal, rebound.snapshot.value)
+                    assertEquals(AgentStateSnapshot.AssistantFinal, rebound.state.value)
                 }
                 assertEquals(1, submits)
             }
@@ -142,8 +145,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertNotEquals(first, second)
             val firstView = views.open(first)
             val secondView = views.open(second)
-            assertEquals(first, firstView.current().storage.agentId)
-            assertEquals(second, secondView.current().storage.agentId)
+            assertEquals(first, firstView.current().projection.agentId)
+            assertEquals(second, secondView.current().projection.agentId)
             assertEquals("Session $first", firstView.name.value)
             assertEquals("Session $second", secondView.name.value)
         }
@@ -168,13 +171,13 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val view = first.await()
             assertSame(view, second.await())
             assertEquals(SessionViewStatus.Ready, view.status.value)
-            val originalNonce = view.current().storage.cacheNonce.value
+            val originalNonce = view.current().head.value.revertClock
             views.release(view)
             assertEquals(SessionViewStatus.Closed, view.status.value)
             assertEquals(index, services.global.getSessionCatalog(false).single().rootAgentId)
             val reopened = views.open(index)
             assertNotSame(view, reopened)
-            assertEquals(originalNonce, reopened.current().storage.cacheNonce.value)
+            assertEquals(originalNonce, reopened.current().head.value.revertClock)
             assertTrue(services.global.getSettings().mcpServers.isEmpty())
         }
     }
@@ -294,7 +297,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             services.global.deleteSession(index)
             view.status.first { it == SessionViewStatus.Missing }
             assertNull(view.binding.value)
-            assertFailsWith<CancellationException> { binding.storage.getSettingsAt(0) }
+            assertFailsWith<CancellationException> { binding.projection.read(AgentHistoryQuery.Window(InitialWindow.Latest(1))) }
             assertTrue(services.global.getSessionCatalog(true).isEmpty())
             views.release(view)
         }
@@ -305,14 +308,14 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
             val initial = binding.settings.value
-            assertEquals(0, binding.latestIndex.value)
+            assertEquals(0, binding.head.value.headIndex)
             assertEquals(0L, binding.tokenCount.value?.totalTokens)
             assertTrue(binding.settings.compareAndSet(initial, initial.copy(instructions = "edited")))
             binding.settings.first { it.instructions == "edited" }
             assertFalse(binding.settings.compareAndSet(initial, initial.copy(name = "stale")))
             assertEquals(
                 "",
-                checkNotNull(binding.storage.getSettingsAt(binding.latestIndex.value)).name,
+                checkNotNull(binding.publishedCore.value).core.settings.name,
             )
         }
     }
@@ -323,25 +326,22 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val binding = view.current()
             val agent = requireNotNull(view.agent.value)
             binding.submit(listOf(ContentItem.InputText("history")))
-            binding.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
+            binding.state.first { it == AgentStateSnapshot.AssistantFinal }
             binding.running.first { !it }
-            val nonce = binding.storage.cacheNonce.value
-            val committed = services.runtime.getFirstCommitsIn(
-                binding.agentId,
-                nonce,
-                0,
-                binding.latestIndex.value,
-                setOf(io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType.UserMessage),
-            ).single().index
+            val head = binding.head.value
+            val nonce = head.revertClock.value
+            val query = AgentHistoryQuery.IndexPage(head, Span(0, head.headIndex), null)
+            val page = assertIs<AgentHistoryResult.IndexPage>(binding.projection.read(query))
+            val committed = page.commits.single { it.commit is StableUserMessage }.index
             val old = agent.historyIndex.window.first { it.generation == nonce && committed in it.indexes }
             assertTrue(assertNotNull(old.entryAtOrNull(committed)).summary.contains("history"))
             agent.history.historyItems.first { it.size > 0 }
-            val latestBeforeCheckout = binding.latestIndex.value
+            val latestBeforeCheckout = binding.head.value
             assertTrue(agent.historyIndex.checkOut(old.generation, committed))
-            assertEquals(latestBeforeCheckout, binding.latestIndex.value) // Check out did not revert history.
+            assertEquals(latestBeforeCheckout, binding.head.value) // Check out did not revert history.
             agent.revertHistory(committed, old.generation)
             val changed = agent.historyIndex.window.first { it.generation != old.generation }
-            assertEquals(binding.storage.cacheNonce.value, changed.generation)
+            assertEquals(binding.head.value.revertClock.value, changed.generation)
             assertFalse(agent.historyIndex.contains(old.generation, committed))
             assertFalse(agent.historyIndex.checkOut(old.generation, committed))
             assertFailsWith<CacheNonceMismatch> { binding.forkHistory(committed, old.generation) }
@@ -497,7 +497,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(6, agent.composer.state.value.cursorOffset)
                 assertEquals(revision + 1, agent.composer.state.value.revision)
                 services.runtime.getRunningTurnFlow(view.current().agentId).first { !it }
-                assertEquals(AgentStateValue.AssistantMessage, services.runtime.getState(view.current().agentId))
+                assertEquals(AgentStateSnapshot.AssistantFinal, view.current().state.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertEquals(1, submits)
             } finally { agent.close() }
@@ -563,7 +563,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertTrue(services.runtime.getRunningTurn(binding.agentId))
             finish.complete(Unit)
             services.runtime.getRunningTurnFlow(binding.agentId).first { !it }
-            assertEquals(AgentStateValue.AssistantMessage, services.runtime.getState(binding.agentId))
+            assertEquals(AgentStateSnapshot.AssistantFinal, binding.state.value)
             assertEquals(2, requests)
         }
     }
@@ -575,7 +575,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val revision = draft.composer.update("first")
                 val view = assertNotNull(draft.submit(revision, views::open))
                 assertEquals("", draft.composer.state.value.text)
-                view.current().snapshot.first { it == AgentStateSnapshot.AssistantFinal }
+                view.current().state.first { it == AgentStateSnapshot.AssistantFinal }
                 assertNull(draft.submit(revision, views::open))
                 val next = draft.composer.update("second")
                 assertNull(draft.submit(revision, views::open))
@@ -616,7 +616,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val old = view.current()
             val oldAgent = requireNotNull(view.agent.value)
             old.submit(listOf(ContentItem.InputText("once")))
-            old.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
+            old.state.first { it == AgentStateSnapshot.AssistantFinal }
             old.running.first { !it }
             fail.complete(Unit)
             assertIs<SessionNotActive>(view.status.filterIsInstance<SessionViewStatus.Failed>().first().cause)
@@ -627,7 +627,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertFailsWith<CancellationException> { old.renameSession("expired binding") }
             assertEquals(0, keepalives)
             assertEquals(1, submits)
-            assertFailsWith<CancellationException> { old.storage.getSettingsAt(0) }
+            assertFailsWith<CancellationException> { old.projection.read(AgentHistoryQuery.Window(InitialWindow.Latest(1))) }
         }
     }
 
@@ -683,7 +683,9 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val index = services.global.getSessionCatalog(true).single().rootAgentId
                 assertEquals("keep me", draft.composer.state.value.text)
                 services.runtime.getRunningTurnFlow(index).first { !it }
-                assertEquals(AgentStateValue.AssistantMessage, services.runtime.getState(index))
+                assertEquals(AgentStateSnapshot.AssistantFinal, services.runtime.snapshot(
+                    index, AgentSnapshotQuery.Open(InitialWindow.Latest(1)),
+                ).core.state)
                 assertEquals(1, submits)
             } finally { draft.close() }
         }
@@ -695,17 +697,17 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val binding = view.current()
             val agent = requireNotNull(view.agent.value)
             binding.submit(listOf(ContentItem.InputText("one")))
-            binding.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
+            binding.state.first { it == AgentStateSnapshot.AssistantFinal }
             binding.running.first { !it }
             val index = 1
             val clock = binding.head.value.revertClock
             val request = agent.requestHistoryRevert(index, clock.value)
             agent.revertHistory(index, clock.value)
             binding.head.first { it.revertClock != clock }
-            binding.snapshot.first { it == AgentStateSnapshot.Empty }
+            binding.state.first { it == AgentStateSnapshot.Empty }
             agent.confirmHistoryRevert(request)
             failures.first { it.size == 1 }
-            assertEquals(AgentStateSnapshot.Empty, binding.snapshot.value)
+            assertEquals(AgentStateSnapshot.Empty, binding.state.value)
             assertEquals(request, assertIs<io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState.ConfirmRevert>(
                 agent.historyAction.value,
             ).requestId)
@@ -893,10 +895,10 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             questions.submit(observed.askId, observed.revision)
             assertEquals(edited, questions.state.value)
             questions.submit(edited.askId, edited.revision)
-            view.current().snapshot.first { it == AgentStateSnapshot.AssistantFinal }
+            view.current().state.first { it == AgentStateSnapshot.AssistantFinal }
             view.current().running.first { !it }
             questions.state.first { it == RequestUserInputState.Idle }
-            val answered = view.current().storage.getAskUsersAt(view.current().latestIndex.value).single()
+            val answered = checkNotNull(view.current().publishedCore.value?.core?.ask).entries.single()
             assertEquals(created.askId, answered.askId)
             assertEquals(listOf("user_note: private answer"), answered.answer?.response?.answers?.get("secret")?.answers)
         }
@@ -1057,18 +1059,10 @@ private fun openHttpTerminalTestViews(
             Kernel.reopenAgent -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
-            Kernel.stateAt -> state.value
-            A.countCommitsIn -> {
-                val query = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryCount
-                if (initCommit.commit.commitType in query.types && 0 in query.fromInclusive..query.toInclusive) 1 else 0
-            }
-            A.getFirstCommitsIn, A.getLastCommitsIn -> {
-                val page = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryPage
-                if (initCommit.commit.commitType in page.types && 0 in page.fromInclusive..page.toInclusive) {
-                    listOf(initCommit)
-                } else {
-                    emptyList()
-                }
+            A.snapshot, A.history -> {
+                val fixture = RpcProjectionFixture((parameters as BusinessParameters.Agent).agentId, head.value, listOf(initCommit), state.value)
+                if (route == A.snapshot) fixture.snapshot(body as AgentSnapshotQuery)
+                else fixture.history(body as AgentHistoryQuery)
             }
             G.readTabs -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
                 TabLookup.Found(id, id, null, null, AgentCwd("env-1", "/work"),

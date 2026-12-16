@@ -78,7 +78,6 @@ import kotlinx.coroutines.flow.first
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
@@ -342,7 +341,6 @@ internal class FakeAgentBackend(
                 agent.storage.readHistory(query, head)
             }
         }
-        unary(S.stateAt) { p, _ -> stateAt(p) }
         stream(S.headChanges) { p, _ -> observeHead(p.agentId) }
         stream(S.turnState) { p, _ -> observeAgent(p.agentId) { it.turnState } }
         stream(S.controlsSnapshot) { p, _ -> observeAgent(p.agentId) { it.controls } }
@@ -382,21 +380,6 @@ internal class FakeAgentBackend(
                 )
             }
         }
-        unary(A.countCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
-            storage.countCommitsIn(b.fromInclusive..b.toInclusive, b.types, epoch)
-        } }
-        unary(A.getFirstCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
-            storage.getFirstCommitsIn(b.fromInclusive..b.toInclusive, b.types, b.limit, epoch)
-        } }
-        unary(A.getLastCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
-            storage.getLastCommitsIn(b.fromInclusive..b.toInclusive, b.types, b.limit, epoch)
-        } }
-        unary(A.summarizeWorkIntervals) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
-            if (storage.currentHead().revertClock != epoch) rejectFakeRoute(CACHE_NONCE_MISMATCH)
-            storage.summarizeWorkIntervals(b.ranges).also {
-                if (storage.currentHead().revertClock != epoch) rejectFakeRoute(CACHE_NONCE_MISMATCH)
-            }
-        } }
         unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
         unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
@@ -423,19 +406,6 @@ internal class FakeAgentBackend(
             } catch (_: IllegalArgumentException) {
                 rejectFakeRoute(INVALID_REQUEST)
             }
-        }
-    }
-
-    private suspend fun stateAt(position: AgentStatePosition): AgentStateSnapshot {
-        val storage = requireAgent(position.agentId).storage
-        val head = storage.currentHead()
-        if (head.revertClock != position.revertClock) rejectFakeRoute(REVERT_CLOCK_MISMATCH)
-        if (position.commitIndex > head.headIndex) rejectFakeRoute(INVALID_HISTORY_BOUNDARY)
-        return try {
-            storage.getStateAt(position.revertClock, position.commitIndex)
-                .toSnapshot(storage, position.revertClock, position.commitIndex)
-        } catch (_: RevertClockMismatchException) {
-            rejectFakeRoute(REVERT_CLOCK_MISMATCH)
         }
     }
 
@@ -467,14 +437,6 @@ internal class FakeAgentBackend(
             }
             if (progress.closed) break
         }
-    }
-
-    private suspend fun <R> history(
-        agentId: AgentId, nonce: Long, query: suspend (InMemoryKodexAgentStorage, RevertClock) -> R,
-    ): R = try {
-        query(requireAgent(agentId).storage, RevertClock(nonce))
-    } catch (_: RevertClockMismatchException) {
-        rejectFakeRoute(CACHE_NONCE_MISMATCH)
     }
 
     private suspend fun completeAgent(

@@ -44,16 +44,12 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -293,7 +289,7 @@ val agentStateTurnStateMatrixTest by testSuite {
                     }
 
                     // Verify Compact admission & settlement gating under each (AgentState, TurnState) cell.
-                    val fixture = MatrixControlsFixture(backgroundScope, initialTurn = turnState)
+                    val fixture = TimelineFixture(backgroundScope, initialTurn = turnState)
                     val compact = async { runCatching { fixture.vm.compact() } }
                     runCurrent()
                     val cmd = assertIs<TurnControl.Compact>(fixture.submitted)
@@ -307,16 +303,14 @@ val agentStateTurnStateMatrixTest by testSuite {
                         assertEquals(err, assertIs<AgentTimelineControlRejected>(compact.await().exceptionOrNull()).error)
                     } else if (isRuntimeActive) {
                         // Even with a checkpoint committed, Active TurnState gates settlement until TurnState.NotActive.
-                        fixture.compactionAt = 11
-                        fixture.head.value = TimelineHead(RevertClock(2), 11)
+                        fixture.publish(11, compactionAt = 11)
                         advanceTimeBy(3_000)
                         runCurrent()
                         assertFalse(compact.isCompleted, "Compact must stay gated while $turnName is active.")
                         fixture.turnState.value = TurnState.NotActive
                         compact.await().getOrThrow()
                     } else {
-                        fixture.compactionAt = 11
-                        fixture.head.value = TimelineHead(RevertClock(2), 11)
+                        fixture.publish(11, compactionAt = 11)
                         compact.await().getOrThrow()
                     }
                     assertFalse(fixture.vm.inProgress.value)
@@ -330,7 +324,7 @@ val agentStateTurnStateMatrixTest by testSuite {
         runTest {
             for ((turnName, turnState) in allTurnStates.filter { it.second != TurnState.NotActive }) {
                 // Path 1: matching RevertClock +1 and headIndex < untilExclusive confirms immediately while Active.
-                val appliedFixture = MatrixControlsFixture(backgroundScope, initialTurn = turnState)
+                val appliedFixture = TimelineFixture(backgroundScope, initialTurn = turnState)
                 val applied = async { appliedFixture.vm.revert(untilExclusive = 6, expectedEpoch = RevertClock(2)) }
                 runCurrent()
                 appliedFixture.claim()
@@ -339,7 +333,7 @@ val agentStateTurnStateMatrixTest by testSuite {
                 assertFalse(appliedFixture.vm.inProgress.value, "Revert must confirm while $turnName is active.")
 
                 // Path 2: dequeued without matching clock bump stays pending during Active, becomes Unknown only after NotActive + 2s.
-                val unknownFixture = MatrixControlsFixture(backgroundScope, initialTurn = turnState)
+                val unknownFixture = TimelineFixture(backgroundScope, initialTurn = turnState)
                 val unknown = async {
                     assertFailsWith<AgentTimelineControlOutcomeUnknown> {
                         unknownFixture.vm.revert(untilExclusive = 6, expectedEpoch = RevertClock(2))
@@ -363,7 +357,7 @@ val agentStateTurnStateMatrixTest by testSuite {
 
     test("Revert rejects invalid boundaries, clock jumps >= 2, and un-truncated headIndex") {
         runTest {
-            val fixture = MatrixControlsFixture(backgroundScope)
+            val fixture = TimelineFixture(backgroundScope)
             // Invalid boundaries rejected locally before submission.
             assertFailsWith<IllegalArgumentException> { fixture.vm.revert(0, RevertClock(2)) }
             assertFailsWith<IllegalArgumentException> { fixture.vm.revert(-1, RevertClock(2)) }
@@ -393,15 +387,14 @@ val agentStateTurnStateMatrixTest by testSuite {
     test("ClearPending truth table across Active phases, partial clear TurnError, epoch mismatch, and Unknown") {
         runTest {
             // Active phase gates ClearPending until NotActive.
-            val activeFixture = MatrixControlsFixture(
+            val activeFixture = TimelineFixture(
                 backgroundScope,
                 initialTurn = TurnState.Active(TurnLeaseId("lease-2"), TurnClock(2), TurnPhase.ExecuteTool),
             )
             val activeClear = async { activeFixture.vm.clearPending() }
             runCurrent()
             activeFixture.claim()
-            activeFixture.pendingSnapshot = IndexedAgentCommit(11, UnstableSnapshot(emptyList()), Instant.fromEpochSeconds(1))
-            activeFixture.head.value = TimelineHead(RevertClock(2), 11)
+            activeFixture.publish(11)
             advanceTimeBy(3_000)
             runCurrent()
             assertFalse(activeClear.isCompleted)
@@ -410,7 +403,7 @@ val agentStateTurnStateMatrixTest by testSuite {
             assertFalse(activeFixture.vm.inProgress.value)
 
             // Partial clear error settles Rejected immediately.
-            val partialFixture = MatrixControlsFixture(backgroundScope)
+            val partialFixture = TimelineFixture(backgroundScope)
             val partial = async { assertFailsWith<AgentTimelineControlRejected> { partialFixture.vm.clearPending() } }
             runCurrent()
             val cmd = assertIs<TurnControl.ClearPending>(partialFixture.submitted)
@@ -419,7 +412,7 @@ val agentStateTurnStateMatrixTest by testSuite {
             assertEquals(partialErr, partial.await().error)
 
             // Version regression (queue.version < queueBefore) triggers dequeue detection -> Unknown after 2s.
-            val resetFixture = MatrixControlsFixture(backgroundScope, initialQueueVersion = 10L)
+            val resetFixture = TimelineFixture(backgroundScope, initialQueueVersion = 10L)
             val resetClear = async { assertFailsWith<AgentTimelineControlOutcomeUnknown> { resetFixture.vm.clearPending() } }
             runCurrent()
             // Simulate queue reset to lower version without ever listing the command.
@@ -430,12 +423,12 @@ val agentStateTurnStateMatrixTest by testSuite {
             advanceTimeBy(1)
             assertEquals(resetFixture.submitted?.commandId, resetClear.await().commandId)
 
-            // RevertClockMismatchException during storage probe does not crash or falsely confirm Applied.
-            val mismatchFixture = MatrixControlsFixture(backgroundScope, throwMismatchOnRead = true)
+            // An empty pending list from another epoch cannot confirm this command.
+            val mismatchFixture = TimelineFixture(backgroundScope)
             val mismatchClear = async { assertFailsWith<AgentTimelineControlOutcomeUnknown> { mismatchFixture.vm.clearPending() } }
             runCurrent()
             mismatchFixture.claim()
-            mismatchFixture.head.value = TimelineHead(RevertClock(2), 11)
+            mismatchFixture.publish(11, coreClock = RevertClock(3))
             advanceTimeBy(2_000)
             assertEquals(mismatchFixture.submitted?.commandId, mismatchClear.await().commandId)
         }
@@ -443,7 +436,7 @@ val agentStateTurnStateMatrixTest by testSuite {
 
     test("AgentTimelineControls ignores overlapping buttons and releases admission after a mismatched receipt") {
         runTest {
-            val fixture = MatrixControlsFixture(backgroundScope)
+            val fixture = TimelineFixture(backgroundScope)
             val first = async { fixture.vm.compact() }
             runCurrent()
             val firstCmd = assertIs<TurnControl.Compact>(fixture.submitted)
@@ -453,21 +446,19 @@ val agentStateTurnStateMatrixTest by testSuite {
             assertTrue(fixture.vm.inProgress.value)
 
             fixture.claim()
-            fixture.compactionAt = 11
-            fixture.head.value = TimelineHead(RevertClock(2), 11)
+            fixture.publish(11, compactionAt = 11)
             first.await()
             assertFalse(fixture.vm.inProgress.value)
 
             // Mismatched admission receipt fails caller and releases mutex for a subsequent command.
-            val badFixture = MatrixControlsFixture(backgroundScope, wrongReceiptId = "other-id")
+            val badFixture = TimelineFixture(backgroundScope, wrongReceiptId = "other-id")
             assertFailsWith<IllegalStateException> { badFixture.vm.compact() }
             badFixture.wrongReceiptId = null
             badFixture.submitted = null
             val retry = async { badFixture.vm.compact() }
             runCurrent()
             badFixture.claim()
-            badFixture.compactionAt = 11
-            badFixture.head.value = TimelineHead(RevertClock(2), 11)
+            badFixture.publish(11, compactionAt = 11)
             retry.await()
             assertFalse(badFixture.vm.inProgress.value)
         }
@@ -548,59 +539,5 @@ private class MatrixStorage(
     ): List<IndexedAgentCommit> {
         checkClock(expectedRevertClock)
         return indexed.filter { it.index in range && it.commit.commitType in types }.takeLast(limit)
-    }
-}
-
-private class MatrixControlsFixture(
-    owner: CoroutineScope,
-    initialTurn: TurnState = TurnState.NotActive,
-    initialQueueVersion: Long = 0L,
-    var wrongReceiptId: String? = null,
-    private val throwMismatchOnRead: Boolean = false,
-) : AgentTurnObservations, KodexAgentStorage {
-    override val head = MutableStateFlow(TimelineHead(RevertClock(2), 10))
-    override val turnState = MutableStateFlow(initialTurn)
-    override val controls = MutableStateFlow(ControlsSnapshot(initialQueueVersion, emptyList()))
-    override val turnErrors = MutableSharedFlow<TurnError>()
-    var submitted: TurnControl? = null
-    var compactionAt: Int? = null
-    var pendingSnapshot: IndexedAgentCommit? = null
-
-    val vm = createAgentTimelineControls(owner, this, this) { command ->
-        submitted = command
-        if (wrongReceiptId == null && initialQueueVersion == 0L) {
-            controls.value = ControlsSnapshot(controls.value.version + 1, listOf(command))
-        }
-        TurnControlAccepted(wrongReceiptId ?: command.commandId)
-    }
-
-    fun claim() {
-        controls.value = ControlsSnapshot(controls.value.version + 1, emptyList())
-    }
-
-
-    override suspend fun currentHead(): TimelineHead = head.value
-    override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("Not used")
-
-    override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int {
-        if (throwMismatchOnRead) throw RevertClockMismatchException(expectedRevertClock ?: RevertClock(0), RevertClock(99))
-        return if (compactionAt?.let { it in range } == true) 1 else 0
-    }
-
-    override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = error("Not used")
-
-    override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        if (throwMismatchOnRead) throw RevertClockMismatchException(expectedRevertClock ?: RevertClock(0), RevertClock(99))
-        return listOfNotNull(pendingSnapshot?.takeIf { it.index in range })
     }
 }

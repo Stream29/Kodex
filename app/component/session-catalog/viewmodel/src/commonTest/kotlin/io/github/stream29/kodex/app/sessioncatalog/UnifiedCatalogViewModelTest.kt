@@ -28,9 +28,10 @@ val unifiedCatalogViewModelTest by testSuite {
                     vm.setShowScheduled(scheduled)
                     runCurrent()
                     assertEquals(expected, vm.state.value.visibleGroups.orEmpty().size)
-                    assertTrue(reads.groupQueries.takeLast(minOf(2, expected)).all {
-                        it.includeArchived == archive && it.includeScheduled == scheduled && it.limit == 5
-                    })
+                    val view = assertIs<CatalogReadQuery.View>(reads.catalogQueries.last())
+                    assertEquals(archive, view.showArchived)
+                    assertEquals(scheduled, view.showScheduled)
+                    assertTrue(view.pageLimits.isEmpty())
                 }
                 val key = SessionGroupKey("env", "/default")
                 if (!vm.state.value.isDirectoryExpanded(key, null)) vm.toggleGroup(key, null)
@@ -40,20 +41,19 @@ val unifiedCatalogViewModelTest by testSuite {
                 assertEquals(listOf(SessionRunnerKind.Responses, SessionRunnerKind.Acp), visible.map { it.runnerKind })
                 assertEquals(listOf(null, "client-1"), visible.map { it.clientConfigId })
                 for (limit in listOf(30, 55, 5)) {
-                    val headsBefore = reads.groupHeadQueries
-                    val pagesBefore = reads.groupQueries.size
+                    val readsBefore = reads.catalogQueries.size
                     if (limit > 5) vm.showMore(key) else vm.showLess(key)
                     assertEquals(visible, vm.state.value.visibleEntries(key))
                     runCurrent()
                     if (limit > 5) {
-                        assertEquals(limit, reads.groupQueries.last { it.cwd == key.cwd }.limit)
+                        val page = assertIs<CatalogReadQuery.GroupPage>(reads.catalogQueries.last()).query
+                        assertEquals(key.cwd, page.cwd)
+                        assertEquals(limit, page.limit)
                     } else {
-                        assertEquals(headsBefore, reads.groupHeadQueries, "showLess must not re-query session groups")
-                        assertEquals(pagesBefore, reads.groupQueries.size, "showLess must not re-query group pages")
+                        assertEquals(readsBefore, reads.catalogQueries.size, "showLess must not re-query the catalog")
                         assertEquals(5, vm.state.value.pageLimit(key))
                     }
                 }
-                assertTrue(reads.groupQueries.all { it.limit != null })
                 vm.open(BuiltIn)
                 vm.open(Acp)
                 vm.rename(Acp)
@@ -109,7 +109,7 @@ val unifiedCatalogViewModelTest by testSuite {
         }
     }
 
-    test("Sessions and Tasks wait for the first G87 frame and unmount independently") {
+    test("Sessions and Tasks load before G87, cover the subscription gap and unmount independently") {
         runTest {
             val reads = CatalogReads()
             val broadcasts = MutableSharedFlow<Long>()
@@ -122,20 +122,19 @@ val unifiedCatalogViewModelTest by testSuite {
                     runCurrent()
                     assertEquals(2, broadcasts.subscriptionCount.value)
                     sessions.setShowArchived(true)
-                    sessions.refresh()
                     tasks.setShowArchived(true)
-                    tasks.refresh()
                     runCurrent()
-                    assertNull(sessions.state.value.groups)
-                    assertNull(tasks.state.value.groups)
-                    assertEquals(0, reads.groupHeadQueries)
-                    assertTrue(reads.taskQueries.isEmpty())
+                    assertNotNull(sessions.state.value.groups)
+                    assertNotNull(tasks.state.value.groups)
+                    assertEquals(2, reads.catalogQueries.size)
+                    assertEquals(2, reads.taskQueries.size)
 
                     broadcasts.emit(0L)
                     runCurrent()
-                    assertEquals(1, reads.groupHeadQueries)
+                    assertEquals(3, reads.catalogQueries.size)
                     assertTrue(assertNotNull(sessions.state.value.visibleGroups).any { it.cwd == "/archived" })
-                    assertEquals(listOf(UnifiedTasksQuery(includeArchived = true, idleLimit = 20)), reads.taskQueries)
+                    assertEquals(3, reads.taskQueries.size)
+                    assertEquals(UnifiedTasksQuery(includeArchived = true, idleLimit = 20), reads.taskQueries.last())
 
                     taskObserver.cancelAndJoin()
                     assertEquals(1, broadcasts.subscriptionCount.value)
@@ -143,7 +142,7 @@ val unifiedCatalogViewModelTest by testSuite {
                     broadcasts.emit(0L)
                     runCurrent()
                     assertEquals(emptyList(), sessions.state.value.visibleGroups)
-                    assertEquals(1, reads.taskQueries.size)
+                    assertEquals(3, reads.taskQueries.size)
                 }
             }
             runCurrent()
@@ -172,14 +171,14 @@ val unifiedCatalogViewModelTest by testSuite {
         }
     }
 
-    test("Tasks cancels a superseded read before applying the latest invalidation") {
+    test("Tasks completes an in-flight read and coalesces G87 frames into one follow-up") {
         runTest {
             val reads = CatalogReads()
             val broadcasts = MutableSharedFlow<Long>()
             reads.nonces = broadcasts
-            var cancelled = false
+            val release = CompletableDeferred<Unit>()
             reads.beforeReturningTasks = {
-                if (reads.taskQueries.size == 1) try { awaitCancellation() } finally { cancelled = true }
+                if (reads.taskQueries.size == 1) release.await()
             }
             createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
                 backgroundScope.launch { vm.observeTasks { throw it } }
@@ -192,7 +191,9 @@ val unifiedCatalogViewModelTest by testSuite {
                 reads.entries = emptyList()
                 broadcasts.emit(9L)
                 runCurrent()
-                assertTrue(cancelled)
+                assertEquals(1, reads.taskQueries.size)
+                release.complete(Unit)
+                runCurrent()
                 assertEquals(2, reads.taskQueries.size)
                 assertTrue(assertNotNull(vm.state.value.groups).all { it.rows.isEmpty() })
             }
@@ -421,55 +422,48 @@ val unifiedCatalogViewModelTest by testSuite {
                 runCurrent()
                 assertEquals(8, vm.state.value.visibleEntries(alpha).size)
 
-                val headsAfterExpand = reads.groupHeadQueries
-                val pagesAfterExpand = reads.groupQueries.size
+                val readsAfterExpand = reads.catalogQueries.size
 
                 // 1. showLess caps locally to 5 rows with 0 network requests.
                 vm.showLess(alpha)
                 runCurrent()
                 assertEquals(5, vm.state.value.visibleEntries(alpha).size)
                 assertEquals(5, vm.state.value.pageLimit(alpha))
-                assertEquals(headsAfterExpand, reads.groupHeadQueries)
-                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+                assertEquals(readsAfterExpand, reads.catalogQueries.size)
 
                 // 2. Switching focus.rootAgentId within the same expanded group triggers 0 network requests.
                 focus.value = SessionGroupFocus(alpha, AgentId(2))
                 runCurrent()
                 focus.value = SessionGroupFocus(alpha, AgentId(3))
                 runCurrent()
-                assertEquals(headsAfterExpand, reads.groupHeadQueries)
-                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+                assertEquals(readsAfterExpand, reads.catalogQueries.size)
 
                 // 3. Switching focus between two already-expanded groups triggers 0 network requests.
                 focus.value = SessionGroupFocus(beta, AgentId(20))
                 runCurrent()
-                assertEquals(headsAfterExpand, reads.groupHeadQueries)
-                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+                assertEquals(readsAfterExpand, reads.catalogQueries.size)
 
                 // 4. Collapsing a directory and collapsing an environment trigger 0 network requests.
                 vm.toggleGroup(alpha, focus.value)
                 runCurrent()
                 assertTrue(vm.state.value.visibleEntries(alpha).isEmpty())
-                assertEquals(headsAfterExpand, reads.groupHeadQueries)
-                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+                assertEquals(readsAfterExpand, reads.catalogQueries.size)
 
                 vm.toggleEnvironment("env", focus.value)
                 runCurrent()
                 assertTrue(vm.state.value.pages.isEmpty())
-                assertEquals(headsAfterExpand, reads.groupHeadQueries)
-                assertEquals(pagesAfterExpand, reads.groupQueries.size)
+                assertEquals(readsAfterExpand, reads.catalogQueries.size)
 
                 // 5. External G87 invalidation still refreshes normally.
                 vm.toggleEnvironment("env", focus.value)
                 runCurrent()
                 reads.entries = reads.entries.filterNot { it.rootAgentId == AgentId(20) } +
                     entry(AgentId(21), "/beta", TaskSessionStatus.Idle)
-                val headsBeforeSignal = reads.groupHeadQueries
-                val pagesBeforeSignal = reads.groupQueries.size
+                val readsBeforeSignal = reads.catalogQueries.size
                 reads.signal.value++
                 runCurrent()
-                assertEquals(headsBeforeSignal + 1, reads.groupHeadQueries)
-                assertTrue(reads.groupQueries.size > pagesBeforeSignal)
+                assertEquals(readsBeforeSignal + 1, reads.catalogQueries.size)
+                assertIs<CatalogReadQuery.View>(reads.catalogQueries.last())
                 assertEquals(listOf(AgentId(21)), vm.state.value.visibleEntries(beta).map { it.rootAgentId })
             }
         }
@@ -486,8 +480,7 @@ private class CatalogReads : SessionGroupReads {
     val signal = MutableStateFlow(0L)
     var nonces: Flow<Long> = signal
     var subscriptions = 0
-    var groupHeadQueries = 0
-    val groupQueries = mutableListOf<UnifiedSessionGroupQuery>()
+    val catalogQueries = mutableListOf<CatalogReadQuery>()
     val taskQueries = mutableListOf<UnifiedTasksQuery>()
     var beforeReturningTasks: suspend () -> Unit = {}
     var entries = listOf(
@@ -498,29 +491,9 @@ private class CatalogReads : SessionGroupReads {
     )
 
     override fun unifiedSessionCatalogNonce() = nonces
-    override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> {
-        groupHeadQueries++
-        return entries.groupBy { SessionGroupKey(it.environmentId, it.cwd) }.map { (key, rows) ->
-            UnifiedSessionGroupSummary(
-                environmentId = key.environmentId,
-                cwd = key.cwd,
-                partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, partition) ->
-                    UnifiedSessionGroupPartition(
-                        hasRunning = partition.any { it.running },
-                        hasError = partition.any { it.hasError },
-                        latestUpdatedAt = partition.mapNotNull { it.updatedAt }.maxOrNull(),
-                    )
-                },
-            )
-        }
-    }
-    override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-        groupQueries += query
-        val rows = visible(query.includeArchived, query.includeScheduled).filter {
-            it.cwd == query.cwd && it.environmentId == query.environmentId
-        }
-        val page = rows.take(checkNotNull(query.limit))
-        return UnifiedSessionGroupPage(query.environmentId, page, rows.size - page.size)
+    override suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult {
+        catalogQueries += query
+        return query.project(entries)
     }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         taskQueries += query

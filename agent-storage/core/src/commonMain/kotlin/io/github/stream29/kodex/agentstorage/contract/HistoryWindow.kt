@@ -90,10 +90,10 @@ public actual suspend fun KodexAgentStorage.readHistoryWindow(
             (rewind ?: start)?.let { it..end } ?: IntRange.EMPTY, query.size, backward = true,
         )
         is WindowQuery.Newer -> {
+            // Project the sealed note first so it shares the open-note summary batch.
+            val overlap = rewind?.let { projection.scan(it..after, HistoryPaging.MaxSize, backward = true) }
             val newer = projection.scan(start?.let { it..end } ?: IntRange.EMPTY, query.size, backward = false)
-            if (rewind == null) newer else {
-                projection.scan(rewind..after, HistoryPaging.MaxSize, backward = true).withNewer(newer)
-            }
+            overlap?.withNewer(newer) ?: newer
         }
     }
     return WindowView(
@@ -171,11 +171,16 @@ private class WindowProjection(
         var next: Continuation = Continuation.Exhausted
         while (true) {
             val limit = if (range == remaining) size else minOf(budget, maxOf(HistoryPaging.PageSize, size - visible.size))
+            // The backwards lookahead supplies elapsed time for the oldest returned row.
+            // On forward scans include the adjacent predecessor in the same work read.
             val candidates = candidates(remaining, backward, limit + 1)
-            val ascending = candidates.keys.sorted()
+            val ascending = candidates.keys.filter { it >= remaining.first }.sorted()
             if (ascending.isEmpty()) break
             val indexes = if (backward) ascending.asReversed() else ascending
-            val rows = project(ascending, candidates)
+            val lookaheadOnly = backward && ascending.size > limit && ascending.all { index ->
+                candidates.getValue(index).any { it.commit.commitType in AgentCommitType.WorkTypes }
+            }
+            val rows = project(ascending, candidates, lookaheadOnly)
             for ((offset, index) in indexes.withIndex()) {
                 val group = rows.getValue(index)
                 val cursor = if (backward) index else index - 1
@@ -219,7 +224,9 @@ private class WindowProjection(
         val start = maxOf(openFrom, range.first)
         if (start <= range.last) {
             if (message == null || start > message.index) {
-                rows += read(start..range.last, AgentCommitType.WorkTypes)
+                if (!backward && start > (message?.index ?: (openFrom - 1)) + 1) {
+                    rows += storage.getFirstCommitsIn((start - 1)..range.last, AgentCommitType.WorkTypes, limit + 1, clock)
+                } else rows += read(start..range.last, AgentCommitType.WorkTypes)
             } else {
                 val first = storage.getFirstCommitsIn(openFrom..message.index, AgentCommitType.MessageCommitTypes, 1, clock).first()
                 rows += read(start..minOf(first.index - 1, range.last), AgentCommitType.WorkTypes)
@@ -228,9 +235,10 @@ private class WindowProjection(
             }
         }
         val byIndex = rows.groupBy { it.index }
-        if (byIndex.size <= limit) return byIndex
+        val capacity = if (range.first - 1 in byIndex) limit + 1 else limit
+        if (byIndex.size <= capacity) return byIndex
         val sorted = byIndex.keys.sorted()
-        return (if (backward) sorted.takeLast(limit) else sorted.take(limit)).associateWith { byIndex.getValue(it) }
+        return (if (backward) sorted.takeLast(capacity) else sorted.take(capacity)).associateWith { byIndex.getValue(it) }
     }
 
     private suspend fun summarize(
@@ -251,7 +259,7 @@ private class WindowProjection(
     }
 
     private suspend fun project(
-        indexes: List<Int>, candidates: Map<Int, List<IndexedAgentCommit>>,
+        indexes: List<Int>, candidates: Map<Int, List<IndexedAgentCommit>>, lookaheadOnly: Boolean,
     ): Map<Int, List<UnitRow>> {
         val first = indexes.first()
         val preceding = when {
@@ -281,10 +289,13 @@ private class WindowProjection(
         val messages = spans.groups(summaries.drop(anchors.size)).associateBy { it.key }
         val precedingNote = message?.takeIf { it.index < first }
         val previousRange = (precedingNote?.index?.plus(1) ?: openFrom) until first
-        var workTime = if (previousRange.isEmpty()) null else storage.getLastCommitsIn(
-            previousRange, AgentCommitType.WorkTypes, 1, clock,
-        ).lastOrNull()?.createdAt
-        workTime = workTime ?: precedingNote?.createdAt ?: anchor?.createdAt
+        val adjacent = candidates[first - 1]?.lastOrNull { it.commit.commitType in AgentCommitType.WorkTypes }
+        val previousWork = when {
+            previousRange.isEmpty() || lookaheadOnly -> null
+            adjacent != null -> adjacent
+            else -> storage.getLastCommitsIn(previousRange, AgentCommitType.WorkTypes, 1, clock).lastOrNull()
+        }
+        var workTime = previousWork?.createdAt ?: precedingNote?.createdAt ?: anchor?.createdAt
         var indexTime = preceding?.createdAt
         var userTime = preceding?.takeIf { it.commit is StableUserMessage }?.createdAt
         var knownStart = preceding == null || preceding.commit.commitType in AgentCommitType.TurnTerminalTypes

@@ -31,6 +31,7 @@ import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRendere
 import io.github.stream29.kodex.app.ui.compose.workspaceBackground
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarSettings
@@ -145,7 +146,7 @@ val offscreenViewportFocusTest by testSuite {
         }
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(storage, MutableStateFlow(40)), owner, MutableStateFlow(false),
+            AgentHistorySource(storage.historyProjection()), owner, MutableStateFlow(false),
         )
         val state = ComposeHistoryViewState()
         try {

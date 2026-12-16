@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.*
@@ -36,7 +37,7 @@ val offscreenHistoryPagingFollowTest by testSuite {
             stored.commit(StableUserMessage(listOf(ContentItem.InputText(body))))
             val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(stored, MutableStateFlow(1)),
+                AgentHistorySource(stored.historyProjection()),
                 owner, MutableStateFlow(false),
             )
             try {

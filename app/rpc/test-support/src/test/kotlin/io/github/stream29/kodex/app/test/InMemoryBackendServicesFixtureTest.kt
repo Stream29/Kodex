@@ -13,7 +13,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.Span
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -38,7 +42,7 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.Notification
@@ -180,21 +184,23 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             val noteHead = turnStore.subscribeHead(agentId).first { it.headIndex >= message.index }
                             assertEquals(message.index, noteHead.headIndex)
                             assertEquals(activeTurn, turnStore.getTurnState(agentId))
-                            assertEquals(StableMessageCommit("While streaming"), agent.getFirstCommitsIn(
-                                agentId, noteHead.revertClock.value, message.index, message.index,
-                                AgentCommitType.MessageCommitTypes,
-                            ).single().commit)
+                            val group = assertIs<AgentHistoryResult.Group>(
+                                agent.history(agentId, AgentHistoryQuery.Group(noteHead, Span(message.index, message.index))),
+                            )
+                            assertEquals("While streaming", group.messages.single().message)
                             releaseStream.complete(Unit)
                             val finalHead = agent.observeHead(agentId).first { head ->
-                                agent.getStateAt(AgentStatePosition(agentId, head.revertClock, head.headIndex)) ==
+                                agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core.state ==
                                     AgentStateSnapshot.AssistantFinal
                             }
                             agent.observeTurnState(agentId).first { it == TurnState.NotActive }
 
-                            val commits = agent.getFirstCommitsIn(
-                                agentId, finalHead.revertClock.value, 0, finalHead.headIndex,
-                                setOf(AgentCommitType.UserMessage, AgentCommitType.AssistantMessageFinal),
+                            val page = assertIs<AgentHistoryResult.IndexPage>(
+                                agent.history(agentId, AgentHistoryQuery.IndexPage(finalHead, Span(0, finalHead.headIndex), null)),
                             )
+                            val commits = page.commits.filter {
+                                it.commit.commitType in setOf(AgentCommitType.UserMessage, AgentCommitType.AssistantMessageFinal)
+                            }
                             assertEquals(2, commits.size)
                             assertIs<StableUserMessage>(commits[0].commit)
                             assertIs<StableAssistantMessage>(commits[1].commit)
@@ -284,7 +290,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         )
                         val childId = childSpawn.agentId
                         agent.observeHead(childId).first { head ->
-                            agent.getStateAt(AgentStatePosition(childId, head.revertClock, head.headIndex)) ==
+                            agent.snapshot(childId, AgentSnapshotQuery.Core(head)).core.state ==
                                 AgentStateSnapshot.AssistantFinal
                         }
                         val storage = assertIs<MutableKodexAgentStorage>(backend.sessionRepository.getAgentStorage(childId))
@@ -334,7 +340,8 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         // 3. Fork creates an independent root session.
                         agent.observeTurnState(rootId).first { it == TurnState.NotActive }
                         val forkedId = backend.global.forkAgent(rootId)
-                        assertTrue(global.isRootAgent(forkedId))
+                        val fork = assertIs<TabLookup.Found>(global.readTabs(TabsQuery(listOf(forkedId))).entries.single())
+                        assertEquals(forkedId, fork.rootAgentId)
 
                         // 3b. Archive / unarchive routes and scheduled archive rejection over HTTP.
                         val archiveReceipt = global.archiveSession(forkedId)

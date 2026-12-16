@@ -1,36 +1,14 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * Read dependencies for one fixed Agent's History, including its multiple storage timelines.
- *
- * [storage] supplies index, work, unstable events and timestamps; [latestIndex] is the committed
- * storage cursor, not a count of visible rows. [externalWrite] is a legacy invalidation hint.
- * [cacheNonce], when supplied by legacy remote storage, is the authoritative
- * destructive-replacement generation even when the cursor is unchanged. Without it the History
- * implementation uses its local external-write invalidation generation.
- *
- * All inputs are borrowed. History may cancel its own reads but never closes storage, mutates the
- * Agent, or substitutes the currently selected Agent for this captured source. Constructor and
- * viewport entry do not create a second storage cache or a second History ViewModel.
- */
+/** The history owner borrows the projection and stream for one fixed Agent binding. */
 public data class AgentHistorySource(
-    public val storage: KodexAgentStorage,
-    public val latestIndex: StateFlow<Int>,
-    public val externalWrite: StateFlow<Boolean>? = null,
-    public val cacheNonce: StateFlow<Long>? = null,
-    /** Local observation identity for a recoverable page; null value means temporarily unreadable. */
-    public val readEpoch: StateFlow<Any?>? = null,
-    /** When supplied, atomic Head replaces the legacy index/nonce observations. */
-    public val head: StateFlow<TimelineHead>? = null,
-    /** Null only for pre-v0.15 adapters. */
+    public val projection: HistoryProjectionPort,
     public val streaming: HistoryStreamingSource? = null,
     /** Increments on recovery of the same Agent binding, without invalidating its history. */
     public val recoverySignal: StateFlow<Long>? = null,

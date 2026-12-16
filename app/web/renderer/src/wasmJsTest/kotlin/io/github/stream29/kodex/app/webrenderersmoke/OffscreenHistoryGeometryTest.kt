@@ -33,6 +33,7 @@ import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.history.testing.historyProjection
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
@@ -366,7 +367,7 @@ private suspend fun historyGeometryModel(
     }
     val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
     val model = createAgentHistoryViewModel(
-        AgentHistorySource(stored, MutableStateFlow(count)),
+        AgentHistorySource(stored.historyProjection()),
         owner, MutableStateFlow(false),
     )
     try {

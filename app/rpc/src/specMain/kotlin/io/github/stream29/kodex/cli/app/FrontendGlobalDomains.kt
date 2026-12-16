@@ -15,7 +15,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Global parts of FrontendApplicationBinding; Agent view lifetimes remain with their own adapter. */
@@ -33,7 +33,7 @@ public class FrontendGlobalDomains internal constructor(
         suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> AgentTabViewModel,
         suspend (AgentId, String) -> Unit,
     ) -> ApplicationSessionCatalog,
-    public val catalogChanges: Flow<Long>,
+    public val catalogChanges: SharedFlow<Long>,
 ) {
     /** Opens a local tab using the row's last observed display metadata as initial values. */
     public fun sessionGroups(

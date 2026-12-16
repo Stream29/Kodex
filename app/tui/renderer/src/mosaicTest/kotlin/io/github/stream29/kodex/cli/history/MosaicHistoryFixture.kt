@@ -4,7 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
-import kotlinx.coroutines.flow.MutableStateFlow
+import io.github.stream29.kodex.history.testing.historyProjection
 import kotlin.time.Instant
 
 internal fun mosaicHistoryStorage(rows: List<String>): InMemoryKodexAgentStorage =
@@ -13,4 +13,4 @@ internal fun mosaicHistoryStorage(rows: List<String>): InMemoryKodexAgentStorage
     })
 
 internal suspend fun InMemoryKodexAgentStorage.mosaicHistorySource(): AgentHistorySource =
-    AgentHistorySource(this, latestIndexFlow, head = MutableStateFlow(currentHead()))
+    AgentHistorySource(historyProjection())

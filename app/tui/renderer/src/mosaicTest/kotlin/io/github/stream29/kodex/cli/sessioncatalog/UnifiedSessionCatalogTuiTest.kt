@@ -173,22 +173,7 @@ private class SidebarReads : SessionGroupReads {
         ),
     )
     override fun unifiedSessionCatalogNonce() = nonce
-    override suspend fun listSessionGroups() = listOf(
-        UnifiedSessionGroupSummary(
-            environmentId = "host",
-            cwd = "/workspace",
-            partitions = mapOf(
-                SessionLifecycleKind.Active to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = fiveMinutesAgo),
-                SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = fiveMinutesAgo),
-                SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = tenMinutesAgo),
-            ),
-        ),
-    )
-    override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-        val matches = visible(query.includeArchived, query.includeScheduled)
-        val page = matches.take(query.limit ?: matches.size)
-        return UnifiedSessionGroupPage(query.environmentId, page, matches.size - page.size)
-    }
+    override suspend fun readCatalog(query: CatalogReadQuery) = query.project(rows)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) =
         UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
     private fun visible(archived: Boolean, scheduled: Boolean) =

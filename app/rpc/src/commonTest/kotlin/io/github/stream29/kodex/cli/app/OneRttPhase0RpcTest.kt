@@ -5,13 +5,11 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
+import kotlinx.coroutines.test.advanceTimeBy
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -71,30 +69,22 @@ class OneRttPhase0RpcTest {
         )
         val settingsEntered = CompletableDeferred<Unit>()
         val settingsRelease = CompletableDeferred<Unit>()
-        val g84Entered = CompletableDeferred<Unit>()
+        val groupsEntered = CompletableDeferred<Unit>()
         val catalogNonces = MutableSharedFlow<Long>(replay = 1, extraBufferCapacity = 8)
         catalogNonces.tryEmit(1L)
 
-        var g84Calls = 0
-        var g43Calls = 0
+        val reads = mutableListOf<CatalogReadQuery>()
         val renamedCalls = mutableListOf<Pair<AgentId, String>>()
-        val groupHeads = listOf(
-            UnifiedSessionGroupSummary(
-                environmentId = "env-old",
-                cwd = "/old",
-                partitions = mapOf(
-                    SessionLifecycleKind.Active to UnifiedSessionGroupPartition(false, false, tOld),
-                ),
-            ),
-            UnifiedSessionGroupSummary(
-                environmentId = "env-recent",
-                cwd = "/recent",
-                partitions = mapOf(
-                    SessionLifecycleKind.Active to UnifiedSessionGroupPartition(false, false, tRecent),
-                ),
-            ),
-        )
         val rootId = AgentId(7)
+        val recent = UnifiedSessionEntry(
+            rootAgentId = rootId, name = "Recent Session", cwd = "/recent", environmentId = "env-recent",
+            lifecycle = SessionLifecycle.Active, running = false, hasPendingAsk = false, awaitingEvent = false,
+            hasError = false, environmentOnline = true, createdAt = tRecent, updatedAt = tRecent,
+        )
+        val entries = listOf(
+            recent.copy(rootAgentId = AgentId(6), cwd = "/old", environmentId = "env-old", createdAt = tOld, updatedAt = tOld),
+            recent,
+        )
 
         val http = object : BusinessHttpClient {
             @Suppress("UNCHECKED_CAST")
@@ -105,36 +95,11 @@ class OneRttPhase0RpcTest {
                 mayRetry: () -> Boolean,
             ): R = when (route) {
                 G.listAcpClientConfigs -> emptyList<Nothing>()
-                G.listSessionGroupHeads -> {
-                    g84Calls++
-                    g84Entered.complete(Unit)
-                    groupHeads
-                }
-                G.listUnifiedSessionsInGroup -> {
-                    val query = body as UnifiedSessionGroupQuery
-                    val entries = if (query.environmentId == "env-recent" && query.cwd == "/recent") {
-                        listOf(
-                            UnifiedSessionEntry(
-                                rootAgentId = rootId,
-                                name = "Recent Session",
-                                cwd = "/recent",
-                                environmentId = "env-recent",
-                                lifecycle = SessionLifecycle.Active,
-                                running = false,
-                                hasPendingAsk = false,
-                                awaitingEvent = false,
-                                hasError = false,
-                                environmentOnline = true,
-                                createdAt = tRecent,
-                                updatedAt = tRecent,
-                            ),
-                        )
-                    } else emptyList()
-                    UnifiedSessionGroupPage(query.environmentId, entries, hiddenCount = 0)
-                }
-                G.isRootAgent -> {
-                    g43Calls++
-                    true
+                G.readCatalog -> {
+                    val query = body as CatalogReadQuery
+                    reads += query
+                    if (query == CatalogReadQuery.GroupsOnly) groupsEntered.complete(Unit)
+                    query.project(entries)
                 }
                 G.validateDirectory -> DirectoryValidationResult.Directory((body as DirectoryQuery).path)
                 G.reportFrontendError -> Unit
@@ -177,39 +142,41 @@ class OneRttPhase0RpcTest {
 
         val startup = async {
             withFrontendApplication(httpFrontendServices(http), workingDirectory = "/recent") { app ->
-                // 1. recentEnvironment was derived from the concurrent startup G84 result.
                 assertEquals("env-recent", app.viewModel.newSession.environmentId.value)
-                assertEquals(1, g84Calls)
+                assertEquals(CatalogReadQuery.GroupsOnly, reads.single())
 
-                // 2. First catalog mount reuses the startup G84 result with 0 duplicate G84 calls.
+                // The first page needs a complete view even when startup already has the groups.
                 val catalog = assertNotNull(app.viewModel.sessionCatalog)
                 val observer = launch { catalog.observeGroups(flowOf(null)) { throw it } }
                 try {
                     catalog.state.first { it.groups != null && it.pages.isNotEmpty() }
-                    assertEquals(1, g84Calls, "First catalog sync must reuse startup G84 result without re-fetching")
-
-                    // 3. Subsequent G87 invalidation invalidates the seed and performs a fresh G84 read.
-                    catalogNonces.emit(2L)
+                    assertIs<CatalogReadQuery.View>(reads[1])
+                    assertEquals(1, reads.count { it == CatalogReadQuery.GroupsOnly })
+                    advanceTimeBy(300)
                     runCurrent()
-                    assertEquals(2, g84Calls, "Subsequent G87 frame must fetch fresh G84")
+                    val before = reads.size
 
-                    // 4. Catalog rename opens popup and confirms via A.renameSession with 0 G43 probes.
+                    catalogNonces.emit(2L)
+                    advanceTimeBy(300)
+                    runCurrent()
+                    assertEquals(before + 1, reads.size)
+                    assertIs<CatalogReadQuery.View>(reads.last())
+
+                    // Unknown unary routes fail the fixture, including any separate root probe.
                     catalog.rename(rootId)
                     val renamePopup = assertIs<ApplicationPopupState.RenameSession>(app.viewModel.popup.value)
                     renamePopup.viewModel.updateDraftName("Renamed Session")
                     renamePopup.viewModel.rename()
                     assertEquals(listOf(rootId to "Renamed Session"), renamedCalls)
-                    assertEquals(0, g43Calls, "Catalog rename must not issue G43 isRootAgent probe")
                 } finally {
                     observer.cancel()
                 }
             }
         }
 
-        // G84 starts concurrently before the first settings snapshot.
         runCurrent()
         assertTrue(settingsEntered.isCompleted, "Settings startup read must have started")
-        assertTrue(g84Entered.isCompleted, "G84 must start concurrently with RpcGlobalSettings.open")
+        assertTrue(groupsEntered.isCompleted, "GroupsOnly must start concurrently with RpcGlobalSettings.open")
         settingsRelease.complete(Unit)
         startup.await()
     }
@@ -225,7 +192,7 @@ class OneRttPhase0RpcTest {
         )
         val nonces = MutableSharedFlow<Long>(replay = 1, extraBufferCapacity = 8)
         nonces.tryEmit(1L)
-        var g84Calls = 0
+        val reads = mutableListOf<CatalogReadQuery>()
         val http = object : BusinessHttpClient {
             @Suppress("UNCHECKED_CAST")
             override suspend fun <P, B, R> unary(
@@ -235,9 +202,10 @@ class OneRttPhase0RpcTest {
                 mayRetry: () -> Boolean,
             ): R = when (route) {
                 G.listAcpClientConfigs -> emptyList<Nothing>()
-                G.listSessionGroupHeads -> {
-                    g84Calls++
-                    emptyList<UnifiedSessionGroupSummary>()
+                G.readCatalog -> {
+                    val query = body as CatalogReadQuery
+                    reads += query
+                    query.project(emptyList())
                 }
                 G.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 G.validateDirectory -> DirectoryValidationResult.Directory((body as DirectoryQuery).path)
@@ -272,7 +240,7 @@ class OneRttPhase0RpcTest {
         }
 
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/repo") { app ->
-            assertEquals(1, g84Calls)
+            assertEquals(CatalogReadQuery.GroupsOnly, reads.single())
             val catalog = assertNotNull(app.viewModel.sessionCatalog)
             val tasks = assertNotNull(app.viewModel.tasksCatalog)
             // Keep G87 active via Tasks, then emit a second nonce before Sessions ever mounts.
@@ -281,11 +249,12 @@ class OneRttPhase0RpcTest {
                 runCurrent()
                 nonces.emit(2L)
                 runCurrent()
-                // Now Sessions mounts after invalidation: startup seed must have been cleared -> calls fresh G84.
+                // A hot catalog subscription already covers the first Sessions read.
                 val observeSessions = launch { catalog.observeGroups(flowOf(null)) { throw it } }
                 try {
                     catalog.state.first { it.groups != null }
-                    assertEquals(2, g84Calls, "A second G87 frame before first Sessions read must discard startup G84 seed")
+                    assertEquals(2, reads.size)
+                    assertIs<CatalogReadQuery.View>(reads.last())
                 } finally {
                     observeSessions.cancel()
                 }

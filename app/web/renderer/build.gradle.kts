@@ -66,7 +66,10 @@ kotlin {
             implementation(compose.material3)
             implementation(compose.ui)
         }
-        wasmJsTest { resources.srcDir(mermaidTestResources) }
+        wasmJsTest {
+            resources.srcDir(mermaidTestResources)
+            kotlin.srcDir("../../component/history/viewmodel/src/historyTestFixtures/kotlin")
+        }
         wasmJsTest.dependencies {
             implementation(project(":agent-storage-core"))
             implementation(project(":agent-storage-in-memory"))

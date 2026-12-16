@@ -6,13 +6,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,12 +21,12 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 
 /** In-process history read fixture, with atomically appended index groups and fenced reads. */
-internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : ObservableKodexAgentStorage {
+internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : KodexAgentStorage {
     private val mutex = Mutex()
     private val groups = mutableListOf<List<IndexedAgentCommit>>()
-    override val latestIndexFlow = MutableStateFlow(-1)
-    override val cacheNonce = MutableStateFlow(0L)
     val head = MutableStateFlow(TimelineHead(RevertClock(0), -1))
+    val publishedCore = MutableStateFlow<AgentSnapshotResult?>(null)
+    val projection = InMemoryHistoryProjectionPort(this, head, publishedCore = publishedCore)
 
     init {
         if (initial != null) append(listOf(initial), Clock.System.now())
@@ -38,9 +39,8 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : Observa
         return index
     }
 
-    private fun publishHead() {
-        head.value = TimelineHead(RevertClock(cacheNonce.value), groups.lastIndex)
-        latestIndexFlow.value = groups.lastIndex
+    private fun publishHead(clock: RevertClock = head.value.revertClock) {
+        head.value = TimelineHead(clock, groups.lastIndex)
     }
 
     suspend fun initialize(settings: KodexAgentSettings) {
@@ -67,8 +67,7 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : Observa
     suspend fun revert(untilExclusive: Int) {
         mutex.withLock {
             if (untilExclusive <= groups.lastIndex) groups.subList(untilExclusive, groups.size).clear()
-            cacheNonce.value++
-            publishHead()
+            publishHead(RevertClock(head.value.revertClock.value + 1))
         }
     }
 

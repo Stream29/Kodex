@@ -26,6 +26,7 @@ kotlin {
             implementation(libs.kotlinx.datetime)
             implementation(libs.kotlin.logging)
         }
+        named("mosaicTest") { kotlin.srcDir("../../component/history/viewmodel/src/historyTestFixtures/kotlin") }
         named("mosaicTest").dependencies {
             implementation(project(":app-rpc"))
             implementation(project(":app-component-session-contract"))

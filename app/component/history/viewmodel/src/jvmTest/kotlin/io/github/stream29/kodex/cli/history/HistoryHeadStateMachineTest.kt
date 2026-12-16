@@ -33,6 +33,10 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemView
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
+import io.github.stream29.kodex.history.testing.InMemoryHistoryProjectionPort
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import kotlinx.coroutines.CancellationException
@@ -74,19 +78,17 @@ val historyHeadStateMachineTest by testSuite {
             ))
             val seal = commentary + 1
             val sealRead = CompletableDeferred<Unit>()
-            val observed = object : KodexAgentStorage by storage {
-                override suspend fun getLastCommitsIn(
-                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
-                ): List<IndexedAgentCommit> {
-                    val rows = storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
-                    if (range.last == seal && types == AgentCommitType.IndexTypes && rows.any { it.index == seal }) {
+            val observed = object : HistoryProjectionPort by storage.projection {
+                override suspend fun read(query: AgentHistoryQuery): AgentHistoryResult {
+                    val rows = storage.projection.read(query)
+                    if (rows is AgentHistoryResult.Window && rows.head.headIndex == seal) {
                         sealRead.complete(Unit)
                     }
                     return rows
                 }
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(observed, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(observed),
                 CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
             )
             fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
@@ -125,7 +127,7 @@ val historyHeadStateMachineTest by testSuite {
             }
             val retry = storage.commit(StableRetry(1, "retry inside open group"))
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(storage.projection),
                 CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
             )
             fun HistoryItemWindow.position(index: Int) = (0 until size).firstOrNull { keyAt(it) == HistoryRowKey(index, 0) }
@@ -197,7 +199,7 @@ val historyHeadStateMachineTest by testSuite {
                 ))
             }
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                AgentHistorySource(storage.projection),
                 CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
             )
             try {
@@ -232,13 +234,13 @@ val historyHeadStateMachineTest by testSuite {
                 repeat(HistoryPaging.PageSize + 5) { storage.commit(StableRetry(it + 1, "retry")) }
                 val error = storage.commit(StableRetry(999, "old observation"))
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                    AgentHistorySource(storage.projection),
                     CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
                 )
                 fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
                 fun HistoryItemWindow.at(index: Int) = peek(keys().indexOf(HistoryRowKey(index, 0)))
                 suspend fun settle(newIndex: Int): HistoryItemWindow = withTimeout(5.seconds) {
-                    val full = storage.readHistoryPage(newIndex, newIndex).items.map { it.rowKey }
+                    val full = storage.olderWindow(newIndex).items.map { it.rowKey }
                     model.historyItems.first { it.size > 0 && it.keyAt(0) == HistoryRowKey(newIndex, 0) }.also {
                         assertEquals(follow, model.followsLatest.value)
                         assertEquals(full, it.keys().take(full.size))
@@ -271,7 +273,7 @@ val historyHeadStateMachineTest by testSuite {
 
                     val anchor = storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("done"))))
                     val sealed = settle(anchor)
-                    assertEquals(storage.readHistoryPage(anchor, anchor, size = HistoryPaging.InitialLoadSize).items.map { it.rowKey }, sealed.keys())
+                    assertEquals(storage.olderWindow(anchor, HistoryPaging.InitialLoadSize).items.map { it.rowKey }, sealed.keys())
                     val group = assertIs<WorkGroupHistoryItemViewModel>(sealed.peek(1))
                     assertEquals(2, group.itemCount)
                     assertEquals(2, group.messageCommitCount)
@@ -640,7 +642,6 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
     private var pendingGate: DelayedReadGate? = null
 
     val head = MutableStateFlow(TimelineHead(RevertClock(0), -1))
-    val latestIndexFlow = MutableStateFlow(-1)
 
     suspend fun armNextRead(failWithMismatch: Boolean): DelayedReadGate = mutex.withLock {
         DelayedReadGate(failWithMismatch).also { pendingGate = it }
@@ -655,7 +656,6 @@ private class HistoryHeadTestStorage : KodexAgentStorage {
 
     private fun publishHeadLocked() {
         head.value = TimelineHead(clock, groups.lastIndex)
-        latestIndexFlow.value = groups.lastIndex
     }
 
     suspend fun appendGroups(batches: List<List<AgentCommit>>) {
@@ -1123,11 +1123,7 @@ private suspend fun createHistoryHeadSut(): HistoryHeadSut {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val storage = HistoryHeadTestStorage()
     val vm = createAgentHistoryViewModel(
-        AgentHistorySource(
-            storage = storage,
-            latestIndex = storage.latestIndexFlow,
-            head = storage.head,
-        ),
+        AgentHistorySource(InMemoryHistoryProjectionPort(storage, storage.head)),
         scope,
         MutableStateFlow(false),
     )
