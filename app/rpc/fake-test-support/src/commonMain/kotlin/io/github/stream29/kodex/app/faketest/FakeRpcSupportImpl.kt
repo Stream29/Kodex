@@ -72,8 +72,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import kotlinx.io.files.SystemFileSystem
-import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 
@@ -107,11 +105,7 @@ public actual suspend fun FlowCollector<ResponsesStreamEvent>.fakeTestAnswer() {
     emit(ResponsesStreamEvent.Completed(Response(id = "response", endTurn = true)))
 }
 
-public actual suspend fun fakeDeleteTestDirectory(path: Path) {
-    val metadata = SystemFileSystem.metadataOrNull(path) ?: return
-    if (metadata.isDirectory) SystemFileSystem.list(path).forEach { fakeDeleteTestDirectory(it) }
-    SystemFileSystem.delete(path, mustExist = false)
-}
+public actual suspend fun fakeDeleteTestDirectory(path: Path): Unit = fixtureDirectories.deleteTree(path)
 
 public actual class FakeBackendServices internal constructor(
     scope: CoroutineScope,
@@ -232,10 +226,10 @@ public actual suspend fun startFakeRpcFrontendFixture(
     val ready = CompletableDeferred<FakeRpcFrontendFixture>()
     val finish = CompletableDeferred<Unit>()
     val job = scope.async(Dispatchers.Default) {
-        val root = Path(SystemTemporaryDirectory, "kodex-fake-rpc-ui-test-${Random.nextLong()}")
+        val root = fixtureDirectories.temporaryPath("kodex-fake-rpc-ui-test-${Random.nextLong()}")
         try {
-            SystemFileSystem.createDirectories(root)
-            val resolvedRoot = SystemFileSystem.resolve(root)
+            fixtureDirectories.createDirectories(root)
+            val resolvedRoot = fixtureDirectories.resolve(root)
             withFakeBackendServices(
                 home = resolvedRoot,
                 response = response,
@@ -265,12 +259,12 @@ public actual suspend fun startFakeRpcFrontendFixture(
                     }
                 }
             }
-        } catch (error: Throwable) {
-            ready.completeExceptionally(error)
-            throw error
         } finally {
             withContext(NonCancellable) { fakeDeleteTestDirectory(root) }
         }
+    }
+    job.invokeOnCompletion { error ->
+        if (error != null) ready.completeExceptionally(error)
     }
     return try {
         ready.await().also { it.completion = job }
@@ -303,9 +297,9 @@ public actual suspend fun <R> withFakeKodexApplication(
     decorate: (BusinessHttpClient) -> BusinessHttpClient,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R {
-    SystemFileSystem.createDirectories(home)
-    val resolvedHome = SystemFileSystem.resolve(home)
-    val cwd = SystemFileSystem.resolve(Path(workingDirectory)).toString()
+    fixtureDirectories.createDirectories(home)
+    val resolvedHome = fixtureDirectories.resolve(home)
+    val cwd = fixtureDirectories.resolve(Path(workingDirectory)).toString()
     return withFakeBackendServices(home = resolvedHome, defaults = defaults, response = response) { backend ->
         withFrontendApplication(httpFrontendServices(decorate(backend.client)), cwd, applicationWidth, render = render)
     }
