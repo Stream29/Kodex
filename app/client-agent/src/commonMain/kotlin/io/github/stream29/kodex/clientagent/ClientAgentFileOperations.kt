@@ -21,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.io.IOException
 import kotlinx.io.files.FileMetadata
 import kotlinx.io.files.Path
 import kotlin.uuid.ExperimentalUuidApi
@@ -106,16 +107,23 @@ internal class ClientAgentFileOperations(
     suspend fun write(operation: EnvironmentOperation.WriteFile): FileWriteOutcome {
         val maxBytes = operation.maxBytes
         require(maxBytes == null || maxBytes >= 0) { "maxBytes must not be negative." }
-        val requested = resolver.resolveEntry(operation.path, operation.workingDirectory)
         val condition = operation.condition
-        writeConflict(requested, condition)?.let { return it }
-        val requestedParent = requireNotNull(requested.physical.parent) { "Path has no parent: ${requested.logical}" }
+        val classifyPathRejection = condition is FileWriteCondition.IfMatch && !operation.createParents
+        val requested = writePathPreflight(classifyPathRejection) {
+            resolver.resolveEntry(operation.path, operation.workingDirectory)
+        }
+        writePathPreflight(classifyPathRejection) { writeConflict(requested, condition) }?.let { return it }
+        val requestedParent = writePathPreflight(classifyPathRejection) {
+            requireNotNull(requested.physical.parent) { "Path has no parent: ${requested.logical}" }
+        }
         if (operation.createParents) fs.createDirectories(requestedParent)
-        val requestedEntry = Path(fs.resolve(requestedParent), requested.physical.name)
-        val destination = if (condition != FileWriteCondition.CreateNew && metadata(requested) != null) {
-            fs.resolve(requestedEntry)
-        } else {
-            requestedEntry
+        val destination = writePathPreflight(classifyPathRejection) {
+            val requestedEntry = Path(fs.resolve(requestedParent), requested.physical.name)
+            if (condition != FileWriteCondition.CreateNew && metadata(requested) != null) {
+                fs.resolve(requestedEntry)
+            } else {
+                requestedEntry
+            }
         }
         val target = ResolvedEnvironmentPath(destination, resolver.physicalAsLogical(destination))
         val pathKey = lockKey(destination)
@@ -159,6 +167,13 @@ internal class ClientAgentFileOperations(
                 }
             }
         }
+    }
+
+    private inline fun <T> writePathPreflight(classify: Boolean, block: () -> T): T = try {
+        block()
+    } catch (failure: Exception) {
+        if (!classify || (failure !is IllegalArgumentException && failure !is IOException)) throw failure
+        throw ClientAgentToolException("FILE_WRITE_PATH_REJECTED", "Write target path was rejected before transfer.", failure)
     }
 
     suspend fun createDirectory(operation: EnvironmentOperation.CreateDirectory): FileStat {

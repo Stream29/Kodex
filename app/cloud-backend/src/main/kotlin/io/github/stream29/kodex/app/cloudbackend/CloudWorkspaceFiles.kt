@@ -4,6 +4,7 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
@@ -74,6 +75,24 @@ internal fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = 
                 else -> BusinessErrorCode.UNAVAILABLE
             }
             val effect = if (sideEffecting && state.sideEffectsPossible) BusinessEffect.Unknown else BusinessEffect.NotApplied
+            throw BusinessRejected(code, effect, message = agentFacingMessage)
+        }
+    }
+
+internal fun RemoteExecutionResult<FileWriteOutcome>.requireConditionalWrite(): FileWriteOutcome =
+    when (this) {
+        is RemoteExecutionResult.Success -> value
+        is RemoteExecutionResult.Failure -> {
+            val (code, effect) = when (val terminal = state) {
+                is RemoteCallState.FailedNotDispatched -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.NotApplied
+                is RemoteCallState.FailedToolError -> when (terminal.code) {
+                    "FILE_WRITE_PATH_REJECTED" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
+                    "FILE_TRANSFER_LIMIT_EXCEEDED" -> BusinessErrorCode.REQUEST_TOO_LARGE to BusinessEffect.NotApplied
+                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED to BusinessEffect.Unknown
+                    else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
+                }
+                else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
+            }
             throw BusinessRejected(code, effect, message = agentFacingMessage)
         }
     }

@@ -161,6 +161,10 @@ internal class FileTransferHub(
             }.also { endpoint.cancel() }
         } catch (cause: CancellationException) {
             throw cause
+        } catch (cause: FileTransferLimitExceeded) {
+            // The producer never sent a verified EOF, so an IfMatch upload cannot publish its staging file.
+            val code = if (direction == FileTransferDirection.AgentPull) "FILE_TRANSFER_LIMIT_EXCEEDED" else "FILE_TRANSFER_FAILED"
+            failure(RemoteCallState.FailedToolError(cause.businessDiagnostic(), code))
         } catch (cause: IOException) {
             failure(RemoteCallState.FailedToolError(cause.businessDiagnostic(), "FILE_TRANSFER_FAILED"))
         }

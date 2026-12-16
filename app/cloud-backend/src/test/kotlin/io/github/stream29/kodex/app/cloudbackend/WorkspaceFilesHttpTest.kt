@@ -9,10 +9,15 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileConflictReasonWire
+import io.github.stream29.kodex.backend.http.WorkspaceFileConflictWire
 import io.github.stream29.kodex.backend.http.WorkspaceFileContentPath
+import io.github.stream29.kodex.backend.http.WorkspaceFileKindWire
 import io.github.stream29.kodex.backend.http.WorkspaceFilePathHeader
-import io.github.stream29.kodex.backend.http.WorkspaceFileSha256Header
 import io.github.stream29.kodex.backend.http.WorkspaceFileSizeHeader
+import io.github.stream29.kodex.backend.http.WorkspaceFileStatWire
+import io.github.stream29.kodex.backend.http.WorkspaceFileWrittenWire
+import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
@@ -59,6 +64,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.http.decodeURLPart
 import io.ktor.http.encodeURLParameter
+import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
@@ -72,7 +78,10 @@ import io.ktor.server.testing.testApplication
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
 import io.ktor.utils.io.readFully
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
 import io.ktor.websocket.Frame
+import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +170,18 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
             createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
                 coroutineScope {
                     val canonical = "/real/目录 + #?.html"
+                    for ((stat, code) in listOf(
+                        fixtureFileStat(canonical, 0).copy(exists = false, kind = FileKind.Other, sizeBytes = null) to
+                            BusinessErrorCode.NOT_FOUND,
+                        fixtureFileStat(canonical, 0).copy(kind = FileKind.Directory, sizeBytes = null) to
+                            BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                        fixtureFileStat(canonical, 0).copy(readable = false) to BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                    )) {
+                        val unavailable = async { client.workspaceGet(alpha) }
+                        reply(dispatch(EnvironmentOperation.StatFile(sameFile, root)), stat)
+                        val error = unavailable.await().assertError(code)
+                        assertEquals(stat.exists && stat.kind != FileKind.File, "workspace_not_a_file" in error.details.toString())
+                    }
                     val limited = async { client.workspaceGet(alpha, "&maxBytes=10") }
                     reply(dispatch(EnvironmentOperation.StatFile(sameFile, root)), fixtureFileStat(canonical, 11))
                     limited.await().apply {
@@ -199,36 +220,61 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                 origin: String? = "http://localhost",
                 version: String? = TestBusinessProtocolVersion,
                 expected: String = original,
-            ) = client.put("${contentPath(alpha)}&expectedSha256=$expected") {
+                target: EnvironmentId = alpha,
+                suffix: String = "",
+                body: Any = bytes,
+                cookie: Boolean = true,
+            ) = client.put("$WorkspaceFileContentPath?environmentId=${target.value}&path=$sameFile&expectedSha256=$expected$suffix") {
                 header(HttpHeaders.Host, "localhost")
-                header(HttpHeaders.Cookie, "workspace=session")
+                if (cookie) header(HttpHeaders.Cookie, "workspace=session")
                 origin?.let { header(HttpHeaders.Origin, it) }
                 version?.let { header(BusinessProtocolHeader, it) }
                 nonce?.let { header(BusinessCommandNonceHeader, it) }
                 contentType(ContentType.Application.OctetStream)
-                setBody(bytes)
+                setBody(body)
             }
-            save(version = null).assertError(BusinessErrorCode.UPGRADE_REQUIRED)
-            save(origin = null).assertError(BusinessErrorCode.FORBIDDEN)
-            save(origin = "https://other.example").assertError(BusinessErrorCode.FORBIDDEN)
-            save(nonce = null).assertError(BusinessErrorCode.INVALID_REQUEST)
-            save("invalid", expected = "bad").assertError(BusinessErrorCode.INVALID_REQUEST)
+            suspend fun HttpResponse.notApplied(code: BusinessErrorCode) =
+                assertEquals(BusinessEffect.NotApplied, assertError(code).effect)
+            suspend fun HttpResponse.unknown(code: BusinessErrorCode) =
+                assertEquals(BusinessEffect.Unknown, assertError(code).effect)
+            save(version = null).notApplied(BusinessErrorCode.UPGRADE_REQUIRED)
+            save(cookie = false).notApplied(BusinessErrorCode.UNAUTHENTICATED)
+            save(origin = null).notApplied(BusinessErrorCode.FORBIDDEN)
+            save(origin = "https://other.example").notApplied(BusinessErrorCode.FORBIDDEN)
+            save(nonce = null).notApplied(BusinessErrorCode.INVALID_REQUEST)
+            save("invalid", expected = "bad").notApplied(BusinessErrorCode.INVALID_REQUEST)
+            save("cwd", suffix = "&workingDirectory=$root").notApplied(BusinessErrorCode.INVALID_REQUEST)
+            val oversized = ByteArray(WorkspaceTextMaxBytes.toInt() + 1)
+            save("length-cap", body = oversized).notApplied(BusinessErrorCode.REQUEST_TOO_LARGE)
+            save("offline", target = beta).notApplied(BusinessErrorCode.UNAVAILABLE)
             createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
                 coroutineScope {
                     val stat = fixtureFileStat(sameFile, bytes.size.toLong())
-                    for (nonce in listOf("save", "conflict", "corrupt")) {
+                    for (nonce in listOf("save", "conflict", "deleted", "corrupt")) {
                         val response = async { save(nonce) }
                         val call = nextDispatch()
                         val write = assertIs<EnvironmentOperation.WriteFile>(call.operation)
                         assertEquals(FileWriteCondition.IfMatch(original), write.condition)
                         assertEquals(sameFile, write.path)
-                        assertEquals(root, write.workingDirectory)
-                        if (nonce == "conflict") {
-                            reply(call, EnvironmentOperationResult.FileWriteOutcome.Conflict(
-                                FileWriteConflictReason.RevisionMismatch, stat,
-                            ))
+                        assertNull(write.workingDirectory)
+                        assertEquals(false, write.createParents)
+                        assertEquals(WorkspaceTextMaxBytes, write.maxBytes)
+                        if (nonce == "conflict" || nonce == "deleted") {
+                            val deleted = nonce == "deleted"
+                            val outcome = if (deleted) EnvironmentOperationResult.FileWriteOutcome.Conflict(
+                                FileWriteConflictReason.NotFound, null,
+                            ) else EnvironmentOperationResult.FileWriteOutcome.Conflict(
+                                FileWriteConflictReason.RevisionMismatch, stat.copy(sha256 = current),
+                            )
+                            reply(call, outcome)
                             val error = response.await().assertError(BusinessErrorCode.WORKSPACE_FILE_CONFLICT)
                             assertEquals(BusinessEffect.NotApplied, error.effect)
+                            assertEquals(
+                                if (deleted) WorkspaceFileConflictWire(WorkspaceFileConflictReasonWire.NotFound)
+                                else WorkspaceFileConflictWire(WorkspaceFileConflictReasonWire.RevisionMismatch,
+                                    WorkspaceFileStatWire(true, WorkspaceFileKindWire.File, bytes.size.toLong(), current)),
+                                BusinessJson.decode(WorkspaceFileConflictWire.serializer(), error.details.toString()),
+                            )
                             continue
                         }
                         val pulled = client.get("$AgentFileTransferPathPrefix/${write.transferId}") { bearerAuth(alpha.value) }
@@ -237,15 +283,50 @@ val workspaceFilesHttpTest by testSuite(compartment = { TestCompartment.RealTime
                             stat, bytes.size.toLong(), if (nonce == "save") current else original,
                         ))
                         if (nonce == "save") {
-                            assertEquals(HttpStatusCode.NoContent, response.await().status)
-                            assertEquals(current, response.await().headers[WorkspaceFileSha256Header])
-                            save().assertError(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED)
+                            assertEquals(WorkspaceFileWrittenWire(sameFile, bytes.size.toLong(), current),
+                                response.await().success(WorkspaceFileWrittenWire.serializer()))
+                            save().unknown(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED)
                         } else {
-                            val error = response.await().assertError(BusinessErrorCode.INTERNAL)
-                            assertEquals(BusinessEffect.Unknown, error.effect)
+                            response.await().unknown(BusinessErrorCode.UNAVAILABLE)
                         }
                     }
+                    for ((toolCode, errorCode, effect) in listOf(
+                        Triple("FILE_WRITE_PATH_REJECTED", BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessEffect.NotApplied),
+                        Triple("FILE_TRANSFER_TIMEOUT", BusinessErrorCode.DEADLINE_EXCEEDED, BusinessEffect.Unknown),
+                        Triple("FILE_TRANSFER_FAILED", BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown),
+                        Triple(null, BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown),
+                    )) {
+                        val response = async { save("failure-$toolCode") }
+                        val call = nextDispatch()
+                        sendControl(EnvironmentControlFrame.CallResult(call.callId, call.generation,
+                            EnvironmentCallOutcome.ToolError("fixture tool error", toolCode)))
+                        assertEquals(effect, response.await().assertError(errorCode).effect)
+                    }
+                    val streamed = async {
+                        save("stream-cap", body = object : OutgoingContent.WriteChannelContent() {
+                            override val contentType = ContentType.Application.OctetStream
+                            override suspend fun writeTo(channel: ByteWriteChannel) {
+                                channel.writeFully(oversized)
+                            }
+                        })
+                    }
+                    val write = assertIs<EnvironmentOperation.WriteFile>(nextDispatch().operation)
+                    val pull = async {
+                        runCatching { client.get("$AgentFileTransferPathPrefix/${write.transferId}") { bearerAuth(alpha.value) } }
+                    }
+                    streamed.await().notApplied(BusinessErrorCode.REQUEST_TOO_LARGE)
+                    pull.await()
                 }
+            }
+            coroutineScope {
+                val peerReady = CompletableDeferred<Unit>()
+                val pending = async { peerReady.await(); save("disconnected") }
+                createClient { install(ClientWebSockets) }.workspacePeer(hub, alpha) {
+                    peerReady.complete(Unit)
+                    assertIs<EnvironmentOperation.WriteFile>(nextDispatch().operation)
+                    close()
+                }
+                pending.await().unknown(BusinessErrorCode.UNAVAILABLE)
             }
         }
     }

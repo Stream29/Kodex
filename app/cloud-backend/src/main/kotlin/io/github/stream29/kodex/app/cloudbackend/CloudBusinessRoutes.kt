@@ -148,7 +148,9 @@ internal class CloudBusinessRoutes(
     ) {
         require(method == HttpMethod.Get || method == HttpMethod.Put)
         val upload = method == HttpMethod.Put
-        endpoint(id, path.removePrefix(BusinessHttpPrefix), method, sse = false, requiresCommandNonce = upload) { observation ->
+        endpoint(id, path.removePrefix(BusinessHttpPrefix), method, sse = false, requiresCommandNonce = upload,
+            preserveBinaryPreflightRejection = upload,
+        ) { observation ->
             observation.beginUnary(businessHttpProtocol())
             val identity = prepareIdentity(observation)
             if (upload) admitCommand(observation)
@@ -220,7 +222,7 @@ internal class CloudBusinessRoutes(
     private fun endpoint(spec: BusinessHttpRoute<*, *, *>, serve: suspend RoutingCall.(BusinessObservation) -> Unit) {
         check(spec in BusinessRoutes.all) { "Unknown business route: ${spec.id}" }
         endpoint(spec.id, spec.relativePath, HttpMethod.parse(spec.method.name), spec.response.event != null,
-            spec.recovery == BusinessRecovery.NeverReplay, serve)
+            spec.recovery == BusinessRecovery.NeverReplay, serve = serve)
     }
 
     private fun endpoint(
@@ -229,6 +231,7 @@ internal class CloudBusinessRoutes(
         method: HttpMethod,
         sse: Boolean,
         requiresCommandNonce: Boolean,
+        preserveBinaryPreflightRejection: Boolean = false,
         serve: suspend RoutingCall.(BusinessObservation) -> Unit,
     ) {
         check(registered.add(id)) { "Duplicate business route: $id" }
@@ -239,6 +242,7 @@ internal class CloudBusinessRoutes(
                 call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
                 val observation = BusinessObservation(
                     id, BusinessHttpPrefix + path, requestId, call.request.httpMethod.value, sse, requiresCommandNonce, observe,
+                    preserveBinaryPreflightRejection,
                 )
                 call.trackBusinessDisconnect()
                 try {
@@ -476,6 +480,7 @@ internal class BusinessObservation(
     private val sse: Boolean,
     private val requiresCommandNonce: Boolean,
     private val observe: (BusinessObservationEvent) -> Unit,
+    private val preserveBinaryPreflightRejection: Boolean = false,
 ) {
     constructor(
         spec: BusinessHttpRoute<*, *, *>,
@@ -646,8 +651,15 @@ internal class BusinessObservation(
         else -> BusinessOutcome.Error
     }
 
-    fun classifyBusinessFailure(failure: Exception): BusinessError =
-        classifyBusinessException(failure, requestId, requiresCommandNonce && !admitted)
+    fun classifyBusinessFailure(failure: Exception): BusinessError {
+        val provedPreflightRejection = preserveBinaryPreflightRejection &&
+            failure is BusinessRejected && failure.effect == BusinessEffect.NotApplied &&
+            failure.code in setOf(
+                BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED,
+                BusinessErrorCode.FORBIDDEN, BusinessErrorCode.UPGRADE_REQUIRED,
+            )
+        return classifyBusinessException(failure, requestId, requiresCommandNonce && !admitted && !provedPreflightRejection)
+    }
 
     private fun record(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
