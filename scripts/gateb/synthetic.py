@@ -100,6 +100,21 @@ class Journey:
 
     def reply(self, req):
         model, items = req["model"], req["input"]
+        if self.next in ("codex_replay", "acp_replay"):
+            step = self.next
+            texts = [p["text"] for i in items if i.get("type") == "message"
+                     for p in i["content"] if isinstance(p, dict) and "text" in p]
+            require(texts.count("Synthetic " + step) == 1 and "previous_response_id" not in req,
+                    "cross_protocol_new_input")
+            if step == "codex_replay":
+                require(model == SMALL and "GATEB_resumed" in texts and LONG not in texts,
+                        "deepseek_to_codex_history")
+            else:
+                require(model == FLASH and LONG in texts and "GATEB_codex_replay" in texts,
+                        "acp_to_deepseek_history")
+            self.seen.append(step)
+            self.next = "idle"
+            return result(model, "GATEB_" + step)
         if self.next in ("preflight", "handoff", "readback"):
             step = self.next
             marker = "Synthetic preflight" if step == "preflight" else "Synthetic handoff"
@@ -282,9 +297,21 @@ class Journey:
         submit("handoff", "readback")
         restart()
         submit("resumed")
+        cmd("agent", "config", "set", *target, "--provider", other["id"], "--model", SMALL)
+        until(lambda: cmd("agent", "status", *target).get("model") == SMALL)
+        submit("codex_replay", model=SMALL, expected_provider=other["id"])
+        cmd("agent", "config", "set", *target, "--acp-client", "gateb-peer")
+        until(lambda: cmd("agent", "status", *target).get("client_config_id") == "gateb-peer")
+        cmd("agent", "submit", *target, "--message", "ACP old work after Codex")
+        until(lambda: sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
+                          "AND type='assistant_message_final' AND length(payload_json)>70000;") == b"3")
+        cmd("agent", "config", "set", *target, "--provider", provider, "--model", FLASH,
+            "--reasoning-effort", "low")
+        until(lambda: cmd("agent", "status", *target).get("model") == FLASH)
+        submit("acp_replay")
         require(sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
                     "AND type='tool_read_media';") == b"1", "replayed_tool")
-        for answer in ("GATEB_preflight", "GATEB_readback", "GATEB_resumed"):
+        for answer in ("GATEB_preflight", "GATEB_readback", "GATEB_resumed", "GATEB_codex_replay", "GATEB_acp_replay"):
             require(sql(f"SELECT count(*) FROM agent_commits WHERE agent_id={agent} "
                         "AND type='assistant_message_final' "
                         f"AND payload_json::jsonb #>> '{{content,0,text}}'='{answer}';") == b"1", "handoff_final")
