@@ -413,7 +413,12 @@ class Handler(BaseHTTPRequestHandler):
                 relay.expected = None
                 row = relay.reserve("search", {"model": FLASH, "effort": "high", "case": case, "route": scope})
         row["state"] = "outcome_unknown"
-        if getattr(relay, "product", False):
+        if case == "catalog" and getattr(relay, "text_evidence", False):
+            import synthetic
+            status, kind, data = synthetic.local(case, ticket)
+            relay.journey.cached_catalog = status, kind, data
+            row["source"] = "fixture"
+        elif getattr(relay, "product", False):
             status, kind, data = relay.journey.send(self.path, body, row)
             if case == "catalog":
                 relay.journey.cached_catalog = status, kind, data
@@ -477,6 +482,9 @@ def run(opts, stack):
     relay = Relay((HOST, 0), Handler)
     relay.synthetic = opts.synthetic
     relay.product = opts.product
+    relay.text_evidence = opts.text_evidence
+    require(not opts.text_evidence or (opts.stage == "session" and opts.resume_at in ("media", "manual", "retry")
+            and (opts.product or opts.synthetic)), "text_session_only")
     require(not opts.product or opts.approved_gate_b, "authorization")
     stack.callback(relay.server_close)
     relay.cwd = "gateb:" + str(work)
@@ -621,6 +629,11 @@ def run(opts, stack):
     elif not opts.synthetic:
         REPORT["stage"] = "thinkpad_channel"
         connect(stack, opts, relay, plan)
+    if opts.text_evidence:
+        import product
+        relay.journey = product.TextJourney(work, relay, REPORT, opts.resume_at)
+    if opts.product or opts.text_evidence:
+        relay.journey.normalize_title = product.title_normalizer(opts.java, opts.classpath)
     thread = Thread(target=relay.serve_forever, daemon=True)
     thread.start()
     stack.callback(thread.join)
@@ -655,7 +668,7 @@ def run(opts, stack):
     call(cli + ["settings", "set", "--stdin"], json.dumps(settings).encode())
     verify_context(cmd("settings", "get"))
     do_llm = "session" in plan
-    first_message = do_llm and not opts.product
+    first_message = do_llm and not opts.product and not opts.text_evidence
     if first_message:
         relay.stage = REPORT["stage"] = "session"
     result = cmd("session", "spawn", "--provider", provider, "--model", FLASH,
@@ -759,6 +772,7 @@ def main():
     mode.add_argument("--synthetic", action="store_true", help="Loopback only; no SSH, real key or paid ledger")
     mode.add_argument("--approved-gate-b", action="store_true", help="Only after explicit approval of #12")
     parser.add_argument("--product", action="store_true", help="Forward isolated product bodies using ThinkPad")
+    parser.add_argument("--text-evidence", action="store_true", help="Independent text-only consumption journey")
     parser.add_argument("--resume-at", choices=("media", "pro", "flash", "manual", "automatic", "retry"),
                         default="media", help="Use loopback fixtures for completed steps before this one")
     parser.add_argument("--remaining-fen", type=int)

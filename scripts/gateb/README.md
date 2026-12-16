@@ -41,7 +41,9 @@ uv run --offline --no-project --no-python-downloads python -I -B gateb.py \
 
 在隔离产品命令中用 `--approved-gate-b --product --confirm-peak-rates --remaining-fen "$REMAINING_FEN"` 替换 `--synthetic`，单独选 `--stage search` 或 `--stage session`。参数不授予新的付费权限，已完成的样本不重发。首次确认官方余额、既有账本和[模型价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)、[Codex Alpha Search 计费](https://api-docs.deepseek.com/zh-cn/guides/search/)。客户端与后端复用集成版，Mac 隔离服务只访问回环；受控中继使用 `kodex terminal spawn --env thinkpad-ubuntu --no-tty`，ThinkPad 子进程只向官方端点发送请求，使用本机既有配置。中继核对产品票据和头部，保留原始请求体，响应完整检查后交给实例。只允许模型调用一次本轮合成 PNG 的 `read_media`，其余工具不执行。不能证明直连、真实 Key 入库或流式延迟。
 
-`search` 保留完整 `id` 和命令，核对四例 CLI 输出与禁用路由。`session` 从空会话进入媒体旅程，跳过已完成计费的单轮 Flash。`--resume-at pro|flash|manual|automatic|retry` 用合成响应重建指定步骤以前的历史；只在核账后选择下一项，不能据此宣称从原实例恢复。`fixture_steps` 及重启时的缓存目录刷新不计作官方调用。增长长文与 A4 错误由本地注入，自动摘要和重投分别核实。`requests` 才是上游调用，`completed` 为产品侧确认，HTTP 200 不能代替落库证明。
+`search` 保留完整 `id` 和命令，核对四例 CLI 输出与禁用路由。`session` 从空会话进入媒体旅程，跳过已完成计费的单轮 Flash。`--resume-at pro|flash|manual|automatic|retry` 用合成响应重建指定步骤以前的历史；只在核账后选择下一项，不能据此宣称从原实例恢复。`fixture_steps`、`source=fixture` 及重启时的缓存目录刷新不计作官方调用。增长长文与 A4 错误由本地注入，自动摘要和重投分别核实。`requests` 记录调用，`completed` 为产品侧确认，HTTP 200 不能代替落库证明。
+
+`--stage session --text-evidence --synthetic` 使用独立纯文本样本。标题用同一 JDK 的 `jshell` 调用后端 `sanitizeGeneratedSessionTitle`，分开检查运行状态、规范化标题、最终消息、摘要内容及只读 SQL 顺序。此入口禁止所有工具调用。正式模式只转发新问答、标题、手动摘要及恢复后的答复；目录、长文、A4 拒绝和自动摘要均为本地夹具。加 `--resume-at manual` 时改用独立虚构书单，标题和问答在本地生成；`--resume-at retry` 还会在本地生成手动摘要。此前付费结果和 504 未结算预留均不得重发或重置。
 
 同一账本中模型每次先同步写入 `hold:余额`，按 1,048,576 输入和 393,216 输出、峰时全未命中预留 Flash 525 分、Pro 2006 分。仅在完整终态核对 usage 后写 `settle:余额`，按每百万 token Flash ¥2/8，Pro ¥9/27 逐请求向上取整至分；搜索每例预留 2 分，官方成功价 ¥0.005。未结算预留不退，停止后先核账；无余额重置入口。`reserved_fen` 总额是已结算上界与未释放预留之和，单行是调用前上界，不能将两者相加。
 

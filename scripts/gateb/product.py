@@ -15,6 +15,27 @@ def ceiling(model, inp, out):
     return (incoming * inp + outgoing * out + 9999) // 10000
 
 
+def title_normalizer(java, classpath):
+    # Use the same Kotlin normalizer as the backend; never evaluate model text as code.
+    def normalize(value):
+        encoded = base64.b64encode(value.encode()).decode()
+        source = (
+            "import java.util.Base64;\n"
+            "import java.nio.charset.StandardCharsets;\n"
+            "import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGeneratorKt;\n"
+            f'var raw = new String(Base64.getDecoder().decode("{encoded}"), StandardCharsets.UTF_8);\n'
+            "var title = OpenAiSessionTitleGeneratorKt.sanitizeGeneratedSessionTitle(raw);\n"
+            "System.out.println(Base64.getEncoder().encodeToString(title.getBytes(StandardCharsets.UTF_8)));\n"
+            "/exit\n")
+        cp = ":".join(p for p in classpath.split(":") if Path(p).exists())
+        result = sp.run([java.with_name("jshell"), "-s", "--class-path", cp, "-"],
+                        input=source.encode(), capture_output=True, timeout=20, check=True)
+        normalized = base64.b64decode(result.stdout.strip(), validate=True).decode()
+        require(normalized, "invalid_title")
+        return normalized
+    return normalize
+
+
 class Journey(synthetic.Journey):
     timeout = 180
     title = ""
@@ -158,7 +179,7 @@ class Journey(synthetic.Journey):
                     and items[-1]["content"][0]["text"].startswith("Summarize the conversation above"), "compact")
         else:
             require({t["name"] for t in req["tools"]} == {"apply_patch", "read_media", "spawn_terminal"}, "tools")
-            if step == "media":
+            if step in ("media", "text"):
                 require(message(self.prompt) in items, "prompt")
             elif step in ("tool_result", "pro", "flash"):
                 synthetic.verify_image(items, self.call_id)
@@ -180,17 +201,20 @@ class Journey(synthetic.Journey):
                 require(len(body) < self.before, "window_not_reduced")
             else:
                 require(False, "unexpected_step")
-        row = self.reserve(step, req)
-        reply = self.send("/responses", body, row)
-        answer = self.answer(reply[2], row)
+        reply, answer = self.exchange(step, req, body)
         if title:
-            self.title = json.loads(answer)["title"].strip()
+            self.title = self.normalize_title(json.loads(answer)["title"])
         else:
             if step == "automatic":
                 self.summary = answer
             self.next = {"media": "tool_result", "automatic": "retry"}.get(step, "idle")
         self.seen.append(step)
         return reply
+
+    def exchange(self, step, req, body):
+        row = self.reserve(step, req)
+        reply = self.send("/responses", body, row)
+        return reply, self.answer(reply[2], row)
 
     def finish(self, cmd, sql, agent, target, done, restart, submit, report, provider, until, gateway):
         rows = cmd("agent", "sql", "--stdin", data=(
@@ -201,3 +225,110 @@ class Journey(synthetic.Journey):
         require(payload["call_id"] == self.call_id and payload["result"]["output"] == {
             "image_url": "data:image/png;base64," + synthetic.PNG, "detail": "original"}, "media_history")
         done.extend(["history_sql", "single_media_execution"])
+
+
+class TextJourney(Journey):
+    """New, text-only tasks. No preceding media instructions or authorized tool call."""
+    prompt = "Answer in plain text without tools. What word follows north in this pair: north, amber? Reply only AMBER."
+    recovery = "This is a plain text exercise. Without tools, reply with exactly the word VIOLET."
+
+    def __init__(self, work, relay, report, resume_at):
+        synthetic.Journey.__init__(self, work)
+        self.relay, self.report, self.next = relay, report, "text"
+        self.local = set()
+        self.answers = {}
+        report["fixture_steps"] = ["catalog", "growth", "overflow", "automatic"]
+        self.first_answer = "AMBER"
+        if resume_at in ("manual", "retry"):
+            self.prompt = ("Record this fictional reading list in plain text, with no tools. "
+                           "First: Paper Rivers. Second: The Copper Moon. No pending work.")
+            self.first_answer = "Reading list noted: Paper Rivers, then The Copper Moon."
+            report["fixture_steps"].extend(["text", "title"])
+        if resume_at == "retry":
+            report["fixture_steps"].append("manual")
+        report["mode"] = "text_evidence"
+        report["loopback_requests"] = self.seen
+
+    def reply(self, req, body=None):
+        require(all(i["type"] not in ("function_call", "custom_tool_call", "function_call_output",
+                                       "custom_tool_call_output") for i in req["input"]), "unexpected_history")
+        return super().reply(req, body if body is not None else json.dumps(req).encode())
+
+    def exchange(self, step, req, body):
+        require(step in ("text", "title", "manual", "automatic", "retry"), "text_only")
+        if step == "manual":
+            require(message(self.prompt) in req["input"], "manual_history")
+        if step == "automatic":
+            require(message(self.recovery) in req["input"], "missing_recovery_task")
+            answer = "The earlier exercise is finished. The only remaining user task is: " + self.recovery
+            reply = synthetic.result(FLASH, answer)
+        elif self.relay.synthetic or step in self.report["fixture_steps"]:
+            answer = {"text": self.first_answer, "title": json.dumps({"title": 'Title: "Plain   text exercise!"'}),
+                      "manual": "The word exercise is complete.", "retry": "VIOLET"}[step]
+            reply = synthetic.result(FLASH, answer)
+        else:
+            reply, answer = super().exchange(step, req, body)
+        self.answers[step] = answer
+        return reply, answer
+
+    def run(self, cmd, sql, provider, restart, until, report, gateway):
+        done = report["completed"]
+        settings = cmd("settings", "get")
+        settings["sessionTitle"] = dict(providerId=provider, model=FLASH, reasoningEffort="low")
+        cmd("settings", "set", "--stdin", data=json.dumps(settings).encode())
+        require(cmd("settings", "get")["sessionTitle"]["providerId"] == provider, "title_settings")
+        receipt = cmd("session", "spawn", "--provider", provider, "--model", FLASH, "--reasoning-effort", "low",
+                      "--request-user-input-mode", "no_question", "--cwd", "gateb:" + str(self.work),
+                      "--message", self.prompt)
+        agent = int(receipt["root_agent_id"])
+        require(agent > 1 and receipt["submitted"], "text_spawn")
+        target = ("--agent", str(agent))
+
+        def idle(step):
+            state = cmd("agent", "status", *target)
+            require(state["model"] == FLASH and state["provider_id"] == provider, "binding")
+            require(not state["has_error"], "agent_error")
+            return not state["running"] and step in self.seen
+
+        def confirmed(label, check):
+            report["stage"] = label
+            until(check, self.timeout)
+            done.append(label)
+
+        def rows(kind):
+            data = sql("SELECT coalesce(json_agg(payload_json::jsonb ORDER BY commit_index,ordinal),'[]') "
+                       f"FROM agent_commits WHERE agent_id={agent} AND type='{kind}'")
+            return json.loads(data)
+
+        def finals():
+            return ["".join(p["text"] for p in r["content"] if p["type"] == "output_text").strip()
+                    for r in rows("assistant_message_final")]
+
+        def summaries():
+            return [r["summary"].strip() for r in rows("summary_compaction")]
+
+        confirmed("text_idle", lambda: idle("text"))
+        confirmed("text_sql", lambda: finals() == [self.answers["text"]] and self.answers["text"] == self.first_answer)
+        confirmed("title_sql", lambda: "title" in self.seen and sql(
+            f"SELECT name FROM session_catalog_view WHERE root_agent_id={agent}") == self.title.encode())
+        self.next = report["stage"] = "manual"
+        cmd("agent", "compact", *target)
+        confirmed("manual_idle", lambda: idle("manual"))
+        confirmed("manual_sql", lambda: summaries() == [self.answers["manual"]])
+        self.next = "growth"
+        cmd("agent", "submit", *target, "--message", "Prepare a disposable text-only exercise. No tools.")
+        confirmed("growth_idle", lambda: idle("growth"))
+        self.next = "overflow"
+        cmd("agent", "submit", *target, "--message", self.recovery)
+        confirmed("retry_idle", lambda: idle("retry"))
+        confirmed("automatic_sql", lambda: summaries() == [self.answers["manual"], self.answers["automatic"]])
+        confirmed("retry_sql", lambda: finals() == [self.first_answer, synthetic.LONG.strip(), "VIOLET"]
+                  and self.answers["retry"] == "VIOLET")
+        result = cmd("agent", "sql", "--stdin", data=(
+            f"SELECT type FROM agent_commits WHERE agent_id={agent} AND (type='assistant_message_final' "
+            "OR type='summary_compaction' OR type LIKE 'tool_%') ORDER BY commit_index,ordinal"
+        ).encode())
+        require(not result["truncated"] and [r[0] for r in result["rows"]] ==
+                ["assistant_message_final", "summary_compaction", "assistant_message_final",
+                 "summary_compaction", "assistant_message_final"], "sql_sequence")
+        done.append("agent_sql_no_tools")
