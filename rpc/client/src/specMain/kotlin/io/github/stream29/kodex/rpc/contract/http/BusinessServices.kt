@@ -6,6 +6,10 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -114,6 +118,8 @@ public interface GlobalBusiness {
     /** Best-effort errors from all agents, with no initial value or replay. */
     public fun turnErrors(): Flow<AgentTurnError>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
+    public suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult
+    public suspend fun readTabs(query: TabsQuery): TabsSnapshot
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot

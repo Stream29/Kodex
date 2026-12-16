@@ -15,7 +15,11 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentHistoryQuery
+import io.github.stream29.kodex.rpc.models.AgentHistoryResult
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -31,6 +35,9 @@ import kotlinx.coroutines.flow.Flow
  * work accepted by the agent owner; stop targets the observed lease.
  */
 public interface AgentBusiness {
+    public suspend fun snapshot(agentId: AgentId, query: AgentSnapshotQuery): AgentSnapshotResult
+    public suspend fun history(agentId: AgentId, query: AgentHistoryQuery): AgentHistoryResult
+
     public suspend fun countCommitsIn(
         agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
         types: Set<AgentCommitType> = AgentCommitType.All,

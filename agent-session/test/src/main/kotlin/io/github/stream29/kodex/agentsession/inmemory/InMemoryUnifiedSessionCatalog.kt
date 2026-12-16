@@ -27,7 +27,7 @@ public class InMemoryUnifiedSessionCatalog(
             .collect { emit(++nonce) }
     }
 
-    private suspend fun entries(): List<UnifiedSessionEntry> = sessions.unifiedEntries(
+    public suspend fun entries(): List<UnifiedSessionEntry> = sessions.unifiedEntries(
         schedules.listAll().mapTo(hashSetOf()) { it.agentId },
         environments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
     )

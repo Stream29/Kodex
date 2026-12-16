@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
@@ -59,6 +60,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.agentSnapshotStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -79,6 +81,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -196,6 +200,46 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? =
         openAgentStorage(agentId) {}
+
+    public override suspend fun <T> withAgentReadSnapshot(
+        agentId: AgentId,
+        block: suspend AgentSnapshotReadScope.() -> T,
+    ): T? {
+        val caller = currentCoroutineContext()[Job]
+        return database.suspendTransaction(dispatcher) {
+            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            requireOpen()
+            val tx = this
+            // Exposed binds this transaction to the JDBC thread. Keep the suspending storage API
+            // on that thread and propagate cancellation without inheriting the caller's dispatcher.
+            runBlocking(caller ?: kotlin.coroutines.EmptyCoroutineContext) {
+                val owner = coroutineContext.job
+                suspend fun requireReader() {
+                    check(currentCoroutineContext()[Job] === owner) { "Agent snapshot requires a single reader." }
+                    owner.ensureActive()
+                    requireOpen()
+                }
+                val view = tx.agentSnapshotStorage(agentId, ::requireReader) ?: return@runBlocking null
+                block(object : AgentSnapshotReadScope {
+                    override val storage: KodexAgentStorage = view
+
+                    override suspend fun readNeighborhood(
+                        agentId: AgentId,
+                        includeChildren: Boolean,
+                        activeAgentIds: Set<AgentId>,
+                    ): AgentNeighborhood? {
+                        requireReader()
+                        require(agentId == view.agentId)
+                        return tx.readAgentNeighborhood(
+                            agentId, includeCompleted = true, idleLimit = null,
+                            running = activeAgentIds, metadataOnly = !includeChildren,
+                            selectedHead = view.currentHead().headIndex,
+                        )
+                    }
+                })
+            }
+        }
+    }
 
     public suspend fun openAgentStorage(agentId: AgentId, requireAccess: () -> Unit): PostgresAgentStorage? {
         val record = getAgentRecord(agentId) ?: return null

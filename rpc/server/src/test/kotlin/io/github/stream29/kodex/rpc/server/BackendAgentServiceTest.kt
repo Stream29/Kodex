@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -1000,6 +1001,7 @@ private class AgentServicesFixture(
         {}, { notifications += it }, clock = object : Clock {
             override fun now(): Instant = now
         },
+        environments = { emptyList() },
     )
 }
 
@@ -1016,6 +1018,22 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     override suspend fun getAgentRecord(agentId: AgentId) = records[agentId]
     override suspend fun getAgentCwd(agentId: AgentId) = storages[agentId]?.getSettingsAt(Int.MAX_VALUE)?.cwd
     override suspend fun getAgentStorage(agentId: AgentId) = storages[agentId]
+    override suspend fun <T> withAgentReadSnapshot(
+        agentId: AgentId,
+        block: suspend AgentSnapshotReadScope.() -> T,
+    ): T? {
+        val storage = storages[agentId] ?: return null
+        return FixtureReadScope(
+            storage = storage,
+            records = records,
+            summary = { record ->
+                val id = record.agentId
+                storages.getValue(id).summary(record, sessionNames[id], initial.cwd, initial.runner.providerConfig)
+            },
+            lifecycle = { SessionLifecycle.fromFacts(archivedAt[it], false) },
+        ).block()
+    }
+
     override suspend fun getSessionName(rootAgentId: AgentId) = sessionNames[rootAgentId]
     override suspend fun renameSession(rootAgentId: AgentId, name: String) {
         if (records[rootAgentId]?.let { it.parentAgentId == null } != true) throw SessionNotFound()

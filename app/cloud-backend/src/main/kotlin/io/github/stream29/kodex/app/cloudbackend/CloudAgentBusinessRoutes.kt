@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.DynamicEventErrorCode
@@ -43,6 +44,14 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
 ) {
     val agent = services.agent
 
+    agentUnary(A.snapshot) { p, query ->
+        requireProjectionOperator()
+        agent.snapshot(p.agentId, query)
+    }
+    agentUnary(A.history) { p, query ->
+        requireProjectionOperator()
+        agent.history(p.agentId, query)
+    }
     agentUnary(S.stateAt) { p, _ -> agent.getStateAt(p) }
     registerStatelessAgentSubscriptions(agent)
 
@@ -131,7 +140,7 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         ) to BusinessEffect.NotApplied
         is CacheNonceMismatch -> CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
         is AgentWorkingDirectoryInvalid -> INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
-        is AgentHistoryBoundaryInvalid -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
+        is AgentHistoryBoundaryInvalid, is InvalidHistoryBoundaryException -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         is AgentTurnBusy -> TURN_BUSY to BusinessEffect.NotApplied
         is AgentImageInputUnsupported -> UNSUPPORTED_IMAGE_INPUT to BusinessEffect.NotApplied
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null

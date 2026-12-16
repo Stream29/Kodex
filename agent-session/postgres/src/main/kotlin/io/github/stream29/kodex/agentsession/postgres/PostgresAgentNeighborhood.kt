@@ -25,6 +25,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
     idleLimit: Int?,
     running: Set<AgentId>,
     metadataOnly: Boolean,
+    selectedHead: Int = Int.MAX_VALUE,
 ): AgentNeighborhood? {
     require(idleLimit == null || idleLimit >= 0) { "idleLimit must not be negative: $idleLimit" }
     val jdbc = connection.connection as Connection
@@ -36,6 +37,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 SELECT a.agent_id,
                        a.parent_agent_id,
                        a.root_agent_id,
+                       ?::integer AS head_index,
                        (a.parent_agent_id IS NULL) AS is_root,
                        rs.archived_at AS root_archived_at,
                        (a.parent_agent_id IS NULL AND EXISTS (
@@ -99,27 +101,31 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             LEFT JOIN LATERAL (
                 SELECT payload_json FROM agent_commits
                 WHERE agent_id = a.agent_id AND type = ?
+                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
                 ORDER BY commit_index DESC, ordinal DESC LIMIT 1
             ) settings ON a.parent_agent_id IS NOT NULL
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
+                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
                 ORDER BY commit_index DESC, ordinal DESC LIMIT 1
             ) activity ON TRUE
             LEFT JOIN LATERAL (
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
+                  AND commit_index <= CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END
                 ORDER BY commit_index ASC, ordinal ASC LIMIT 1
             ) origin ON TRUE
             ORDER BY activity.created_at DESC NULLS LAST, a.agent_id DESC
             """.trimIndent(),
         ).use { statement ->
-            statement.setInt(1, agentId.value)
-            statement.setArray(2, ids)
-            statement.setBoolean(3, includeCompleted)
-            statement.setBoolean(4, metadataOnly)
-            if (idleLimit == null) statement.setNull(5, Types.INTEGER) else statement.setInt(5, idleLimit)
-            statement.setString(6, AgentCommitType.SettingsSnapshot.wireName)
+            statement.setInt(1, selectedHead)
+            statement.setInt(2, agentId.value)
+            statement.setArray(3, ids)
+            statement.setBoolean(4, includeCompleted)
+            statement.setBoolean(5, metadataOnly)
+            if (idleLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, idleLimit)
+            statement.setString(7, AgentCommitType.SettingsSnapshot.wireName)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()

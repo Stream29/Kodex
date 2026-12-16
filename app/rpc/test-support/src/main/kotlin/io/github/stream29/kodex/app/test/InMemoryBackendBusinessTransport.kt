@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.test
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -126,6 +127,8 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
 
     // Session Catalog & Lifecycle
     stream(G.unifiedSessionCatalogNonce) { _, _ -> global.unifiedSessionCatalogNonce() }
+    unary(G.readCatalog) { _, query -> global.readCatalog(query) }
+    unary(G.readTabs) { _, query -> global.readTabs(query) }
     unary(G.listSessionGroupHeads) { _, _ -> global.listSessionGroupHeads() }
     unary(G.listUnifiedSessionsInGroup) { _, body -> global.listUnifiedSessionsInGroup(body) }
     unary(G.listTaskSessions) { _, body -> global.listTaskSessions(body) }
@@ -166,6 +169,8 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
 private fun InMemoryBusinessRouter.registerAgentRoutes(backend: BackendServices) {
     val agent = backend.agent
     // Stateless reads
+    unary(A.snapshot) { p, query -> agent.snapshot(p.agentId, query) }
+    unary(A.history) { p, query -> agent.history(p.agentId, query) }
     unary(S.stateAt) { p, _ -> agent.getStateAt(p) }
 
     // Agent streams
@@ -376,7 +381,8 @@ private fun classifyError(
             BusinessErrorCode.GENERATION_EXHAUSTED to BusinessEffect.NotApplied
         failure is AgentAskDisabled -> BusinessErrorCode.ASK_DISABLED to BusinessEffect.NotApplied
         failure is AgentTurnBusy -> BusinessErrorCode.TURN_BUSY to BusinessEffect.NotApplied
-        failure is AgentHistoryBoundaryInvalid -> BusinessErrorCode.INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
+        failure is AgentHistoryBoundaryInvalid || failure is InvalidHistoryBoundaryException ->
+            BusinessErrorCode.INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         failure is AgentWorkingDirectoryInvalid -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
         failure is AgentProviderUnavailable -> BusinessErrorCode.PROVIDER_UNAVAILABLE to BusinessEffect.NotApplied
         failure is AgentProviderFailed -> BusinessErrorCode.PROVIDER_FAILED to BusinessEffect.NotApplied

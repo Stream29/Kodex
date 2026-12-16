@@ -17,11 +17,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -92,6 +100,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -821,6 +831,23 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 val before = head.headIndex
                 assertEquals(f.storage(id).currentHead(), head)
                 val settings = f.storage(id).getSettingsAt(before)
+                val opened = assertIs<AgentSnapshotResult.Open>(a.snapshot(id, AgentSnapshotQuery.Open(InitialWindow.Latest(192))))
+                assertEquals(id, opened.metadata.selected.agentId)
+                assertEquals(head, opened.head)
+                val groups = assertIs<CatalogReadResult.GroupsOnly>(ports.global.readCatalog(CatalogReadQuery.GroupsOnly))
+                assertTrue(groups.groups.any { it.environmentId == testEnvironment.value })
+                val tabs = ports.global.readTabs(TabsQuery(listOf(other, id)))
+                assertEquals(listOf(other, id), tabs.entries.map { assertIs<TabLookup.Found>(it).agentId })
+                rejected(INVALID_REQUEST) { ports.global.readTabs(TabsQuery(listOf(id, id))) }
+                val core = AgentSnapshotQuery.Core(head)
+                val indexPage = AgentHistoryQuery.IndexPage(head, Span(0, before), null)
+                val snapshot = assertIs<AgentSnapshotResult.Core>(a.snapshot(id, core))
+                assertEquals(head, snapshot.head)
+                assertEquals(settings, snapshot.core.settings)
+                assertEquals(head, assertIs<AgentHistoryResult.IndexPage>(a.history(id, indexPage)).head)
+                rejected(INVALID_HISTORY_BOUNDARY, BusinessEffect.NotApplied) {
+                    a.history(id, indexPage.copy(range = Span(0, before + 1)))
+                }
                 rejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied) {
                     a.compareAndSetSettings(id, settings, settings.copy(name = "new name"))
                 }
@@ -851,6 +878,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) {
                     turns.getStateAt(AgentStatePosition(id, epoch, before))
                 }
+                rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) { a.snapshot(id, core) }
+                rejected(REVERT_CLOCK_MISMATCH, BusinessEffect.NotApplied) { a.history(id, indexPage) }
                 rejected(CACHE_NONCE_MISMATCH) { a.countCommitsIn(id, nonce, 0, before, types) }
                 val subdir = Files.createDirectory(f.fixture.root.resolve("subdir"))
                 val switch = TurnControlRequests.SwitchLlm(
@@ -886,6 +915,10 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { CloudSt
                 f.business(cli) { own ->
                     assertEquals(turns.observeHead(id).first(), own.agent.observeHead(id).first())
                     assertEquals(turns.observeHead(other).first(), own.agent.observeHead(other).first())
+                    rejected(FORBIDDEN) { own.agent.snapshot(id, AgentSnapshotQuery.Core(updated)) }
+                    rejected(FORBIDDEN) { own.agent.history(id, indexPage.copy(atHead = updated)) }
+                    rejected(FORBIDDEN) { own.global.readCatalog(CatalogReadQuery.GroupsOnly) }
+                    rejected(FORBIDDEN) { own.global.readTabs(TabsQuery(listOf(id))) }
                     val createdAskBody = f.withLiveCli(id) { commands ->
                         commands.run(
                             "ask", "create", "--json", Json.encodeToString(RequestUserInputArgs.serializer(), questions),

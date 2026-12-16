@@ -108,6 +108,26 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
     } closeWith {
         cancelAndJoin()
     } asContextForEach {
+        test("Agent read snapshot shares persisted child and parent facts with batch metadata") {
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), InMemorySessionStore())
+            val root = repository.createInitialized(fixtureSettings("root"))
+            val child = repository.spawnSubagent(root, fixtureSettings("worker"), userMessage()).agentId
+            val missing = AgentId(child.value + 1)
+            assertNull(repository.withAgentReadSnapshot(missing) { Unit })
+            val metadata = repository.readAgentMetadata(listOf(child, missing, root))
+            assertEquals(setOf(child, root), metadata.keys)
+            val escaped = assertNotNull(repository.withAgentReadSnapshot(child) {
+                val head = storage.currentHead()
+                val neighborhood = assertNotNull(readNeighborhood(child, false, emptySet()))
+                assertEquals(metadata[child], neighborhood)
+                assertEquals(root, neighborhood.parent?.identity?.agentId)
+                assertEquals(storage.getCommitAtOrBefore(head.headIndex)?.createdAt, neighborhood.selected?.updatedAt)
+                assertEquals("worker", storage.getSettingsAt(head.headIndex).name)
+                storage
+            })
+            assertFailsWith<IllegalStateException> { escaped.currentHead() }
+        }
+
         test("completed subagent has zero runtime cleanup, allows spawning children and AskUsers, and notifies already-completed parents") {
             val store = InMemorySessionStore()
             val dependencies = testKodexAgentDependencies()

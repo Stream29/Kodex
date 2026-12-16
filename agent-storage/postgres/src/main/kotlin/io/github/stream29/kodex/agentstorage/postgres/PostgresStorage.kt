@@ -53,6 +53,7 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -178,12 +179,15 @@ private val ReplayDriftWireTypes =
     (AgentCommitType.CleanEventTypes intersect AgentCommitType.NonMainTrackTypes).map { it.wireName }
 private val StateHistoryWireTypes = AgentCommitType.StateHistoryTypes.map { it.wireName }
 
-private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead {
+private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead =
+    timelineHeadOrNull(sqlAgentId) ?: throw NoSuchElementException("Missing agent $sqlAgentId.")
+
+private fun JdbcTransaction.timelineHeadOrNull(sqlAgentId: Int): TimelineHead? {
     val latestExpr = correlatedLatestCommitIndexExpression()
     val row = AgentsTable
         .select(latestExpr, AgentsTable.cacheNonce)
         .where { AgentsTable.agentId eq sqlAgentId }
-        .single()
+        .singleOrNull() ?: return null
     return TimelineHead(
         revertClock = RevertClock(row[AgentsTable.cacheNonce]),
         headIndex = row[latestExpr] ?: -1,
@@ -604,6 +608,36 @@ private fun JdbcTransaction.emitAgentStoppedInTx(
     )
 }
 
+/** Borrows the caller's repeatable-read transaction; no second connection or observable state. */
+public fun JdbcTransaction.agentSnapshotStorage(
+    agentId: AgentId,
+    requireReader: suspend () -> Unit,
+): KodexAgentStorage? {
+    val head = timelineHeadOrNull(agentId.value) ?: return null
+    return object : AgentReads(agentId, head) {
+        override suspend fun <T> read(expectedRevertClock: RevertClock?, block: JdbcTransaction.() -> T): T {
+            requireReader()
+            expectedRevertClock?.let { checkRevertClock(it, head.revertClock) }
+            return block(this@agentSnapshotStorage)
+        }
+    }
+}
+
+private class StandaloneReads(
+    agentId: AgentId,
+    private val database: PostgresDatabase,
+    private val dispatcher: CoroutineDispatcher,
+    private val requireAccess: () -> Unit,
+) : AgentReads(agentId) {
+    override suspend fun <T> read(expectedRevertClock: RevertClock?, block: JdbcTransaction.() -> T): T =
+        database.suspendTransaction(dispatcher) {
+            if (expectedRevertClock != null) exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            requireAccess()
+            expectedRevertClock?.let { checkRevertClock(it, readRevertClock()) }
+            block()
+        }
+}
+
 /**
  * PostgreSQL-backed [MutableObservableKodexAgentStorage] for one [agentId].
  *
@@ -618,7 +652,8 @@ public class PostgresAgentStorage private constructor(
     private val onHistoryChanged: ((Set<AgentCommitType>?) -> Unit)?,
     private val onSessionGroupsChanged: (() -> Unit)?,
     initialHead: TimelineHead,
-) : MutableObservableKodexAgentStorage, DynamicEventAgentStorage {
+    private val reads: StandaloneReads = StandaloneReads(agentId, database, dispatcher, requireAccess),
+) : MutableObservableKodexAgentStorage, DynamicEventAgentStorage, KodexAgentStorage by reads {
     public constructor(
         database: PostgresDatabase,
         agentId: AgentId,
@@ -679,17 +714,6 @@ public class PostgresAgentStorage private constructor(
         publishMutex.withLock { publishTimelineHead(currentHead()) }
     }
 
-    private suspend fun <T> read(
-        expectedRevertClock: RevertClock? = null,
-        block: JdbcTransaction.() -> T,
-    ): T =
-        database.suspendTransaction(dispatcher) {
-            if (expectedRevertClock != null) exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            requireAccess()
-            expectedRevertClock?.let { checkRevertClock(it, readRevertClock()) }
-            block()
-        }
-
     private suspend fun <T> writeTimeline(
         lockParentAscending: Boolean = false,
         lockForWrite: (JdbcTransaction.() -> LockedAgentMetadata)? = null,
@@ -739,86 +763,14 @@ public class PostgresAgentStorage private constructor(
         return self
     }
 
-    public override suspend fun latestIndex(): Int = read { tailUnsafe(sqlAgentId) }
-
-    public suspend fun getWorkspace(): AgentCwd = read {
+    public suspend fun getWorkspace(): AgentCwd = reads.read {
         checkNotNull(queryAgentCwd(agentId)) { "Agent has no workspace." }
     }
-
-    private fun readRevertClock(): RevertClock = RevertClock(
-        AgentsTable
-            .select(AgentsTable.cacheNonce)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()[AgentsTable.cacheNonce],
-    )
-
-    public override suspend fun cacheNonce(): Long = read { readRevertClock().value }
-
-    public override suspend fun currentHead(): TimelineHead = read { readTimelineHeadFor(sqlAgentId) }
 
     private fun mainTrackIndex(): MainTrackCommitIndex =
         AgentCommitsTable.select(MaxCommitIndexExpr)
             .where { (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.type notInList NonMainTrackWireTypes) }
             .single()[MaxCommitIndexExpr] ?: -1
-
-    public override suspend fun currentMainTrackFrontier(): MainTrackFrontier = read {
-        val mainTrackExpr = wrapAsExpression<Int>(
-            AgentCommitsTable.select(CoalescedMaxCommitIndexExpr)
-                .where { (AgentCommitsTable.agentId eq AgentsTable.agentId) and (AgentCommitsTable.type notInList NonMainTrackWireTypes) },
-        )
-        val row = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.turnClock, mainTrackExpr)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()
-        MainTrackFrontier(RevertClock(row[AgentsTable.cacheNonce]), TurnClock(row[AgentsTable.turnClock]), row[mainTrackExpr] ?: -1)
-    }
-
-    public override suspend fun currentTurnBarrier(): TurnBarrierSnapshot = read {
-        val row = AgentsTable
-            .select(AgentsTable.turnClock, AgentsTable.stoppedThrough, AgentsTable.activeLeaseId)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()
-        TurnBarrierSnapshot(
-            turnClock = TurnClock(row[AgentsTable.turnClock]),
-            stoppedThrough = TurnClock(row[AgentsTable.stoppedThrough]),
-            activeLeaseId = row[AgentsTable.activeLeaseId],
-        )
-    }
-
-    public override suspend fun lastErrorTurnClock(): TurnClock? = read {
-        AgentsTable
-            .select(AgentsTable.lastErrorTurnClock)
-            .where { AgentsTable.agentId eq sqlAgentId }
-            .single()[AgentsTable.lastErrorTurnClock]
-            ?.let(::TurnClock)
-    }
-
-    public override suspend fun findCommittedSourceEventIds(
-        sourceEventIds: Set<String>,
-        expectedRevertClock: RevertClock?,
-    ): Set<String> = read(expectedRevertClock) {
-        queryCommittedSourceEventIds(sqlAgentId, sourceEventIds)
-    }
-
-    public override suspend fun hasStopErrorCommand(
-        stopCommandId: String,
-        expectedRevertClock: RevertClock?,
-    ): Boolean = read(expectedRevertClock) {
-        val jdbc = connection.connection as Connection
-        jdbc.prepareStatement(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM agent_commits
-                WHERE agent_id = ?
-                  AND type = 'error'
-                  AND payload_json::jsonb->>'stop_command_id' = ?
-            )
-            """.trimIndent(),
-        ).use { stmt ->
-            stmt.setInt(1, sqlAgentId)
-            stmt.setString(2, stopCommandId)
-            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
-        }
-    }
 
     public override suspend fun beginTurn(
         leaseId: String?,
@@ -916,143 +868,6 @@ public class PostgresAgentStorage private constructor(
                 transitioned = false,
                 matchedLease = false,
             )
-        }
-    }
-
-    public override suspend fun countCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        expectedRevertClock: RevertClock?,
-    ): Int = read(expectedRevertClock) {
-        if (range.isEmpty() || types.isEmpty()) return@read 0
-        require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
-        AgentCommitsTable
-            .select(CountCommitIndexExpr)
-            .where { commitFilter(sqlAgentId, range, types) }
-            .single()[CountCommitIndexExpr]
-            .toInt()
-    }
-
-    public override suspend fun getFirstCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.ASC)
-
-    public override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
-
-    private suspend fun readCommitGroups(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-        groupOrder: SortOrder,
-    ): List<IndexedAgentCommit> {
-        require(limit >= 0) { "Limit $limit must be non-negative." }
-        val rawRows = read(expectedRevertClock) {
-            if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read emptyList()
-            require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
-            val filter = commitFilter(sqlAgentId, range, types)
-            val pageFilter = if (limit == Int.MAX_VALUE) {
-                filter
-            } else {
-                val groups = AgentCommitsTable.select(AgentCommitsTable.commitIndex)
-                    .where { filter }
-                    .withDistinct()
-                    .orderBy(AgentCommitsTable.commitIndex to groupOrder)
-                    .limit(limit)
-                filter and (AgentCommitsTable.commitIndex inSubQuery groups)
-            }
-            AgentCommitsTable
-                .select(
-                    AgentCommitsTable.commitIndex,
-                    AgentCommitsTable.ordinal,
-                    AgentCommitsTable.type,
-                    AgentCommitsTable.payloadJson,
-                    AgentCommitsTable.createdAt,
-                )
-                .where { pageFilter }
-                .orderBy(
-                    AgentCommitsTable.commitIndex to SortOrder.ASC,
-                    AgentCommitsTable.ordinal to SortOrder.ASC,
-                )
-                .map { row ->
-                    RawIndexedCommitRow(
-                        index = row[AgentCommitsTable.commitIndex],
-                        ordinal = row[AgentCommitsTable.ordinal],
-                        wireType = row[AgentCommitsTable.type],
-                        payloadJson = row[AgentCommitsTable.payloadJson],
-                        createdAt = row[AgentCommitsTable.createdAt],
-                    )
-                }
-        }
-        return decodeIndexedRows(rawRows)
-    }
-
-    public override suspend fun summarizeWorkIntervals(
-        ranges: List<WorkIntervalRange>,
-    ): List<WorkIntervalSummary> {
-        if (ranges.isEmpty()) return emptyList()
-        return read {
-            val jdbc = connection.connection as Connection
-            val starts = jdbc.createArrayOf("int4", ranges.map { it.startIndex }.toTypedArray())
-            val ends = jdbc.createArrayOf("int4", ranges.map { it.endIndex }.toTypedArray())
-            val workTypes = jdbc.createArrayOf("text", AgentCommitType.WorkTypes.map { it.wireName }.toTypedArray())
-            val messageTypes = jdbc.createArrayOf("text", AgentCommitType.MessageCommitTypes.map { it.wireName }.toTypedArray())
-            val spanTypes = jdbc.createArrayOf("text", AgentCommitType.WorkSpanTypes.map { it.wireName }.toTypedArray())
-            val sql = """
-                SELECT agg.first_idx, agg.last_idx, agg.item_count, agg.message_commit_count, agg.last_created_at
-                FROM unnest(?::int4[], ?::int4[]) WITH ORDINALITY AS r(start_idx, end_idx, ord)
-                CROSS JOIN LATERAL (
-                    SELECT
-                        MIN(c.commit_index) AS first_idx,
-                        MAX(c.commit_index) AS last_idx,
-                        COUNT(*) FILTER (WHERE c.type = ANY(?::text[])) AS item_count,
-                        COUNT(*) FILTER (WHERE c.type = ANY(?::text[])) AS message_commit_count,
-                        MAX(c.created_at) AS last_created_at
-                    FROM agent_commits c
-                    WHERE c.agent_id = ?
-                      AND c.commit_index BETWEEN r.start_idx AND r.end_idx
-                      AND c.type = ANY(?::text[])
-                ) agg
-                ORDER BY r.ord ASC
-            """.trimIndent()
-            jdbc.prepareStatement(sql).use { stmt ->
-                stmt.setArray(1, starts)
-                stmt.setArray(2, ends)
-                stmt.setArray(3, workTypes)
-                stmt.setArray(4, messageTypes)
-                stmt.setInt(5, sqlAgentId)
-                stmt.setArray(6, spanTypes)
-                stmt.executeQuery().use { rs ->
-                    buildList(ranges.size) {
-                        while (rs.next()) {
-                            val count = rs.getInt("item_count")
-                            val messageCount = rs.getInt("message_commit_count")
-                            if (count == 0 && messageCount == 0) {
-                                add(WorkIntervalSummary())
-                            } else {
-                                val ts = rs.getTimestamp("last_created_at")?.toInstant()
-                                add(
-                                    WorkIntervalSummary(
-                                        firstIndex = rs.getInt("first_idx"),
-                                        lastIndex = rs.getInt("last_idx"),
-                                        itemCount = count,
-                                        messageCommitCount = messageCount,
-                                        lastCreatedAt = ts?.let { Instant.fromEpochSeconds(it.epochSecond, it.nano) },
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -2447,6 +2262,217 @@ public suspend fun readPostgresAgentCwd(
     agentId: AgentId,
 ): AgentCwd? = withContext(dispatcher) {
     database.transaction { queryAgentCwd(agentId) }
+}
+
+/** The transaction strategy is the only difference between a standalone and a snapshot read. */
+private abstract class AgentReads(
+    override val agentId: AgentId,
+    private val snapshot: TimelineHead? = null,
+) : KodexAgentStorage {
+    private val sqlAgentId = agentId.value
+
+    abstract suspend fun <T> read(
+        expectedRevertClock: RevertClock? = null,
+        block: JdbcTransaction.() -> T,
+    ): T
+
+    protected fun readRevertClock(): RevertClock = snapshot?.revertClock ?: RevertClock(
+        AgentsTable.select(AgentsTable.cacheNonce)
+            .where { AgentsTable.agentId eq sqlAgentId }
+            .single()[AgentsTable.cacheNonce],
+    )
+
+    override suspend fun currentHead(): TimelineHead = read { snapshot ?: readTimelineHeadFor(sqlAgentId) }
+    override suspend fun latestIndex(): Int = read { snapshot?.headIndex ?: tailUnsafe(sqlAgentId) }
+    override suspend fun cacheNonce(): Long = read { readRevertClock().value }
+
+    override suspend fun currentMainTrackFrontier(): MainTrackFrontier = read {
+        val mainTrackExpr = wrapAsExpression<Int>(
+            AgentCommitsTable.select(CoalescedMaxCommitIndexExpr)
+                .where { (AgentCommitsTable.agentId eq AgentsTable.agentId) and (AgentCommitsTable.type notInList NonMainTrackWireTypes) },
+        )
+        val row = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.turnClock, mainTrackExpr)
+            .where { AgentsTable.agentId eq sqlAgentId }
+            .single()
+        MainTrackFrontier(RevertClock(row[AgentsTable.cacheNonce]), TurnClock(row[AgentsTable.turnClock]), row[mainTrackExpr] ?: -1)
+    }
+
+    override suspend fun currentTurnBarrier(): TurnBarrierSnapshot = read {
+        val row = AgentsTable
+            .select(AgentsTable.turnClock, AgentsTable.stoppedThrough, AgentsTable.activeLeaseId)
+            .where { AgentsTable.agentId eq sqlAgentId }
+            .single()
+        TurnBarrierSnapshot(
+            turnClock = TurnClock(row[AgentsTable.turnClock]),
+            stoppedThrough = TurnClock(row[AgentsTable.stoppedThrough]),
+            activeLeaseId = row[AgentsTable.activeLeaseId],
+        )
+    }
+
+    override suspend fun lastErrorTurnClock(): TurnClock? = read {
+        AgentsTable.select(AgentsTable.lastErrorTurnClock)
+            .where { AgentsTable.agentId eq sqlAgentId }
+            .single()[AgentsTable.lastErrorTurnClock]
+            ?.let(::TurnClock)
+    }
+
+    override suspend fun findCommittedSourceEventIds(
+        sourceEventIds: Set<String>,
+        expectedRevertClock: RevertClock?,
+    ): Set<String> = read(expectedRevertClock) {
+        queryCommittedSourceEventIds(sqlAgentId, sourceEventIds)
+    }
+
+    override suspend fun hasStopErrorCommand(
+        stopCommandId: String,
+        expectedRevertClock: RevertClock?,
+    ): Boolean = read(expectedRevertClock) {
+        val jdbc = connection.connection as Connection
+        jdbc.prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM agent_commits
+                WHERE agent_id = ?
+                  AND type = 'error'
+                  AND payload_json::jsonb->>'stop_command_id' = ?
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, sqlAgentId)
+            stmt.setString(2, stopCommandId)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+    }
+
+    private fun upperBound(index: Int): Int = snapshot?.let { minOf(index, it.headIndex) } ?: index
+
+    override suspend fun countCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        expectedRevertClock: RevertClock?,
+    ): Int = read(expectedRevertClock) {
+        if (range.isEmpty() || types.isEmpty()) return@read 0
+        require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+        AgentCommitsTable.select(CountCommitIndexExpr)
+            .where { commitFilter(sqlAgentId, range.first..upperBound(range.last), types) }
+            .single()[CountCommitIndexExpr].toInt()
+    }
+
+    override suspend fun getFirstCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.ASC)
+
+    override suspend fun getLastCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
+
+    private suspend fun readCommitGroups(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+        groupOrder: SortOrder,
+    ): List<IndexedAgentCommit> {
+        require(limit >= 0) { "Limit $limit must be non-negative." }
+        val rawRows = read(expectedRevertClock) {
+            if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read emptyList()
+            require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
+            val filter = commitFilter(sqlAgentId, range.first..upperBound(range.last), types)
+            val pageFilter = if (limit == Int.MAX_VALUE) {
+                filter
+            } else {
+                val groups = AgentCommitsTable.select(AgentCommitsTable.commitIndex)
+                    .where { filter }
+                    .withDistinct()
+                    .orderBy(AgentCommitsTable.commitIndex to groupOrder)
+                    .limit(limit)
+                filter and (AgentCommitsTable.commitIndex inSubQuery groups)
+            }
+            AgentCommitsTable
+                .select(
+                    AgentCommitsTable.commitIndex,
+                    AgentCommitsTable.ordinal,
+                    AgentCommitsTable.type,
+                    AgentCommitsTable.payloadJson,
+                    AgentCommitsTable.createdAt,
+                )
+                .where { pageFilter }
+                .orderBy(
+                    AgentCommitsTable.commitIndex to SortOrder.ASC,
+                    AgentCommitsTable.ordinal to SortOrder.ASC,
+                )
+                .map { row ->
+                    RawIndexedCommitRow(
+                        index = row[AgentCommitsTable.commitIndex],
+                        ordinal = row[AgentCommitsTable.ordinal],
+                        wireType = row[AgentCommitsTable.type],
+                        payloadJson = row[AgentCommitsTable.payloadJson],
+                        createdAt = row[AgentCommitsTable.createdAt],
+                    )
+                }
+        }
+        return decodeIndexedRows(rawRows)
+    }
+
+    override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> {
+        if (ranges.isEmpty()) return emptyList()
+        return read {
+            val jdbc = connection.connection as Connection
+            val sql = """
+                SELECT agg.first_idx, agg.last_idx, agg.item_count, agg.message_commit_count, agg.last_created_at
+                FROM unnest(?::int4[], ?::int4[]) WITH ORDINALITY AS r(start_idx, end_idx, ord)
+                CROSS JOIN LATERAL (
+                    SELECT
+                        MIN(c.commit_index) AS first_idx,
+                        MAX(c.commit_index) AS last_idx,
+                        COUNT(*) FILTER (WHERE c.type = ANY(?::text[])) AS item_count,
+                        COUNT(*) FILTER (WHERE c.type = ANY(?::text[])) AS message_commit_count,
+                        MAX(c.created_at) AS last_created_at
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND c.commit_index BETWEEN r.start_idx AND r.end_idx
+                      AND c.type = ANY(?::text[])
+                ) agg
+                ORDER BY r.ord ASC
+            """.trimIndent()
+            jdbc.prepareStatement(sql).use { stmt ->
+                stmt.setObject(1, IntArray(ranges.size) { ranges[it].startIndex })
+                stmt.setObject(2, IntArray(ranges.size) { upperBound(ranges[it].endIndex) })
+                stmt.setObject(3, AgentCommitType.WorkTypes.map { it.wireName }.toTypedArray())
+                stmt.setObject(4, AgentCommitType.MessageCommitTypes.map { it.wireName }.toTypedArray())
+                stmt.setInt(5, sqlAgentId)
+                stmt.setObject(6, AgentCommitType.WorkSpanTypes.map { it.wireName }.toTypedArray())
+                stmt.executeQuery().use { rs ->
+                    buildList(ranges.size) {
+                        while (rs.next()) {
+                            val count = rs.getInt("item_count")
+                            val messageCount = rs.getInt("message_commit_count")
+                            if (count == 0 && messageCount == 0) {
+                                add(WorkIntervalSummary())
+                            } else {
+                                val ts = rs.getTimestamp("last_created_at")?.toInstant()
+                                add(
+                                    WorkIntervalSummary(
+                                        firstIndex = rs.getInt("first_idx"),
+                                        lastIndex = rs.getInt("last_idx"),
+                                        itemCount = count,
+                                        messageCommitCount = messageCount,
+                                        lastCreatedAt = ts?.let { Instant.fromEpochSeconds(it.epochSecond, it.nano) },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun commitFilter(agentId: Int, range: IntRange, types: Set<AgentCommitType>): Op<Boolean> {

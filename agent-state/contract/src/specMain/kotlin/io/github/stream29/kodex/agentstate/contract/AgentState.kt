@@ -71,7 +71,16 @@ public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: Rever
  * `-1` is the empty position. A destructive rewind invalidates the read via [revertClock]; later
  * appends are bounded out. The projection neither opens a runtime nor mutates either track.
  */
-public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Int): AgentState {
+public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Int): AgentState =
+    getStateAndPendingAt(revertClock, commitIndex).state
+
+/** The P track survives independently of which state wins the execution frontier. */
+public class AgentStateAndPending(
+    public val state: AgentState,
+    public val pending: List<PendingRecord>,
+)
+
+public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClock, commitIndex: Int): AgentStateAndPending {
     require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
     val range = 0..commitIndex
     val pendingCommit = getLastCommitsIn(
@@ -81,7 +90,7 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
     val latestState = getLastCommitsIn(
         range, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()
-    return when (
+    val state = when (
         determineExecutionFrontierKind(
             stateIndex = latestState?.index,
             stateType = latestState?.commit?.commitType,
@@ -99,6 +108,7 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
         ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
         ExecutionFrontierKind.Compacted -> AgentState.Compacted
     }
+    return AgentStateAndPending(state, pending)
 }
 
 /**

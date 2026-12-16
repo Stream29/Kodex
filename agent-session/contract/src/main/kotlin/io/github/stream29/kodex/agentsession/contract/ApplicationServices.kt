@@ -77,8 +77,25 @@ public data class InteractiveControlAdmissionResult(
     public val firstAdmission: Boolean get() = admission == ControlAdmission.Accepted
 }
 
+/** Single-reader view of one Agent. Neither the scope nor its storage may escape the callback. */
+public interface AgentSnapshotReadScope {
+    public val storage: KodexAgentStorage
+
+    public suspend fun readNeighborhood(
+        agentId: AgentId,
+        includeChildren: Boolean,
+        activeAgentIds: Set<AgentId>,
+    ): AgentNeighborhood?
+}
+
 /** Entity operations return durable results, not Turn queue admission. */
 public interface SessionApplicationService : AgentReadService {
+    /** Returns null for an absent Agent. Run reads serially; fetch external runtime facts before entering. */
+    public suspend fun <T> withAgentReadSnapshot(
+        agentId: AgentId,
+        block: suspend AgentSnapshotReadScope.() -> T,
+    ): T?
+
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
     public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId

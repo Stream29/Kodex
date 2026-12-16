@@ -5,6 +5,10 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -223,6 +227,14 @@ public object GlobalBusinessRoutes {
         g("A54", GlobalBusiness::turnErrors, "/turn/errors", Global)
         .watch(noUrl, AgentTurnError.serializer(), BusinessRecovery.FiniteStream)
 
+    public val readCatalog: BusinessHttpRoute<Unit, CatalogReadQuery, CatalogReadResult> =
+        g("G120", GlobalBusiness::readCatalog, "/session-catalog/read", Global, errors = arrayOf(INVALID_REQUEST))
+            .post(noUrl, CatalogReadQuery.serializer(), CatalogReadResult.serializer(), QX,
+                recovery = BusinessRecovery.RetrySameQuery)
+    public val readTabs: BusinessHttpRoute<Unit, TabsQuery, TabsSnapshot> =
+        g("G121", GlobalBusiness::readTabs, "/session-catalog/tabs", Global, errors = arrayOf(INVALID_REQUEST))
+            .post(noUrl, TabsQuery.serializer(), TabsSnapshot.serializer(), Q,
+                recovery = BusinessRecovery.RetrySameQuery)
     public val listSessionGroupHeads: BusinessHttpRoute<Unit, Unit, List<UnifiedSessionGroupSummary>> =
         g("G84", GlobalBusiness::listSessionGroupHeads, "/session-catalog/groups", Global)
         .get(ListSerializer(UnifiedSessionGroupSummary.serializer()), QX)
@@ -309,6 +321,7 @@ public object GlobalBusinessRoutes {
         followEnvironmentTerminalOutput, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         getSchedulesFlow, updateSchedule,
         turnErrors,
+        readCatalog, readTabs,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         listWorkspaceEntries, openWorkspaceFileLocally,
         listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,

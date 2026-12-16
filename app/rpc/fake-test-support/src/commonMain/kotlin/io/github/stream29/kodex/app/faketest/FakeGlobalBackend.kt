@@ -21,14 +21,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -642,8 +644,18 @@ internal class FakeGlobalBackend(
 
         fun register(routes: FakeBusinessRoutes) = with(routes) {
             kernel.hasSchedules = { agentId -> schedules.values.any { it.agentId == agentId } }
-            unary(G.listSessionGroupHeads) { _, _ -> listSessionGroupHeads() }
-            unary(G.listUnifiedSessionsInGroup) { _, b -> listUnifiedSessionsInGroup(b) }
+            unary(G.readCatalog) { _, query ->
+                if (!query.isValid()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                query.project(unifiedEntries())
+            }
+            unary(G.readTabs) { _, query -> readTabs(query) }
+            unary(G.listSessionGroupHeads) { _, _ ->
+                (CatalogReadQuery.GroupsOnly.project(unifiedEntries()) as CatalogReadResult.GroupsOnly).groups
+            }
+            unary(G.listUnifiedSessionsInGroup) { _, b ->
+                if ((b.limit ?: 0) < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                (CatalogReadQuery.GroupPage(b).project(unifiedEntries()) as CatalogReadResult.GroupPage).page
+            }
             unary(G.listTaskSessions) { _, b ->
                 val limit = b.idleLimit ?: 20
                 if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
@@ -682,7 +694,6 @@ internal class FakeGlobalBackend(
         private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = kernel.mutex.withLock { unifiedEntriesLocked() }
 
         private suspend fun unifiedEntriesLocked(): List<UnifiedSessionEntry> {
-            val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
             val online = onlineEnvironmentIds()
             return kernel.agents.values.filter { it.agentId == it.rootAgentId }.map { agent ->
                 val entry = kernel.catalogEntry(agent)
@@ -691,14 +702,13 @@ internal class FakeGlobalBackend(
                 val ask = agent.storage.hasPendingAsk()
                 val wait = frontier.isAwaitPending
                 val hasError = frontier.isError
-                val lifecycle = SessionLifecycle.fromFacts(agent.archivedAt, entry.rootAgentId in scheduled)
                 UnifiedSessionEntry(
                     rootAgentId = entry.rootAgentId,
                     runnerKind = if (acp != null) SessionRunnerKind.Acp else SessionRunnerKind.Responses,
                     name = entry.name,
                     cwd = entry.cwd.path,
                     environmentId = entry.cwd.environmentId,
-                    lifecycle = lifecycle,
+                    lifecycle = entry.lifecycle,
                     running = entry.running,
                     hasPendingAsk = ask,
                     awaitingEvent = wait,
@@ -714,37 +724,25 @@ internal class FakeGlobalBackend(
         private fun onlineEnvironmentIds(): Set<String> = environmentsFlow.value
             .filter { it.status == EnvironmentStatus.Online }.mapTo(hashSetOf()) { it.environmentId.value }
 
-        private suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> = unifiedEntries()
-            .groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
-                val partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, matches) ->
-                    UnifiedSessionGroupPartition(
-                        hasRunning = matches.any { it.running },
-                        hasError = matches.any { it.hasError },
-                        latestUpdatedAt = matches.mapNotNull { it.updatedAt }.maxOrNull(),
+        private suspend fun readTabs(query: TabsQuery): TabsSnapshot {
+            if (!query.isValid()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            return kernel.mutex.withLock {
+                TabsSnapshot(query.agentIds.map { id ->
+                    val agent = kernel.agents[id] ?: return@map TabLookup.NotFound(id)
+                    val entry = kernel.catalogEntry(agent)
+                    TabLookup.Found(
+                        agentId = id,
+                        rootAgentId = agent.rootAgentId,
+                        parentAgentId = agent.parentAgentId,
+                        name = entry.name,
+                        cwd = entry.cwd,
+                        lifecycle = entry.lifecycle.takeIf { agent.parentAgentId == null },
+                        completionStatus = agent.completionStatus,
+                        running = entry.running,
+                        hasError = entry.hasError,
                     )
-                }
-                UnifiedSessionGroupSummary(
-                    environmentId = key.first,
-                    cwd = key.second,
-                    partitions = partitions,
-                )
-            }.sortedWith(
-                compareByDescending<UnifiedSessionGroupSummary> { summary ->
-                    summary.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
-                }.thenBy { it.environmentId }.thenBy { it.cwd },
-            )
-
-        private suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-            val env = query.environmentId.trim()
-            val limit = query.limit
-            if (limit != null && limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
-            val matches = unifiedEntries().filter {
-                it.environmentId == env && it.cwd == query.cwd &&
-                    (query.includeArchived || !it.lifecycle.isArchived) &&
-                    (query.includeScheduled || !it.lifecycle.isScheduled)
+                })
             }
-            val page = matches.take(limit ?: 5)
-            return UnifiedSessionGroupPage(env, page, matches.size - page.size)
         }
 
         private suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery):
@@ -753,37 +751,8 @@ internal class FakeGlobalBackend(
             if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
             val selected = kernel.agents[agentId] ?: rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
             val online = onlineEnvironmentIds()
-            val selectedLifecycle = if (selected.parentAgentId == null) {
-                SessionLifecycle.fromFacts(
-                    archivedAt = selected.archivedAt,
-                    hasSchedule = schedules.values.any { it.agentId == selected.rootAgentId },
-                )
-            } else {
-                null
-            }
-            suspend fun summary(agent: FakeAgent): SubagentSummary {
-                val entry = kernel.catalogEntry(agent)
-                val frontier = agent.storage.currentFrontierKind()
-                val ask = agent.storage.hasPendingAsk()
-                val wait = frontier.isAwaitPending
-                val hasError = frontier.isError
-                return SubagentSummary(
-                    agentId = agent.agentId,
-                    parentAgentId = agent.parentAgentId,
-                    rootAgentId = agent.rootAgentId,
-                    name = entry.name,
-                    cwd = entry.cwd,
-                    providerConfig = entry.providerConfig,
-                    running = entry.running,
-                    completionStatus = agent.completionStatus,
-                    updatedAt = entry.updatedAt,
-                    online = entry.cwd.environmentId in online,
-                    createdAt = entry.createdAt,
-                    hasPendingAsk = ask,
-                    awaitingEvent = wait,
-                    hasError = hasError,
-                )
-            }
+            val selectedLifecycle = kernel.lifecycleLocked(selected)
+            suspend fun summary(agent: FakeAgent) = kernel.summaryLocked(agent, online)
             val parent = selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) }
             if (query.metadataOnly) {
                 return@withLock SubagentsSnapshot(

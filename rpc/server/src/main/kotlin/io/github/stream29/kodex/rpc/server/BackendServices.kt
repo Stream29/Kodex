@@ -278,6 +278,7 @@ internal suspend fun <R> withBackendServicesCore(
                 )
                 val agentService = BackendAgentService(
                     sessions = activePersistence.sessionRepository,
+                    environments = activePersistence::getEnvironments,
                     turnStore = resolvedTurnStore,
                     controls = eventBus.controlSubmission,
                     answerTransaction = resolvedAnswerTransaction,

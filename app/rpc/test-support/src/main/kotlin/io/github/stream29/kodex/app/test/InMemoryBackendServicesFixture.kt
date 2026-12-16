@@ -45,9 +45,15 @@ import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
@@ -74,6 +80,7 @@ import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import io.github.stream29.kodex.rpc.server.toSubagentSummary
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
@@ -329,6 +336,30 @@ internal class TestInMemoryBackendPersistence(
     private val unifiedCatalog = InMemoryUnifiedSessionCatalog(delegateSessions, scheduleRepository, ::getEnvironments)
     override val unifiedSessionCatalogNonce: Flow<Long>
         get() = unifiedCatalog.changes(groupsNonceFlow, getEnvironmentsFlow())
+    override suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult =
+        query.project(unifiedCatalog.entries())
+
+    override suspend fun readTabs(query: TabsQuery): TabsSnapshot {
+        ensureAdmission()
+        val active = ownedTurnStore.listActiveAgents()
+        val metadata = delegateSessions.readAgentMetadata(query.agentIds)
+        return TabsSnapshot(query.agentIds.map { id ->
+            val neighborhood = metadata[id] ?: return@map TabLookup.NotFound(id)
+            val selected = checkNotNull(neighborhood.selected)
+            TabLookup.Found(
+                agentId = id,
+                rootAgentId = selected.identity.rootAgentId,
+                parentAgentId = selected.identity.parentAgentId,
+                name = selected.name,
+                cwd = selected.cwd,
+                lifecycle = neighborhood.selectedSessionLifecycle,
+                completionStatus = selected.identity.completionStatus,
+                running = id in active,
+                hasError = selected.hasError,
+            )
+        })
+    }
+
     override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
@@ -338,35 +369,17 @@ internal class TestInMemoryBackendPersistence(
         val neighborhood = delegateSessions.readAgentNeighborhood(agentId, query.metadataOnly) ?: return null
         val active = ownedTurnStore.listActiveAgents()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
-        fun project(summary: io.github.stream29.kodex.agentsession.contract.StoredAgentSummary): SubagentSummary {
-            val running = summary.identity.agentId in active
-            return SubagentSummary(
-                agentId = summary.identity.agentId,
-                parentAgentId = summary.identity.parentAgentId,
-                rootAgentId = summary.identity.rootAgentId,
-                name = summary.name,
-                cwd = summary.cwd,
-                providerConfig = summary.providerConfig,
-                running = running,
-                completionStatus = summary.identity.completionStatus,
-                updatedAt = summary.updatedAt,
-                online = summary.cwd.environmentId in online,
-                createdAt = summary.createdAt,
-                hasPendingAsk = summary.hasPendingAsk,
-                awaitingEvent = summary.awaitingEvent,
-                hasError = summary.hasError,
-            )
-        }
         val limit = query.idleLimit ?: 20
         var idle = 0
-        val page = neighborhood.children.filter { query.includeCompleted || !it.identity.completed }.map { project(it) }
+        val page = neighborhood.children.filter { query.includeCompleted || !it.identity.completed }
+            .map { it.toSubagentSummary(active, online) }
             .sortedWith(compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId })
             .filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
             children = page,
-            parent = neighborhood.parent?.let { project(it) },
+            parent = neighborhood.parent?.toSubagentSummary(active, online),
             hiddenIdleCount = (idle - limit).coerceAtLeast(0),
-            selected = neighborhood.selected?.let { project(it) },
+            selected = neighborhood.selected?.toSubagentSummary(active, online),
             selectedSessionLifecycle = neighborhood.selectedSessionLifecycle,
         )
     }

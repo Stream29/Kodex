@@ -3,6 +3,9 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
+import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.AgentReopenResult
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
@@ -15,7 +18,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.project
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -49,6 +57,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -487,6 +496,42 @@ internal class StatelessTestSessionRepository(
 
     override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? = mutex.withLock { storages[agentId] }
 
+    private suspend fun summary(record: StoredAgent): StoredAgentSummary {
+        val id = record.agentId
+        return storages.getValue(id).raw.summary(record, sessionNames[id], cwds.getValue(id), providers.getValue(id))
+    }
+
+    private suspend fun lifecycle(id: AgentId): SessionLifecycle = SessionLifecycle.fromFacts(archivedAt[id], hasSchedules(id))
+
+    override suspend fun <T> withAgentReadSnapshot(
+        agentId: AgentId,
+        block: suspend AgentSnapshotReadScope.() -> T,
+    ): T? = mutex.withLock {
+        val storage = storages[agentId] ?: return null
+        FixtureReadScope(storage, records, ::summary, ::lifecycle).block()
+    }
+
+    suspend fun readTabs(query: TabsQuery): TabsSnapshot {
+        val active = turnStore.listActiveAgents(query.agentIds)
+        return mutex.withLock {
+            TabsSnapshot(query.agentIds.map { id ->
+                val record = records[id] ?: return@map TabLookup.NotFound(id)
+                val row = summary(record)
+                TabLookup.Found(
+                    agentId = id,
+                    rootAgentId = record.rootAgentId,
+                    parentAgentId = record.parentAgentId,
+                    name = row.name,
+                    cwd = row.cwd,
+                    lifecycle = if (record.parentAgentId == null) lifecycle(id) else null,
+                    completionStatus = record.completionStatus,
+                    running = id in active,
+                    hasError = row.hasError,
+                )
+            })
+        }
+    }
+
     override suspend fun getSessionName(rootAgentId: AgentId): String? = mutex.withLock { sessionNames[rootAgentId] }
 
     override suspend fun renameSession(rootAgentId: AgentId, name: String) {
@@ -789,62 +834,22 @@ internal class StatelessTestSessionRepository(
     suspend fun listSubagentsSnapshot(
         agentId: AgentId, onlineEnvironments: Set<String>, query: io.github.stream29.kodex.rpc.models.SubagentsQuery,
     ): SubagentsSnapshot? {
-        val (record, children, parent, selectedLifecycle) = mutex.withLock {
-            val self = records[agentId] ?: return null
-            val childRecords = if (query.metadataOnly) emptyList() else records.values.filter {
-                it.parentAgentId == agentId && (query.includeCompleted || !it.completed)
-            }
-            val parentRecord = self.parentAgentId?.let { records[it] }
-            val lifecycle = if (self.parentAgentId == null) {
-                SessionLifecycle.fromFacts(
-                    archivedAt = archivedAt[self.rootAgentId],
-                    hasSchedule = hasSchedules(self.rootAgentId),
-                )
-            } else {
-                null
-            }
-            SubagentNeighborhoodSnapshot(self, childRecords, parentRecord, lifecycle)
-        }
         val active = turnStore.listActiveAgents()
-        suspend fun project(stored: StoredAgent): SubagentSummary {
-            val storage = checkNotNull(storages[stored.agentId])
-            val latest = storage.latestIndex()
-            val settings = if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
-            val updatedAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt else null
-            val cwd = settings?.cwd ?: checkNotNull(cwds[stored.agentId])
-            val provider = settings?.runner?.providerConfig ?: checkNotNull(providers[stored.agentId])
-            val running = stored.agentId in active
-            val frontier = storage.raw.currentFrontierKind()
-            val hasPendingAsk = storage.raw.hasPendingAsk()
-            val hasError = frontier.isError
-            return SubagentSummary(
-                agentId = stored.agentId,
-                parentAgentId = stored.parentAgentId,
-                rootAgentId = stored.rootAgentId,
-                name = if (stored.parentAgentId == null) getSessionName(stored.agentId) else settings?.name,
-                cwd = cwd,
-                providerConfig = provider,
-                running = running,
-                completionStatus = stored.completionStatus,
-                updatedAt = updatedAt,
-                online = cwd.environmentId in onlineEnvironments,
-                createdAt = storage.getCommitAtOrBefore(0)?.createdAt,
-                hasPendingAsk = hasPendingAsk,
-                awaitingEvent = frontier.isAwaitPending,
-                hasError = hasError,
-            )
-        }
+        val neighbors = withAgentReadSnapshot(agentId) {
+            readNeighborhood(agentId, !query.metadataOnly, active)
+        } ?: return null
+        fun project(row: StoredAgentSummary) = row.toSubagentSummary(active, onlineEnvironments)
         val limit = query.idleLimit ?: 20
         var idle = 0
-        val page = children.map { project(it) }.sortedWith(
+        val page = neighbors.children.filter { query.includeCompleted || !it.identity.completed }.map(::project).sortedWith(
             compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId },
         ).filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
             children = page,
-            parent = parent?.let { project(it) },
+            parent = neighbors.parent?.let(::project),
             hiddenIdleCount = (idle - limit).coerceAtLeast(0),
-            selected = if (query.metadataOnly) project(record) else null,
-            selectedSessionLifecycle = selectedLifecycle,
+            selected = neighbors.selected?.let(::project),
+            selectedSessionLifecycle = neighbors.selectedSessionLifecycle,
         )
     }
 
@@ -868,12 +873,47 @@ private data class SessionEntrySnapshot(
     val name: String?,
 )
 
-private data class SubagentNeighborhoodSnapshot(
-    val record: StoredAgent,
-    val children: List<StoredAgent>,
-    val parent: StoredAgent?,
-    val selectedSessionLifecycle: SessionLifecycle?,
-)
+internal class FixtureReadScope(
+    override val storage: KodexAgentStorage,
+    private val records: Map<AgentId, StoredAgent>,
+    private val summary: suspend (StoredAgent) -> StoredAgentSummary,
+    private val lifecycle: suspend (AgentId) -> SessionLifecycle,
+) : AgentSnapshotReadScope {
+    override suspend fun readNeighborhood(
+        agentId: AgentId,
+        includeChildren: Boolean,
+        activeAgentIds: Set<AgentId>,
+    ): AgentNeighborhood? {
+        val record = records[agentId] ?: return null
+        return AgentNeighborhood(
+            children = if (includeChildren) records.values.filter { it.parentAgentId == agentId }.map { summary(it) }
+                else emptyList(),
+            parent = record.parentAgentId?.let { summary(records.getValue(it)) },
+            selected = if (includeChildren) null else summary(record),
+            selectedSessionLifecycle = if (record.parentAgentId == null) lifecycle(agentId) else null,
+        )
+    }
+}
+
+internal suspend fun InMemoryKodexAgentStorage.summary(
+    record: StoredAgent,
+    rootName: String?,
+    cwd: AgentCwd,
+    provider: AgentProviderConfig,
+): StoredAgentSummary {
+    val latest = latestIndex()
+    val settings = if (latest >= 0) getSettingsAtOrNull(latest) else null
+    return StoredAgentSummary(
+        identity = record,
+        name = if (record.parentAgentId == null) rootName else settings?.name,
+        cwd = settings?.cwd ?: cwd,
+        providerConfig = settings?.runner?.providerConfig ?: provider,
+        updatedAt = getCommitAtOrBefore(latest)?.createdAt,
+        createdAt = getCommitAtOrAfter(0)?.createdAt,
+        frontierKind = currentFrontierKind(),
+        hasPendingAsk = hasPendingAsk(),
+    )
+}
 
 internal class InMemoryBackendPersistence(
     owner: CoroutineScope,
@@ -956,45 +996,24 @@ internal class InMemoryBackendPersistence(
         g * 1_000_003L + s * 1_009L + envs.hashCode()
     }.distinctUntilChanged()
 
-    override suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> {
+    override suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> =
+        (readCatalog(CatalogReadQuery.GroupsOnly) as CatalogReadResult.GroupsOnly).groups
+
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage =
+        (readCatalog(CatalogReadQuery.GroupPage(query)) as CatalogReadResult.GroupPage).page
+
+    override suspend fun readTabs(query: TabsQuery): TabsSnapshot {
         ensureAdmission()
-        val entries = sessions.listEntries(includeArchived = true)
-        return entries.groupBy { it.cwd }.entries.map { (group, groupEntries) ->
-            val partitions = groupEntries.groupBy { it.lifecycle.kind }.mapValues { (_, partEntries) ->
-                UnifiedSessionGroupPartition(
-                    hasRunning = partEntries.any { it.running },
-                    hasError = partEntries.any { it.hasError },
-                    latestUpdatedAt = partEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
-                )
-            }
-            UnifiedSessionGroupSummary(
-                environmentId = group.environmentId,
-                cwd = group.path,
-                partitions = partitions,
-            )
-        }.sortedWith(
-            compareByDescending<UnifiedSessionGroupSummary> { summary ->
-                summary.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
-            }.thenBy { it.environmentId }.thenBy { it.cwd },
-        )
+        require(query.isValid()) { "Expected at most 32 distinct Agent IDs." }
+        return sessions.readTabs(query)
     }
 
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+    override suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult {
         ensureAdmission()
-        val envId = query.environmentId.trim()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
-        val entries = sessions.listEntries(includeArchived = query.includeArchived)
-            .filter {
-                it.cwd.environmentId == envId &&
-                    it.cwd.path == query.cwd &&
-                    (query.includeScheduled || !it.lifecycle.isScheduled)
-            }
+        val entries = sessions.listEntries(includeArchived = true)
             .sortedWith(compareByDescending<KodexSessionEntry> { it.lastActivityAt }.thenByDescending { it.rootAgentId })
-        val shown = entries.take(query.limit ?: 5)
-        val hidden = (entries.size - shown.size).coerceAtLeast(0)
-        return UnifiedSessionGroupPage(
-            environmentId = envId,
-            entries = shown.map {
+            .map {
                 val raw = sessions.rawStorageOrNull(it.rootAgentId)
                 val frontier = raw?.currentFrontierKind()
                 UnifiedSessionEntry(
@@ -1011,9 +1030,8 @@ internal class InMemoryBackendPersistence(
                     createdAt = it.createdAt,
                     updatedAt = it.lastActivityAt,
                 )
-            },
-            hiddenCount = hidden,
-        )
+            }
+        return query.project(entries)
     }
 
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {

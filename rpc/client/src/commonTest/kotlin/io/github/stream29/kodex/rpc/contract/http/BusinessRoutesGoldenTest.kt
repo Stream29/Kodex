@@ -12,12 +12,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
+import io.github.stream29.kodex.agentstorage.contract.InitialWindow
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -52,9 +57,9 @@ class BusinessRoutesGoldenTest {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..9) + (12..13) + (15..16) + (25..27) + listOf(30, 32, 33, 36, 37, 43, 45, 50) +
             listOf(56, 57, 61, 62, 67, 70, 71, 73, 74) + (84..93) + (95..96) + (98..100) +
-            (102..107) + (109..114) + (116..119)).map {
+            (102..107) + (109..114) + (116..121)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(37, 41, 43) + (50..54) + (56..66)).map {
+        } + ((8..11) + listOf(37, 41, 43) + (50..54) + (56..68)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -121,6 +126,48 @@ class BusinessRoutesGoldenTest {
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
+    }
+
+    @Test
+    fun projectionReadsAreRetryableJsonPosts() {
+        val routes = listOf(
+            AgentBusinessRoutes.snapshot, AgentBusinessRoutes.history, GlobalBusinessRoutes.readCatalog, GlobalBusinessRoutes.readTabs,
+        )
+        assertEquals(listOf("A67", "A68", "G120", "G121"), routes.map { it.id })
+        assertEquals(
+            listOf("/api/agents/{agentId}/snapshot", "/api/agents/{agentId}/history", "/api/session-catalog/read", "/api/session-catalog/tabs"),
+            routes.map { it.pathTemplate },
+        )
+        assertEquals(listOf(BusinessBudget.QX, BusinessBudget.QX, BusinessBudget.QX, BusinessBudget.Q), routes.map { it.budget })
+        for (route in routes) {
+            assertEquals(BusinessHttpMethod.POST, route.method, route.id)
+            assertEquals(BusinessHttpResponse.Json, route.response, route.id)
+            assertNotNull(route.requestSerializer, route.id)
+            assertEquals(BusinessRecovery.RetrySameQuery, route.recovery, route.id)
+            assertEquals(BusinessCancellation.ReadWaitOnly, route.budget.cancellation, route.id)
+            assertTrue(BusinessErrorCode.INVALID_REQUEST in route.domainErrors, route.id)
+            if (route.family == BusinessFamily.Agent) {
+                assertEquals(BusinessScope.HistoryWindow, route.scope)
+                assertTrue(BusinessErrorCode.AGENT_NOT_INITIALIZED in route.domainErrors)
+                assertTrue(BusinessErrorCode.INVALID_HISTORY_BOUNDARY in route.domainErrors)
+                assertTrue(BusinessErrorCode.REVERT_CLOCK_MISMATCH in route.domainErrors)
+            } else assertEquals(BusinessScope.Global, route.scope)
+        }
+        val latest = InitialWindow.Latest(192)
+        val snapshot = assertNotNull(AgentBusinessRoutes.snapshot.requestSerializer)
+        val history = assertNotNull(AgentBusinessRoutes.history.requestSerializer)
+        val catalog = assertNotNull(GlobalBusinessRoutes.readCatalog.requestSerializer)
+        val tabs = assertNotNull(GlobalBusinessRoutes.readTabs.requestSerializer)
+        val open = """{"type":"open","window":{"type":"latest","size":192}}"""
+        assertEquals(AgentSnapshotQuery.Open(latest), BusinessJson.decode(snapshot, open))
+        assertEquals(
+            AgentHistoryQuery.Window(latest),
+            BusinessJson.decode(history, """{"type":"window","query":{"type":"latest","size":192}}"""),
+        )
+        assertFailsWith<SerializationException> { BusinessJson.decode(history, open) }
+        assertEquals(CatalogReadQuery.GroupsOnly, BusinessJson.decode(catalog, """{"type":"groups_only"}"""))
+        assertEquals(TabsQuery(listOf(AgentId(7), AgentId(2))), BusinessJson.decode(tabs, """{"agentIds":[7,2]}"""))
+        assertFailsWith<SerializationException> { BusinessJson.decode(tabs, """{"agentIds":[7],"metadataOnly":true}""") }
     }
 
     @Test

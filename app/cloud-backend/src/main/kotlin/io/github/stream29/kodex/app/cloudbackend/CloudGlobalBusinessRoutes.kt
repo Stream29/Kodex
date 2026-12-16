@@ -37,23 +37,31 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
 
     stream(G.turnErrors) { _, _ -> global.turnErrors() }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
-        requireCatalogOperator()
+        requireProjectionOperator()
         global.unifiedSessionCatalogNonce()
     }
+    unary(G.readCatalog) { _, query ->
+        requireProjectionOperator()
+        globalOutcome { global.readCatalog(query) }
+    }
+    unary(G.readTabs) { _, query ->
+        requireProjectionOperator()
+        globalOutcome { global.readTabs(query) }
+    }
     unary(G.listSessionGroupHeads) { _, _ ->
-        requireCatalogOperator()
+        requireProjectionOperator()
         global.listSessionGroupHeads()
     }
     unary(G.listUnifiedSessionsInGroup) { _, b ->
-        requireCatalogOperator()
+        requireProjectionOperator()
         globalOutcome { global.listUnifiedSessionsInGroup(b) }
     }
     unary(G.listTaskSessions) { _, b ->
-        requireCatalogOperator()
+        requireProjectionOperator()
         globalOutcome { global.listTaskSessions(b) }
     }
     unary(G.listSubagents) { p, query ->
-        requireCatalogOperator()
+        requireProjectionOperator()
         globalOutcome { global.listSubagents(p.agentId, query) }
     }
 
@@ -136,7 +144,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
 }
 
-private fun CloudBusinessCall.requireCatalogOperator() {
+internal fun CloudBusinessCall.requireProjectionOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
         rejectBusiness(BusinessErrorCode.FORBIDDEN)
     }

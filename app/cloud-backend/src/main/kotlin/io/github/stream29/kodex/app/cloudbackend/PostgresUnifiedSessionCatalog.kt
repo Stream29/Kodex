@@ -7,12 +7,23 @@ import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleTriggerAndR
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.CatalogReadResult
+import io.github.stream29.kodex.app.sessioncatalog.contract.DefaultCatalogPageLimit
+import io.github.stream29.kodex.app.sessioncatalog.contract.Key
+import io.github.stream29.kodex.app.sessioncatalog.contract.Page
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
@@ -25,6 +36,7 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import io.github.stream29.kodex.rpc.server.toSubagentSummary
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -104,8 +116,11 @@ internal class PostgresUnifiedSessionCatalog(
     }
 
     // Sample Redis once before borrowing the connection. SQL filtering and the returned rows use the same set.
-    private suspend fun <T> readCatalog(read: Connection.(Set<AgentId>) -> T): T {
-        val running = sessions.readRunningAgents()
+    private suspend fun <T> withCatalog(
+        agentIds: List<AgentId>? = null,
+        read: Connection.(Set<AgentId>) -> T,
+    ): T {
+        val running = sessions.readRunningAgents(agentIds)
         return database.suspendTransaction(dispatcher) {
             val jdbc = connection.connection as Connection
             jdbc.isReadOnly = true
@@ -113,8 +128,25 @@ internal class PostgresUnifiedSessionCatalog(
         }
     }
 
-    suspend fun groupHeads(): List<UnifiedSessionGroupSummary> = readCatalog { running ->
-        withRunningIds(running) { ids ->
+    suspend fun readCatalog(query: CatalogReadQuery): CatalogReadResult = when (query) {
+        CatalogReadQuery.GroupsOnly -> CatalogReadResult.GroupsOnly(groupHeads())
+        is CatalogReadQuery.GroupPage -> CatalogReadResult.GroupPage(groupPage(query.query))
+        is CatalogReadQuery.View -> {
+            val online = onlineEnvironments()
+            withCatalog { running ->
+                // Expansion depends on the heads. Both queries must see the same lifecycle and ordering.
+                createStatement().use { it.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY") }
+                val groups = groupHeads(running)
+                val pages = pages(query.expandedLimits(groups), query.showArchived, query.showScheduled, running, online)
+                CatalogReadResult.View(groups, pages)
+            }
+        }
+    }
+
+    suspend fun groupHeads(): List<UnifiedSessionGroupSummary> = withCatalog { groupHeads(it) }
+
+    private fun Connection.groupHeads(running: Set<AgentId>): List<UnifiedSessionGroupSummary> =
+        withIds(running) { ids ->
             prepareStatement(
                 """
                 SELECT cwd_environment, cwd_path, session_lifecycle,
@@ -125,9 +157,9 @@ internal class PostgresUnifiedSessionCatalog(
             ).use { statement ->
                 statement.setArray(1, ids)
                 statement.executeQuery().use { rows ->
-                    val groups = linkedMapOf<Pair<String, String>, MutableMap<SessionLifecycleKind, UnifiedSessionGroupPartition>>()
+                    val groups = linkedMapOf<Key, MutableMap<SessionLifecycleKind, UnifiedSessionGroupPartition>>()
                     while (rows.next()) {
-                        val key = rows.getString(1) to rows.getString(2)
+                        val key = Key(rows.getString(1), rows.getString(2))
                         val kind = SessionLifecycleKind.fromWireName(rows.getString(3))
                         groups.getOrPut(key) { linkedMapOf() }[kind] = UnifiedSessionGroupPartition(
                             hasRunning = rows.getBoolean(4),
@@ -136,7 +168,7 @@ internal class PostgresUnifiedSessionCatalog(
                         )
                     }
                     groups.map { (key, partitions) ->
-                        UnifiedSessionGroupSummary(key.first, key.second, partitions)
+                        UnifiedSessionGroupSummary(key.environmentId, key.cwd, partitions)
                     }.sortedWith(
                         compareByDescending<UnifiedSessionGroupSummary> { summary ->
                             summary.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
@@ -145,44 +177,86 @@ internal class PostgresUnifiedSessionCatalog(
                 }
             }
         }
-    }
 
     suspend fun groupPage(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-        val (entries, hidden) = page(query.includeArchived, query.includeScheduled, query.limit ?: 5, query)
-        return UnifiedSessionGroupPage(query.environmentId, entries, hidden)
+        val online = onlineEnvironments()
+        val key = Key(query.environmentId.trim(), query.cwd)
+        return withCatalog { running ->
+            pages(mapOf(key to (query.limit ?: DefaultCatalogPageLimit)), query.includeArchived,
+                query.includeScheduled, running, online).single().page
+        }
+    }
+
+    /** One lateral slice per expanded group; only chosen rows need their full provider config. */
+    private fun Connection.pages(
+        limits: Map<Key, Int>,
+        includeArchived: Boolean,
+        includeScheduled: Boolean,
+        running: Set<AgentId>,
+        online: Set<String>,
+    ): List<Page> {
+        if (limits.isEmpty()) return emptyList()
+        val keys = limits.keys.toList()
+        return prepareStatement(
+            """
+            WITH requested AS (
+                SELECT * FROM unnest(?::text[], ?::text[], ?::integer[]) WITH ORDINALITY
+                    AS r(environment, path, page_size, seq)
+            )
+            SELECT p.hidden, s.root_agent_id, a.provider_config, a.cwd_environment, a.cwd_path, s.name,
+                   s.archived_at, a.frontier_kind, a.has_pending_ask, s.created_at, s.updated_at,
+                   EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id), r.seq
+            FROM requested r
+            CROSS JOIN LATERAL (
+                WITH visible AS (
+                    SELECT s.root_agent_id, s.updated_at
+                    FROM agents a JOIN sessions s ON s.root_agent_id = a.agent_id
+                    WHERE a.parent_agent_id IS NULL AND a.cwd_environment = r.environment
+                      AND a.cwd_path IS NOT DISTINCT FROM r.path
+                      AND (? OR s.archived_at IS NULL)
+                      AND (? OR NOT EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id))
+                ), limited AS (
+                    SELECT root_agent_id FROM visible
+                    ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT r.page_size
+                )
+                SELECT l.root_agent_id, greatest(0, totals.n - r.page_size) AS hidden
+                FROM (SELECT count(*) AS n FROM visible) totals LEFT JOIN limited l ON TRUE
+            ) p
+            LEFT JOIN sessions s ON s.root_agent_id = p.root_agent_id
+            LEFT JOIN agents a ON a.agent_id = p.root_agent_id
+            ORDER BY r.seq, s.updated_at DESC NULLS LAST, s.root_agent_id DESC
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setBoolean(4, includeArchived)
+            statement.setBoolean(5, includeScheduled)
+            withArray("text", keys.map { it.environmentId }.toTypedArray()) { envs ->
+                statement.setArray(1, envs)
+                withArray("text", keys.map { it.cwd }.toTypedArray()) { paths ->
+                    statement.setArray(2, paths)
+                    withArray("integer", limits.values.toTypedArray()) { sizes ->
+                        statement.setArray(3, sizes)
+                        statement.executeQuery().use { it.readPages(running, online, keys.size) }
+                    }
+                }
+            }
+        }.mapIndexed { index, (entries, hidden) ->
+            val key = keys[index]
+            Page(key, UnifiedSessionGroupPage(key.environmentId, entries, hidden))
+        }
     }
 
     suspend fun tasks(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         val limit = query.idleLimit ?: DefaultIdleLimit
         require(limit >= 0) { "idleLimit must not be negative: $limit" }
-        val (entries, hidden) = page(query.includeArchived, query.includeScheduled, limit, group = null)
-        return UnifiedTasksSnapshot(entries.sortedWith(
-            compareBy<UnifiedSessionEntry> { it.taskStatus }
-                .thenByDescending { it.updatedAt }
-                .thenByDescending { it.rootAgentId.value },
-        ), hidden)
-    }
-
-    /** A group caps all rows; Tasks caps only Idle. Count and page use one statement, even at limit zero. */
-    private suspend fun page(
-        includeArchived: Boolean,
-        includeScheduled: Boolean,
-        limit: Int,
-        group: UnifiedSessionGroupQuery?,
-    ): Pair<List<UnifiedSessionEntry>, Int> {
         val online = onlineEnvironments()
-        val capped = if (group != null) "TRUE" else """
-            NOT a.has_pending_ask AND NOT (a.agent_id = ANY(?))
-            AND a.frontier_kind NOT IN ('await_pending', 'error')
-        """.trimIndent()
-        val workspace = if (group == null) "" else "AND a.cwd_environment = ? AND a.cwd_path = ?"
-        return readCatalog { running ->
+        val (entries, hidden) = withCatalog { running ->
             prepareStatement(
                 """
                 WITH visible AS (
-                    SELECT s.root_agent_id, s.updated_at, ($capped) AS capped
+                    SELECT s.root_agent_id, s.updated_at, (NOT a.has_pending_ask AND NOT (a.agent_id = ANY(?))
+                        AND a.frontier_kind NOT IN ('await_pending', 'error')) AS capped
                     FROM sessions s JOIN agents a ON a.agent_id = s.root_agent_id
-                    WHERE a.parent_agent_id IS NULL $workspace
+                    WHERE a.parent_agent_id IS NULL
                       AND (? OR s.archived_at IS NULL)
                       AND (? OR NOT EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id))
                 ), limited AS (
@@ -196,25 +270,57 @@ internal class PostgresUnifiedSessionCatalog(
                 )
                 SELECT counts.hidden, s.root_agent_id, a.provider_config, a.cwd_environment, a.cwd_path, s.name,
                        s.archived_at, a.frontier_kind, a.has_pending_ask, s.created_at, s.updated_at,
-                       EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id)
+                       EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id), 1 AS seq
                 FROM counts LEFT JOIN chosen c ON TRUE
                 LEFT JOIN sessions s ON s.root_agent_id = c.root_agent_id
                 LEFT JOIN agents a ON a.agent_id = c.root_agent_id
                 ORDER BY s.updated_at DESC NULLS LAST, s.root_agent_id DESC
                 """.trimIndent(),
             ).use { statement ->
-                val start = if (group == null) 2 else 3
-                statement.setBoolean(start, includeArchived)
-                statement.setBoolean(start + 1, includeScheduled)
-                statement.setInt(start + 2, limit)
-                fun execute() = statement.executeQuery().use { it.readPage(running, online) }
-                if (group != null) {
-                    statement.setString(1, group.environmentId)
-                    statement.setString(2, group.cwd)
-                    execute()
-                } else withRunningIds(running) { ids ->
+                statement.setBoolean(2, query.includeArchived)
+                statement.setBoolean(3, query.includeScheduled)
+                statement.setInt(4, limit)
+                withIds(running) { ids ->
                     statement.setArray(1, ids)
-                    execute()
+                    statement.executeQuery().use { it.readPages(running, online, 1).single() }
+                }
+            }
+        }
+        return UnifiedTasksSnapshot(entries.sortedWith(
+            compareBy<UnifiedSessionEntry> { it.taskStatus }
+                .thenByDescending { it.updatedAt }
+                .thenByDescending { it.rootAgentId.value },
+        ), hidden)
+    }
+
+    suspend fun readTabs(query: TabsQuery): TabsSnapshot {
+        if (query.agentIds.isEmpty()) return TabsSnapshot(emptyList())
+        return withCatalog(query.agentIds) { running ->
+            withIds(query.agentIds) { ids ->
+                prepareStatement(
+                    """
+                    SELECT r.id, a.root_agent_id, a.parent_agent_id, a.cwd_environment, a.cwd_path,
+                           a.completion_status, a.frontier_kind, s.name, s.archived_at,
+                           EXISTS (SELECT 1 FROM schedules sc WHERE sc.root_agent_id = s.root_agent_id),
+                           settings.name
+                    FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
+                    LEFT JOIN agents a ON a.agent_id = r.id
+                    LEFT JOIN sessions s ON s.root_agent_id = a.agent_id AND a.parent_agent_id IS NULL
+                    LEFT JOIN LATERAL (
+                        SELECT payload_json::json ->> 'name' AS name FROM agent_commits
+                        WHERE a.parent_agent_id IS NOT NULL AND agent_id = a.agent_id AND type = ?
+                        ORDER BY commit_index DESC, ordinal DESC LIMIT 1
+                    ) settings ON TRUE
+                    ORDER BY r.seq
+                    """.trimIndent(),
+                ).use { statement ->
+                    statement.setArray(1, ids)
+                    statement.setString(2, AgentCommitType.SettingsSnapshot.wireName)
+                    statement.executeQuery().use { rows ->
+                        TabsSnapshot(buildList {
+                            while (rows.next()) add(rows.tab(running))
+                        })
+                    }
                 }
             }
         }
@@ -227,25 +333,7 @@ internal class PostgresUnifiedSessionCatalog(
         val neighborhood = sessions.readAgentNeighborhood(
             agentId, query.includeCompleted, limit, running, query.metadataOnly,
         ) ?: return null
-        fun summary(row: StoredAgentSummary): SubagentSummary {
-            val agent = row.identity
-            return SubagentSummary(
-                agentId = agent.agentId,
-                parentAgentId = agent.parentAgentId,
-                rootAgentId = agent.rootAgentId,
-                name = row.name,
-                cwd = row.cwd,
-                providerConfig = row.providerConfig,
-                running = agent.agentId in running,
-                completionStatus = agent.completionStatus,
-                updatedAt = row.updatedAt,
-                online = row.cwd.environmentId in online,
-                createdAt = row.createdAt,
-                hasPendingAsk = row.hasPendingAsk,
-                awaitingEvent = row.awaitingEvent,
-                hasError = row.hasError,
-            )
-        }
+        fun summary(row: StoredAgentSummary) = row.toSubagentSummary(running, online)
         val children = neighborhood.children.map(::summary).sortedWith(
             compareBy<SubagentSummary> { it.status }
                 .thenByDescending { it.updatedAt }
@@ -262,7 +350,7 @@ internal class PostgresUnifiedSessionCatalog(
 
     suspend fun managedSchedules(): List<ManagedScheduleEntry> {
         val online = onlineEnvironments()
-        return readCatalog { running ->
+        return withCatalog { running ->
             prepareStatement(
                 """
                 SELECT sc.schedule_id, sc.root_agent_id, sc.description, sc.created_at,
@@ -311,18 +399,41 @@ internal class PostgresUnifiedSessionCatalog(
 private const val DefaultIdleLimit = 20
 private val DefaultCatalogFallbackRefreshInterval: Duration = 15.seconds
 
-private fun ResultSet.readPage(running: Set<AgentId>, online: Set<String>): Pair<List<UnifiedSessionEntry>, Int> {
-    val entries = mutableListOf<UnifiedSessionEntry>()
-    check(next()) // The aggregate always returns a row, including for an empty page.
-    val hidden = getLong(1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    do {
+private fun ResultSet.tab(running: Set<AgentId>): TabLookup {
+    val agent = AgentId(getInt(1))
+    val root = getInt(2)
+    if (wasNull()) return TabLookup.NotFound(agent)
+    val parent = getInt(3).let { if (wasNull()) null else AgentId(it) }
+    return TabLookup.Found(
+        agentId = agent,
+        rootAgentId = AgentId(root),
+        parentAgentId = parent,
+        name = if (parent == null) getString(8)?.takeIf(String::isNotBlank) else getString(11),
+        cwd = AgentCwd(getString(4), getString(5)),
+        lifecycle = if (parent == null) SessionLifecycle.fromFacts(instant(9), getBoolean(10)) else null,
+        completionStatus = getString(6)?.let(AgentCompletionOutcome::fromWireName),
+        running = agent in running,
+        hasError = ExecutionFrontierKind.fromWireName(getString(7)).isError,
+    )
+}
+
+private fun ResultSet.readPages(
+    running: Set<AgentId>,
+    online: Set<String>,
+    count: Int,
+): List<Pair<List<UnifiedSessionEntry>, Int>> {
+    val entries = List(count) { mutableListOf<UnifiedSessionEntry>() }
+    val hidden = IntArray(count) { -1 }
+    while (next()) {
+        val page = getInt(13) - 1
+        hidden[page] = getLong(1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val id = getInt(2)
-        if (wasNull()) break
+        if (wasNull()) continue
         val root = AgentId(id)
         val provider = OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), getString(3))
         val frontier = ExecutionFrontierKind.fromWireName(getString(8))
         val environmentId = getString(4)
-        entries += UnifiedSessionEntry(
+        entries[page] += UnifiedSessionEntry(
             rootAgentId = root,
             runnerKind = when (provider) {
                 is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
@@ -341,12 +452,18 @@ private fun ResultSet.readPage(running: Set<AgentId>, online: Set<String>): Pair
             updatedAt = instant(11),
             clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId,
         )
-    } while (next())
-    return entries to hidden
+    }
+    return entries.mapIndexed { index, rows ->
+        check(hidden[index] >= 0) // Even a zero-limit page has one aggregate row.
+        rows to hidden[index]
+    }
 }
 
-private inline fun <T> Connection.withRunningIds(running: Set<AgentId>, block: (java.sql.Array) -> T): T {
-    val ids = createArrayOf("integer", running.map { it.value }.toTypedArray())
+private inline fun <T> Connection.withIds(ids: Collection<AgentId>, block: (java.sql.Array) -> T): T =
+    withArray("integer", ids.map { it.value }.toTypedArray(), block)
+
+private inline fun <T> Connection.withArray(type: String, values: Array<out Any?>, block: (java.sql.Array) -> T): T {
+    val ids = createArrayOf(type, values)
     try {
         return block(ids)
     } finally {

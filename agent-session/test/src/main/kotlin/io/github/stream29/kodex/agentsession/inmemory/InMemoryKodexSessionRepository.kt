@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -189,6 +190,35 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = locked { store.agents[agentId]?.storage?.getWorkspace() }
     public override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? = storageOrNull(agentId)
+
+    public override suspend fun <T> withAgentReadSnapshot(
+        agentId: AgentId,
+        block: suspend AgentSnapshotReadScope.() -> T,
+    ): T? = locked {
+        val node = store.agents[agentId] ?: return@locked null
+        val agent = agentId
+        var open = true
+        val scope = object : AgentSnapshotReadScope {
+            override val storage: KodexAgentStorage = node.storage.withAccess({
+                check(open && isActive) { "Agent snapshot is closed." }
+            })
+
+            override suspend fun readNeighborhood(
+                agentId: AgentId,
+                includeChildren: Boolean,
+                activeAgentIds: Set<AgentId>,
+            ): AgentNeighborhood? {
+                check(open && isActive) { "Agent snapshot is closed." }
+                require(agentId == agent)
+                return neighborhoodLocked(agentId, metadataOnly = !includeChildren)
+            }
+        }
+        try {
+            scope.block()
+        } finally {
+            open = false
+        }
+    }
 
     /** Mutable test setup handle, guarded by repository and Agent lifetime, not by turn lifetime. */
     public suspend fun storageOrNull(agentId: AgentId): MutableObservableKodexAgentStorage? =
@@ -630,8 +660,17 @@ public class InMemoryKodexSessionRepository internal constructor(
         identity
     }
 
-    public suspend fun readAgentNeighborhood(agentId: AgentId, metadataOnly: Boolean = false): AgentNeighborhood? = locked {
-        val selected = store.agents[agentId]?.identity ?: return@locked null
+    public suspend fun readAgentMetadata(agentIds: List<AgentId>): Map<AgentId, AgentNeighborhood> = locked {
+        buildMap {
+            for (id in agentIds) neighborhoodLocked(id, metadataOnly = true)?.let { put(id, it) }
+        }
+    }
+
+    public suspend fun readAgentNeighborhood(agentId: AgentId, metadataOnly: Boolean = false): AgentNeighborhood? =
+        locked { neighborhoodLocked(agentId, metadataOnly) }
+
+    private suspend fun neighborhoodLocked(agentId: AgentId, metadataOnly: Boolean): AgentNeighborhood? {
+        val selected = store.agents[agentId]?.identity ?: return null
         val selectedSessionLifecycle = if (selected.parentAgentId == null) {
             store.agents[selected.rootAgentId]?.let {
                 SessionLifecycle.fromFacts(it.archivedAt, store.hasSchedulesLocked(it.identity.agentId))
@@ -655,13 +694,13 @@ public class InMemoryKodexSessionRepository internal constructor(
                 hasPendingAsk = storage.hasPendingAsk(),
             )
         }
-        if (metadataOnly) return@locked AgentNeighborhood(
+        if (metadataOnly) return AgentNeighborhood(
             children = emptyList(),
             parent = store.agents[selected.parentAgentId]?.summary(),
             selected = store.agents[agentId]?.summary(),
             selectedSessionLifecycle = selectedSessionLifecycle,
         )
-        AgentNeighborhood(
+        return AgentNeighborhood(
             children = store.agents.values.filter { it.identity.parentAgentId == agentId }.map { it.summary() }
                 .sortedWith(compareByDescending<StoredAgentSummary> { it.updatedAt }.thenByDescending { it.identity.agentId }),
             parent = store.agents[selected.parentAgentId]?.summary(),

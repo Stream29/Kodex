@@ -87,7 +87,11 @@ internal class FakeBusinessRoutes(private val protocolVersion: String) {
             val parameters = route.url.decode(path, query)
             // Bodyless descriptors bind Unit. The public route registry supplies the type.
             @Suppress("UNCHECKED_CAST")
-            val body = if (serializer == null) Unit as B else BusinessJson.decode(serializer, checkNotNull(request.body))
+            val body = if (serializer == null) Unit as B else try {
+                BusinessJson.decode(serializer, requireNotNull(request.body))
+            } catch (_: IllegalArgumentException) {
+                rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            }
             respond(request, parameters, body)
         }
     }

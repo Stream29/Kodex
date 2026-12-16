@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canCompactFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.canResumeFromErrorPredecessor
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
+import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -24,9 +25,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
@@ -35,10 +38,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.findTurnStartCommit
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.lastStreamInvalidatingIndex
+import io.github.stream29.kodex.agentstorage.contract.readHistory
+import io.github.stream29.kodex.agentstorage.contract.readHistoryWindow
+import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
@@ -73,18 +82,24 @@ import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
+import io.github.stream29.kodex.rpc.models.AgentCoreView
+import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
+import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.Metadata
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.Tps
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -221,20 +236,41 @@ internal class FakeAgentBackend(
         }
     }
 
+    internal fun lifecycleLocked(agent: FakeAgent): SessionLifecycle? =
+        if (agent.parentAgentId == null) SessionLifecycle.fromFacts(agent.archivedAt, hasSchedules(agent.rootAgentId))
+        else null
+
     internal suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
         val (cwd, provider) = agent.storage.getExecutionBinding()
         val hasError = agent.storage.currentFrontierKind().isError
-        val lifecycle = SessionLifecycle.fromFacts(
-            archivedAt = if (agent.parentAgentId == null) agent.archivedAt else null,
-            hasSchedule = agent.parentAgentId == null && hasSchedules(agent.rootAgentId),
-        )
         return SessionCatalogEntry(
             rootAgentId = agent.rootAgentId, name = displayNameLocked(agent),
             createdAt = agent.createdAt, updatedAt = agent.updatedAt,
-            lifecycle = lifecycle,
+            lifecycle = lifecycleLocked(agent) ?: SessionLifecycle.Active,
             hasError = hasError,
             running = agent.running.value, isActive = true,
             cwd = cwd, providerConfig = provider,
+        )
+    }
+
+    internal suspend fun summaryLocked(agent: FakeAgent, online: Set<String>): SubagentSummary {
+        val (cwd, provider) = agent.storage.getExecutionBinding()
+        val frontier = agent.storage.currentFrontierKind()
+        return SubagentSummary(
+            agentId = agent.agentId,
+            parentAgentId = agent.parentAgentId,
+            rootAgentId = agent.rootAgentId,
+            name = displayNameLocked(agent),
+            cwd = cwd,
+            providerConfig = provider,
+            running = agent.running.value,
+            completionStatus = agent.completionStatus,
+            updatedAt = agent.updatedAt,
+            online = cwd.environmentId in online,
+            createdAt = agent.createdAt,
+            hasPendingAsk = agent.storage.hasPendingAsk(),
+            awaitingEvent = frontier.isAwaitPending,
+            hasError = frontier.isError,
         )
     }
 
@@ -278,6 +314,34 @@ internal class FakeAgentBackend(
     }
 
     fun registerAgentRoutes(routes: FakeBusinessRoutes) = with(routes) {
+        unary(A.snapshot) { p, query ->
+            readSnapshot(p.agentId, (query as? AgentSnapshotQuery.Core)?.atHead) { agent, head ->
+                val core = agent.storage.readCore(head)
+                when (query) {
+                    is AgentSnapshotQuery.Core -> AgentSnapshotResult.Core(head, core)
+                    is AgentSnapshotQuery.Open -> {
+                        val window = agent.storage.readHistoryWindow(query.window, head)
+                        val metadata = mutex.withLock {
+                            if (agents[agent.agentId] !== agent) throw AgentNotFound()
+                            val online = environmentsFlow.value.filter { it.status == EnvironmentStatus.Online }
+                                .mapTo(hashSetOf()) { it.environmentId.value }
+                            Metadata(
+                                selected = summaryLocked(agent, online).copy(updatedAt = core.updatedAt),
+                                parent = agent.parentAgentId?.let(agents::get)?.let { summaryLocked(it, online) },
+                                selectedSessionLifecycle = lifecycleLocked(agent),
+                            )
+                        }
+                        AgentSnapshotResult.Open(head, core, window, metadata)
+                    }
+                }
+            }
+        }
+        unary(A.history) { p, query ->
+            readSnapshot(p.agentId, query.atHead) { agent, head ->
+                agent.storage.readSettings(head, limit = 1)
+                agent.storage.readHistory(query, head)
+            }
+        }
         unary(S.stateAt) { p, _ -> stateAt(p) }
         stream(S.headChanges) { p, _ -> observeHead(p.agentId) }
         stream(S.turnState) { p, _ -> observeAgent(p.agentId) { it.turnState } }
@@ -336,6 +400,30 @@ internal class FakeAgentBackend(
         unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
         unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
+    }
+
+    private suspend fun <R> readSnapshot(
+        agentId: AgentId,
+        atHead: TimelineHead?,
+        read: suspend (FakeAgent, TimelineHead) -> R,
+    ): R {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            if (agent.deleted) throw AgentNotFound()
+            val current = agent.storage.currentHead()
+            try {
+                if (atHead != null) current.requireHistoryBoundary(atHead)
+                val head = atHead ?: current
+                if (head.headIndex == -1) rejectFakeRoute(AGENT_NOT_INITIALIZED)
+                read(agent, head)
+            } catch (_: RevertClockMismatchException) {
+                rejectFakeRoute(REVERT_CLOCK_MISMATCH)
+            } catch (_: InvalidHistoryBoundaryException) {
+                rejectFakeRoute(INVALID_HISTORY_BOUNDARY)
+            } catch (_: IllegalArgumentException) {
+                rejectFakeRoute(INVALID_REQUEST)
+            }
+        }
     }
 
     private suspend fun stateAt(position: AgentStatePosition): AgentStateSnapshot {
@@ -885,6 +973,38 @@ private fun ExecutionRunnerTarget.bind(fallback: String?): AgentRunnerSettings? 
 private suspend fun InMemoryKodexAgentStorage.append(commits: List<AgentCommit>): Int {
     val frontier = currentMainTrackFrontier()
     return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits)
+}
+
+private suspend fun InMemoryKodexAgentStorage.readSettings(head: TimelineHead, limit: Int) =
+    getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, limit, head.revertClock)
+        .ifEmpty { rejectFakeRoute(AGENT_NOT_INITIALIZED) }
+
+private suspend fun InMemoryKodexAgentStorage.readCore(head: TimelineHead): AgentCoreView {
+    val (clock, index) = head
+    suspend fun latest(types: Set<AgentCommitType>) = getLastCommitsIn(0..index, types, 1, clock).lastOrNull()
+    val settings = readSettings(head, limit = 2)
+    val current = settings.last()
+    val frontier = getStateAndPendingAt(clock, index)
+    val meta = latest(AgentCommitType.LlmRequestMetaTypes)?.commit as? LlmRequestMeta
+    val response = when (meta) {
+        null -> null
+        is LlmRequestMeta.Response -> meta
+        else -> latest(setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response
+    }
+    return AgentCoreView(
+        state = frontier.state.toSnapshot(this, clock, index),
+        settings = current.commit as KodexAgentSettings,
+        settingsCommitIndex = current.index,
+        previousSettingsCwd = (settings.lastOrNull { it.index < current.index }?.commit as? KodexAgentSettings)?.cwd,
+        ask = latest(AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot,
+        pending = frontier.pending,
+        llmRequestMeta = meta,
+        latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
+        lastStreamInvalidatingIndex = lastStreamInvalidatingIndex(head),
+        lastCompactionIndex = latest(AgentCommitType.CompactionCheckpointTypes)?.index,
+        activeTurnStart = findTurnStartCommit(index, clock)?.createdAt,
+        updatedAt = latest(AgentCommitType.All)?.createdAt,
+    )
 }
 
 private suspend fun AgentState.toSnapshot(

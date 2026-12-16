@@ -28,6 +28,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -63,6 +65,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -85,6 +88,7 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -179,6 +183,86 @@ private suspend fun isolatedPgFixture(block: suspend CoroutineScope.(PostgresDat
 
 val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val shared = testFixture { openSessionTestDatabase() } closeWith { close() }
+
+    test("Agent snapshot reads metadata and history on one repeatable read read only connection") {
+        withIsolatedSessionPostgres(maxPoolSize = 1) { db ->
+            db.pgFixture {
+                withPgDependencies { dependencies ->
+                    PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                        val root = repo.createFixture()
+                        val writer = repo.fixtureStorage(root)
+                        assertEquals(-1, repo.withAgentReadSnapshot(root) { storage.latestIndex() })
+                        assertNull(repo.withAgentReadSnapshot(AgentId(root.value + 1)) { Unit })
+                        writer.initialize(settings("initial"))
+                        val message = writer.appendMessageCommit("one")
+                        val expected = writer.currentHead()
+                        val escaped = assertNotNull(repo.withAgentReadSnapshot(root) {
+                            val tx = TransactionManager.current()
+                            val pid = tx.exec(
+                                "SELECT pg_backend_pid(), current_setting('transaction_isolation'), current_setting('transaction_read_only')",
+                            ) { rows ->
+                                assertTrue(rows.next())
+                                assertEquals("repeatable read", rows.getString(2))
+                                assertEquals("on", rows.getString(3))
+                                rows.getInt(1)
+                            }
+                            assertEquals(expected, storage.currentHead())
+                            assertEquals(message, storage.getLastCommitsIn(0..expected.headIndex, limit = 1).single())
+                            assertEquals(1, storage.summarizeWorkIntervals(listOf(WorkIntervalRange(0, expected.headIndex))).single().messageCommitCount)
+                            assertEquals(message.createdAt, readNeighborhood(root, false, emptySet())?.selected?.updatedAt)
+                            assertEquals(pid, TransactionManager.current().exec("SELECT pg_backend_pid()") { it.next(); it.getInt(1) })
+                            coroutineScope {
+                                async { assertFailsWith<IllegalStateException> { storage.currentHead() } }.await()
+                            }
+                            storage
+                        })
+                        assertFailsWith<IllegalStateException> { escaped.currentHead() }
+                        assertTrue(repo.openSessions.value.isEmpty())
+                        assertEquals(expected, writer.currentHead())
+                    }
+                }
+            }
+        }
+    }
+
+    test("concurrent revert and replacement leave the snapshot head, rows and selected activity on the old generation") {
+        shared().pgFixture { db ->
+            withPgDependencies { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                    val root = repo.createFixture()
+                    val writer = repo.fixtureStorage(root)
+                    writer.initialize(settings("initial"))
+                    val before = writer.appendMessageCommit("before", Instant.fromEpochSeconds(10))
+                    val old = writer.currentHead()
+                    withTimeout(10_000) {
+                        val captured = CompletableDeferred<Unit>()
+                        val replacement = async(Dispatchers.Default) {
+                            captured.await()
+                            writer.revertThrough(0)
+                            writer.appendMessageCommit("after", Instant.fromEpochSeconds(20))
+                        }
+                        assertNotNull(repo.withAgentReadSnapshot(root) {
+                            assertEquals(old, storage.currentHead())
+                            captured.complete(Unit)
+                            val after = replacement.await()
+                            assertEquals(before.index, after.index)
+                            assertEquals(old, storage.currentHead())
+                            val rows = storage.getFirstCommitsIn(before.index..before.index, expectedRevertClock = old.revertClock)
+                            assertEquals(before, rows.single())
+                            assertEquals(before.createdAt, readNeighborhood(root, false, emptySet())?.selected?.updatedAt)
+                        })
+                        assertEquals(replacement.await(), repo.withAgentReadSnapshot(root) {
+                            assertNotEquals(old.revertClock, storage.currentHead().revertClock)
+                            assertFailsWith<RevertClockMismatchException> {
+                                storage.countCommitsIn(IntRange.EMPTY, expectedRevertClock = old.revertClock)
+                            }
+                            storage.getLastCommitsIn(0..old.headIndex, limit = 1).single()
+                        })
+                    }
+                }
+            }
+        }
+    }
 
     test("runtime AskUser answers publish the committed head and only SteerTurn answers enqueue a wakeup") {
         shared().pgFixture { db ->
