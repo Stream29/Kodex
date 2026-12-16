@@ -4,6 +4,7 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.file.Directory
 import org.gradle.api.file.FileCollection
+import org.gradle.api.internal.tasks.testing.filter.DefaultTestFilter
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
@@ -14,6 +15,7 @@ import org.gradle.kotlin.dsl.named
 import org.gradle.kotlin.dsl.register
 
 private const val CLEAN_JUNIT_XML_ACTION_KEY: String = "kodex.cleanJunitXmlOnExecute"
+private const val TEST_BALLOON_SLICE_KEY: String = "kodex.testBalloonSlice"
 
 /**
  * Validated TestBalloon 1.0.1 element-selection syntax helpers.
@@ -120,15 +122,31 @@ public fun Project.registerJvmTestSlice(
     }
 }
 
-/**
- * TestBalloon selects by suite/case path via the Gradle TestFilter, which its Gradle plugin
- * translates into `TESTBALLOON_INCLUDE_PATTERNS` / `TESTBALLOON_EXCLUDE_PATTERNS` in a `doFirst`
- * hook (overwriting any static `environment(...)` entries configured earlier).
- */
+// Register on the root before subprojects apply TestBalloon. Its graph listener snapshots
+// includePatterns + commandLineIncludePatterns as a union before installing its doFirst.
+internal fun Project.configureTestBalloonSliceSelection() {
+    gradle.taskGraph.whenReady {
+        for (task in allTasks.filterIsInstance<Test>()) {
+            if (!task.extensions.extraProperties.has(TEST_BALLOON_SLICE_KEY)) continue
+            val filter = task.filter as DefaultTestFilter
+            val requested = filter.commandLineIncludePatterns
+            if (requested.isEmpty()) continue
+            requested.forEach { TestBalloonSelectors.validateSinglePattern(it, "${task.path} --tests") }
+            require(System.getenv("TESTBALLOON_INCLUDE_PATTERNS").isNullOrEmpty()) {
+                "${task.path}: TESTBALLOON_INCLUDE_PATTERNS overrides --tests; use only one selector."
+            }
+            filter.setIncludePatterns()
+            filter.isFailOnNoMatchingTests = true
+        }
+    }
+}
+
+/** Preset includes are defaults; exclusions also apply to explicit --tests selections. */
 public fun Test.selectTestBalloonCases(
     include: List<String> = emptyList(),
     exclude: List<String> = emptyList(),
 ) {
+    extensions.extraProperties.set(TEST_BALLOON_SLICE_KEY, true)
     for (pattern in include) {
         TestBalloonSelectors.validateSinglePattern(pattern, source = "$path include selector")
     }

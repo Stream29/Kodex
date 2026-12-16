@@ -6,6 +6,8 @@ import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeHostTest
 
+configureTestBalloonSliceSelection()
+
 val testPgKeys = listOf("HOST", "PORT", "DB", "USER", "PASSWORD", "RO_USER", "RO_PASSWORD")
 val storageEnvNames = testPgKeys.map { "KODEX_TEST_PG_$it" } +
     listOf("KODEX_TEST_PG_TLS_PORT", "KODEX_TEST_PG_TLS_CA", "KODEX_TEST_PG_TLS_WRONG_CA", "KODEX_TEST_REDIS_URI") +
