@@ -1,0 +1,89 @@
+--- a/CloudBackendMain.kt
++++ b/CloudBackendMain.kt
+@@ -396,1 +396,3 @@
++            DrainV9.start()
+             serve(serverConfig)
++            DrainV9.hold()
+@@ -540,1 +542,1 @@
+-                                            shutdownSignal.await()
++                                            DrainV9.awaitStop(shutdownSignal)
+--- a/CloudBackendServerImpl.kt
++++ b/CloudBackendServerImpl.kt
+@@ -65,1 +65,3 @@
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.job
++import kotlinx.coroutines.joinAll
+@@ -305,1 +307,2 @@
++        DrainV9.install(this)
+         installTrustedForwardedHeaders(trustedProxies)
+@@ -369,1 +372,3 @@
+-                        activeHub.handleAgentWebSocket(this, agentPrincipal.tokenContext)
++                        DrainV9.owned {
++                            activeHub.handleAgentWebSocket(this, agentPrincipal.tokenContext)
++                        }
+@@ -463,1 +468,13 @@
++        val drain = launch(CoroutineName("v9-maintenance")) {
++            DrainV9.awaitRequest()
++            cliDraining.complete(Unit)
++            businessSubscriptions.stop()
++            turnWorkerScope?.cancelAndJoin()
++            outboxWorker?.close()
++            outboxWorker = null
++            // No consumer remains to start a turn. Do not cancel the executions it handed off.
++            turnExecutionScope?.coroutineContext?.job?.children?.toList()?.joinAll()
++            DrainV9.seal(activeHub)
++        }
++        try {
+-        block(
++            block(
+@@ -472,2 +489,5 @@
+-        )
++            )
++        } finally {
++            drain.cancel()
++        }
+     } catch (failure: Throwable) {
+@@ -547,1 +567,2 @@
++            withContext(NonCancellable) {
+             handleCloudTurnWakeup(
+@@ -552,1 +573,2 @@
+             )
++            }
+--- a/EnvironmentCallDispatcher.kt
++++ b/EnvironmentCallDispatcher.kt
+@@ -43,1 +43,1 @@
+-): DispatchedCallOutcome {
++): DispatchedCallOutcome = DrainV9.owned {
+--- a/FileTransferHub.kt
++++ b/FileTransferHub.kt
+@@ -165,2 +165,2 @@
+-    ): T {
++    ): T = DrainV9.owned {
+         require(maxBytes == null || maxBytes >= 0) { "File transfer byte cap must be nonnegative." }
+--- a/EnvironmentAcpBridge.kt
++++ b/EnvironmentAcpBridge.kt
+@@ -111,2 +111,2 @@
+-    ): Pair<Long, AcpTransport> {
++    ): Pair<Long, AcpTransport> = DrainV9.owned {
+         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
+--- a/EnvironmentConnectionHubImpl.kt
++++ b/EnvironmentConnectionHubImpl.kt
+@@ -460,1 +460,2 @@
+             acpBridges = live.acpBridges.values.toList()
++            if (acpBridges.isNotEmpty()) DrainV9.unknownOutcome()
+@@ -469,1 +470,2 @@
++                    DrainV9.unknownOutcome()
+                     RemoteCallState.FailedDisconnectedUnknownOutcome(
+--- a/CloudNotificationHookDispatcher.kt
++++ b/CloudNotificationHookDispatcher.kt
+@@ -169,2 +169,3 @@
+             if (pending.size < queueCapacity) {
++                if (!DrainV9.admitHook()) return false
+                 pending.addLast(event)
+@@ -248,1 +249,5 @@
+-                dispatchEvent(event)
++                try {
++                    dispatchEvent(event)
++                } finally {
++                    DrainV9.finishHook()
++                }
