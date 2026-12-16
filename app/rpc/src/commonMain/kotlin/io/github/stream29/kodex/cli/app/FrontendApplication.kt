@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
@@ -140,16 +141,19 @@ private fun frontendSettingsFactory(
     reportUnhandledError: (Throwable) -> Unit,
 ): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
     SettingsViewModelFactory { arguments ->
-        val source = if (arguments.agent != null) {
-            val selected = arguments.agent as? RpcAgentViewModel ?: error("Unknown frontend Agent view.")
-            RpcSessionSettingsSource(
-                selected, frontendScope, arguments.isAgentPageCurrent,
-                canRenameSession = arguments.target?.rootAgent?.value === selected,
-                sessionNameFlow = (arguments.target as? RpcSessionView)?.takeIf { it.rootAgent.value === selected }?.name,
-            )
-        } else when (val target = arguments.target) {
-            is RpcSessionView -> RpcSessionSettingsSource(target, frontendScope)
-            null -> UnavailableSessionSettingsDataSource
+        val source = when (val target = arguments.target) {
+            is RpcAgentTab -> {
+                val selected = arguments.agent
+                val captured = target.current()
+                check(target.role.value == AgentTabRole.Root && (selected == null || target.agent.value === selected))
+                RpcSessionSettingsSource(target, captured, frontendScope, arguments.isAgentPageCurrent)
+            }
+            null -> arguments.agent?.let { selected ->
+                RpcSessionSettingsSource(
+                    selected as? RpcAgentViewModel ?: error("Unknown frontend Agent view."),
+                    frontendScope, arguments.isAgentPageCurrent, canRenameSession = false,
+                )
+            } ?: UnavailableSessionSettingsDataSource
             else -> error("Unknown frontend Session view.")
         }
         val targetEnvId = arguments.agent?.environmentId?.value?.trim()

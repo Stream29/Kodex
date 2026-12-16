@@ -48,7 +48,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
     test("busy recovery replaces metrics and disables the displayed Stop control") {
         val fixture = startRpcFrontendFixture(this)
         try {
-            val underlying = requireNotNull(fixture.create().rootAgent.value)
+            val underlying = requireNotNull(fixture.create().agent.value)
             var stops = 0
             val agent = object : AgentViewModel by underlying {
                 override val coreSync = MutableStateFlow(AgentCoreSyncState.Busy)
@@ -91,7 +91,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
     test("all nine durable states and running and cancelling turns render exact controls, callbacks and measured rows") {
         val fixture = startRpcFrontendFixture(this)
         try {
-            val real = requireNotNull(fixture.create().rootAgent.value)
+            val real = requireNotNull(fixture.create().agent.value)
             val commands = mutableListOf<String>()
             // Only commands are recorded: configuration and all child observations remain real.
             val agent = object : AgentViewModel by real {
@@ -193,9 +193,9 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
         val fixture = startRpcFrontendFixture(this)
         try {
             val tab = fixture.create()
-            val real = requireNotNull(tab.rootAgent.value)
+            val real = requireNotNull(tab.agent.value)
             fixture.agentBusiness.submit(
-                tab.rootAgentId,
+                tab.agentId,
                 TurnControlRequests.Submit("metrics-history", listOf(ContentItem.InputText("Metrics history"))),
             )
             real.composer.update("Metrics draft")
@@ -258,7 +258,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
     test("active Agent renders Online Offline and Revoked environment badges with exact row measurement parity") {
         val fixture = startRpcFrontendFixture(this)
         try {
-            val agent = requireNotNull(fixture.create().rootAgent.value)
+            val agent = requireNotNull(fixture.create().agent.value)
             val settings = agent.settings.value
             for (status in listOf(EnvironmentStatus.Online, EnvironmentStatus.Offline, EnvironmentStatus.Revoked)) {
                 val descriptor = EnvironmentDescriptor(

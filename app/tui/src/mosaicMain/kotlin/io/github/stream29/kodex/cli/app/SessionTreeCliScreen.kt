@@ -39,6 +39,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.TuiButton
@@ -479,7 +480,7 @@ public actual fun SessionTreeCliScreen(
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
-                                        val hasParent = selected.agentId in navigation.parentAgentIds
+                                        val hasParent = frame.tabs.tabs.any { it.target === selected && it.role is AgentTabRole.Subagent }
                                         Column(Modifier.width(contentColumns).height(contentRows)) {
                                         if (hasParent && contentRows > 0) {
                                             AgentParentNavigation(viewModel, pageTarget, onOperationFailure) { label, onReturn ->

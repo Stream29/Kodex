@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -15,7 +14,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.cli.agent.isCancelling
@@ -31,7 +30,7 @@ import kotlin.time.Instant
 public actual fun applicationTabMenuEntries(
     agentId: AgentId,
     title: String,
-    isRoot: Boolean,
+    role: AgentTabRole,
     openReady: Boolean,
     completionStatus: AgentCompletionOutcome?,
     createdAt: String?,
@@ -48,20 +47,24 @@ public actual fun applicationTabMenuEntries(
     onArchiveAndClose: () -> Unit,
     statusLabels: List<String>,
 ): List<ApplicationMenuEntry> = buildList {
-    val kind = if (isRoot) "Session" else "Agent"
+    val kind = when (role) {
+        AgentTabRole.Resolving -> "Tab"
+        AgentTabRole.Root -> "Session"
+        is AgentTabRole.Subagent -> "Agent"
+    }
     add(ApplicationMenuEntry.Information("tab-information", buildList {
         add(title)
         add("$kind #${agentId.value}")
         val status = buildList {
-            if (isRoot) {
-                when (sessionLifecycle) {
+            when (role) {
+                AgentTabRole.Resolving -> add("Resolving")
+                AgentTabRole.Root -> when (sessionLifecycle) {
                     SessionLifecycle.Active -> add("Active")
                     SessionLifecycle.Scheduled -> add("Scheduled")
                     is SessionLifecycle.Archived -> add("Archived")
                     null -> Unit
                 }
-            } else {
-                add(
+                is AgentTabRole.Subagent -> add(
                     when (completionStatus) {
                         AgentCompletionOutcome.Success -> "Completed"
                         AgentCompletionOutcome.Failure -> "Failed"
@@ -72,7 +75,7 @@ public actual fun applicationTabMenuEntries(
             statusLabels.forEach { token -> if (token.isNotBlank() && token !in this) add(token) }
         }
         if (status.isNotEmpty()) add("Status: ${status.joinToString(", ")}")
-        if (openReady) {
+        if (openReady && role != AgentTabRole.Resolving) {
             createdAt?.let { add("Created at: $it") }
             updatedAt?.let { add("Updated at: $it") }
         }
@@ -80,10 +83,10 @@ public actual fun applicationTabMenuEntries(
     add(ApplicationMenuEntry.Action("copy-id", "Copy ${kind.lowercase()} ID", enabled = onCopyText != null) {
         onCopyText?.invoke(agentId.value.toString(), "$kind ID copied")
     })
-    if (isRoot && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
+    if (role == AgentTabRole.Root && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
     add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))
-    if (!openReady) return@buildList
-    if (isRoot) {
+    if (!openReady || role == AgentTabRole.Resolving) return@buildList
+    if (role == AgentTabRole.Root) {
         when (sessionLifecycle) {
             SessionLifecycle.Active -> {
                 add(ApplicationMenuEntry.Action("archive", "Archive") { onSetArchived(true) })
@@ -152,28 +155,30 @@ public actual fun ApplicationTabMenuContent(
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
-) {
-    val current = opening ?: return
+): Unit = key(opening) {
+    val current = opening ?: return@key
+    val role = current.target.role.collectAsState().value
+    val running = current.target.running.collectAsState().value
     val lifecycle = current.target.lifecycle.collectAsState().value
     val binding = current.target.agent.collectAsState().value
     // Loading and failed tabs can still be copied/closed, without admitting binding-dependent actions.
-    val openedOn = remember(current) { binding }
-    val openedLifecycle = remember(current) { lifecycle }
+    val openedOn = remember { binding }
+    val openedLifecycle = remember { lifecycle }
     val openReady = lifecycle == PersistedSessionLifecycleState.Open && binding != null
     val valid = targetIsOpen && renderer.isTabPlaced(current.placement) &&
         if (openedOn != null) openReady && binding === openedOn else lifecycle == openedLifecycle && binding == null
-    LaunchedEffect(current, valid) { if (!valid) onDismiss(current) }
-    if (!valid) return
-    fun isCurrent() = renderer.isTabPlaced(current.placement) &&
+    LaunchedEffect(valid) { if (!valid) onDismiss(current) }
+    if (!valid) return@key
+    fun isCurrent() = renderer.isTabPlaced(current.placement) && current.target.role.value == role &&
         if (openedOn != null) {
             current.target.lifecycle.value == PersistedSessionLifecycleState.Open && current.target.agent.value === openedOn
         } else {
             current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
         }
-    val isRoot = current.target is PersistedSessionViewModel
+    val isRoot = role == AgentTabRole.Root
     val name = current.target.name.collectAsState().value
     val sessionLifecycle = if (isRoot) current.target.sessionLifecycle.collectAsState().value else null
-    val completion = if (isRoot) null else current.target.completionStatus.collectAsState().value
+    val completion = if (role is AgentTabRole.Subagent) current.target.completionStatus.collectAsState().value else null
     val tabHasError = current.target.hasError.collectAsState().value
     val turnState = binding?.turnState?.collectAsState()?.value
     val agentState = binding?.state?.collectAsState()?.value
@@ -181,7 +186,7 @@ public actual fun ApplicationTabMenuContent(
     val statusLabels = buildList {
         when {
             turnState?.isCancelling() == true -> add("Cancelling")
-            turnState is TurnState.Active -> add("Running")
+            running -> add("Running")
         }
         if (askState is RequestUserInputState.Pending) add("Awaiting reply")
         when (agentState) {
@@ -191,31 +196,32 @@ public actual fun ApplicationTabMenuContent(
             else -> if (tabHasError) add("Error")
         }
     }
-    val created = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
-    val updated = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
+    val canRead = openReady && role != AgentTabRole.Resolving
+    val created = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
+    val updated = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
     val entries = applicationTabMenuEntries(
         agentId = current.target.agentId,
         title = name,
-        isRoot = isRoot,
+        role = role,
         openReady = openReady,
         completionStatus = completion,
         createdAt = created,
         updatedAt = updated,
-        deleteEnabled = deleteEnabled,
+        deleteEnabled = deleteEnabled && !running,
         onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
         onComplete = { outcome ->
-            if (isCurrent() && !isRoot && current.target.completionStatus.value == null) {
+            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completionStatus.value == null) {
                 onComplete(current, outcome)
             }
         },
         onReopen = {
-            if (isCurrent() && !isRoot && current.target.completionStatus.value != null) {
+            if (isCurrent() && role is AgentTabRole.Subagent && current.target.completionStatus.value != null) {
                 onReopen(current)
             }
         },
-        onDelete = { if (isCurrent() && isRoot) onDelete(current) },
+        onDelete = { if (isCurrent() && isRoot && !current.target.running.value) onDelete(current) },
         sessionLifecycle = sessionLifecycle,
         onSetArchived = { archived ->
             val live = current.target.sessionLifecycle.value
@@ -232,7 +238,7 @@ public actual fun ApplicationTabMenuContent(
         },
         statusLabels = statusLabels,
     )
-    key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
+    renderer.Tab(current.placement, entries) { onDismiss(current) }
 }
 
 @Composable

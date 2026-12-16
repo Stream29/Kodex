@@ -30,7 +30,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.agent.*
@@ -46,19 +46,19 @@ import kotlin.time.Duration.Companion.milliseconds
 
 val offscreenApplicationMenusTest by testSuite {
     test("whole-tab menus copy exact IDs, enforce entity-scoped archive vs completion, and disable subtree deletion live") { offscreenTest {
-        val root = NavigationSession(61, "Root fixture", NavigationAgent())
+        val root = NavigationAgentTab(61, "Root fixture", NavigationAgent())
         val childAgent = NavigationAgent()
-        val child = NavigationAgentTab(62, "Child fixture", childAgent)
+        val child = NavigationAgentTab(62, "Child fixture", childAgent, AgentTabRole.Subagent(root.agentId, root.agentId))
         val operations = mutableListOf<String>()
         val closed = mutableListOf<AgentId>()
         val copied = mutableListOf<String>()
         val toastHost = FrontendToastHost(CoroutineScope(currentCoroutineContext()))
         val app = object : NavigationApplication(listOf(root, child)) {
-            override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean {
+            override suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean): Boolean {
                 operations += (if (closeTab) "archive-and-close" else "archive") + ":${target.agentId.value}"
                 return true
             }
-            override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean {
+            override suspend fun unarchiveSession(target: AgentTabViewModel): Boolean {
                 operations += "unarchive:${target.agentId.value}"
                 return true
             }
@@ -107,6 +107,7 @@ val offscreenApplicationMenusTest by testSuite {
             assertNoMiddleDot()
             assertTrue(closed.isEmpty())
             childAgent.turnState.value = activeTestTurnState()
+            child.running.value = true
             scene.settle(waitForIdle = false) {
                 scene.nodes().any {
                     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Application menu action: delete") == true &&
@@ -122,6 +123,7 @@ val offscreenApplicationMenusTest by testSuite {
             scene.key(Key.Enter)
             scene.settle(waitForIdle = false) { copied == listOf("61") && scene.hasText("Session ID copied") && opening == null }
             childAgent.turnState.value = TurnState.NotActive
+            child.running.value = false
             scene.contextDescription("Close tab: Root fixture")
             scene.settle { scene.hasText("Archive and close") }
             scene.click("Archive and close")
@@ -157,6 +159,7 @@ val offscreenApplicationMenusTest by testSuite {
 
             // Child tab allows completion while running and never closes the tab on completion.
             childAgent.turnState.value = activeTestTurnState()
+            child.running.value = true
             scene.contextDescription("Close tab: Child fixture")
             scene.settle(waitForIdle = false) { scene.menuFocused("copy-id") && scene.hasText("Copy agent ID") }
             assertTrue(scene.hasText("Agent #62") && scene.hasText("Status: Open, Running"))
@@ -178,6 +181,7 @@ val offscreenApplicationMenusTest by testSuite {
             scene.click("Reopen")
             scene.settle(waitForIdle = false) { operations.size == 5 && operations.last() == "reopen:62" }
             childAgent.turnState.value = TurnState.NotActive
+            child.running.value = false
 
             child.lifecycle.value = PersistedSessionLifecycleState.Failed("open failed")
             child.agent.value = null
@@ -192,7 +196,7 @@ val offscreenApplicationMenusTest by testSuite {
     test("read-only assistant menu exposes display only and never admits history edits") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("markdown-menu", runtime, owner)
         agent.turnState.value = activeTestTurnState()
-        val session = NavigationSession(91, "markdown", agent)
+        val session = NavigationAgentTab(91, "markdown", agent)
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
@@ -238,6 +242,7 @@ val offscreenApplicationMenusTest by testSuite {
             assertEquals(1, toggles)
             assertEquals(0, timestampReads)
             agent.turnState.value = TurnState.NotActive
+            session.running.value = false
             scene.settle { observed.filterIsInstance<ApplicationMenuEntry.Action>().any { it.key == "revert-to-here" } }
             assertTrue(observed.filterIsInstance<ApplicationMenuEntry.Action>().any { it.key == "history-display-mode" })
         } finally { scene.close(); agent.closeFixture() }
@@ -247,7 +252,7 @@ val offscreenApplicationMenusTest by testSuite {
         val agent = object : AgentViewModel by source {
             override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
         }
-        val session = NavigationSession(9, "Admission owner", agent)
+        val session = NavigationAgentTab(9, "Admission owner", agent)
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
@@ -315,7 +320,7 @@ val offscreenApplicationMenusTest by testSuite {
     } }
 
     test("retained tab command rejects an unplaced origin before host dismissal") { offscreenTest {
-        val session = object : NavigationSession(19, "Placed owner", SidebarTestAgent()) {
+        val session = object : NavigationAgentTab(19, "Placed owner", SidebarTestAgent()) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
         }
         val app = NavigationApplication(listOf(session))
@@ -370,7 +375,7 @@ val offscreenApplicationMenusTest by testSuite {
         val fullName = "Full keyboard-accessible session name " + "完整名称 ".repeat(20)
         val created = CompletableDeferred<Instant>()
         var reads = 0
-        val session = object : NavigationSession(42, fullName, SidebarTestAgent()) {
+        val session = object : NavigationAgentTab(42, fullName, SidebarTestAgent()) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             override suspend fun readCreatedAt(): Instant { reads++; return created.await() }
             override suspend fun readUpdatedAt(): Instant? = error("optional read failure")
@@ -472,7 +477,7 @@ val offscreenApplicationMenusTest by testSuite {
                 reverted += untilExclusive to expectedGeneration
             }
         }
-        val session = NavigationSession(8, "History owner", agent)
+        val session = NavigationAgentTab(8, "History owner", agent)
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }

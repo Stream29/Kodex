@@ -99,8 +99,8 @@ class UnifiedApplicationViewModelTest {
     fun filesPickerAndPreviewStayApplicationOwnedThroughTabSwitchAndClose() = runTest {
         val first = AgentId(1)
         val second = AgentId(2)
-        val root = FakePersistedSession(first, subagentSettings())
-        val other = FakePersistedSession(second, subagentSettings().copy(cwd = AgentCwd("env-2", "/other-session")))
+        val root = FakeAgentTab(first, subagentSettings())
+        val other = FakeAgentTab(second, subagentSettings().copy(cwd = AgentCwd("env-2", "/other-session")))
         val registry = FakeSessionRegistry(mapOf(first to root, second to other))
         val inventory = testEnvironment().apply {
             value += value.single().copy(environmentId = EnvironmentId("env-2"), displayName = "Remote")
@@ -171,7 +171,7 @@ class UnifiedApplicationViewModelTest {
 
     @Test
     fun firstTurnRejectionIsObservedBeforeNavigationAndUntilTabCloses() = runTest {
-        val tab = FakePersistedSession(AgentId(42), subagentSettings())
+        val tab = FakeAgentTab(AgentId(42), subagentSettings())
         val registry = FakeSessionRegistry(mapOf(tab.agentId to tab))
         val errors = MutableSharedFlow<TurnError>()
         val draft = FakeDraftPort(testEnvironment(), afterOpen = {
@@ -218,8 +218,8 @@ class UnifiedApplicationViewModelTest {
         val root = AgentId(1)
         val child = AgentId(3)
         val settings = subagentSettings()
-        val rootTab = FakePersistedSession(root, settings)
-        val childTab = FakeAgentTab(child, settings)
+        val rootTab = FakeAgentTab(root, settings)
+        val childTab = FakeAgentTab(child, settings, AgentTabRole.Subagent(root, root))
         val registry = FakeSessionRegistry(mapOf(root to rootTab), mapOf(root to rootTab, child to childTab))
         val port = TestSubagentsPort { id, _ ->
             when (id) {
@@ -290,7 +290,7 @@ class UnifiedApplicationViewModelTest {
     @Test
     fun subagentsTreatCompletionAndActivityAsIndependentAndRefreshWithoutClearingRows() = runTest {
         val root = AgentId(1)
-        val registry = FakeSessionRegistry(mapOf(root to FakePersistedSession(root, subagentSettings())))
+        val registry = FakeSessionRegistry(mapOf(root to FakeAgentTab(root, subagentSettings())))
         val waiting = listOf(
             subagent(2, status = TaskSessionStatus.AwaitingReply),
             subagent(3, status = TaskSessionStatus.AwaitingEvent),
@@ -358,8 +358,8 @@ class UnifiedApplicationViewModelTest {
     fun subagentsDiscardLateReadsOnSwitchCloseAndReconnectAndAllowRetry() = runTest {
         val first = AgentId(1)
         val second = AgentId(2)
-        val one = FakePersistedSession(first, subagentSettings())
-        val two = FakePersistedSession(second, subagentSettings())
+        val one = FakeAgentTab(first, subagentSettings())
+        val two = FakeAgentTab(second, subagentSettings())
         val registry = FakeSessionRegistry(mapOf(first to one, second to two))
         val blocked = CompletableDeferred<SubagentsSnapshot>()
         val refreshing = CompletableDeferred<SubagentsSnapshot>()
@@ -431,11 +431,11 @@ class UnifiedApplicationViewModelTest {
     fun subagentsReleaseAnUnadoptedTabWhenPanelClosesDuringActivation() = runTest {
         val root = AgentId(1)
         val child = AgentId(3)
-        val rootTab = FakePersistedSession(root, subagentSettings())
-        val childTab = FakeAgentTab(child, subagentSettings())
+        val rootTab = FakeAgentTab(root, subagentSettings())
+        val childTab = FakeAgentTab(child, subagentSettings(), AgentTabRole.Subagent(root, root))
         val opening = CompletableDeferred<AgentTabViewModel>()
         val released = mutableListOf<AgentTabViewModel>()
-        val registry = object : PersistedSessionViewModelRegistry by FakeSessionRegistry(mapOf(root to rootTab)) {
+        val registry = object : AgentTabRegistry by FakeSessionRegistry(mapOf(root to rootTab)) {
             override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = opening.await()
             override suspend fun releaseAgent(target: AgentTabViewModel) { released += target }
         }
@@ -509,7 +509,7 @@ class UnifiedApplicationViewModelTest {
             environments = MutableStateFlow(listOf(env)),
             providerCatalog = MutableStateFlow(listOf(providerEntry)),
         )
-        val openedSession = FakePersistedSession(
+        val openedSession = FakeAgentTab(
             agentId = AgentId(42),
             initialSettings = KodexAgentSettings(
                 cwd = AgentCwd("env-1", "/repo"),
@@ -598,7 +598,7 @@ class UnifiedApplicationViewModelTest {
                 ),
             ),
         )
-        val rootSession = FakePersistedSession(
+        val rootSession = FakeAgentTab(
             agentId = AgentId(1),
             initialSettings = KodexAgentSettings(
                 cwd = AgentCwd("env-1", "/workspace"),
@@ -607,6 +607,7 @@ class UnifiedApplicationViewModelTest {
         )
         val childTab = FakeAgentTab(
             agentId = AgentId(2),
+            initialRole = AgentTabRole.Subagent(rootSession.agentId, rootSession.agentId),
             initialSettings = KodexAgentSettings(
                 cwd = AgentCwd("env-1", "/workspace"),
                 runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-5.4"))),
@@ -634,7 +635,7 @@ class UnifiedApplicationViewModelTest {
         try {
             runCurrent()
             val opened = vm.openSession(AgentId(1))
-            val agent = assertNotNull(opened.rootAgent.value) as FakeAgent
+            val agent = assertNotNull(opened.agent.value) as FakeAgent
             val target = AgentPageActionTarget(opened, agent) { true }
             val beforeCalls = listCalls
 
@@ -688,13 +689,12 @@ class UnifiedApplicationViewModelTest {
                 FakeHistoryMessage(completedKey, StableSubagentCompletedEvent(childId)),
             ),
         )
-        val parent = FakePersistedSession(parentId, subagentSettings(), historyOverride = history)
-        val child = FakeAgentTab(childId, subagentSettings())
+        val parent = FakeAgentTab(parentId, subagentSettings(), historyOverride = history)
+        val child = FakeAgentTab(childId, subagentSettings(), AgentTabRole.Subagent(parentId, parentId))
         val openGate = CompletableDeferred<Unit>()
         var openChildGate: CompletableDeferred<Unit>? = null
         val released = mutableListOf<AgentId>()
-        val registry = object : PersistedSessionViewModelRegistry {
-            override suspend fun open(rootAgentId: AgentId) = parent
+        val registry = object : AgentTabRegistry by FakeSessionRegistry(mapOf(parentId to parent)) {
             override suspend fun openAgent(agentId: AgentId): AgentTabViewModel {
                 check(agentId == childId) { "Unexpected openAgent($agentId)" }
                 openChildGate?.let { gate ->
@@ -704,13 +704,6 @@ class UnifiedApplicationViewModelTest {
                 return child
             }
             override suspend fun releaseAgent(target: AgentTabViewModel) { released += target.agentId }
-            override suspend fun release(rootAgentId: AgentId) = Unit
-            override suspend fun archiveSession(rootAgentId: AgentId) = Unit
-            override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
-            override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
-            override suspend fun reopenAgent(agentId: AgentId) = Unit
-            override suspend fun delete(rootAgentId: AgentId) = true
-            override suspend fun shutdown() = Unit
         }
         val vm = createApplicationViewModel(
             sessions = registry,
@@ -725,7 +718,7 @@ class UnifiedApplicationViewModelTest {
         )
         try {
             val openedParent = vm.openSession(parentId)
-            val parentAgent = assertNotNull(openedParent.rootAgent.value)
+            val parentAgent = assertNotNull(openedParent.agent.value)
             fun source() = AgentPageActionTarget(openedParent, parentAgent) { vm.navigation.value.selectedTab === openedParent }
 
             // Wrong child ID, wrong rowKey, or wrong generation are rejected without touching HistoryIndex.
@@ -764,28 +757,20 @@ class UnifiedApplicationViewModelTest {
     }
 
     @Test
-    fun catalogRenameArchiveUnarchiveAndDeleteIssueZeroIsCurrentRootProbes() = runTest {
+    fun catalogRenameArchiveUnarchiveAndDeleteTargetTheCapturedRoot() = runTest {
         val rootId = AgentId(1)
-        val root = FakePersistedSession(rootId, subagentSettings().copy(name = "Alpha"))
-        var isCurrentRootCalls = 0
+        val root = FakeAgentTab(rootId, subagentSettings().copy(name = "Alpha"))
         val renamed = mutableListOf<Pair<AgentId, String>>()
         val archived = mutableListOf<AgentId>()
         val unarchived = mutableListOf<AgentId>()
         val deleted = mutableListOf<AgentId>()
-        val registry = object : PersistedSessionViewModelRegistry {
-            override suspend fun open(rootAgentId: AgentId) = root
-            override suspend fun openAgent(agentId: AgentId) = root
-            override suspend fun releaseAgent(target: AgentTabViewModel) = Unit
-            override suspend fun release(rootAgentId: AgentId) = Unit
+        val registry = object : AgentTabRegistry by FakeSessionRegistry(mapOf(rootId to root)) {
             override suspend fun archiveSession(rootAgentId: AgentId) { archived += rootAgentId }
             override suspend fun unarchiveSession(rootAgentId: AgentId) { unarchived += rootAgentId }
-            override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
-            override suspend fun reopenAgent(agentId: AgentId) = Unit
             override suspend fun delete(rootAgentId: AgentId): Boolean {
                 deleted += rootAgentId
                 return true
             }
-            override suspend fun shutdown() = Unit
         }
         val catalogNonce = MutableStateFlow(1L)
         var lifecycle: SessionLifecycle = SessionLifecycle.Active
@@ -823,10 +808,6 @@ class UnifiedApplicationViewModelTest {
                     hiddenCount = 0,
                 )
             override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(emptyList())
-            override suspend fun isCurrentRoot(id: AgentId): Boolean {
-                isCurrentRootCalls++
-                return true
-            }
             override suspend fun open(id: AgentId, name: String?, environmentId: String) = root
             override suspend fun rename(id: AgentId, name: String) {
                 renamed += id to name
@@ -854,7 +835,6 @@ class UnifiedApplicationViewModelTest {
                 renamePopup.viewModel.updateDraftName("Renamed")
                 renamePopup.viewModel.rename()
                 assertEquals(listOf(rootId to "Renamed"), renamed)
-                assertEquals(0, isCurrentRootCalls, "Rename popup open and save must not probe G43 isCurrentRoot")
 
                 catalog.setArchived(rootId, true)
                 assertEquals(listOf(rootId), archived)
@@ -864,13 +844,11 @@ class UnifiedApplicationViewModelTest {
                 runCurrent()
                 catalog.setArchived(rootId, false)
                 assertEquals(listOf(rootId), unarchived)
-                assertEquals(0, isCurrentRootCalls, "Archive and unarchive must not probe G43 isCurrentRoot")
 
                 catalog.requestDelete(rootId)
                 val deletePopup = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
                 assertTrue(deletePopup.viewModel.delete())
                 assertEquals(listOf(rootId), deleted)
-                assertEquals(0, isCurrentRootCalls, "Delete popup and confirmation must not probe G43 isCurrentRoot")
             } finally {
                 observer.cancel()
             }
@@ -927,7 +905,7 @@ private fun testEnvironment() = MutableStateFlow(listOf(EnvironmentDescriptor(
 )))
 
 private fun sidebarApplication(
-    registry: PersistedSessionViewModelRegistry,
+    registry: AgentTabRegistry,
     port: SubagentsCatalogPort,
     scope: kotlinx.coroutines.CoroutineScope,
 ) = createApplicationViewModel(
@@ -1152,25 +1130,16 @@ private class FakeAgent(
 private class FakeAgentTab(
     override val agentId: AgentId,
     initialSettings: KodexAgentSettings,
-) : AgentTabViewModel {
-    private val backing = FakeAgent(initialSettings)
-    override val name = MutableStateFlow(initialSettings.name.ifBlank { "Agent $agentId" })
-    override val agent = MutableStateFlow<AgentViewModel?>(backing)
-    override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
-    override val environmentId = backing.environmentId
-    override fun close() = Unit
-}
-
-private class FakePersistedSession(
-    override val agentId: AgentId,
-    initialSettings: KodexAgentSettings,
+    initialRole: AgentTabRole = AgentTabRole.Root,
     historyOverride: AgentHistoryViewModel? = null,
-) : PersistedSessionViewModel {
+) : AgentTabViewModel {
+    override val role = MutableStateFlow(initialRole)
+    override val running = MutableStateFlow(false)
     private val backing = FakeAgent(initialSettings, historyOverride)
     override val name = MutableStateFlow(initialSettings.name.ifBlank { "Session $agentId" })
     override val settings = backing.settings
     override val models = backing.models
-    override val rootAgent = MutableStateFlow<AgentViewModel?>(backing)
+    override val agent = MutableStateFlow<AgentViewModel?>(backing)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
     override val environmentId = backing.environmentId
     override suspend fun updateModel(model: OpenAiModelId) = backing.updateModel(model)
@@ -1187,12 +1156,15 @@ private class FakePersistedSession(
     override fun close() = Unit
 }
 
-private class FakeSessionRegistry(
-    private val sessions: Map<AgentId, PersistedSessionViewModel>,
+internal class FakeSessionRegistry(
+    private val sessions: Map<AgentId, AgentTabViewModel>,
     private val agents: Map<AgentId, AgentTabViewModel> = sessions,
-) : PersistedSessionViewModelRegistry {
+) : AgentTabRegistry {
     override suspend fun open(rootAgentId: AgentId) = sessions.getValue(rootAgentId)
     override suspend fun openAgent(agentId: AgentId) = agents.getValue(agentId)
+    override suspend fun openImmediate(agentId: AgentId) = agents.getValue(agentId)
+    override suspend fun dormant(agentId: AgentId) = agents.getValue(agentId)
+    override suspend fun refreshDormant(tabs: List<AgentTabViewModel>) = emptyList<AgentTabViewModel>()
     override suspend fun releaseAgent(target: AgentTabViewModel) = Unit
     override suspend fun release(rootAgentId: AgentId) = Unit
     override suspend fun archiveSession(rootAgentId: AgentId) = Unit

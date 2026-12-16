@@ -10,7 +10,7 @@ import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.createAccessSettingsViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcAccessSettingsDataSource
@@ -88,17 +88,15 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),
         recentEnvironment = recent.orEmpty(),
         catalogChanges = reads.unifiedSessionCatalogNonce(),
-        catalog = { openEntry, renameEntry -> rpcApplicationSessionCatalog(global, reads, openEntry, renameEntry) },
+        catalog = { openEntry, renameEntry -> rpcApplicationSessionCatalog(reads, openEntry, renameEntry) },
     )
 }
 
 internal fun rpcApplicationSessionCatalog(
-    global: GlobalBusiness,
     reads: SessionGroupReads,
-    openEntry: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> PersistedSessionViewModel,
+    openEntry: suspend (AgentId, String?, String, SessionLifecycle?, Boolean) -> AgentTabViewModel,
     renameEntry: suspend (AgentId, String) -> Unit,
 ): ApplicationSessionCatalog = object : ApplicationSessionCatalog, SessionGroupReads by reads {
-    override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
     override suspend fun open(id: AgentId, name: String?, environmentId: String) =
         openEntry(id, name, environmentId, null, false)
     override suspend fun open(

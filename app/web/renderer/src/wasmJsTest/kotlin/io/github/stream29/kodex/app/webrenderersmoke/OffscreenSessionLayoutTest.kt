@@ -145,7 +145,7 @@ val offscreenSessionLayoutTest by testSuite {
             override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
             override val environmentId = MutableStateFlow("")
             override val submissionBlock = MutableStateFlow<String?>(null)
-            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
+            override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = error("Unexpected submission")
             override fun close() = Unit
         }
         val app = object : NavigationApplication(listOf(first, second)) {
@@ -508,7 +508,7 @@ val offscreenSessionLayoutTest by testSuite {
             override val environments = inventory
             override val environmentId = selection
             override val submissionBlock = MutableStateFlow<String?>(null)
-            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
+            override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = error("Unexpected submission")
             override fun close() = Unit
         }
         val app = object : NavigationApplication(emptyList()) {

@@ -14,8 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.app.FrontendApplicationBinding
 import io.github.stream29.kodex.cli.app.FrontendApplicationServices
@@ -188,12 +188,12 @@ public actual class FakeRpcFrontendFixture internal constructor(
 ) : CoroutineScope {
     public actual val agentBusiness: AgentBusiness = httpAgentBusiness(client)
     public actual val sessionBusiness: StatelessSessionBusiness = httpStatelessSessionBusiness(client)
-    public actual val sessions: PersistedSessionViewModelRegistry get() = views
+    public actual val sessions: AgentTabRegistry get() = views
     public actual val models: StateFlow<List<ModelInfo>> get() = global.models
 
     internal lateinit var completion: Deferred<Unit>
 
-    public actual suspend fun create(name: String): PersistedSessionViewModel {
+    public actual suspend fun create(name: String): AgentTabViewModel {
         val request = SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, root.toString()))
         val id = when (val result = sessionBusiness.spawnSession(request)) {
             is SessionSpawnResult.Created -> result.rootAgentId

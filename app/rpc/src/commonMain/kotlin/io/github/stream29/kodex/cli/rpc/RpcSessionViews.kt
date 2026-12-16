@@ -20,8 +20,11 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
@@ -38,8 +41,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.SubagentsQuery
-import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CancellationException
@@ -67,6 +68,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,8 +82,7 @@ internal interface SessionViewsBackend {
     suspend fun archiveSession(rootAgentId: AgentId)
     suspend fun unarchiveSession(rootAgentId: AgentId)
     suspend fun reopenAgent(agentId: AgentId)
-    suspend fun isRootAgent(agentId: AgentId): Boolean
-    suspend fun readMetadata(agentId: AgentId): SubagentsSnapshot
+    suspend fun readTabs(query: TabsQuery): TabsSnapshot
     suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
     suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
@@ -124,7 +125,7 @@ public actual class RpcSessionViews private constructor(
     private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
     catalogChanges: Flow<Long>,
-) : PersistedSessionViewModelRegistry, AutoCloseable {
+) : AgentTabRegistry, AutoCloseable {
     internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         backend.validateDirectory(query)
 
@@ -156,9 +157,7 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun archiveSession(rootAgentId: AgentId) { global.archiveSession(rootAgentId) }
                 override suspend fun unarchiveSession(rootAgentId: AgentId) { global.unarchiveSession(rootAgentId) }
                 override suspend fun reopenAgent(agentId: AgentId) { agent.reopenAgent(agentId) }
-                override suspend fun isRootAgent(agentId: AgentId): Boolean = global.isRootAgent(agentId)
-                override suspend fun readMetadata(agentId: AgentId) =
-                    global.listSubagents(agentId, SubagentsQuery(metadataOnly = true))
+                override suspend fun readTabs(query: TabsQuery) = global.readTabs(query)
                 override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
                     agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome = outcome))
                 }
@@ -223,156 +222,133 @@ public actual class RpcSessionViews private constructor(
         localScope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1,
     )
     private val mutex = Mutex()
-    private val views = mutableMapOf<AgentId, RpcSessionView>()
-    private val standalone = mutableMapOf<AgentId, RpcAgentTab>()
+    private val views = mutableMapOf<AgentId, RpcAgentTab>()
     private var closed = false
 
-    actual override suspend fun open(rootAgentId: AgentId): RpcSessionView =
-        openRoot(rootAgentId)
+    actual override suspend fun open(rootAgentId: AgentId): RpcAgentTab = openReady(rootAgentId, rootOnly = true)
 
-    /**
-     * Returns or creates the tab handle immediately in [SessionViewStatus.Loading] without awaiting HTTP.
-     * Re-clicking an in-flight or open Session reuses the exact same handle and open task.
-     */
+    actual override suspend fun openAgent(agentId: AgentId): RpcAgentTab = openReady(agentId, rootOnly = false)
+
+    private suspend fun openReady(agentId: AgentId, rootOnly: Boolean): RpcAgentTab {
+        val tab = acquire(agentId, retain = false, rootOnly = rootOnly)
+        tab.start()
+        try {
+            tab.awaitReady()
+            if (rootOnly && tab.role.value != AgentTabRole.Root) throw SessionNotFound()
+        } catch (failure: Throwable) {
+            // Cancelling a waiter must not withdraw another caller's pending or published tab.
+            withContext(NonCancellable) {
+                val removed = mutex.withLock {
+                    val terminal = tab.status.value is SessionViewStatus.Missing || tab.status.value is SessionViewStatus.Failed
+                    val wrongRole = rootOnly && failure is SessionNotFound && !tab.acceptsChild
+                    if (views[agentId] === tab && !tab.retained && (terminal || wrongRole)) views.remove(agentId) else null
+                }
+                removed?.shutdown()
+            }
+            throw if (rootOnly && failure is AgentNotFound) SessionNotFound(failure) else failure
+        }
+        return tab
+    }
+
+    actual override suspend fun dormant(agentId: AgentId): RpcAgentTab = acquire(agentId, retain = true)
+
+    actual override suspend fun openImmediate(agentId: AgentId): RpcAgentTab =
+        openImmediate(agentId, initialName = null)
+
+    /** Catalog rows can seed the display while the exact identity is still resolving. */
     internal suspend fun openImmediate(
-        rootAgentId: AgentId,
+        agentId: AgentId,
+        initialName: String?,
+        initialEnvironmentId: String? = null,
+        initialSessionLifecycle: SessionLifecycle? = null,
+        initialHasError: Boolean = false,
+    ): RpcAgentTab = acquire(
+        agentId, true, initialName, initialEnvironmentId, initialSessionLifecycle, initialHasError,
+    ).also { it.retry(); it.start() }
+
+    private suspend fun acquire(
+        agentId: AgentId,
+        retain: Boolean,
         initialName: String? = null,
         initialEnvironmentId: String? = null,
         initialSessionLifecycle: SessionLifecycle? = null,
         initialHasError: Boolean = false,
-    ): RpcSessionView {
-        return mutex.withLock {
-            check(!closed)
-            owner.ensureActive()
-            val current = views[rootAgentId]
-            if (current != null) {
-                current.tab.retry()
-                return@withLock current
-            }
-            views.getOrPut(rootAgentId) {
-                RpcSessionView(
-                    rootAgentId,
-                    models,
-                    providerCatalogs,
-                    newTab(
-                        isRoot = true,
-                        agentId = rootAgentId,
-                        initialName = initialName,
-                        initialEnvironmentId = initialEnvironmentId,
-                        initialSessionLifecycle = initialSessionLifecycle,
-                        initialHasError = initialHasError,
-                        retryInitialOpen = true,
-                    ),
-                )
-            }
+        rootOnly: Boolean = false,
+    ): RpcAgentTab = mutex.withLock {
+        check(!closed)
+        owner.ensureActive()
+        if (views[agentId]?.status?.value == SessionViewStatus.Closed) views.remove(agentId)
+        val tab = views.getOrPut(agentId) {
+            RpcAgentTab(
+                agentId, backend, localScope, environments, models, providerCatalogs, acpClients,
+                reportUnhandledError, reconnectNotifications, initialName, initialEnvironmentId,
+                initialSessionLifecycle, initialHasError, sharedCatalogChanges,
+                parentName = { id -> mutex.withLock { views[id]?.name?.value } },
+            )
         }
+        if (!rootOnly) tab.acceptsChild = true
+        if (retain) tab.retain()
+        tab
     }
 
-    private suspend fun openRoot(rootAgentId: AgentId): RpcSessionView {
-        val view = mutex.withLock {
-            check(!closed)
+    actual override suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel> {
+        val missing = mutableListOf<RpcAgentTab>()
+        val batch = Any()
+        val requested = mutex.withLock {
             owner.ensureActive()
-            views.getOrPut(rootAgentId) {
-                RpcSessionView(rootAgentId, models, providerCatalogs, newTab(isRoot = true, agentId = rootAgentId))
-            }
+            tabs.filterIsInstance<RpcAgentTab>().filter {
+                views[it.agentId] === it && it.claimDormant(batch)
+            }.distinctBy { it.agentId }
         }
-        try {
-            view.awaitReady()
-        } catch (error: Throwable) {
-            // A terminal failure before the first Ready result must not poison future opens.
-            // A cancelled caller alone is not grounds to discard a still-initializing shared view.
-            if (!view.tab.retainFailedInitialOpen && (view.status.value is SessionViewStatus.Missing || view.status.value is SessionViewStatus.Failed)) {
-                withContext(NonCancellable) {
-                    mutex.withLock {
-                        if (views[rootAgentId] === view &&
-                            (view.status.value is SessionViewStatus.Missing || view.status.value is SessionViewStatus.Failed)
-                        ) {
-                            view.close()
-                            view.join()
-                            views.remove(rootAgentId)
+        for (group in requested.chunked(32)) {
+            val backoff = SessionRecoveryBackoff { Random.nextDouble(0.8, 1.2) }
+            while (true) {
+                owner.ensureActive()
+                val pending = group.filter { it.isDormant(batch) }
+                if (pending.isEmpty()) break
+                val lookup = try {
+                    backend.lookup(pending.map { it.agentId })
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) {
+                        reconnectNotifications.onAuthExpired(failure)
+                    }
+                    if (!failure.isRetryableRpcRead() || reconnectNotifications.authenticationExpired.value != null) throw failure
+                    reconnectNotifications.waitForRetry(backoff.next())
+                    if (reconnectNotifications.authenticationExpired.value != null) throw failure
+                    continue
+                }
+                currentCoroutineContext().ensureActive()
+                mutex.withLock {
+                    owner.ensureActive()
+                    for (tab in pending) {
+                        if (views[tab.agentId] !== tab || !tab.isDormant(batch)) continue
+                        when (val row = lookup.getValue(tab.agentId)) {
+                            is TabLookup.NotFound -> missing += tab
+                            is TabLookup.Found -> {
+                                val name = row.parentAgentId?.let { parent ->
+                                    (lookup[parent] as? TabLookup.Found)?.name ?: views[parent]?.name?.value
+                                }
+                                tab.publishDormant(batch, row, name)
+                            }
                         }
                     }
                 }
+                break
             }
-            throw error
         }
-        return view
+        return missing.filter { it.isDormant(batch) }
     }
-
-    actual override suspend fun openAgent(agentId: AgentId): AgentTabViewModel {
-        mutex.withLock {
-            check(!closed)
-            owner.ensureActive()
-            views[agentId]
-        }?.let { it.awaitReady(); return it }
-        // O(1) root check without pulling the full session catalog or activating runtimes.
-        if (backend.isRootAgent(agentId)) return openRoot(agentId)
-        mutex.withLock { standalone[agentId] }?.let { existing ->
-            existing.awaitReady()
-            return existing
-        }
-        val metadata = backend.readMetadata(agentId)
-        val tab = mutex.withLock {
-            check(!closed)
-            owner.ensureActive()
-            standalone.getOrPut(agentId) { newTab(isRoot = false, agentId = agentId, metadata = metadata) }
-        }
-        try {
-            tab.awaitReady()
-            return tab
-        } catch (error: Throwable) {
-            if (tab.status.value is SessionViewStatus.Missing || tab.status.value is SessionViewStatus.Failed) {
-                withContext(NonCancellable) { releaseAgent(tab) }
-            }
-            throw error
-        }
-    }
-
-    private fun newTab(
-        isRoot: Boolean,
-        agentId: AgentId,
-        initialName: String? = null,
-        initialEnvironmentId: String? = null,
-        initialSessionLifecycle: SessionLifecycle? = null,
-        initialHasError: Boolean = false,
-        retryInitialOpen: Boolean = false,
-        metadata: SubagentsSnapshot? = null,
-    ) = RpcAgentTab(
-        isRoot = isRoot,
-        agentId = agentId,
-        backend = backend,
-        scope = localScope,
-        environments = environments,
-        providerCatalogs = providerCatalogs,
-        acpClients = acpClients,
-        reportUnhandledError = reportUnhandledError,
-        reconnectNotifications = reconnectNotifications,
-        retainFailedInitialOpen = retryInitialOpen,
-        initialName = initialName,
-        initialEnvironmentId = initialEnvironmentId,
-        catalogChanges = sharedCatalogChanges,
-        initialSessionLifecycle = initialSessionLifecycle,
-        initialHasError = initialHasError,
-        metadata = metadata,
-    )
 
     actual override suspend fun releaseAgent(target: AgentTabViewModel) {
-        when (target) {
-            is RpcSessionView -> release(target)
-            is RpcAgentTab -> {
-                mutex.withLock {
-                    if (standalone[target.agentId] === target) standalone.remove(target.agentId)
-                    target.close()
-                }
-                target.join()
-            }
-            else -> error("Unknown Agent page.")
-        }
+        require(target is RpcAgentTab)
+        release(target)
     }
 
-    public actual suspend fun release(view: RpcSessionView): Unit {
+    public actual suspend fun release(view: RpcAgentTab): Unit {
         mutex.withLock {
-            if (views[view.rootAgentId] === view) views.remove(view.rootAgentId)
+            if (views[view.agentId] !== view) return
+            views.remove(view.agentId)
             view.close()
         }
         view.join()
@@ -396,9 +372,8 @@ public actual class RpcSessionViews private constructor(
         currentCoroutineContext().ensureActive()
         val snapshot = mutex.withLock {
             closed = true
-            (views.values.map { it.tab } + standalone.values).also {
+            views.values.toList().also {
                 views.clear()
-                standalone.clear()
                 it.forEach(RpcAgentTab::close)
             }
         }
@@ -409,48 +384,64 @@ public actual class RpcSessionViews private constructor(
         }
     }
 
-    /** Compatibility entry point until the Application reconnect hook is removed. */
-
     actual override fun close() { owner.cancel() }
     public actual suspend fun join(): Unit = owner.join()
 }
 
-/** Exactly one Agent binding lifecycle. Only a root tab has Session management capability. */
-internal class RpcAgentTab(
-    private val isRoot: Boolean,
-    override val agentId: AgentId,
+private suspend fun SessionViewsBackend.lookup(ids: List<AgentId>): Map<AgentId, TabLookup> {
+    val rows = readTabs(TabsQuery(ids)).entries
+    val byId = rows.associateBy { it.agentId }
+    check(rows.size == ids.size && byId.keys == ids.toSet()) { "Incomplete tab metadata response." }
+    return byId
+}
+
+/** One atomic claim prevents a late batch response from racing the first activation. */
+private data class TabMetadata(
+    val started: Boolean = false,
+    val batch: Any? = null,
+    val row: TabLookup.Found? = null,
+    val parentName: String? = null,
+    val running: Boolean = false,
+    val environmentId: String = "",
+)
+
+public actual class RpcAgentTab internal constructor(
+    actual override val agentId: AgentId,
     private val backend: SessionViewsBackend,
     scope: CoroutineScope,
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
-    private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+    actual override val models: StateFlow<List<ModelInfo>>,
+    actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>,
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val reconnectNotifications: RpcReconnectNotifications,
-    val retainFailedInitialOpen: Boolean,
-    initialName: String? = null,
+    private val initialName: String? = null,
     initialEnvironmentId: String? = null,
-    initialSessionLifecycle: SessionLifecycle? = null,
-    initialHasError: Boolean = false,
-    private val catalogChanges: Flow<Long>,
-    metadata: SubagentsSnapshot? = null,
+    private val initialSessionLifecycle: SessionLifecycle? = null,
+    private val initialHasError: Boolean = false,
+    private val catalogChanges: SharedFlow<Long>,
+    private val parentName: suspend (AgentId) -> String?,
     private val metadataRefreshWindow: Duration = DefaultTabMetadataRefreshWindow,
-) : AgentTabViewModel, io.github.stream29.kodex.app.application.contract.SubagentTabAncestry {
+) : AgentTabViewModel {
     private val activeState = MutableStateFlow(true)
-    override val parentAgentId = metadata?.parent?.agentId
-    override val rootAgentId = metadata?.parent?.rootAgentId
-    private val mutableParentName = MutableStateFlow(metadata?.parent?.name)
-    override val parentNameFlow = mutableParentName.asStateFlow()
-    override val parentName: String? get() = parentNameFlow.value
-    private val mutableSessionLifecycle = MutableStateFlow<SessionLifecycle?>(
-        if (isRoot) metadata?.selectedSessionLifecycle ?: initialSessionLifecycle else null,
-    )
-    override val sessionLifecycle: StateFlow<SessionLifecycle?> = mutableSessionLifecycle.asStateFlow()
-    private val mutableCompletionStatus = MutableStateFlow<AgentCompletionOutcome?>(
-        if (isRoot) null else metadata?.selected?.completionStatus,
-    )
-    override val completionStatus: StateFlow<AgentCompletionOutcome?> = mutableCompletionStatus.asStateFlow()
-    private val mutableHasError = MutableStateFlow(metadata?.selected?.hasError ?: initialHasError)
-    override val hasError = mutableHasError.asStateFlow()
+    private val metadata = MutableStateFlow(TabMetadata(environmentId = initialEnvironmentId?.trim().orEmpty()))
+    actual override val role: StateFlow<AgentTabRole> = metadata.projectState {
+        val row = it.row
+        val parent = row?.parentAgentId
+        when {
+            row == null -> AgentTabRole.Resolving
+            parent != null -> AgentTabRole.Subagent(parent, row.rootAgentId)
+            row.rootAgentId == agentId -> AgentTabRole.Root
+            else -> AgentTabRole.Resolving
+        }
+    }
+    actual override val running: StateFlow<Boolean> = metadata.projectState { it.running }
+    actual override val parentNameFlow: StateFlow<String?> = metadata.projectState { it.parentName }
+    actual override val sessionLifecycle: StateFlow<SessionLifecycle?> = metadata.projectState {
+        if (it.row == null) initialSessionLifecycle else it.row.lifecycle
+    }
+    actual override val completionStatus: StateFlow<AgentCompletionOutcome?> = metadata.projectState { it.row?.completionStatus }
+    actual override val hasError: StateFlow<Boolean> = metadata.projectState { it.row?.hasError ?: initialHasError }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
     private val initial = MutableStateFlow(CompletableDeferred<Unit>())
@@ -458,12 +449,11 @@ internal class RpcAgentTab(
     private var missingReason: Throwable? = null
     private val mutableBinding = MutableStateFlow<RpcSessionBinding?>(null)
     private val mutableStatus = MutableStateFlow<SessionViewStatus>(SessionViewStatus.Loading)
-    val binding: StateFlow<RpcSessionBinding?> = mutableBinding.asStateFlow()
-    val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
+    public actual val binding: StateFlow<RpcSessionBinding?> = mutableBinding.asStateFlow()
+    public actual val status: StateFlow<SessionViewStatus> = mutableStatus.asStateFlow()
     private val mutableAgent = MutableStateFlow<AgentViewModel?>(null)
-    override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
-    private val mutableEnvironmentId = MutableStateFlow(initialEnvironmentId?.trim().orEmpty())
-    override val environmentId: StateFlow<String> = mutableEnvironmentId.asStateFlow()
+    actual override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
+    actual override val environmentId: StateFlow<String> = metadata.projectState { it.environmentId }
     // Recovery can withdraw the binding before publishing the replacement. Keep the child name and settings visible.
     private val mutableSettings = MutableStateFlow(
         KodexAgentSettings(
@@ -471,15 +461,35 @@ internal class RpcAgentTab(
             runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("placeholder", OpenAiModelId("placeholder"))),
         ),
     )
-    val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
-    private val mutableSessionName = MutableStateFlow(initialName)
-    override val name: StateFlow<String> = if (isRoot) {
-        mutableSessionName.projectState { it?.takeIf(String::isNotBlank) ?: "Session $agentId" }
-    } else {
-        settings.projectState { it.name.ifBlank { "Agent #$agentId" } }
+    actual override val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
+    actual override val name: StateFlow<String> = metadata.projectState {
+        val row = it.row
+        (if (row == null) initialName else row.name)?.takeIf(String::isNotBlank)
+            ?: if (row?.rootAgentId == agentId) "Session $agentId" else "Agent #$agentId"
     }
-    override val lifecycle: StateFlow<PersistedSessionLifecycleState> =
-        status.projectState { lifecycleStatus(it, isRoot = isRoot, agentId = agentId, missingReason = missingReason) }
+    actual override val lifecycle: StateFlow<PersistedSessionLifecycleState> =
+        status.projectState { lifecycleStatus(it, role.value == AgentTabRole.Root, agentId, missingReason) }
+
+    private val keepOnFailure = MutableStateFlow(false)
+    // Registry mutex only: a failed root-only lookup cannot release a concurrent exact-Agent open.
+    internal var acceptsChild: Boolean = false
+    internal val retained: Boolean get() = keepOnFailure.value
+    internal fun retain() { keepOnFailure.value = true }
+
+    internal fun claimDormant(batch: Any): Boolean {
+        metadata.update { if (it.started) it else it.copy(batch = batch) }
+        return isDormant(batch)
+    }
+
+    internal fun isDormant(batch: Any): Boolean = owner.isActive && metadata.value.batch === batch
+
+    internal fun publishDormant(batch: Any, row: TabLookup.Found, parent: String?) {
+        metadata.update {
+            if (it.batch !== batch) it else it.copy(
+                row = row, parentName = parent, running = row.running, environmentId = row.cwd.environmentId,
+            )
+        }
+    }
 
     init {
         owner.invokeOnCompletion {
@@ -488,6 +498,14 @@ internal class RpcAgentTab(
             mutableAgent.value = null
             mutableStatus.value = SessionViewStatus.Closed
             initial.value.cancel()
+        }
+    }
+
+    internal fun start() {
+        while (true) {
+            val previous = metadata.value
+            if (previous.started || !owner.isActive) return
+            if (metadata.compareAndSet(previous, previous.copy(started = true, batch = null))) break
         }
         localScope.launch {
             val outage = RpcOutage(this, reconnectNotifications)
@@ -504,20 +522,33 @@ internal class RpcAgentTab(
         }
     }
 
-    val isInitiallyReady: Boolean get() = initial.value.let { it.isCompleted && !it.isCancelled } && owner.isActive
+    private val isInitiallyReady: Boolean get() = initial.value.let { it.isCompleted && !it.isCancelled } && owner.isActive
 
-    suspend fun awaitReady() { initial.value.await(); owner.ensureActive() }
+    internal suspend fun awaitReady() { initial.value.await(); owner.ensureActive() }
 
-    override fun setActive(active: Boolean) {
+    actual override fun setActive(active: Boolean) {
         activeState.value = active
+        if (active) start()
     }
 
-    override fun retry() {
+    actual override fun retry() {
         if (status.value is SessionViewStatus.Failed && owner.isActive) retrySignal.trySend(Unit)
+    }
+
+    private suspend fun refreshMetadata() {
+        val parentId = metadata.value.row?.parentAgentId
+        val rows = backend.lookup(listOfNotNull(agentId, parentId))
+        val row = rows.getValue(agentId) as? TabLookup.Found ?: throw AgentNotFound()
+        val parent = row.parentAgentId?.let { id ->
+            (rows[id] as? TabLookup.Found)?.name ?: parentName(id)
+        }
+        currentCoroutineContext().ensureActive()
+        metadata.update { it.copy(row = row, parentName = parent) }
     }
 
     private suspend fun coordinate(outage: RpcOutage) {
         val backoff = SessionRecoveryBackoff { Random.nextDouble(0.8, 1.2) }
+        var reuseBatch = metadata.value.row != null
         while (true) {
             currentCoroutineContext().ensureActive()
             mutableStatus.value = SessionViewStatus.Loading
@@ -525,71 +556,75 @@ internal class RpcAgentTab(
             val bindingJob = Job(owner)
             val handler = CoroutineExceptionHandler { _, error -> failed.complete(error) }
             val bindingScope = CoroutineScope(localScope.coroutineContext + bindingJob + handler)
+            val seeded = reuseBatch
+            reuseBatch = false
+            // A rebind may use the last known role. Keep its refresh dirty until the tab is visible.
+            val rebindWithRow = !seeded && metadata.value.row != null
+            val metadataReady = CompletableDeferred<Unit>()
+            if (rebindWithRow) metadataReady.complete(Unit)
             val metadataScheduler = createTrailingRefreshScheduler(
                 scope = bindingScope,
                 window = metadataRefreshWindow,
-                initialActive = activeState.value,
+                initialActive = !rebindWithRow || activeState.value,
                 initialDirty = true,
             ) {
                 try {
                     if (!bindingJob.isActive || !owner.isActive || failed.isCompleted) return@createTrailingRefreshScheduler
-                    val loaded = backend.readMetadata(agentId)
-                    currentCoroutineContext().ensureActive()
-                    if (!bindingJob.isActive || !owner.isActive || failed.isCompleted) return@createTrailingRefreshScheduler
-                    if (isRoot && loaded.selected?.parentAgentId != null) throw SessionNotFound()
-                    if (isRoot) mutableSessionName.value = loaded.selected?.name
-                    mutableSessionLifecycle.value = if (isRoot) loaded.selectedSessionLifecycle else null
-                    mutableCompletionStatus.value = if (isRoot) null else loaded.selected?.completionStatus
-                    mutableHasError.value = loaded.selected?.hasError == true
-                    mutableParentName.value = loaded.parent?.name
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
+                    if (!seeded || metadataReady.isCompleted) refreshMetadata()
+                    metadataReady.complete(Unit)
                 } catch (error: Exception) {
+                    currentCoroutineContext().ensureActive()
                     val reason = error.remoteReason()
-                    if (reason is AgentNotFound || reason is SessionNotFound) {
+                    // A transient refresh failure never withdraws an already valid binding.
+                    if (!metadataReady.isCompleted || reason is AgentNotFound || reason is SessionNotFound) {
                         failed.complete(reason)
                         bindingJob.cancel()
+                    } else if (!reason.isRetryableRpcRead()) {
+                        reportUnhandledError(reason)
                     }
-                    // A metadata read failure retains the last observation until the next signal.
                 }
             }
-            bindingJob.invokeOnCompletion { cause ->
-                if (cause != null) failed.complete(cause)
-            }
+            bindingJob.invokeOnCompletion { cause -> if (cause != null) failed.complete(cause) }
             var failure: Throwable? = null
             try {
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    metadataReady.await()
                     activeState.collect { metadataScheduler.setActive(it) }
                 }
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    catalogChanges.collect { metadataScheduler.requestRefresh() }
+                    var replay = catalogChanges.replayCache.lastOrNull()
+                    catalogChanges.collect { nonce ->
+                        if (nonce != replay) metadataScheduler.requestRefresh()
+                        replay = null
+                    }
                 }
                 val next = withContext(bindingScope.coroutineContext) {
                     backend.openBinding(
                         agentId, bindingScope,
                         onSessionRenamed = { metadataScheduler.requestImmediateRefresh() },
                         invalidate = { failed.complete(it) },
-                    )
+                    ).also { metadataReady.await() }
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
                 if (failed.isCompleted) throw failed.await()
-                mutableEnvironmentId.value = next.settings.value.cwd.environmentId
-                mutableSettings.value = next.settings.value
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    next.settings.collect {
-                        mutableSettings.value = it
-                        mutableEnvironmentId.value = it.cwd.environmentId
+                    next.settings.collect { settings ->
+                        mutableSettings.value = settings
+                        metadata.update { it.copy(environmentId = settings.cwd.environmentId) }
                     }
+                }
+                bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    next.running.collect { running -> metadata.update { it.copy(running = running) } }
                 }
                 mutableBinding.value = next
                 val nextAgent = createRpcAgentViewModel(
                     next,
                     bindingScope,
                     reportUnhandledError,
-                    mutableEnvironmentId,
+                    environmentId,
                     environments,
-                    providerCatalog = providerCatalogs,
+                    providerCatalog = providerCatalog,
                     acpClients = acpClients,
                 )
                 owner.ensureActive()
@@ -612,28 +647,26 @@ internal class RpcAgentTab(
                 }
             }
             val reason = requireNotNull(failure).remoteReason()
-            if ((retainFailedInitialOpen || isInitiallyReady) && reason.isRetryableRpcRead() &&
+            if ((retained || isInitiallyReady) && reason.isRetryableRpcRead() &&
                 reconnectNotifications.authenticationExpired.value == null
             ) {
                 mutableStatus.value = SessionViewStatus.Loading
                 outage.interrupted("Open Agent #${agentId.value}", reason)
                 reconnectNotifications.waitForRetry(backoff.next())
-                continue
+                if (reconnectNotifications.authenticationExpired.value == null) continue
             }
             outage.recovered()
             when (reason) {
                 is AgentNotFound, is SessionNotFound -> {
                     missingReason = reason
                     mutableStatus.value = SessionViewStatus.Missing
-                    initial.value.completeExceptionally(
-                        if (isRoot && reason is AgentNotFound) SessionNotFound(reason) else reason,
-                    )
+                    initial.value.completeExceptionally(reason)
                     awaitCancellation()
                 }
                 else -> {
                     if (reason.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) reconnectNotifications.onAuthExpired(reason)
                     mutableStatus.value = SessionViewStatus.Failed(reason)
-                    if (isInitiallyReady) reportUnhandledError(reason)
+                    if (isInitiallyReady || reason.businessErrorCode == BusinessErrorCode.UPGRADE_REQUIRED) reportUnhandledError(reason)
                     initial.value.completeExceptionally(reason)
                     retrySignal.receive()
                     initial.value = CompletableDeferred()
@@ -643,10 +676,10 @@ internal class RpcAgentTab(
         }
     }
 
-    fun isOpenBinding(target: RpcSessionBinding): Boolean = owner.isActive && binding.value === target
+    internal fun isOpenBinding(target: RpcSessionBinding): Boolean = owner.isActive && binding.value === target
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> =
+    actual override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> =
         binding.flatMapLatest { captured -> flow {
             emit(false)
             if (captured != null) {
@@ -654,7 +687,7 @@ internal class RpcAgentTab(
             }
         } }
 
-    override suspend fun locateChildEvent(
+    actual override suspend fun locateChildEvent(
         source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
     ) {
         val captured = (source as? RpcAgentViewModel)?.binding ?: return
@@ -672,16 +705,13 @@ internal class RpcAgentTab(
         }
     }
 
-    fun current(): RpcSessionBinding {
+    public actual fun current(): RpcSessionBinding {
         owner.ensureActive()
         check(status.value == SessionViewStatus.Ready) { "Agent view is not ready: ${status.value}" }
         return requireNotNull(binding.value).also { it.ensureActive() }
     }
 
-    override suspend fun readCreatedAt(): Instant? = current().readCreatedAt()
-    override suspend fun readUpdatedAt(): Instant? = current().readUpdatedAt()
-
-    override fun close() {
+    actual override fun close() {
         owner.cancel()
         mutableStatus.value = SessionViewStatus.Closed
         mutableBinding.value = null
@@ -689,33 +719,9 @@ internal class RpcAgentTab(
         mutableAgent.value = null
     }
 
-    suspend fun join(): Unit = owner.join()
-}
-
-public actual class RpcSessionView internal constructor(
-    actual override val agentId: AgentId,
-    actual override val models: StateFlow<List<ModelInfo>>,
-    actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>,
-    internal val tab: RpcAgentTab,
-) : PersistedSessionViewModel, AgentTabViewModel by tab {
-    public actual val binding: StateFlow<RpcSessionBinding?> = tab.binding
-    public actual val status: StateFlow<SessionViewStatus> = tab.status
-    actual override val rootAgent: StateFlow<AgentViewModel?> = tab.agent
-    actual override val settings: StateFlow<KodexAgentSettings> = tab.settings
-    actual override val environmentId: StateFlow<String> = tab.environmentId
-    actual override val name: StateFlow<String> = tab.name
-    actual override val lifecycle: StateFlow<PersistedSessionLifecycleState> = tab.lifecycle
-    actual override val sessionLifecycle: StateFlow<SessionLifecycle?> = tab.sessionLifecycle
-    actual override val hasError: StateFlow<Boolean> = tab.hasError
-    actual override val parentNameFlow: StateFlow<String?> = tab.parentNameFlow
-    actual override val agent: StateFlow<AgentViewModel?> get() = rootAgent
-
-    internal suspend fun awaitReady(): Unit = tab.awaitReady()
-    public actual fun current(): RpcSessionBinding = tab.current()
-
     private fun currentAgent(): AgentViewModel {
         val activeBinding = current()
-        return requireNotNull(rootAgent.value).also { check(it.settings === activeBinding.settings) }
+        return requireNotNull(agent.value).also { check(it.settings === activeBinding.settings) }
     }
 
     actual override suspend fun readCreatedAt(): Instant? = current().readCreatedAt()
@@ -724,7 +730,9 @@ public actual class RpcSessionView internal constructor(
     actual override suspend fun rename(name: String) {
         val trimmed = name.trim()
         require(trimmed.isNotEmpty()) { "Session name must not be blank." }
-        current().renameSession(trimmed)
+        val target = current()
+        check(role.value == AgentTabRole.Root && isOpenBinding(target)) { "Only the current root session can be renamed." }
+        target.renameSession(trimmed)
     }
     actual override suspend fun updateModel(model: OpenAiModelId): Unit = currentAgent().updateModel(model)
     actual override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
@@ -752,9 +760,7 @@ public actual class RpcSessionView internal constructor(
         join()
     }
 
-    actual override fun close(): Unit = tab.close()
-
-    public actual suspend fun join(): Unit = tab.join()
+    public actual suspend fun join(): Unit = owner.join()
 }
 
 private val DefaultTabMetadataRefreshWindow: Duration = 300.milliseconds
@@ -767,7 +773,7 @@ private fun lifecycleStatus(
         SessionViewStatus.Ready -> PersistedSessionLifecycleState.Open
         SessionViewStatus.Missing -> {
             val title = "${if (isRoot) "Session" else "Agent"} #${agentId.value} no longer exists."
-            PersistedSessionLifecycleState.Failed(missingReason?.businessDetailOr(title) ?: title)
+            PersistedSessionLifecycleState.Failed(missingReason?.businessDetailOr(title) ?: title, notFound = true)
         }
         is SessionViewStatus.Failed -> PersistedSessionLifecycleState.Failed(
             status.cause.businessDetailOr("Agent #${agentId.value} view failed."), retryable = true,

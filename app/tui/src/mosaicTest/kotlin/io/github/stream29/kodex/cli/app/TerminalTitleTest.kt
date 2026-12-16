@@ -6,7 +6,6 @@ import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import kotlin.test.assertEquals
 
 val terminalTitleTest by testSuite {
@@ -15,7 +14,6 @@ val terminalTitleTest by testSuite {
         try {
             val first = fixture.persistedSession("First")
             val second = fixture.persistedSession("Overflow")
-            val standalone = object : AgentTabViewModel by second {}
             val summary = summarizeOpenAgents(
                 listOf(
                     SessionTabRenderState(
@@ -25,7 +23,7 @@ val terminalTitleTest by testSuite {
                         running = true,
                     ),
                     SessionTabRenderState(
-                        target = standalone,
+                        target = second,
                         selected = false,
                         sessionName = "Overflow",
                     ),

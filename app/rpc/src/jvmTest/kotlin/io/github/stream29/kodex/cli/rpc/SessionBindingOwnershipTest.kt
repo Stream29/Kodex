@@ -8,7 +8,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
@@ -59,20 +59,20 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
         }) {
             try {
                 val session = create("last-known")
-                val firstAgent = assertNotNull(session.rootAgent.value)
+                val firstAgent = assertNotNull(session.agent.value)
                 val settings = session.settings.value
                 assertSame(session.current().settings, firstAgent.settings)
                 fail.complete(Unit)
                 recovering.await()
                 session.lifecycle.first { it == PersistedSessionLifecycleState.Loading }
-                assertNull(session.rootAgent.value)
+                assertNull(session.agent.value)
                 assertNull(session.binding.value)
                 assertEquals(settings, session.settings.value)
                 assertEquals("last-known", session.name.value)
                 firstAgent.lifecycle.first { it == AgentLifecycleState.Closed }
                 assertFailsWith<IllegalStateException> { session.rename("stale") }
                 resume.complete(Unit)
-                val nextAgent = assertNotNull(session.rootAgent.filterNotNull().first())
+                val nextAgent = assertNotNull(session.agent.filterNotNull().first())
                 session.status.first { it == SessionViewStatus.Ready }
                 session.lifecycle.first { it == PersistedSessionLifecycleState.Open }
                 assertNotSame(firstAgent, nextAgent)
@@ -123,10 +123,10 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
     test("parent owner cancellation withdraws borrowed Agent before local owners complete") {
         sessionFrontend {
             val session = create("cached-on-close")
-            val agent = assertNotNull(session.rootAgent.value)
+            val agent = assertNotNull(session.agent.value)
             val settings = session.settings.value
             owner.cancelAndJoin()
-            assertNull(session.rootAgent.value)
+            assertNull(session.agent.value)
             assertNull(session.binding.value)
             assertEquals(SessionViewStatus.Closed, session.status.value)
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
@@ -164,14 +164,14 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
                 val session = create()
                 val shutdown = async(start = CoroutineStart.UNDISPATCHED) { views.shutdown() }
                 cleaning.await()
-                assertNull(session.rootAgent.value)
+                assertNull(session.agent.value)
                 shutdown.cancel()
                 assertFalse(shutdown.isCompleted)
                 finish.complete(Unit)
                 shutdown.join()
                 assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
                 assertTrue(services.global.getSessionCatalog(true).single().isActive)
-                assertFailsWith<IllegalStateException> { views.open(session.rootAgentId) }
+                assertFailsWith<IllegalStateException> { views.open(session.agentId) }
             } finally { finish.complete(Unit) }
         }
     }
@@ -179,26 +179,26 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
     test("gated registry release cannot close a fresh view registered by an opener waiting on its mutex") {
         sessionFrontend {
             val first = create("release-race")
-            val tasks = CompletableDeferred<Pair<Deferred<Unit>, Deferred<Result<PersistedSessionViewModel>>>>()
+            val tasks = CompletableDeferred<Pair<Deferred<Unit>, Deferred<Result<AgentTabViewModel>>>>()
             val observer = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
                 first.status.first { it == SessionViewStatus.Closed }
                 val rawRelease = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
                     views.release(first)
                 }
                 val opening = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-                    runCatching { views.open(first.rootAgentId) }
+                    runCatching { views.open(first.agentId) }
                 }
                 tasks.complete(rawRelease to opening)
             }
             try {
-                views.release(first.rootAgentId)
+                views.release(first.agentId)
                 val (rawRelease, opening) = tasks.await()
                 rawRelease.await()
-                val reopened = opening.await().getOrThrow() as RpcSessionView
+                val reopened = opening.await().getOrThrow() as RpcAgentTab
                 assertNotSame(first, reopened)
                 assertEquals(SessionViewStatus.Ready, reopened.status.value)
-                assertNotNull(reopened.rootAgent.value)
-                assertSame(reopened, views.open(first.rootAgentId))
+                assertNotNull(reopened.agent.value)
+                assertSame(reopened, views.open(first.agentId))
                 assertTrue(services.global.getSessionCatalog(true).single().isActive)
             } finally {
                 observer.cancelAndJoin()
@@ -214,7 +214,7 @@ private class SessionFrontendFixture(
     val views: RpcSessionViews,
     val home: Path,
 ) : CoroutineScope {
-    suspend fun create(name: String = "Test Session"): RpcSessionView {
+    suspend fun create(name: String = "Test Session"): RpcAgentTab {
         val session = views.open(services.global.spawnFixtureSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }

@@ -8,7 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.cli.app.ApplicationStartupPhase
 import io.github.stream29.kodex.cli.app.withKodexApplication
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -50,15 +50,16 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 draft.composer.update("hello from frontend fixture")
                 val rev = draft.composer.state.value.revision
                 val persisted = assertNotNull(draft.submit(rev))
-                val agent = assertNotNull(persisted.rootAgent.value)
+                assertEquals(AgentTabRole.Root, persisted.role.value)
+                val agent = assertNotNull(persisted.agent.value)
                 agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                 agent.turnState.first { it == TurnState.NotActive }
 
-                val head = services.agent.observeHead(persisted.rootAgentId).first()
+                val head = services.agent.observeHead(persisted.agentId).first()
                 val nonce = head.revertClock.value
                 val latest = head.headIndex
                 val firstUser = services.agent.getFirstCommitsIn(
-                    persisted.rootAgentId, nonce, 0, latest, setOf(AgentCommitType.UserMessage), limit = 1,
+                    persisted.agentId, nonce, 0, latest, setOf(AgentCommitType.UserMessage), limit = 1,
                 ).single()
                 assertEquals(
                     StableUserMessage(listOf(ContentItem.InputText("hello from frontend fixture"))),
@@ -162,8 +163,8 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                     vm.newSession.composer.update("run full app turn")
                     val tab = assertIs<ApplicationTab.BuiltInAgent>(
                         vm.submitNewSession(vm.newSession.composer.state.value.revision),
-                    ).tab as PersistedSessionViewModel
-                    val agent = assertNotNull(tab.rootAgent.value)
+                    ).tab
+                    val agent = assertNotNull(tab.agent.value)
                     agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                     agent.turnState.first { it == TurnState.NotActive }
 

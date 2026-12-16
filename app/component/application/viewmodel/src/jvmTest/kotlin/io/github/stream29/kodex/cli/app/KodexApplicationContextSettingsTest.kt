@@ -127,7 +127,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                         (value.providerConfig as? AgentProviderSelection.Responses)?.model == turnModel
                     }
                     val session = it.viewModel.submitTestSession()
-                    assertTrue(session.rootAgentId.value >= 0)
+                    assertTrue(session.agentId.value >= 0)
                 }
             } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
         }

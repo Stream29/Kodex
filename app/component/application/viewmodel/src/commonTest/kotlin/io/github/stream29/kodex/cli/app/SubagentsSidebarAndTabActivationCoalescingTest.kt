@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -13,8 +12,6 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
@@ -23,13 +20,13 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -62,6 +59,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -73,7 +71,7 @@ import kotlin.time.Instant
 class SubagentsSidebarAndTabActivationCoalescingTest {
     @Test
     fun sidebarDoesNotReadWithoutFrameStartsImmediatelyOnFirstFrameAndCoalescesSameConditionRefreshesAt250ms() = runTest {
-        val rootTab = TrackingPersistedSession(AgentId(1))
+        val rootTab = TrackingAgentTab(AgentId(1))
         val frames = MutableSharedFlow<SubagentsCatalogEvent>()
         var inFlight = 0
         var maxConcurrency = 0
@@ -98,7 +96,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
                 }
             }
         }
-        val vm = buildApp(TrackingRegistry(mapOf(rootTab.agentId to rootTab)), port, backgroundScope)
+        val vm = buildApp(FakeSessionRegistry(mapOf(rootTab.agentId to rootTab)), port, backgroundScope)
         try {
             val sidebar = assertNotNull(vm.subagentsSidebar)
             vm.openSession(rootTab.agentId)
@@ -163,8 +161,8 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
 
     @Test
     fun sidebarDiscardsStaleSuccessAndFailureAcrossTabSwitchABAHidingQueryChangesAndDisconnectWithImmediateRetry() = runTest {
-        val tabA = TrackingPersistedSession(AgentId(1))
-        val tabB = TrackingPersistedSession(AgentId(2))
+        val tabA = TrackingAgentTab(AgentId(1))
+        val tabB = TrackingAgentTab(AgentId(2))
         val frames = MutableSharedFlow<SubagentsCatalogEvent>()
         val activeGates = mutableMapOf<Pair<AgentId, Int?>, CompletableDeferred<SubagentsSnapshot>>()
         val calls = mutableListOf<Pair<AgentId, SubagentsQuery>>()
@@ -184,7 +182,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             }
         }
         val vm = buildApp(
-            TrackingRegistry(mapOf(tabA.agentId to tabA, tabB.agentId to tabB)),
+            FakeSessionRegistry(mapOf(tabA.agentId to tabA, tabB.agentId to tabB)),
             port,
             backgroundScope,
         )
@@ -296,7 +294,7 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             }
         }
         val cancelVm = buildApp(
-            TrackingRegistry(mapOf(tabA.agentId to tabA, tabB.agentId to tabB)),
+            FakeSessionRegistry(mapOf(tabA.agentId to tabA, tabB.agentId to tabB)),
             cancellablePort,
             backgroundScope,
         )
@@ -319,12 +317,12 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             runCurrent()
             assertEquals(2, realCancellations)
 
-            // 3. Disconnect cancels in-flight read.
+            // Disconnect cancels in-flight read.
             cancellableFrames.emit(SubagentsCatalogEvent.Disconnected)
             runCurrent()
             assertEquals(3, realCancellations)
 
-            // 4. Hiding cancels in-flight read after reconnect.
+            // Hiding cancels in-flight read after reconnect.
             cancellableFrames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
             sidebar.setVisible(false)
@@ -336,50 +334,132 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
     }
 
     @Test
+    fun restorePublishesAll32TabsAndActivatesOnlySelectionWhileOneMetadataBatchIsInFlight() = runTest {
+        val log = mutableListOf<String>()
+        val tabs = List(32) { TrackingAgentTab(AgentId(it + 1), log, AgentTabRole.Resolving) }
+        val selected = tabs[17]
+        val background = tabs - selected
+        val batch = CompletableDeferred<List<AgentTabViewModel>>()
+        val registry = RestoreRegistry(tabs, batch)
+        val vm = buildApp(registry, null, backgroundScope)
+        try {
+            val ids = tabs.map { it.agentId }
+            vm.restoreTabs(vm.navigation.value, ids, selected.agentId)
+            runCurrent()
+            val restored = vm.navigation.value
+            assertEquals(tabs, restored.builtInTabs)
+            assertSame(selected, restored.selectedTab)
+            assertNull(restored.selectedRootAgentId)
+            assertNull(restored.selectedSession)
+            assertEquals(ids, registry.created)
+            assertEquals(background, registry.batches.single())
+            assertEquals(listOf("18:true"), log)
+            assertTrue(background.all { it.lifecycle.subscriptionCount.value == 0 && it.role.subscriptionCount.value == 0 })
+
+            log.clear()
+            val closed = tabs.first()
+            val activated = tabs.last()
+            assertTrue(vm.closeTab(closed))
+            assertEquals(listOf(closed), registry.released.toList())
+            assertTrue(vm.selectTab(activated))
+            assertSame(activated, vm.navigation.value.selectedTab)
+            assertEquals(listOf("18:false", "32:true"), log)
+            assertFalse(batch.isCompleted)
+            activated.role.value = AgentTabRole.Subagent(selected.agentId, selected.agentId)
+            val missing = tabs[2]
+            val runningChild = tabs[3]
+            runningChild.role.value = AgentTabRole.Subagent(selected.agentId, selected.agentId)
+            runningChild.running.value = true
+            selected.role.value = AgentTabRole.Root
+            batch.complete(listOf(missing))
+            runCurrent()
+            assertEquals(tabs - closed - missing, vm.navigation.value.builtInTabs)
+            assertEquals(listOf(closed, missing), registry.released.toList())
+            assertSame(activated, vm.navigation.value.selectedTab)
+            assertEquals(selected.agentId, vm.navigation.value.parentAgentIds[activated.agentId])
+            assertEquals(selected.agentId, vm.navigation.value.selectedRootAgentId)
+            assertFalse(vm.canDeleteOpenRoot(selected.agentId))
+            runningChild.running.value = false
+            assertTrue(vm.canDeleteOpenRoot(selected.agentId))
+            assertEquals(1, registry.batches.size)
+            assertEquals(listOf("18:false", "32:true"), log)
+        } finally {
+            batch.cancel()
+            vm.shutdown()
+        }
+        runCurrent()
+        assertTrue(tabs.all { it.lifecycle.subscriptionCount.value == 0 && it.role.subscriptionCount.value == 0 })
+    }
+
+    @Test
+    fun restoreKeepsNewSessionUntilActivationAndOnlyPrunesAuthoritativeMissingTabs() = runTest {
+        val log = mutableListOf<String>()
+        val tabs = List(2) { TrackingAgentTab(AgentId(it + 1), log, AgentTabRole.Resolving) }
+        val registry = RestoreRegistry(tabs, CompletableDeferred(emptyList()))
+        val vm = buildApp(registry, null, backgroundScope)
+        try {
+            val before = vm.navigation.value
+            val ids = tabs.map { it.agentId }
+            vm.restoreTabs(before, ids, null)
+            runCurrent()
+            assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
+            assertEquals(tabs, registry.batches.single())
+            assertTrue(log.isEmpty())
+            assertTrue(vm.selectTab(tabs.first()))
+            vm.restoreTabs(before, ids, tabs.last().agentId)
+            runCurrent()
+            assertSame(tabs.first(), vm.navigation.value.selectedTab)
+            assertEquals(ids, registry.created)
+            tabs.first().lifecycle.value = PersistedSessionLifecycleState.Failed("disconnected", retryable = true)
+            runCurrent()
+            assertSame(tabs.first(), vm.navigation.value.selectedTab)
+            tabs.first().lifecycle.value = PersistedSessionLifecycleState.Loading
+            runCurrent()
+            tabs.first().lifecycle.value = PersistedSessionLifecycleState.Failed("missing", notFound = true)
+            runCurrent()
+            assertEquals(listOf(tabs.first()), registry.released.toList())
+            assertSame(tabs.last(), vm.navigation.value.selectedTab)
+            assertEquals(listOf("1:true", "1:false", "2:true"), log)
+        } finally {
+            vm.shutdown()
+        }
+    }
+
+    @Test
     fun publishNavigationSynchronizesTabActivationDeactivatingOldBeforeActivatingNewAndHandlingBackgroundRestore() = runTest {
         val log = mutableListOf<String>()
-        val root1 = TrackingPersistedSession(AgentId(1), log)
-        val root2 = TrackingPersistedSession(AgentId(2), log)
-        val child3 = TrackingAgentTab(AgentId(3), log)
-        val registry = TrackingRegistry(
+        val root1 = TrackingAgentTab(AgentId(1), log)
+        val root2 = TrackingAgentTab(AgentId(2), log)
+        val child3 = TrackingAgentTab(AgentId(3), log, AgentTabRole.Subagent(root1.agentId, root1.agentId))
+        val registry = FakeSessionRegistry(
             sessions = mapOf(root1.agentId to root1, root2.agentId to root2),
             agents = mapOf(root1.agentId to root1, root2.agentId to root2, child3.agentId to child3),
         )
-        val vm = buildAppImpl(registry, null, backgroundScope)
+        val vm = buildApp(registry, null, backgroundScope)
         try {
-            // 1. Batch restore: root1 selected, root2 and child3 restored as background tabs.
-            vm.publishNavigation(
-                ApplicationNavigationState(
-                    tabs = listOf(
-                        ApplicationTab.BuiltInAgent(root1),
-                        ApplicationTab.BuiltInAgent(root2),
-                        ApplicationTab.BuiltInAgent(child3),
-                    ),
-                    selection = ApplicationTabSelection.SelectedTab(0),
-                ),
-            )
-            assertEquals(listOf("2:false", "3:false", "1:true"), log)
+            val ids = listOf(root1.agentId, root2.agentId, child3.agentId)
+            vm.restoreTabs(vm.navigation.value, ids, root1.agentId)
+            assertEquals(listOf("1:true"), log)
             log.clear()
 
-            // 2. Re-publishing the exact same selection does NOT fire duplicate activation signals.
-            vm.publishNavigation(vm.navigation.value.copy())
+            assertTrue(vm.selectTab(root1))
             assertTrue(log.isEmpty())
 
-            // 3. Switching from root1 to child3 deactivates old BEFORE activating new.
+            // Switching from root1 to child3 deactivates old BEFORE activating new.
             assertTrue(vm.selectTab(child3))
             assertEquals(listOf("1:false", "3:true"), log)
             log.clear()
 
-            // 4. Returning to NewSession deactivates active tab (all tabs background).
+            // Returning to NewSession deactivates active tab (all tabs background).
             vm.openNewSession()
             assertEquals(listOf("3:false"), log)
             log.clear()
 
-            // 5. Repeated openNewSession emits nothing.
+            // Repeated openNewSession emits nothing.
             vm.openNewSession()
             assertTrue(log.isEmpty())
 
-            // 6. Selecting root2 activates root2; closing root2 auto-selects neighbor child3 (old off, neighbor on).
+            // Selecting root2 activates root2; closing root2 auto-selects neighbor child3 (old off, neighbor on).
             assertTrue(vm.selectTab(root2))
             assertEquals(listOf("2:true"), log)
             log.clear()
@@ -389,12 +469,12 @@ class SubagentsSidebarAndTabActivationCoalescingTest {
             assertEquals(listOf("2:false", "3:true"), log)
             log.clear()
 
-            // 7. Closing background root1 does NOT touch currently active child3.
+            // Closing background root1 does NOT touch currently active child3.
             assertTrue(vm.closeTab(root1))
             assertSame(child3, vm.navigation.value.selectedTab)
             assertTrue(log.isEmpty())
 
-            // 8. Closing final tab deactivates it and returns to NewSession.
+            // Closing final tab deactivates it and returns to NewSession.
             assertTrue(vm.closeTab(child3))
             assertNull(vm.navigation.value.selectedTab)
             assertEquals(listOf("3:false"), log)
@@ -426,7 +506,7 @@ private fun sampleSettings() = KodexAgentSettings(
 )
 
 private fun buildApp(
-    registry: PersistedSessionViewModelRegistry,
+    registry: AgentTabRegistry,
     port: SubagentsCatalogPort?,
     scope: kotlinx.coroutines.CoroutineScope,
 ) = createApplicationViewModel(
@@ -445,47 +525,48 @@ private fun buildApp(
     subagents = port,
 )
 
-private fun buildAppImpl(
-    registry: PersistedSessionViewModelRegistry,
-    port: SubagentsCatalogPort?,
-    scope: kotlinx.coroutines.CoroutineScope,
-): ApplicationViewModelImpl = ApplicationViewModelImpl(
-    sessions = registry,
-    newSessionFactory = DefaultNewSessionViewModelFactory(
-        createDraft = { _, _ -> MinimalDraftPort() },
-        models = MutableStateFlow(emptyList()),
-        sessions = registry,
-        scope = scope,
-    ),
-    settingsFactory = SettingsViewModelFactory { error("Unused") },
-    loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
-    createDirectoryPicker = { path, envId -> MinimalDirectoryPicker(path, envId) },
-    newSessionArguments = NewSessionViewModelArguments(initialWorkingDirectory = "/repo", initialEnvironmentId = "env-1"),
-    ownerScope = scope,
-    subagents = port,
-)
+private class RestoreRegistry(
+    tabs: List<TrackingAgentTab>,
+    private val batch: CompletableDeferred<List<AgentTabViewModel>>,
+) : AgentTabRegistry by FakeSessionRegistry(emptyMap()) {
+    private val byId = tabs.associateBy { it.agentId }
+    val created = mutableListOf<AgentId>()
+    val batches = mutableListOf<List<AgentTabViewModel>>()
+    val released = mutableListOf<AgentTabViewModel>()
 
-private open class TrackingAgentTab(
+    override suspend fun dormant(agentId: AgentId): AgentTabViewModel {
+        created += agentId
+        return byId.getValue(agentId)
+    }
+
+    override suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel> {
+        batches += tabs.toList()
+        return batch.await()
+    }
+
+    override suspend fun releaseAgent(target: AgentTabViewModel) {
+        released += target
+    }
+}
+
+private class TrackingAgentTab(
     override val agentId: AgentId,
     private val activationLog: MutableList<String>? = null,
+    initialRole: AgentTabRole = AgentTabRole.Root,
 ) : AgentTabViewModel {
+    override val role = MutableStateFlow(initialRole)
+    override val running = MutableStateFlow(false)
     override val name: StateFlow<String> = MutableStateFlow("Agent #$agentId")
     override val agent: StateFlow<AgentViewModel?> = MutableStateFlow(null)
-    override val lifecycle: StateFlow<PersistedSessionLifecycleState> = MutableStateFlow(PersistedSessionLifecycleState.Open)
+    override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(
+        if (initialRole == AgentTabRole.Resolving) PersistedSessionLifecycleState.Loading else PersistedSessionLifecycleState.Open,
+    )
 
     override fun setActive(active: Boolean) {
         activationLog?.add("${agentId.value}:$active")
     }
 
     override fun close() = Unit
-}
-
-private class TrackingPersistedSession(
-    agentId: AgentId,
-    activationLog: MutableList<String>? = null,
-) : TrackingAgentTab(agentId, activationLog), PersistedSessionViewModel {
-    override val rootAgent: StateFlow<AgentViewModel?> = super<TrackingAgentTab>.agent
-    override val agent: StateFlow<AgentViewModel?> get() = rootAgent
     override val settings: StateFlow<KodexAgentSettings> = MutableStateFlow(sampleSettings())
     override val models: StateFlow<List<ModelInfo>> = MutableStateFlow(emptyList())
     override suspend fun rename(name: String) = Unit
@@ -497,22 +578,6 @@ private class TrackingPersistedSession(
     override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier) = Unit
-    override suspend fun shutdown() = Unit
-}
-
-private class TrackingRegistry(
-    private val sessions: Map<AgentId, PersistedSessionViewModel>,
-    private val agents: Map<AgentId, AgentTabViewModel> = sessions,
-) : PersistedSessionViewModelRegistry {
-    override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel = sessions.getValue(rootAgentId)
-    override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = agents.getValue(agentId)
-    override suspend fun release(rootAgentId: AgentId) = Unit
-    override suspend fun releaseAgent(target: AgentTabViewModel) = Unit
-    override suspend fun archiveSession(rootAgentId: AgentId) = Unit
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
-    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
-    override suspend fun reopenAgent(agentId: AgentId) = Unit
-    override suspend fun delete(rootAgentId: AgentId): Boolean = true
     override suspend fun shutdown() = Unit
 }
 

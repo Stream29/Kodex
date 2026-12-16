@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
@@ -30,10 +31,14 @@ public actual class RpcSessionSettingsSource private constructor(
     private val canRenameSession: Boolean,
     sessionNameFlow: StateFlow<String>,
 ) : SessionSettingsDataSource {
-    public actual constructor(view: RpcSessionView, scope: CoroutineScope) : this(view, view.current(), scope)
+    public actual constructor(view: RpcAgentTab, scope: CoroutineScope) : this(view, view.current(), scope, { true })
 
-    private constructor(view: RpcSessionView, binding: RpcSessionBinding, scope: CoroutineScope) : this(
-        binding, scope, view.binding.map { it === binding }, { view.binding.value === binding }, true, view.name,
+    internal constructor(
+        view: RpcAgentTab, binding: RpcSessionBinding, scope: CoroutineScope, isPageCurrent: () -> Boolean,
+    ) : this(
+        binding, scope, view.binding.map { it === binding },
+        { view.isOpenBinding(binding) && view.role.value == AgentTabRole.Root && isPageCurrent() },
+        view.role.value == AgentTabRole.Root, view.name,
     )
 
     internal constructor(

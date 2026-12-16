@@ -22,7 +22,11 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -55,14 +59,12 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SubagentSummary
-import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
-import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
@@ -82,6 +84,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -286,14 +290,17 @@ class CatalogFanoutCoalescingTest {
     }
 
     // -------------------------------------------------------------------------
-    // G106: Tab metadata activation gating, 300ms window, background rename, rebind, errors
+    // G121: Tab metadata activation gating, 300ms window, background rename, rebind, errors
     // -------------------------------------------------------------------------
 
     @Test
-    fun g106TabsThrottleBackgroundReadsCoalesceAt300msFlushDirtyOnReturnForceRenameInBackgroundAndSurviveRebind() = runTest {
+    fun g121TabsThrottleBackgroundReadsCoalesceAt300msFlushDirtyOnReturnForceRenameInBackgroundAndSurviveRebind() = runTest {
         val catalogChanges = MutableSharedFlow<Long>(extraBufferCapacity = 16)
         val readLog = mutableListOf<AgentId>()
-        val activeReadGates = mutableMapOf<AgentId, CompletableDeferred<SubagentsSnapshot>>()
+        val activeReadGates = mutableMapOf<AgentId, CompletableDeferred<TabLookup>>()
+        val batch = CompletableDeferred<TabsSnapshot>()
+        val batches = mutableListOf<List<AgentId>>()
+        val opens = mutableListOf<AgentId>()
         val readErrors = mutableMapOf<AgentId, Throwable?>()
         val names = mutableMapOf(AgentId(1) to "Root 1", AgentId(2) to "Root 2", AgentId(3) to "Child 3")
         val renameHooks = mutableMapOf<AgentId, () -> Unit>()
@@ -303,12 +310,18 @@ class CatalogFanoutCoalescingTest {
             override suspend fun archiveSession(rootAgentId: AgentId) = Unit
             override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
             override suspend fun reopenAgent(agentId: AgentId) = Unit
-            override suspend fun isRootAgent(agentId: AgentId): Boolean = agentId != AgentId(3)
-            override suspend fun readMetadata(agentId: AgentId): SubagentsSnapshot {
-                readLog += agentId
-                readErrors[agentId]?.let { throw it }
-                activeReadGates.remove(agentId)?.let { return it.await() }
-                return metadataSnapshot(agentId, names.getValue(agentId), isRoot = agentId != AgentId(3))
+            override suspend fun readTabs(query: TabsQuery): TabsSnapshot {
+                if (query.agentIds.size > 1 && !batch.isCompleted) {
+                    batches += query.agentIds
+                    return batch.await()
+                }
+                readLog += query.agentIds
+                return TabsSnapshot(query.agentIds.map { id ->
+                    readErrors[id]?.let { throw it }
+                    activeReadGates.remove(id)?.await() ?: names[id]?.let {
+                        metadataSnapshot(id, it, isRoot = id != AgentId(3))
+                    } ?: TabLookup.NotFound(id)
+                })
             }
 
             override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
@@ -321,6 +334,7 @@ class CatalogFanoutCoalescingTest {
                 onSessionRenamed: () -> Unit,
                 invalidate: (Throwable) -> Unit,
             ): RpcSessionBinding {
+                opens += agentId
                 renameHooks[agentId] = onSessionRenamed
                 return createTestSessionBinding(scope, agentId, stubClient, onSessionRenamed, invalidate)
             }
@@ -328,29 +342,37 @@ class CatalogFanoutCoalescingTest {
 
         val views = RpcSessionViews.createForTest(backgroundScope, backend, catalogChanges)
         try {
-            // Open root1 (active), root2 (set background immediately before auto-read runs), child3 (background).
-            val root1 = views.openImmediate(AgentId(1), initialName = "Root 1")
-            val root2 = views.openImmediate(AgentId(2), initialName = "Root 2")
-            root2.setActive(false) // Tests RpcSessionView `by tab` forwarding BEFORE auto-read starts!
-
-            val child3 = RpcAgentTab(
-                isRoot = false,
-                agentId = AgentId(3),
-                backend = backend,
-                scope = backgroundScope,
-                environments = MutableStateFlow(emptyList()),
-                providerCatalogs = MutableStateFlow(emptyList()),
-                acpClients = MutableStateFlow(null),
-                reportUnhandledError = {},
-                reconnectNotifications = RpcReconnectNotifications(onFailure = { _, _ -> }),
-                retainFailedInitialOpen = true,
-                catalogChanges = catalogChanges,
-            )
-            child3.setActive(false) // Restored background subagent tab before auto-read starts!
-
+            // SupervisorJob owns cancellation but does not itself run a coroutine.
+            fun Job.coroutines(): Int = children.sumOf { child ->
+                child.coroutines() + if (child is CoroutineScope) 1 else 0
+            }
+            val owner = checkNotNull(backgroundScope.coroutineContext[Job])
+            val coroutinesBefore = owner.coroutines()
+            val tabs = (1..32).map { views.dormant(AgentId(it)) }
             runCurrent()
-            // Only active root1 should have performed its initial G106 metadata read; restored background tabs read ZERO!
+            assertEquals(coroutinesBefore, owner.coroutines())
+            assertEquals(0, catalogChanges.subscriptionCount.value)
+            assertTrue(batches.isEmpty() && readLog.isEmpty() && opens.isEmpty())
+            assertTrue(tabs.all { it.role.value == AgentTabRole.Resolving && it.agent.value == null })
+
+            val root1 = views.openImmediate(AgentId(1))
+            val root2 = views.dormant(AgentId(2))
+            val child3 = views.dormant(AgentId(3))
+            assertSame(tabs.first(), root1)
+            val refresh = async { views.refreshDormant(tabs.drop(1)) }
+            runCurrent()
+            assertEquals(listOf(tabs.drop(1).map { it.agentId }), batches)
+            assertEquals(listOf(AgentId(1)), opens)
+            assertEquals(AgentTabRole.Root, root1.role.value)
+            assertEquals(AgentTabRole.Resolving, root2.role.value)
+            assertNull(child3.agent.value)
             assertEquals(listOf(AgentId(1)), readLog)
+
+            val closed = tabs[3]
+            views.releaseAgent(closed)
+            val replacement = views.dormant(closed.agentId)
+            assertNotSame(closed, replacement)
+            assertEquals(PersistedSessionLifecycleState.Closed, closed.lifecycle.value)
 
             // Global catalog burst while root1 is active: 299ms no read, 300ms exactly 1 read on root1 only!
             names[AgentId(1)] = "Root 1 v2"
@@ -369,11 +391,33 @@ class CatalogFanoutCoalescingTest {
             assertEquals(listOf(AgentId(1), AgentId(1)), readLog)
             assertEquals("Root 1 v2", root1.name.value)
 
-            // Deactivating root1 and activating dirty root2 flushes root2 immediately; root1 stays quiet.
+            // First activation and concurrent open must share one binding on the original handle.
             root1.setActive(false)
             root2.setActive(true)
+            root2.setActive(true)
+            assertSame(root2, views.openImmediate(AgentId(2)))
             runCurrent()
+            assertSame(root2, views.openAgent(AgentId(2)))
+            assertEquals(listOf(AgentId(1), AgentId(2)), opens)
             assertEquals(listOf(AgentId(1), AgentId(1), AgentId(2)), readLog)
+            assertEquals("Root 2 v2", root2.name.value)
+
+            // The late batch must neither remove the activated tab nor affect a reopened ID.
+            val missing = tabs[4]
+            batch.complete(TabsSnapshot(tabs.drop(1).map { tab ->
+                when (tab) {
+                    root2, closed, missing -> TabLookup.NotFound(tab.agentId)
+                    child3 -> metadataSnapshot(tab.agentId, "Child 3", isRoot = false).copy(running = true)
+                    else -> metadataSnapshot(tab.agentId, "Restored", isRoot = true)
+                }
+            }))
+            assertSame(missing, refresh.await().single())
+            assertEquals(AgentTabRole.Resolving, replacement.role.value)
+            assertEquals(AgentTabRole.Root, tabs.last().role.value)
+            assertEquals(AgentTabRole.Subagent(AgentId(1), AgentId(1)), child3.role.value)
+            assertTrue(child3.running.value)
+            assertNull(child3.agent.value)
+            assertEquals(SessionViewStatus.Ready, root2.status.value)
             assertEquals("Root 2 v2", root2.name.value)
 
             // Switching to clean root1 (no catalogChanges happened while root1 was background) triggers ZERO reads.
@@ -398,7 +442,7 @@ class CatalogFanoutCoalescingTest {
 
             // In-flight read is NOT cancelled when switching to background; rename arriving mid-read runs right after completion.
             root1.setActive(true)
-            val inFlightGate = CompletableDeferred<SubagentsSnapshot>()
+            val inFlightGate = CompletableDeferred<TabLookup>()
             activeReadGates[AgentId(1)] = inFlightGate
             catalogChanges.emit(101L)
             advanceTimeBy(300.milliseconds)
@@ -448,21 +492,27 @@ class CatalogFanoutCoalescingTest {
             runCurrent()
             assertEquals(listOf(AgentId(1)), readLog.drop(readsBeforeRebind))
 
-            // AgentNotFound terminates binding cleanly (Missing / non-retryable Failed lifecycle).
-            child3.awaitReady()
-            readErrors[AgentId(3)] = AgentNotFound()
+            // An authoritative missing entry terminates the child, not its live parent.
+            root1.setActive(false)
             child3.setActive(true)
+            child3.awaitReady()
+            runCurrent()
+            assertFalse(child3.running.value)
+            assertEquals(AgentTabRole.Subagent(AgentId(1), AgentId(1)), child3.role.value)
+            names.remove(AgentId(3))
+            catalogChanges.emit(199L)
             assertEquals(SessionViewStatus.Missing, child3.status.first { it != SessionViewStatus.Ready })
             val childLifecycle = assertIs<PersistedSessionLifecycleState.Failed>(child3.lifecycle.value)
             assertFalse(childLifecycle.retryable)
+            assertTrue(childLifecycle.notFound)
+            assertEquals(SessionViewStatus.Ready, root1.status.value)
             val child3ReadsAfterNotFound = readLog.count { it == AgentId(3) }
             catalogChanges.emit(200L)
             advanceTimeBy(5_000.milliseconds)
             runCurrent()
             assertEquals(child3ReadsAfterNotFound, readLog.count { it == AgentId(3) }, "Missing tab must not continue metadata reads")
 
-            child3.close()
-            child3.join()
+            views.releaseAgent(child3)
         } finally {
             views.shutdown()
         }
@@ -933,29 +983,18 @@ private fun testAgentSettings(name: String) = KodexAgentSettings(
     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("p", OpenAiModelId("m"))),
 )
 
-private fun metadataSnapshot(agentId: AgentId, name: String, isRoot: Boolean): SubagentsSnapshot {
-    val summary = SubagentSummary(
+private fun metadataSnapshot(agentId: AgentId, name: String, isRoot: Boolean): TabLookup.Found =
+    TabLookup.Found(
         agentId = agentId,
         parentAgentId = if (isRoot) null else AgentId(1),
         rootAgentId = if (isRoot) agentId else AgentId(1),
         name = name,
         cwd = AgentCwd("env-1", "/repo"),
-        providerConfig = AgentProviderConfig.Responses("p", OpenAiModelId("m")),
+        lifecycle = if (isRoot) SessionLifecycle.Active else null,
         running = false,
-        hasPendingAsk = false,
-        awaitingEvent = false,
         completionStatus = null,
-        updatedAt = null,
-        online = true,
         hasError = false,
     )
-    return SubagentsSnapshot(
-        children = emptyList(),
-        parent = null,
-        selected = summary,
-        selectedSessionLifecycle = if (isRoot) SessionLifecycle.Active else null,
-    )
-}
 
 internal fun stubNoopHttpClient(): BusinessHttpClient = object : BusinessHttpClient {
     override suspend fun <P, B, R> unary(

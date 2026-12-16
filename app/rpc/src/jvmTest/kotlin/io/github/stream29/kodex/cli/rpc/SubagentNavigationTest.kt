@@ -37,7 +37,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
-            val parent = assertNotNull(view.rootAgent.value)
+            val parent = assertNotNull(view.agent.value)
             val childId = spawn(root, "named child")
             enter(view, childId)
             val creation = parent.historyIndex.window.first { entries ->
@@ -79,7 +79,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
-            val original = assertNotNull(view.rootAgent.value)
+            val original = assertNotNull(view.agent.value)
             original.composer.update("unsent at root")
             val a = spawn(root, "running child A")
             val b = spawn(root, "unopened child B")
@@ -92,7 +92,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             val selected = assertIs<RpcAgentViewModel>(childTab.agent.value)
             assertEquals(a, selected.binding.agentId)
             assertEquals(listOf(root.rootAgentId, a), application.navigation.value.builtInTabs.map { it.agentId })
-            assertSame(original, view.rootAgent.value)
+            assertSame(original, view.agent.value)
             selected.turnState.first { it is TurnState.Active }
             selected.composer.update("unsent at A")
             assertSame(selected, childTab.agent.value)
@@ -152,7 +152,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
                 SystemCoroutineFileSystem.createDirectories(home)
                 val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
                 val view = application.openSession(root.rootAgentId)
-                val original = assertNotNull(view.rootAgent.value)
+                val original = assertNotNull(view.agent.value)
                 val child = spawn(root, "fixture child")
                 gatedAgentId = child
                 val captured = selectedTarget()
@@ -224,8 +224,8 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend(response = { awaitCancellation() }, connectionAvailable = { available.value }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
-            val view = assertIs<RpcSessionView>(application.openSession(root.rootAgentId))
-            val original = assertNotNull(view.rootAgent.value)
+            val view = assertIs<RpcAgentTab>(application.openSession(root.rootAgentId))
+            val original = assertNotNull(view.agent.value)
             val child = spawn(root, "recoverable child fixture")
             enter(view, child)
             val childTab = assertNotNull(application.navigation.value.selectedTab)
@@ -234,14 +234,14 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             available.value = false
             opened.binding.failRecovery(BusinessTransportUnavailable("fixture child transport lost"))
             childTab.agent.first { it == null }
-            assertSame(original, view.rootAgent.value, "Parent before child recovery: ${view.status.value}")
+            assertSame(original, view.agent.value, "Parent before child recovery: ${view.status.value}")
             assertSame(childTab, application.navigation.value.selectedTab)
             available.value = true
             val recovered = assertIs<RpcAgentViewModel>(childTab.agent.first { it != null })
             assertNotSame(opened, recovered)
             assertEquals(child, recovered.binding.agentId)
             assertEquals("", recovered.composer.state.value.text)
-            assertSame(original, view.rootAgent.value, "Parent after child recovery: ${view.status.value}")
+            assertSame(original, view.agent.value, "Parent after child recovery: ${view.status.value}")
             assertTrue(services.runtime.getRunningTurn(child))
             application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
             assertSame(view, application.navigation.value.selectedTab)

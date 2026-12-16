@@ -14,7 +14,7 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -33,7 +33,7 @@ public interface NewSessionAcpClientsPort {
 public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     models: StateFlow<List<ModelInfo>>,
-    sessions: PersistedSessionViewModelRegistry,
+    sessions: AgentTabRegistry,
     scope: CoroutineScope,
     acpClients: NewSessionAcpClientsPort? = null,
 ) : NewSessionViewModelFactory {

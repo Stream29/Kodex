@@ -76,7 +76,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
                 selection?.model == model && selection.serviceTier == ServiceTier.Ultrafast
             }
             val session = app.viewModel.submitTestSession("before local errors")
-            val agent = assertNotNull(session.rootAgent.value)
+            val agent = assertNotNull(session.agent.value)
             suspend fun lines(count: Int): List<String> = withTimeout(15.seconds) {
                 captured.first { it.size >= count }
             }
@@ -135,7 +135,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             local.state.first { it.hooks.size == 1 }
             app.viewModel.dismissPopup(popup) // The single application consumer outlives the editor.
             val session = app.viewModel.submitTestSession("first")
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(session.agent.value)
             suspend fun lines(count: Int): List<String> = withTimeout(15.seconds) {
                 captured.first { it.size >= count }
             }

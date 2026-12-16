@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import kotlin.time.Instant
@@ -73,7 +74,7 @@ public interface ApplicationMenuRenderer {
 public expect fun applicationTabMenuEntries(
     agentId: AgentId,
     title: String,
-    isRoot: Boolean,
+    role: AgentTabRole,
     openReady: Boolean,
     completionStatus: AgentCompletionOutcome?,
     createdAt: String?,

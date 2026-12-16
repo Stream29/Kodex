@@ -248,14 +248,14 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 val loginEffects = async(start = CoroutineStart.UNDISPATCHED) { login.viewModel.effects.firstOrNull() }
                 try {
                     assertFalse(loginEffects.isCompleted)
-                    assertNotNull(tab.rootAgent.value).turnState.first { it != TurnState.NotActive }
+                    assertNotNull(tab.agent.value).turnState.first { it != TurnState.NotActive }
                     vm.shutdown()
                     assertEquals(ComposerLifecycle.Closed, singleton.composer.state.value.lifecycle)
                     assertTrue(singleton.runtimeConfiguration.state.value.closed)
                     assertNull(loginEffects.await(), "Application shutdown closes Login's effect channel.")
                     assertFalse(settings.viewModel.newSession.state.value.active)
                     assertEquals(ApplicationPopupState.Closed, vm.popup.value)
-                    assertNull(tab.rootAgent.value)
+                    assertNull(tab.agent.value)
                     assertFalse(ended.isCompleted, "Frontend shutdown must not Stop the backend model turn.")
                     assertFailsWith<IllegalStateException> { singleton.composer.update("late") }
                 } finally { loginEffects.cancelAndJoin() }

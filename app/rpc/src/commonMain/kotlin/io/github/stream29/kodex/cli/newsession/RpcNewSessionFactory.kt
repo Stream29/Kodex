@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.newsession
 
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.RpcSessionDraft
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
@@ -8,7 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 
 public actual fun DefaultNewSessionViewModelFactory(
     views: RpcSessionViews,
-    sessions: PersistedSessionViewModelRegistry,
+    sessions: AgentTabRegistry,
     global: RpcGlobalSettings,
     scope: CoroutineScope,
     acpClients: NewSessionAcpClientsPort?,

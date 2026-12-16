@@ -31,7 +31,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.cli.rpc.RpcSessionView
+import io.github.stream29.kodex.cli.rpc.RpcAgentTab
 import io.github.stream29.kodex.cli.rpc.SessionViewStatus
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -67,7 +67,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 error("injected submit failure")
             }
         }) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val binding = view.current()
             val revision = agent.composer.update("  keep this draft  ", 5)
             runComposerHostMosaicTest {
@@ -95,7 +95,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(1, submits)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
-                assertSame(agent, session.rootAgent.value)
+                assertSame(agent, view.agent.value)
                 assertEquals(AgentStateSnapshot.Empty, storedState())
             }
         }
@@ -109,7 +109,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 error("injected resume failure")
             }
         }) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val binding = view.current()
             runComposerHostMosaicTest {
                 val focus = FocusRequester()
@@ -128,12 +128,11 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(1, resumes)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
-                assertSame(agent, view.rootAgent.value)
-                assertSame(agent, session.rootAgent.value)
+                assertSame(agent, view.agent.value)
                 assertIs<AgentLifecycleState.Open>(agent.lifecycle.value)
                 assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex) // No retry or compensating append.
                 // The binding is still usable, not merely a transient Ready snapshot.
-                session.rename("usable after failure")
+                view.rename("usable after failure")
                 view.name.first { it == "usable after failure" }
                 assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex)
             }
@@ -163,7 +162,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 }
             }
         }) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val binding = view.current()
             try {
                 binding.submit(listOf(ContentItem.InputText("start")))
@@ -247,7 +246,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 }
             },
         ) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val oldBinding = view.current()
             agent.composer.update("not replayed")
             runComposerHostMosaicTest {
@@ -266,11 +265,11 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(AgentStateSnapshot.UserMessage, storedState())
                 assertEquals(1, fixture.backend.agent.observeHead(view.agentId).first().headIndex)
                 assertSame(oldBinding, view.current())
-                assertSame(agent, session.rootAgent.value)
+                assertSame(agent, view.agent.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
                 assertEquals("not replayed", agent.composer.state.value.text)
-                session.rename("usable after reconnect")
+                view.rename("usable after reconnect")
                 view.name.first { it == "usable after reconnect" }
                 assertEquals(1, submits)
             }
@@ -287,7 +286,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 throw CancellationException("injected command cancellation")
             }
         }) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val binding = view.current()
             agent.composer.update("retained on cancellation")
             runComposerHostMosaicTest {
@@ -305,7 +304,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 val snapshot = awaitSnapshot()
                 assertFalse("Session operation failed." in snapshot, snapshot)
                 assertTrue(failures.value.isEmpty(), "Cancellation must not enter the error outlet.")
-                assertSame(agent, view.rootAgent.value)
+                assertSame(agent, view.agent.value)
                 assertEquals("retained on cancellation", agent.composer.state.value.text)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
@@ -326,7 +325,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 testAnswer()
             },
         ) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             agent.composer.update("accepted work")
             var visible by mutableStateOf(true)
             runComposerHostMosaicTest {
@@ -347,7 +346,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 proceed.complete(Unit)
                 agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                 assertEquals(1, submits)
-                assertSame(agent, session.rootAgent.value)
+                assertSame(agent, view.agent.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
             }
@@ -357,7 +356,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
     test("Agent screen forwards the displayed history generation index and actual child") {
         val text = "exact displayed history target"
         composerHost(seedUserMessage = text) {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val index = 1
             agent.history.historyItems.first { it.size > 0 && agent.history.contains(it.generation, index) }
             agent.coreSync.first { canEditHistory(it, agent.turnState.value) }
@@ -396,7 +395,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
 
     test("Agent screen drops the reverted row and rejects an action with the old RevertClock") {
         composerHost(seedUserMessage = "discarded history row") {
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             val previous = agent.head.value
             runComposerHostMosaicTest {
                 val focus = FocusRequester()
@@ -464,9 +463,8 @@ private suspend fun TestMosaic<String>.snapshotMatching(predicate: (String) -> B
 
 private class ComposerHostFixture(
     val fixture: FakeRpcFrontendFixture,
-    val view: RpcSessionView,
+    val view: RpcAgentTab,
 ) {
-    val session get() = view
     val failures get() = fixture.failures
 
     suspend fun storedState(): AgentStateSnapshot {
@@ -512,7 +510,7 @@ private suspend fun composerHost(
             },
         )
         try {
-            val view = seededIndex?.let { fixture.views.open(it) } ?: fixture.create() as RpcSessionView
+            val view = seededIndex?.let { fixture.views.open(it) } ?: fixture.create() as RpcAgentTab
             ComposerHostFixture(fixture, view).block()
         } finally {
             fixture.closeAndJoin()

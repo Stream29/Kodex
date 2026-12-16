@@ -77,11 +77,11 @@ val revertAndEditTest by testSuite {
             val session = fixture.rpc.views.open(checkNotNull(seededRootAgentId))
             val other = fixture.persistedSession("other")
             val binding = session.current()
-            val seededHead = withContext(Dispatchers.Default) { fixture.rpc.agentBusiness.getHead(session.agentId) }
+            val seededHead = withContext(Dispatchers.Default) { fixture.rpc.agentBusiness.observeHead(session.agentId).first() }
             val userIndex = seededHead.headIndex
             assertEquals(1, userIndex)
-            val agent = requireNotNull(session.rootAgent.value)
-            val otherAgent = requireNotNull(other.rootAgent.value)
+            val agent = requireNotNull(session.agent.value)
+            val otherAgent = requireNotNull(other.agent.value)
             agent.composer.update("replace this draft", 0)
             otherAgent.composer.update("other draft", 3)
             val generation = withContext(Dispatchers.Default) {
@@ -110,7 +110,7 @@ val revertAndEditTest by testSuite {
     test("frontend waits for success and leaves draft unchanged on failure") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
-            val real = requireNotNull(fixture.persistedSession("Draft owner").rootAgent.value)
+            val real = requireNotNull(fixture.persistedSession("Draft owner").agent.value)
             real.composer.update("existing draft", 4)
             val original = real.composer.state.value
             val started = CompletableDeferred<Unit>()

@@ -7,7 +7,7 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -40,7 +40,7 @@ private class RootFrame(
 @Composable
 @Suppress("UNUSED_PARAMETER")
 public actual fun collectSessionGroupFocus(viewModel: ApplicationViewModel, frame: ApplicationFrame): SessionGroupFocus? {
-    val rootAgentId = frame.navigation.selectedRootAgentId ?: return null
+    val rootAgentId = frame.tabs.tabs.firstOrNull { it.selected }?.rootAgentId ?: return null
     val group = frame.tabs.tabs.firstOrNull { it.target.agentId == rootAgentId }?.agent?.let {
         it.settings.collectAsState().value.cwd.let { cwd -> SessionGroupKey(cwd.environmentId, cwd.path) }
     }
@@ -87,7 +87,8 @@ public actual fun rememberApplicationIndexNavigation(
     val scope = rememberCoroutineScope()
     val tab = frame.navigation.selectedTab ?: return null
     val agent = frame.selectedAgent ?: return null
-    val parentId = frame.navigation.parentAgentIds[tab.agentId]
+    val role = frame.tabs.tabs.firstOrNull { it.target === tab }?.role ?: return null
+    val parentId = (role as? AgentTabRole.Subagent)?.parentId
     val parent = frame.tabs.tabs.firstOrNull { it.target.agentId == parentId }
     val parentBinding = parent?.agent
     val completion = if (parent != null && parentBinding != null) key(
@@ -97,12 +98,14 @@ public actual fun rememberApplicationIndexNavigation(
         remember { parent.target.observeCompletionAnchor(tab.agentId) }.collectAsState(initial = false)
     } else null
     val report = rememberUpdatedState(onOperationFailure)
-    return remember(viewModel, ApplicationChildKey(tab), ApplicationChildKey(agent), parentId,
+    return remember(viewModel, ApplicationChildKey(tab), ApplicationChildKey(agent), role,
         ApplicationChildKey(parent?.target), ApplicationChildKey(parentBinding), completion,
     ) {
         fun command(block: suspend (AgentPageActionTarget) -> Unit) {
             val selection = viewModel.navigation.value
-            val source = AgentPageActionTarget(tab, agent) { viewModel.navigation.value === selection }
+            val source = AgentPageActionTarget(tab, agent) {
+                viewModel.navigation.value === selection && tab.role.value == role && tab.agent.value === agent
+            }
             if (selection.selectedTab !== tab || tab.agent.value !== agent || !source.isCurrent()) return
             scope.launch {
                 try { block(source) }
@@ -129,7 +132,7 @@ public actual fun rememberApplicationIndexNavigation(
             hasCompletionAnchor = {
                 val selection = viewModel.navigation.value
                 completion?.value == true && selection.selectedTab === tab && tab.agent.value === agent &&
-                    selection.parentAgentIds[tab.agentId] == parentId &&
+                    tab.role.value == role &&
                     parent != null && parent.target.agent.value === parentBinding &&
                     selection.builtInTabs.any { it === parent.target }
             },
@@ -180,8 +183,16 @@ public actual fun rememberApplicationRootActions(
             override fun browseWorkingDirectory(owner: ExecutionSettingsEditor) = command {
                 viewModel.openWorkingDirectoryPopup(owner)
             }
-            override fun openSettings(target: PersistedSessionViewModel?) = command {
-                viewModel.openSettingsPopup(target, if (target == null) SettingsPage.NewSession else SettingsPage.CurrentSession)
+            override fun openSettings(target: AgentTabViewModel?) {
+                if (target == null) return command { viewModel.openSettingsPopup(null, SettingsPage.NewSession) }
+                if (target.role.value != AgentTabRole.Root) return
+                val binding = target.agent.value ?: return
+                command {
+                    if (target.role.value == AgentTabRole.Root && target.agent.value === binding &&
+                        target.lifecycle.value == PersistedSessionLifecycleState.Open &&
+                        binding.lifecycle.value == io.github.stream29.kodex.app.agent.contract.AgentLifecycleState.Open
+                    ) viewModel.openSettingsPopup(target, SettingsPage.CurrentSession)
+                }
             }
             override fun browseAgentWorkingDirectory(target: AgentPageActionTarget) = command {
                 viewModel.openAgentWorkingDirectoryPopup(target)

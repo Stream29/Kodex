@@ -2,18 +2,11 @@ package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 
 /** One locally owned tab. Each opening has its own handle, even when reopening the same ID. */
 public sealed interface ApplicationTab {
     public class BuiltInAgent(public val tab: AgentTabViewModel) : ApplicationTab
-}
-
-/** Immutable ancestry supplied by the tab registry for directly opened subagents. */
-public interface SubagentTabAncestry {
-    public val parentAgentId: AgentId?
-    public val rootAgentId: AgentId?
-    public val parentName: String?
 }
 
 public sealed interface ApplicationTabSelection {
@@ -25,7 +18,7 @@ public sealed interface ApplicationTabSelection {
  * Atomic persisted tab order and union selection; an empty registry is valid.
  *
  * The ordered handles and selection are published atomically. The only delegation
- * metadata retained here is the direct return links learned from creation rows or the Subagents sidebar,
+ * metadata retained here is the direct return links learned from roles, creation rows or the Subagents sidebar,
  * including closed ancestors reachable from an open child.
  * Child mutable state stays in each tab's ViewModel.
  *
@@ -60,22 +53,16 @@ public data class ApplicationNavigationState(
         get() = (selectedApplicationTab as? ApplicationTab.BuiltInAgent)?.tab
 
     /** Session management is available only on a root Agent's Session handle. */
-    public val selectedSession: PersistedSessionViewModel?
-        get() = selectedTab as? PersistedSessionViewModel
+    public val selectedSession: AgentTabViewModel?
+        get() = selectedTab?.takeIf { it.role.value == AgentTabRole.Root }
 
-    /** Resolves a selected Agent's session through its direct parent chain. */
+    /** Unknown until the selected handle's role resolves. */
     public val selectedRootAgentId: AgentId?
         get() = selectedTab?.let(::rootAgentIdOf)
 
-    public fun rootAgentIdOf(tab: AgentTabViewModel): AgentId? {
-        var current = tab.agentId
-        val visited = mutableSetOf<AgentId>()
-        while (visited.add(current)) {
-            val handle = if (current == tab.agentId) tab else builtInTabs.firstOrNull { it.agentId == current }
-            if (handle is SubagentTabAncestry) handle.rootAgentId?.let { return it }
-            if (handle is PersistedSessionViewModel) return handle.rootAgentId
-            current = parentAgentIds[current] ?: return current
-        }
-        return null
+    public fun rootAgentIdOf(tab: AgentTabViewModel): AgentId? = when (val role = tab.role.value) {
+        AgentTabRole.Resolving -> null
+        AgentTabRole.Root -> tab.agentId
+        is AgentTabRole.Subagent -> role.rootId
     }
 }

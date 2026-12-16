@@ -11,7 +11,7 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import kotlinx.coroutines.CoroutineScope
@@ -30,7 +30,7 @@ import kotlinx.coroutines.flow.emptyFlow
  * Pass the frontend's existing [toastHost] to share notifications with the host.
  */
 public expect fun createApplicationViewModel(
-    sessions: PersistedSessionViewModelRegistry,
+    sessions: AgentTabRegistry,
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,
@@ -49,7 +49,7 @@ public expect fun createApplicationViewModel(
  * Multi-environment overload passing `(initialDirectory, environmentId)` when opening a directory picker.
  */
 public expect fun createApplicationViewModel(
-    sessions: PersistedSessionViewModelRegistry,
+    sessions: AgentTabRegistry,
     newSessionFactory: NewSessionViewModelFactory,
     settingsFactory: SettingsViewModelFactory,
     loginFactory: OpenAiLoginViewModelFactory,

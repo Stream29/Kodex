@@ -15,8 +15,8 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.cli.app.FrontendApplicationServices
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -91,7 +91,7 @@ public class RpcFrontendFixture internal constructor(
     public val services: FixtureBusinessServices,
     public val views: RpcSessionViews,
     public val global: RpcGlobalSettings,
-    public val sessions: PersistedSessionViewModelRegistry,
+    public val sessions: AgentTabRegistry,
     public val drafts: DefaultNewSessionViewModelFactory,
     public val models: StateFlow<List<ModelInfo>>,
     public val failures: StateFlow<List<Throwable>>,
@@ -99,7 +99,7 @@ public class RpcFrontendFixture internal constructor(
 ) : CoroutineScope {
     internal lateinit var completion: Deferred<Unit>
 
-    public suspend fun create(name: String = "Test Session"): PersistedSessionViewModel {
+    public suspend fun create(name: String = "Test Session"): AgentTabViewModel {
         val spawned = services.global.spawnSession(
             SessionSpawnRequest(cwd = AgentCwd(TestDaemonId, root.toString())),
         ) as SessionSpawnResult.Created

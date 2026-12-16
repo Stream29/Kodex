@@ -115,7 +115,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         test("terminal output dialog follows, pages, and returns to the original menu at ${columns}x$rows") {
             val fixture = startRpcFrontendFixture(this)
             try {
-                val real = requireNotNull(fixture.create().rootAgent.value)
+                val real = requireNotNull(fixture.create().agent.value)
                 val session = TestTerminal(7, "long test command " + "argument ".repeat(15), "读取输出 🧪")
                 session.output.value = (1..64).joinToString("") { "sample $it 界界 ${"cell".repeat(13)}\n" }.encodeToByteArray()
                 val registry = MutableStateFlow(terminalMap(session))
@@ -194,7 +194,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
     test("primary clicking a terminal session row opens read-only output directly without closing") {
         val fixture = startRpcFrontendFixture(this)
         try {
-            val real = requireNotNull(fixture.create().rootAgent.value)
+            val real = requireNotNull(fixture.create().agent.value)
             val session = TestTerminal(9, "echo direct", "Direct inspector")
             session.output.value = "tui direct output\n".encodeToByteArray()
             val registry = MutableStateFlow(terminalMap(session))
@@ -992,7 +992,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
     test("two sidebars group Running and Recent without losing terminal refs") {
         val fixture = startRpcFrontendFixture(this)
         try {
-            val real = requireNotNull(fixture.create().rootAgent.value)
+            val real = requireNotNull(fixture.create().agent.value)
             val first = TestTerminal(1, "raw first", "first")
             val second = TestTerminal(2, "raw second", "second")
             val retained = TestTerminal(3, "raw retained", "retained").apply { lifecycle.value = TerminalLifecycle.Killed }

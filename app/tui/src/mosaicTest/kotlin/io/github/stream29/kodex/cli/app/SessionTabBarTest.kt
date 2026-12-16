@@ -72,8 +72,7 @@ val sessionTabBarTest by testSuite {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val selected = fixture.persistedSession("First")
-            val second = fixture.persistedSession("Second")
-            val inactive = object : AgentTabViewModel by second {}
+            val inactive = fixture.persistedSession("Second")
 
             runMosaicTest(snapshotStrategy = ansi16Snapshots) {
                 val snapshot = setContentAndSnapshot {

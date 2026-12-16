@@ -8,8 +8,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
@@ -63,11 +63,11 @@ public expect class FakeRpcFrontendFixture : CoroutineScope {
     public val sessionBusiness: StatelessSessionBusiness
     public val views: RpcSessionViews
     public val global: RpcGlobalSettings
-    public val sessions: PersistedSessionViewModelRegistry
+    public val sessions: AgentTabRegistry
     public val drafts: DefaultNewSessionViewModelFactory
     public val models: StateFlow<List<ModelInfo>>
     public val failures: StateFlow<List<Throwable>>
-    public suspend fun create(name: String = "Test Session"): PersistedSessionViewModel
+    public suspend fun create(name: String = "Test Session"): AgentTabViewModel
     public fun draft(): NewSessionViewModel
     public suspend fun closeAndJoin()
 }

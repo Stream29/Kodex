@@ -4,14 +4,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 
 @Composable
 internal fun BoxScope.SessionTabContextMenuPopup(
-    target: PersistedSessionViewModel, anchor: TuiPopupAnchor, clickPosition: IntOffset?,
-    onDismiss: () -> Unit, onClose: () -> Unit, onArchiveAndClose: (PersistedSessionViewModel) -> Unit,
+    target: AgentTabViewModel, anchor: TuiPopupAnchor, clickPosition: IntOffset?,
+    onDismiss: () -> Unit, onClose: () -> Unit, onArchiveAndClose: (AgentTabViewModel) -> Unit,
     onRename: () -> Unit, onDelete: () -> Unit,
     onSetArchived: (Boolean) -> Unit = {},
     statusLabels: List<String> = emptyList(),
@@ -21,7 +21,7 @@ internal fun BoxScope.SessionTabContextMenuPopup(
     renderer.Tab(
         MosaicSessionTabMenuPlacement(anchor, clickPosition),
         applicationTabMenuEntries(
-            agentId = target.rootAgentId, title = target.name.value, isRoot = true, openReady = true,
+            agentId = target.agentId, title = target.name.value, role = target.role.value, openReady = true,
             completionStatus = null, createdAt = createdAt, updatedAt = updatedAt,
             deleteEnabled = true, onCopyText = null, onRename = onRename, onClose = onClose,
             onReopen = {}, onDelete = onDelete,

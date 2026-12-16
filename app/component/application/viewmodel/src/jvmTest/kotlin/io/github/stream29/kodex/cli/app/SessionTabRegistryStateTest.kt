@@ -5,16 +5,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import kotlin.test.*
 
 val sessionTabRegistryStateTest by testSuite {
     test("an open grandchild retains root identity without either ancestor tab") {
         withOpenedFixtureGrandchild { vm, root, grandchild ->
-            assertEquals(root.rootAgentId, vm.navigation.value.selectedRootAgentId)
+            assertEquals(root.agentId, vm.navigation.value.selectedRootAgentId)
             assertTrue(vm.closeTab(root))
             assertEquals(listOf(grandchild), vm.navigation.value.builtInTabs)
-            assertEquals(root.rootAgentId, vm.navigation.value.selectedRootAgentId)
+            assertEquals(root.agentId, vm.navigation.value.selectedRootAgentId)
             assertEquals(grandchild.parentAgentId, vm.navigation.value.parentAgentIds[grandchild.agentId])
         }
     }
@@ -88,9 +88,9 @@ val sessionTabRegistryStateTest by testSuite {
 }
 
 private class EqualityEqualSession(
-    delegate: PersistedSessionViewModel,
+    delegate: AgentTabViewModel,
     override val agentId: AgentId,
-) : PersistedSessionViewModel by delegate {
+) : AgentTabViewModel by delegate {
     override fun equals(other: Any?): Boolean = other is EqualityEqualSession
     override fun hashCode(): Int = 0
 }

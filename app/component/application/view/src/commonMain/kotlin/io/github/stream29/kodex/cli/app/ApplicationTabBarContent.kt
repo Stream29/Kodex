@@ -2,11 +2,11 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 import kotlinx.coroutines.CancellationException
@@ -20,13 +20,19 @@ internal fun collectSessionTabRenderStates(
         key(ApplicationChildKey(target)) {
             val name = target.name.collectAsState().value
             val agent = target.agent.collectAsState().value
-            val running = agent?.let {
-                key(ApplicationChildKey(it)) { it.turnState.collectAsState().value != TurnState.NotActive }
-            } ?: false
-            add(SessionTabRenderState(target, index == selectedIndex, name, running, agent))
+            val role = target.role.collectAsState().value
+            val running = target.running.collectAsState().value
+            add(SessionTabRenderState(target, index == selectedIndex, name, running, agent, role))
         }
     }
 }
+
+internal val SessionTabRenderState.rootAgentId: AgentId?
+    get() = when (val current = role) {
+        AgentTabRole.Resolving -> null
+        AgentTabRole.Root -> target.agentId
+        is AgentTabRole.Subagent -> current.rootId
+    }
 
 public actual fun <T : Any> retainApplicationHistoryWidgetStates(
     states: MutableList<Pair<AgentHistoryViewModel, T>>, histories: List<AgentHistoryViewModel>,
@@ -57,7 +63,7 @@ public actual fun collectApplicationTabBar(navigation: ApplicationNavigationStat
     val selected = (navigation.selection as? io.github.stream29.kodex.app.application.contract.ApplicationTabSelection.SelectedTab)?.index
     val state = SessionTabBarState(presentations, selected?.let { presentations[it].identity })
     val runningRoots = tabs.mapNotNullTo(mutableSetOf()) {
-        if (it.running) navigation.rootAgentIdOf(it.target) else null
+        if (it.running) it.rootAgentId else null
     }
     return ApplicationTabProjection(tabs, state, runningRoots, identities)
 }

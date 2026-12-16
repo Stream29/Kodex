@@ -27,7 +27,7 @@ val offscreenWorkspaceAdmissionTest by testSuite {
     test("Session Config guards browse during core reconnect and immediately uses the new committed workspace on recovery") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("workspace-admission", runtime, owner)
-            val session = object : NavigationSession(71, "Workspace admission", agent) {
+            val session = object : NavigationAgentTab(71, "Workspace admission", agent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
             val browsedWorkspaces = mutableListOf<AgentCwd>()

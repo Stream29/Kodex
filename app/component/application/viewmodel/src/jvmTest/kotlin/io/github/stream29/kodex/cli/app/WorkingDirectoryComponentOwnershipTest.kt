@@ -12,7 +12,7 @@ val workingDirectoryComponentOwnershipTest by testSuite {
         applicationFixture { app, home ->
             val application = app.viewModel
             val session = application.submitTestSession()
-            val agent = assertNotNull(session.rootAgent.value)
+            val agent = assertNotNull(session.agent.value)
             val popup = application.openWorkingDirectoryPopup(agent)
             application.openNewSession()
             val other = application.newSession

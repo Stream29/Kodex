@@ -10,7 +10,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -73,7 +73,7 @@ public class FrontendApplicationContext internal constructor(
 
 /** Domain registrations are assembled by the host; the application lends them only to their consumers. */
 public class FrontendApplicationBinding(
-    public val sessions: PersistedSessionViewModelRegistry,
+    public val sessions: AgentTabRegistry,
     public val sessionGroups: ApplicationSessionCatalog,
     public val newSession: NewSessionViewModelFactory,
     public val settings: (root: () -> ApplicationViewModel) -> SettingsViewModelFactory,

@@ -5,7 +5,7 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.history.AgentHistoryViewState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,12 +20,12 @@ val historyRenderStateTest by testSuite {
         try {
             val selected = fixture.persistedSession("Selected")
             val hidden = fixture.persistedSession("Hidden")
-            val hiddenAgent = MutableStateFlow(hidden.rootAgent.value)
-            val hiddenTab = object : PersistedSessionViewModel by hidden {
-                override val rootAgent = hiddenAgent
+            val hiddenAgent = MutableStateFlow(hidden.agent.value)
+            val hiddenTab = object : AgentTabViewModel by hidden {
+                override val agent = hiddenAgent
             }
-            val selectedHistory = requireNotNull(selected.rootAgent.value).history
-            val hiddenHistory = requireNotNull(hidden.rootAgent.value).history
+            val selectedHistory = requireNotNull(selected.agent.value).history
+            val hiddenHistory = requireNotNull(hidden.agent.value).history
             var retained: MutableList<Pair<AgentHistoryViewModel, AgentHistoryViewState>>? = null
             runMosaicTest {
                 setContentAndSnapshot {
@@ -35,13 +35,13 @@ val historyRenderStateTest by testSuite {
                                 target = selected,
                                 selected = true,
                                 sessionName = selected.name.collectAsState().value,
-                                agent = selected.rootAgent.collectAsState().value,
+                                agent = selected.agent.collectAsState().value,
                             ),
                             SessionTabRenderState(
                                 target = hiddenTab,
                                 selected = false,
                                 sessionName = hiddenTab.name.collectAsState().value,
-                                agent = hiddenTab.rootAgent.collectAsState().value,
+                                agent = hiddenTab.agent.collectAsState().value,
                             ),
                         )
                         val states = rememberHistoryRenderStates(tabs)
@@ -67,7 +67,7 @@ val historyRenderStateTest by testSuite {
     test("tab renderer state follows exact History ownership, not equality or storage identity") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
-            val history = requireNotNull(fixture.persistedSession("History").rootAgent.value).history
+            val history = requireNotNull(fixture.persistedSession("History").agent.value).history
             // An equal-valued implementation must never acquire another owner's widget state.
             val first = EqualHistoryOwner(history)
             val second = EqualHistoryOwner(history)

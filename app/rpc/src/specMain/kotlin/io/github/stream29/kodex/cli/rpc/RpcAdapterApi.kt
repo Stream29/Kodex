@@ -11,6 +11,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
@@ -26,11 +27,12 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewM
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
@@ -161,16 +163,17 @@ public sealed interface SessionViewStatus {
 }
 
 /**
- * One view/heartbeat per opened tab index; a directory lookup does not create a view.
- * [reportUnhandledError] is the application-owned local error outlet, retained across rebinding.
- * Backend-reported run failures and cancellation never enter it.
+ * All open paths share the same tab until release. Dormant tabs have no subscriptions.
  */
-public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoCloseable {
+public expect class RpcSessionViews : AgentTabRegistry, AutoCloseable {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
-    override suspend fun open(rootAgentId: AgentId): RpcSessionView
-    override suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+    override suspend fun open(rootAgentId: AgentId): RpcAgentTab
+    override suspend fun openAgent(agentId: AgentId): RpcAgentTab
+    override suspend fun openImmediate(agentId: AgentId): RpcAgentTab
+    override suspend fun dormant(agentId: AgentId): RpcAgentTab
+    override suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel>
     override suspend fun releaseAgent(target: AgentTabViewModel): Unit
-    public suspend fun release(view: RpcSessionView): Unit
+    public suspend fun release(view: RpcAgentTab): Unit
 
     /** Also cancels a tab that is still initializing and has not returned a view to its caller. */
     override suspend fun release(rootAgentId: AgentId): Unit
@@ -178,7 +181,7 @@ public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoClo
     override suspend fun unarchiveSession(rootAgentId: AgentId): Unit
     override suspend fun reopenAgent(agentId: AgentId): Unit
     override suspend fun completeAgent(
-        agentId: AgentId, outcome: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome,
+        agentId: AgentId, outcome: AgentCompletionOutcome,
     ): Unit
     override suspend fun delete(rootAgentId: AgentId): Boolean
     override suspend fun shutdown(): Unit
@@ -191,13 +194,14 @@ public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoClo
  * The coordinator outlives an individual subscription binding, not the frontend owner.
  * Recovery only repeats activation/reads; no failed or unacknowledged command is replayed.
  */
-public expect class RpcSessionView : PersistedSessionViewModel {
+public expect class RpcAgentTab : AgentTabViewModel {
     override val agentId: AgentId
     public val binding: StateFlow<RpcSessionBinding?>
     public val status: StateFlow<SessionViewStatus>
     /** Sole binding-owned Agent; recovery replaces it rather than wrapping the previous owner. */
-    override val rootAgent: StateFlow<AgentViewModel?>
     override val agent: StateFlow<AgentViewModel?>
+    override val role: StateFlow<AgentTabRole>
+    override val running: StateFlow<Boolean>
     override val settings: StateFlow<KodexAgentSettings>
     override val models: StateFlow<List<ModelInfo>>
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
@@ -205,9 +209,16 @@ public expect class RpcSessionView : PersistedSessionViewModel {
     override val name: StateFlow<String>
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
     override val sessionLifecycle: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle?>
+    override val completionStatus: StateFlow<AgentCompletionOutcome?>
     override val hasError: StateFlow<Boolean>
     override val parentNameFlow: StateFlow<String?>
 
+    override fun setActive(active: Boolean): Unit
+    override fun retry(): Unit
+    override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean>
+    override suspend fun locateChildEvent(
+        source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
+    ): Unit
     public fun current(): RpcSessionBinding
     override suspend fun readCreatedAt(): Instant?
     override suspend fun readUpdatedAt(): Instant?
@@ -286,7 +297,7 @@ public expect class RpcSessionDraft(
 
 /** A popup targets this exact binding; reactivation cannot silently retarget an old editor. */
 public expect class RpcSessionSettingsSource(
-    view: RpcSessionView,
+    view: RpcAgentTab,
     scope: CoroutineScope,
 ) : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>

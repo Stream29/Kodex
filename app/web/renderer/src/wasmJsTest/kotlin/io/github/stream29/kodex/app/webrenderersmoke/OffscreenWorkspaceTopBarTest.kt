@@ -22,7 +22,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.*
@@ -166,12 +165,12 @@ val offscreenWorkspaceTopBarTest by testSuite {
         runtimeScene { _, runtime, owner ->
             val fixture = RootSettingsFixture(owner)
             val agent = pageAgent("builtin draft", runtime, owner)
-            val builtIn = object : NavigationSession(71, "Built-in", agent) {
+            val builtIn = object : NavigationAgentTab(71, "Built-in", agent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
             val secondAgent = pageAgent("second draft", runtime, owner)
             secondAgent.composer.update("unsent second draft", "unsent second draft".length)
-            val second = object : NavigationSession(73, "Second session", secondAgent) {
+            val second = object : NavigationAgentTab(73, "Second session", secondAgent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
             val spare = loadingTopBarSession(72, "Spare Agent")
@@ -300,16 +299,16 @@ val offscreenWorkspaceTopBarTest by testSuite {
     } }
 }
 
-private fun loadingTopBarSession(id: Int, label: String) = object : NavigationSession(id, label, NavigationAgent()) {
+private fun loadingTopBarSession(id: Int, label: String) = object : NavigationAgentTab(id, label, NavigationAgent()) {
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-}.also { it.rootAgent.value = null }
+}.also { it.agent.value = null }
 
 private class TopBarApplication(
-    tabs: List<NavigationSession>,
+    tabs: List<NavigationAgentTab>,
     private val settings: RootSettingsFixture? = null,
 ) : NavigationApplication(tabs) {
     override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-    val openings = mutableListOf<Pair<PersistedSessionViewModel?, SettingsPage>>()
+    val openings = mutableListOf<Pair<AgentTabViewModel?, SettingsPage>>()
     val closed = mutableListOf<Any>()
 
     init {
@@ -319,14 +318,14 @@ private class TopBarApplication(
         )
     }
 
-    override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
+    override suspend fun openSettingsPopup(target: AgentTabViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
         openings += target to initialPage
         val root = checkNotNull(settings).root
         root.selectPage(initialPage)
         return ApplicationPopupState.Settings(target, root).also { popup.value = it }
     }
     override suspend fun openAgentSettingsPopup(target: AgentPageActionTarget): ApplicationPopupState.Settings =
-        openSettingsPopup(target.tab as PersistedSessionViewModel, SettingsPage.CurrentSession)
+        openSettingsPopup(target.tab, SettingsPage.CurrentSession)
 
     override fun dismissPopup(expected: ApplicationPopupState.Open) =
         popup.compareAndSet(expected, ApplicationPopupState.Closed)

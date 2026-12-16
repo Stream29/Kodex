@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.test.*
 import kotlin.time.Duration
@@ -28,7 +29,7 @@ val applicationMenuContentTest by testSuite {
                     val entries = applicationTabMenuEntries(
                         agentId = AgentId(42),
                         title = "Build",
-                        isRoot = true,
+                        role = AgentTabRole.Root,
                         openReady = ready,
                         completionStatus = null,
                         createdAt = "created",
@@ -104,7 +105,7 @@ val applicationMenuContentTest by testSuite {
                 val entries = applicationTabMenuEntries(
                     agentId = AgentId(77),
                     title = "Worker",
-                    isRoot = false,
+                    role = AgentTabRole.Subagent(parentId = AgentId(42), rootId = AgentId(42)),
                     openReady = ready,
                     completionStatus = outcome,
                     createdAt = "created",

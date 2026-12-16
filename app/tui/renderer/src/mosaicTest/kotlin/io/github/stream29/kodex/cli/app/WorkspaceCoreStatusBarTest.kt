@@ -22,7 +22,7 @@ val workspaceCoreStatusBarTest by testSuite(compartment = { TestCompartment.Real
     test("workspace retains its label during reconnect, blocks Browse, and immediately restores Browse at Ready") {
         val fixture = startFakeRpcFrontendFixture(this)
         try {
-            val real = requireNotNull(fixture.create().rootAgent.value)
+            val real = requireNotNull(fixture.create().agent.value)
             val agent = object : AgentViewModel by real {
                 override val coreSync = MutableStateFlow(AgentCoreSyncState.Reconnecting)
             }

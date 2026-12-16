@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.cli.history.HistorySubagentNavigation
@@ -49,7 +48,7 @@ public interface ApplicationRootActions {
     public fun openNewSession()
     public fun browseWorkingDirectory(owner: ExecutionSettingsEditor): Unit
     /** Opens Current Session for a captured target, or New Session for the singleton draft. */
-    public fun openSettings(target: PersistedSessionViewModel?): Unit
+    public fun openSettings(target: AgentTabViewModel?): Unit
     public fun browseAgentWorkingDirectory(target: AgentPageActionTarget): Unit
     public fun openAgentSettings(target: AgentPageActionTarget): Unit
 }

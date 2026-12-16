@@ -20,6 +20,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -27,6 +28,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
@@ -231,13 +233,18 @@ private fun loadingRoot(
     app: ApplicationViewModel,
     catalog: SessionGroupsViewModel? = app.sessionCatalog,
 ): ApplicationViewModel {
-    val tab = object : AgentTabViewModel {
+    val tab = object : AgentTabViewModel, ExecutionSettingsEditor by app.newSession {
         override val agentId = AgentId(1)
+        override val role = MutableStateFlow<AgentTabRole>(AgentTabRole.Resolving)
+        override val running = MutableStateFlow(false)
+        override val settings: Nothing get() = error("No settings on an unresolved tab")
         override val name = MutableStateFlow("Loading fixture")
         override val agent = MutableStateFlow<AgentViewModel?>(null)
         override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(
             PersistedSessionLifecycleState.Failed(LoadingLabel),
         )
+        override suspend fun rename(name: String): Nothing = error("Cannot rename an unresolved tab")
+        override suspend fun shutdown() = Unit
         override fun close() = Unit
     }
     return object : ApplicationViewModel by app {

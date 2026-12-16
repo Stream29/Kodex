@@ -54,12 +54,12 @@ val offscreenNewSessionTest by testSuite {
             val builtIn = "desktop-id"
             val remote = "laptop-id"
             val location = MutableStateFlow(AgentCwd(builtIn, "/project"))
-            val builtInResult = object : NavigationSession(42, "Created locally", NavigationAgent()) {
+            val builtInResult = object : NavigationAgentTab(42, "Created locally", NavigationAgent()) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-            }.also { it.rootAgent.value = null }
-            val acpResult = object : NavigationSession(43, "Created via ACP", NavigationAgent()) {
+            }.also { it.agent.value = null }
+            val acpResult = object : NavigationAgentTab(43, "Created via ACP", NavigationAgent()) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-            }.also { it.rootAgent.value = null }
+            }.also { it.agent.value = null }
             val commits = mutableListOf<AgentCwd>()
             val nativePrompts = mutableListOf<String>()
             val acpSubmissions = mutableListOf<Triple<String, Map<String, String>, String>>()
@@ -80,13 +80,16 @@ val offscreenNewSessionTest by testSuite {
                     return existing.copy(cachedConfigOptions = probed).also { acpClients[clientConfigId] = it }
                 }
             }
-            val registry = object : PersistedSessionViewModelRegistry {
-                override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel = when (rootAgentId) {
+            val registry = object : AgentTabRegistry {
+                override suspend fun open(rootAgentId: AgentId): AgentTabViewModel = when (rootAgentId) {
                     builtInResult.agentId -> builtInResult
                     acpResult.agentId -> acpResult
                     else -> error("Unexpected agentId $rootAgentId")
                 }
                 override suspend fun openAgent(agentId: AgentId): Nothing = error("Unexpected openAgent")
+                override suspend fun openImmediate(agentId: AgentId): AgentTabViewModel = open(agentId)
+                override suspend fun dormant(agentId: AgentId): Nothing = error("Unexpected dormant")
+                override suspend fun refreshDormant(tabs: List<AgentTabViewModel>): Nothing = error("Unexpected refreshDormant")
                 override suspend fun releaseAgent(target: AgentTabViewModel) = error("Unexpected releaseAgent")
                 override suspend fun release(rootAgentId: AgentId) = error("Unexpected release")
                 override suspend fun archiveSession(rootAgentId: AgentId) = error("Unexpected archiveSession")
@@ -190,7 +193,7 @@ val offscreenNewSessionTest by testSuite {
                     )
                     return ApplicationPopupState.WorkingDirectory(picker).also { popup.value = it }
                 }
-                override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
+                override suspend fun openSettingsPopup(target: AgentTabViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
                     assertNull(target)
                     return ApplicationPopupState.Settings(null, settings.root).also { popup.value = it }
                 }

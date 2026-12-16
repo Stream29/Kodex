@@ -45,22 +45,23 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(0, first.submissions)
         }
     }
-    test("duplicate admission rejects before the application mutex and revalidates a queued revision") {
+    test("duplicate admission rejects while the draft still has to revalidate the accepted revision") {
         withCommandApplication {
-            val blocker = blockCommands()
+            val gate = commandGate()
+            first.beforeSubmit = gate::wait
             val old = input("old")
             val accepted = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(old) }
-            assertFalse(accepted.isCompleted)
+            gate.entered.await()
             val next = input("newer draft")
             assertNull(application.submitNewSession(next), "A new revision cannot queue behind an accepted submission.")
-            assertEquals(0, first.submissions)
-            blocker.proceed()
+            assertEquals(1, first.submissions)
+            gate.proceed.complete(Unit)
             assertNull(accepted.await(), "Mutation must reject the now-stale revision.")
-            assertEquals(0, first.submissions)
+            assertTrue(backend.services.global.readFixtureSessions().isEmpty())
             assertTrue(application.navigation.value.tabs.isEmpty())
             assertEquals("newer draft", first.composer.state.value.text)
             assertNotNull(application.submitNewSession(next))
-            assertEquals(1, first.submissions)
+            assertEquals(2, first.submissions)
         }
     }
     test("in-flight duplicates create once then a second valid draft creates another Session") {
@@ -159,14 +160,15 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(reports.value.isEmpty())
         }
     }
-    test("accepted submission survives renderer cancellation even while queued for the mutex") {
+    test("accepted submission survives renderer cancellation during local tab opening") {
         withCommandApplication {
-            val blocker = blockCommands()
-            val revision = input("queued accepted input")
+            val gate = commandGate()
+            beforeOpen = gate::wait
+            val revision = input("accepted input")
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(revision) }
-            assertFalse(renderer.isCompleted)
+            gate.entered.await()
             renderer.cancelAndJoin()
-            blocker.proceed()
+            gate.proceed.complete(Unit)
             application.navigation.first { it.tabs.size == 1 }
             assertEquals(1, first.submissions)
             assertEquals("", first.composer.state.value.text)
@@ -310,8 +312,8 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val other = openPersisted()
             target.rename("same-name")
             other.rename("same-name")
-            val foreign = object : PersistedSessionViewModel by target {
-                override fun equals(other: Any?): Boolean = other is PersistedSessionViewModel
+            val foreign = object : AgentTabViewModel by target {
+                override fun equals(other: Any?): Boolean = other is AgentTabViewModel
                 override fun hashCode(): Int = 0
             }
             assertTrue(foreign == target)
@@ -337,7 +339,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
     test("removed Session and its captured Agent cannot open cwd pickers") {
         withCommandApplication {
             val target = openPersisted()
-            val agent = assertNotNull(target.rootAgent.value)
+            val agent = assertNotNull(target.agent.value)
             application.closeTab(target)
             assertFailsWith<IllegalArgumentException> { application.openWorkingDirectoryPopup(target) }
             assertFailsWith<IllegalArgumentException> { application.openWorkingDirectoryPopup(agent) }
@@ -359,8 +361,8 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertFalse(popup.viewModel.isActive)
             assertEquals(ApplicationPopupState.Closed, application.popup.value)
             assertEquals(PersistedSessionLifecycleState.Closed, tab.lifecycle.value)
-            assertNull(tab.rootAgent.value)
-            assertEquals(tab.rootAgentId, backend.services.global.readFixtureSessions().single().rootAgentId)
+            assertNull(tab.agent.value)
+            assertEquals(tab.agentId, backend.services.global.readFixtureSessions().single().rootAgentId)
             assertTrue(reports.value.isEmpty())
             assertFailsWith<IllegalStateException> { application.submitNewSession(revision) }
             assertFailsWith<IllegalStateException> { application.openNewSession() }
@@ -371,7 +373,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
     test("shutdown releases a created registry handle even when submission never published its tab") {
         withCommandApplication {
             val gate = commandGate()
-            var opened: PersistedSessionViewModel? = null
+            var opened: AgentTabViewModel? = null
             afterOpen = {
                 opened = it
                 gate.wait()
@@ -382,9 +384,9 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             renderer.cancelAndJoin()
             assertTrue(application.navigation.value.tabs.isEmpty())
             val handle = assertNotNull(opened)
-            assertNotNull(handle.rootAgent.value)
+            assertNotNull(handle.agent.value)
             application.shutdown()
-            assertNull(handle.rootAgent.value)
+            assertNull(handle.agent.value)
             assertEquals(PersistedSessionLifecycleState.Closed, handle.lifecycle.value)
             assertEquals(ComposerLifecycle.Closed, first.composer.state.value.lifecycle)
             assertEquals(1, first.closes)
@@ -428,8 +430,8 @@ private class ObservedDraft(private val delegate: NewSessionViewModel) : NewSess
     var beforeSubmit: suspend () -> Unit = {}
     override suspend fun submit(
         expectedRevision: Long,
-        open: suspend (AgentId) -> PersistedSessionViewModel,
-    ): PersistedSessionViewModel? {
+        open: suspend (AgentId) -> AgentTabViewModel,
+    ): AgentTabViewModel? {
         submissions++
         beforeSubmit()
         return delegate.submit(expectedRevision, open)
@@ -454,21 +456,17 @@ private class CommandApplicationFixture(
     fun unblockCleanup() { gates.forEach { it.proceed.complete(Unit) } }
     var failOpening: Throwable? = null
     var beforeOpen: suspend () -> Unit = {}
-    var afterOpen: suspend (PersistedSessionViewModel) -> Unit = {}
+    var afterOpen: suspend (AgentTabViewModel) -> Unit = {}
     private val children = mutableMapOf<AgentId, ApplicationFixtureChild>()
     val releasedChildren = mutableListOf<ApplicationFixtureChild>()
     var letChildMutation: (AgentId, AgentCompletionOutcome?) -> Unit = { _, _ -> }
-    fun addChild(root: PersistedSessionViewModel, parentId: AgentId = root.rootAgentId): ApplicationFixtureChild {
+    fun addChild(root: AgentTabViewModel, parentId: AgentId = root.agentId): ApplicationFixtureChild {
         val id = AgentId(Int.MAX_VALUE - 1 - children.size)
         return ApplicationFixtureChild(root, id, parentId).also { children[id] = it }
     }
-    private var openingGate: CommandGate? = null
-    private val registry = object : PersistedSessionViewModelRegistry by backend.sessions {
-        override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel {
-            if (rootAgentId == AgentId(Int.MAX_VALUE)) {
-                checkNotNull(openingGate).wait()
-                throw ChildOpeningFailure()
-            }
+    private var releaseGate: CommandGate? = null
+    private val registry = object : AgentTabRegistry by backend.sessions {
+        override suspend fun open(rootAgentId: AgentId): AgentTabViewModel {
             beforeOpen()
             failOpening?.let { throw it }
             return backend.sessions.open(rootAgentId).also { afterOpen(it) }
@@ -477,7 +475,9 @@ private class CommandApplicationFixture(
             children[agentId] ?: backend.sessions.openAgent(agentId)
 
         override suspend fun releaseAgent(target: AgentTabViewModel) {
-            if (target is ApplicationFixtureChild) releasedChildren += target else backend.sessions.releaseAgent(target)
+            if (target !is ApplicationFixtureChild) return backend.sessions.releaseAgent(target)
+            releaseGate?.wait()
+            releasedChildren += target
         }
 
         override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
@@ -507,7 +507,7 @@ private class CommandApplicationFixture(
         first.composer.update(text, text.length)
         return first.composer.state.value.revision
     }
-    suspend fun openPersisted(): PersistedSessionViewModel =
+    suspend fun openPersisted(): AgentTabViewModel =
         application.openSession(backend.services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd("test-daemon", backend.root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId })
 
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
@@ -536,17 +536,18 @@ private class CommandApplicationFixture(
     }
 
     suspend fun blockCommands(): CommandBlocker {
-        val gate = commandGate().also { openingGate = it }
-        val operation = async(start = CoroutineStart.UNDISPATCHED) {
-            assertFailsWith<ChildOpeningFailure> { application.openSession(AgentId(Int.MAX_VALUE)) }
-        }
+        // Opening a tab no longer holds the command mutex. Pause local disposal instead.
+        val child = addChild(checkNotNull(application.navigation.value.selectedSession))
+        application.openAgent(child.agentId)
+        val gate = commandGate().also { releaseGate = it }
+        val operation = async(start = CoroutineStart.UNDISPATCHED) { assertTrue(application.closeTab(child)) }
         gate.entered.await()
-        return CommandBlocker(gate, operation) { openingGate = null }
+        return CommandBlocker(gate, operation) { releaseGate = null }
     }
 }
 
 internal suspend fun withOpenedFixtureGrandchild(
-    block: suspend (ApplicationViewModel, PersistedSessionViewModel, ApplicationFixtureChild) -> Unit,
+    block: suspend (ApplicationViewModel, AgentTabViewModel, ApplicationFixtureChild) -> Unit,
 ) = withCommandApplication {
     val root = openPersisted()
     root.agent.first { it != null }

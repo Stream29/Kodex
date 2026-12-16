@@ -15,6 +15,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarCallbacks
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarContent
@@ -82,7 +83,7 @@ val sessionTabContextMenuTest by testSuite {
             }
 
             assertEquals("archive-and-close", selection)
-            assertTrue("Session #${target.rootAgentId.value}" in menuSnapshot, menuSnapshot)
+            assertTrue("Session #${target.agentId.value}" in menuSnapshot, menuSnapshot)
             assertTrue("Status: Active" in menuSnapshot, menuSnapshot)
             assertFalse('\u00B7' in menuSnapshot, menuSnapshot)
             assertTrue("Created at: 2026-09-08 09:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
@@ -112,7 +113,7 @@ val sessionTabContextMenuTest by testSuite {
                         MosaicApplicationMenuRenderer(this).Tab(
                             io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
                             applicationTabMenuEntries(
-                                AgentId(17), "Running root", isRoot = true, openReady = true,
+                                AgentId(17), "Running root", role = AgentTabRole.Root, openReady = true,
                                 completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
                                 onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
                                 onReopen = {}, onDelete = { action = "delete" },
@@ -154,7 +155,7 @@ val sessionTabContextMenuTest by testSuite {
                     MosaicApplicationMenuRenderer(this).Tab(
                         io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
                         applicationTabMenuEntries(
-                            AgentId(21), "Child worker", isRoot = false, openReady = true,
+                            AgentId(21), "Child worker", role = AgentTabRole.Subagent(AgentId(17), AgentId(17)), openReady = true,
                             completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
                             onCopyText = null, onRename = { action = "rename" }, onClose = { action = "close" },
                             onReopen = { action = "reopen" }, onDelete = { action = "delete" },

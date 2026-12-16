@@ -35,7 +35,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewModel
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.compose.*
@@ -219,12 +219,12 @@ val offscreenApplicationOverlaysTest by testSuite {
             override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
             override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
         }
-        val firstTab = NavigationSession(13, "source", first)
-        val otherTab = NavigationSession(25, "other", other)
+        val firstTab = NavigationAgentTab(13, "source", first)
+        val otherTab = NavigationAgentTab(25, "other", other)
         val opened = mutableListOf<AgentId>()
         val app = object : NavigationApplication(listOf(firstTab, otherTab)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-            override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel {
+            override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel {
                 opened += rootAgentId
                 return firstTab
             }
@@ -331,7 +331,7 @@ val offscreenApplicationOverlaysTest by testSuite {
         val shell = SidebarTestShell(7, "echo full hover", "Inspect hover fixture")
         val index = IndexRenderFixture(listOf(3))
         val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)), index)
-        val session = NavigationSession(31, "popup owner", agent)
+        val session = NavigationAgentTab(31, "popup owner", agent)
         val rename = createSessionRenameViewModel("popup owner") { error("No rename operation in overlay context fixture") }
         val dialog = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by rename {
             override val target = session

@@ -12,7 +12,7 @@ val agentHistoryActionTest by testSuite {
         frontend {
             val first = create("first")
             val second = create("second")
-            val agent = requireNotNull(first.rootAgent.value)
+            val agent = requireNotNull(first.agent.value)
             val nonce = first.current().storage.cacheNonce()
             assertEquals(nonce, second.current().storage.cacheNonce())
             val fork = agent.forkHistory(first.current().latestIndex.value + 1, nonce)
@@ -27,7 +27,7 @@ val agentHistoryActionTest by testSuite {
             binding.state.first { it == AgentStateValue.AssistantMessage }
             binding.running.first { !it }
             val nonce = binding.storage.cacheNonce.value
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(session.agent.value)
             // Keep initialization, discard all later events.
             agent.revertHistory(1, nonce)
             binding.storage.cacheNonce.first { it != nonce }

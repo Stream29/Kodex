@@ -318,7 +318,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(capturedCwd, draft.settings.value.cwd?.path)
                     assertNull(draft.submit(revision, views::open))
                     val next = assertNotNull(draft.submit(later, views::open))
-                    assertNotEquals(first.rootAgentId, next.rootAgentId)
+                    assertNotEquals(first.agentId, next.agentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
                     draft.settings.first { it.cwd?.path == home.toString() }
@@ -535,7 +535,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
                     val session = assertNotNull(vm.submit(rev))
-                    val request = assertNotNull(createdEnvs[session.rootAgentId])
+                    val request = assertNotNull(createdEnvs[session.agentId])
                     assertEquals(AgentCwd("remote-mac", "/Users/alice"), request.cwd)
                     assertNull(request.providerConfig)
                     assertNull(request.requestUserInputMode)

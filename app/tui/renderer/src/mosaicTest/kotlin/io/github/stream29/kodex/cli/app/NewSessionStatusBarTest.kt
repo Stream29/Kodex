@@ -26,7 +26,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -519,7 +519,7 @@ val newSessionStatusBarTest by testSuite {
             override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
             override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
             override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier) = Unit
-            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = null
+            override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = null
             override fun close() = Unit
         }
         lateinit var dropdowns: RuntimeConfigurationDropdowns

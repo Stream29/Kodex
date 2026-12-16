@@ -56,7 +56,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             val bid = bTab.agentId
             val a = assertIs<RpcAgentViewModel>(aTab.agent.value)
             val b = assertIs<RpcAgentViewModel>(bTab.agent.value)
-            val rootAgent = assertNotNull(rootView.rootAgent.value)
+            val rootAgent = assertNotNull(rootView.agent.value)
             assertTrue(application.selectTab(aTab))
             val settings = RpcSessionSettingsSource(a, owner, {
                 application.navigation.value.selectedTab === aTab && aTab.agent.value === a
@@ -199,11 +199,10 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             SystemCoroutineFileSystem.createDirectories(home)
             val rootId = services.global.spawnFixtureSession(home.toString())
             val session = views.open(rootId)
-            val agent = assertIs<RpcAgentViewModel>(session.rootAgent.value)
+            val agent = assertIs<RpcAgentViewModel>(session.agent.value)
             val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
             val source = RpcSessionSettingsSource(agent, owner, { true }, canRenameSession = true, sessionNameFlow = session.name)
             val catalog = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
-                global = services.global,
                 reads = RpcCatalogReads(owner, services.global, global.environments),
                 openEntry = { id, name, environment, lifecycle, hasError ->
                     views.openImmediate(id, name, environment, lifecycle, hasError)

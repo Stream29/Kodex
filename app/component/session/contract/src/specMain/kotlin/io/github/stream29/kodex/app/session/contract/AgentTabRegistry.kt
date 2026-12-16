@@ -4,29 +4,35 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 /**
- * Application-facing registry for persisted Session ViewModels.
- *
- * This is an ownership port rather than a frontend state projection. It keeps
- * repository and concrete ViewModel-store details outside parent ViewModels
- * while centralizing stable-handle reuse and disposal. A local tab borrows its
- * Agent from a v0.15 subscription binding; no backend keepalive is needed.
- * Management operations retain the original persisted-index RPC meaning.
+ * Owns one local tab per Agent ID. Every open path reuses that exact handle until release.
  *
  * Caller cancellation cancels local waiting, not accepted backend work. Failures
  * propagate; missing data is not synthesized and failed commands are not replayed.
  * [shutdown] ends the local registry, not the shared connection or Home scope.
  */
-public interface PersistedSessionViewModelRegistry {
+public interface AgentTabRegistry {
     /**
      * Opens/reuses one local Session view without changing persisted completion.
      * @throws IllegalStateException if the registry is closed.
      * @throws Exception if initial activation or reads fail.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    public suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
+    public suspend fun open(rootAgentId: AgentId): AgentTabViewModel
 
     /** Opens one exact Agent without changing persisted Session state. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+
+    /** Starts opening an exact Agent and returns the handle without waiting for its binding. */
+    public suspend fun openImmediate(agentId: AgentId): AgentTabViewModel
+
+    /** Creates a placeholder without starting tasks, subscriptions or reads. Never deactivates an existing tab. */
+    public suspend fun dormant(agentId: AgentId): AgentTabViewModel
+
+    /**
+     * Refreshes dormant metadata in one batch. Apply results only to the same still-dormant handles.
+     * Returns only those handles authoritatively reported missing; transport failure is not absence.
+     */
+    public suspend fun refreshDormant(tabs: List<AgentTabViewModel>): List<AgentTabViewModel>
 
     /** Releases only the captured local Agent page. */
     public suspend fun releaseAgent(target: AgentTabViewModel): Unit
@@ -49,12 +55,6 @@ public interface PersistedSessionViewModelRegistry {
 
     /** Explicitly returns the exact subagent to Open, independently of its local binding. */
     public suspend fun reopenAgent(agentId: AgentId): Unit
-
-    /**
-     * Forks root storage without changing source navigation or archived state.
-     * @throws Exception if source/running admission/storage/transport fails.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
-     */
 
     /**
      * Deletes persisted data and releases a matching local child on true.

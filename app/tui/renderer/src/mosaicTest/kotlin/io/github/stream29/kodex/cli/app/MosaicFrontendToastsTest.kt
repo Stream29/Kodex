@@ -166,7 +166,7 @@ val mosaicTurnErrorToastTest by testSuite(compartment = { TestCompartment.RealTi
                         assertEquals(1, snapshot.lines().count { header in it }, snapshot)
                         assertEquals(1, snapshot.lines().count { error.message in it }, snapshot)
                         assertFalse("missed error" in snapshot, snapshot)
-                        assertTrue(tab.rootAgent.value != null)
+                        assertTrue(tab.agent.value != null)
                     }
                 }
             }

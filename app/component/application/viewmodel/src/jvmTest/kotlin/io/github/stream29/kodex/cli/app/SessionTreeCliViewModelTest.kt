@@ -151,7 +151,7 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            val agent = requireNotNull(session.rootAgent.value)
+            val agent = requireNotNull(session.agent.value)
             val snapshot = vm.navigation.value
             var emissions = 0
             val collector = launch(start = CoroutineStart.UNDISPATCHED) { vm.navigation.collect { emissions++ } }

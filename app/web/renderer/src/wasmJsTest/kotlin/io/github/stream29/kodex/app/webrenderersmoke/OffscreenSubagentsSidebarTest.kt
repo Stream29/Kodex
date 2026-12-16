@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -60,8 +61,8 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         val toastHost = FrontendToastHost(CoroutineScope(currentCoroutineContext()))
         val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
         val childAgent = NavigationAgent()
-        val rootTab = NavigationSession(root.value, "Main", NavigationAgent())
-        val childTab = NavigationAgentTab(child.value, "Work #2", childAgent)
+        val rootTab = NavigationAgentTab(root.value, "Main", NavigationAgent())
+        val childTab = NavigationAgentTab(child.value, "Work #2", childAgent, AgentTabRole.Subagent(root, root))
         val sidebarState = MutableStateFlow<SubagentsSidebarState>(
             SubagentsSidebarState.Failed("Could not load subagents: catalog unavailable"),
         )

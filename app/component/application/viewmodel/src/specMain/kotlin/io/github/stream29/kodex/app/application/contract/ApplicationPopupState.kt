@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
@@ -33,7 +32,7 @@ public sealed interface ApplicationPopupState {
 
     /** Captured persisted tab or no target; null never rebinds to later selection. */
     public class Settings(
-        public val target: PersistedSessionViewModel?,
+        public val target: AgentTabViewModel?,
         public val viewModel: SettingsViewModel,
         public val owner: AgentTabViewModel? = target,
     ) : Open
@@ -63,5 +62,5 @@ public sealed interface ApplicationPopupState {
 /** Application ownership adapter; interaction behavior is defined by [SessionRenameViewModel]. */
 public interface RenameSessionPopupViewModel : SessionRenameViewModel {
     /** Optional exact tab owner; directory Rename need not open or select a tab. */
-    public val target: PersistedSessionViewModel?
+    public val target: AgentTabViewModel?
 }

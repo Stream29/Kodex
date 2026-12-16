@@ -54,7 +54,7 @@ val newSessionViewModelTest by testSuite {
             try {
                 sibling.composer.update("still usable")
                 val persisted = assertNotNull(sibling.submit(sibling.composer.state.value.revision))
-                assertSame(persisted, sessions.open(persisted.rootAgentId))
+                assertSame(persisted, sessions.open(persisted.agentId))
             } finally { sibling.close() }
         }
     }
@@ -132,8 +132,8 @@ val newSessionViewModelTest by testSuite {
                 global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
                 val first = assertNotNull(draft.submit(revision))
-                assertSame(first, sessions.open(first.rootAgentId))
-                assertEquals("Session ${first.rootAgentId}", first.name.value)
+                assertSame(first, sessions.open(first.agentId))
+                assertEquals("Session ${first.agentId}", first.name.value)
                 assertEquals(
                     OpenAiModelId("shared-model"),
                     assertIs<AgentRunnerSettings.Responses>(first.settings.value.runner).providerConfig.model,
@@ -147,7 +147,7 @@ val newSessionViewModelTest by testSuite {
                 assertNull(draft.submit(revision))
                 assertEquals("second message", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next))
-                assertNotEquals(first.rootAgentId, second.rootAgentId)
+                assertNotEquals(first.agentId, second.agentId)
                 assertEquals(root.toString(), second.settings.value.cwd.path)
                 assertEquals(2, services.global.readFixtureSessions().size)
             } finally { draft.close() }
@@ -171,7 +171,7 @@ val newSessionViewModelTest by testSuite {
                 val created = assertNotNull(draft.submit(rev))
                 assertEquals(fixtureDaemon, created.environmentId.value)
                 assertEquals(fixtureDaemon, created.environmentId.value)
-                assertEquals(fixtureDaemon, assertNotNull(created.rootAgent.value).environmentId.value)
+                assertEquals(fixtureDaemon, assertNotNull(created.agent.value).environmentId.value)
                 assertEquals(tmpDir, created.settings.value.cwd.path)
 
                 assertEquals(fixtureDaemon, draft.environmentId.value)

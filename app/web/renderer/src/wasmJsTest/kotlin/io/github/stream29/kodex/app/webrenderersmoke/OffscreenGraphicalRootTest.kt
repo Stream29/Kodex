@@ -82,10 +82,10 @@ val offscreenGraphicalRootTest by testSuite {
             override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
             override val history = secondHistory
         }
-        val first = object : NavigationSession(51, "first markdown", firstAgent) {
+        val first = object : NavigationAgentTab(51, "first markdown", firstAgent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
         }
-        val second = object : NavigationSession(52, "second markdown", secondAgent) {
+        val second = object : NavigationAgentTab(52, "second markdown", secondAgent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
         }
         val app = object : NavigationApplication(listOf(first, second)) {
@@ -266,7 +266,7 @@ val offscreenGraphicalRootTest by testSuite {
     test("graphical root keeps captured tabs and converts physical sidebar drag into logical columns") { runtimeScene { _, runtime, owner ->
         val first = loadingSession(1, "first")
         val secondAgent = pageAgent("second", runtime, owner)
-        val second = object : NavigationSession(2, "second", secondAgent) {
+        val second = object : NavigationAgentTab(2, "second", secondAgent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
         }
         val closed = mutableListOf<AgentTabViewModel>()
@@ -397,10 +397,10 @@ private object RasterRootRenderer : UiRenderer {
     ) { Text(label) }
 }
 
-private fun loadingSession(index: Int, name: String): NavigationSession =
-    object : NavigationSession(index, name, SidebarTestAgent()) {
+private fun loadingSession(index: Int, name: String): NavigationAgentTab =
+    object : NavigationAgentTab(index, name, SidebarTestAgent()) {
         override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-    }.also { it.rootAgent.value = null }
+    }.also { it.agent.value = null }
 
 private fun OffscreenScene.railSelected(label: String): Boolean = nodes().any {
     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true &&

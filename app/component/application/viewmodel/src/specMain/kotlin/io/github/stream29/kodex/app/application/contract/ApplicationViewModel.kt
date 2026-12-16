@@ -10,7 +10,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
@@ -82,10 +81,21 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws Exception if opening fails; navigation remains unchanged.
      * @throws kotlinx.coroutines.CancellationException if the caller is cancelled.
      */
-    public suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel
+    public suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel
 
     /** Opens or reuses an exact Agent without mutating persisted state. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
+
+    /**
+     * Restores tab order only while [expected] is still the initial navigation snapshot.
+     * Returns after publishing the handles, without waiting for the foreground open or the
+     * background metadata batch. A null [selected] keeps the New Session page selected.
+     */
+    public suspend fun restoreTabs(
+        expected: ApplicationNavigationState,
+        agentIds: List<AgentId>,
+        selected: AgentId?,
+    ): Unit
 
     /** Validates the exact creation row both before and after opening its child. */
     public suspend fun enterChild(
@@ -151,10 +161,10 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun closeTab(target: AgentTabViewModel): Boolean
 
     /** Archives an exact owned root Session; closes its tab only when [closeTab] is true and archiving succeeds. */
-    public suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean = false): Boolean
+    public suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean = false): Boolean
 
     /** Unarchives an exact owned root Session. */
-    public suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean
+    public suspend fun unarchiveSession(target: AgentTabViewModel): Boolean
 
     /** Completes an exact owned subagent without closing its tab. */
     public suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
@@ -193,7 +203,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
     public suspend fun openSettingsPopup(
-        target: PersistedSessionViewModel?,
+        target: AgentTabViewModel?,
         initialPage: SettingsPage,
     ): ApplicationPopupState.Settings
 
@@ -224,7 +234,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
     public suspend fun openRenameSessionPopup(
-        target: PersistedSessionViewModel,
+        target: AgentTabViewModel,
     ): ApplicationPopupState.RenameSession
 
     /** True unless an open tab in this root's subtree holds an active Turn. */
@@ -242,7 +252,7 @@ public interface ApplicationViewModel : AutoCloseable {
     ): ApplicationPopupState.DeleteSession?
 
     /** Opens Delete only for the captured root tab, not for a same-index replacement. */
-    public suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession?
+    public suspend fun openDeleteSessionPopup(target: AgentTabViewModel): ApplicationPopupState.DeleteSession?
 
     /**
      * Opens independently disposable Login, retaining the exact Settings [returnTo].

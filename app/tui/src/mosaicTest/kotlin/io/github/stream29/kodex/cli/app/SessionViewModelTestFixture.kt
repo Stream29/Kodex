@@ -14,7 +14,7 @@ internal class SessionViewModelTestFixture private constructor(val rpc: FakeRpcF
     private val singleton = rpc.draft()
     fun newSession(): NewSessionViewModel = singleton
     // Fake HTTP deadlines must use real time when requests contend with the frontend's background work.
-    suspend fun persistedSession(name: String): PersistedSessionViewModel =
+    suspend fun persistedSession(name: String): AgentTabViewModel =
         withContext(Dispatchers.Default) { rpc.create(name) }
     suspend fun close() {
         singleton.close()

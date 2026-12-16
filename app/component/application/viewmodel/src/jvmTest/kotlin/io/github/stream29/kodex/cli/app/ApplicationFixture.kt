@@ -9,9 +9,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.application.contract.SubagentTabAncestry
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.test.InMemorySettingsPersistence
@@ -71,11 +70,11 @@ internal suspend fun <T> ApplicationViewModel.withMountedCatalog(
 }
 
 /** Real singleton submission; ordinary ownership tests start from an idle persisted Session. */
-internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixture first message"): PersistedSessionViewModel {
+internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixture first message"): AgentTabViewModel {
     newSession.composer.update(text, text.length)
     val session = (submitNewSession(newSession.composer.state.value.revision) as ApplicationTab.BuiltInAgent)
-        .tab as PersistedSessionViewModel
-    val agent = checkNotNull(session.rootAgent.value)
+        .tab
+    val agent = checkNotNull(session.agent.value)
     // The turn is initially inactive before asynchronous resume admission arrives.
     // Observe this fixture's answer first instead of racing that initial value.
     agent.state.first { it == AgentStateSnapshot.AssistantFinal }
@@ -83,24 +82,27 @@ internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixt
     return session
 }
 
-internal fun ApplicationTab.builtInSession(): PersistedSessionViewModel =
-    (this as ApplicationTab.BuiltInAgent).tab as PersistedSessionViewModel
+internal fun ApplicationTab.builtInSession(): AgentTabViewModel =
+    (this as ApplicationTab.BuiltInAgent).tab
 
 /** A child whose runtime Turn is controlled independently of its real root binding. */
 internal class ApplicationFixtureChild(
-    root: PersistedSessionViewModel,
+    root: AgentTabViewModel,
     override val agentId: AgentId,
-    override val parentAgentId: AgentId = root.rootAgentId,
-) : AgentTabViewModel by root, SubagentTabAncestry {
-    override val rootAgentId = root.rootAgentId
-    override val parentName get() = parentNameFlow.value
+    val parentAgentId: AgentId = root.agentId,
+) : AgentTabViewModel by root {
+    override val role = MutableStateFlow(AgentTabRole.Subagent(parentAgentId, root.agentId))
+    override val running = MutableStateFlow(false)
     override val parentNameFlow = MutableStateFlow(root.name.value)
     override val name = MutableStateFlow("Fixture child")
-    val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
+    private val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
     override val agent = MutableStateFlow<AgentViewModel?>(object : AgentViewModel by checkNotNull(root.agent.value) {
         override val turnState = turn
     })
-    fun startTurn() { turn.value = TurnState.Active(TurnLeaseId("fixture-child-turn")) }
+    fun setRunning(active: Boolean) {
+        turn.value = if (active) TurnState.Active(TurnLeaseId("fixture-child-turn")) else TurnState.NotActive
+        running.value = active
+    }
 }
 
 internal fun applicationClient(

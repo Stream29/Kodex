@@ -9,6 +9,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -35,6 +36,9 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -377,7 +381,7 @@ val httpFrontendAcpTest by testSuite {
             assertEquals(listOf(1 to 1L), fixture.forkedAt)
             agent.revertHistory(1, 1L)
             assertEquals(listOf(1 to 1L), fixture.revertedAt)
-            checkNotNull(app.viewModel.navigation.value.selectedSession).rename("Renamed ACP")
+            checkNotNull(app.viewModel.navigation.value.selectedTab).rename("Renamed ACP")
             assertEquals(listOf("Renamed ACP"), fixture.renamedTo)
 
             fixture.emitError(TurnError("cmd-toast", "switchLlm", "AgentBusy", "Cannot switch right now"))
@@ -538,6 +542,7 @@ val httpFrontendAcpTest by testSuite {
                     runCurrent()
 
                     val failed = assertIs<PersistedSessionLifecycleState.Failed>(tab.lifecycle.value)
+                    assertEquals(code != BusinessErrorCode.UNAUTHENTICATED, failed.notFound)
                     assertNull(tab.agent.value)
                     assertEquals(ComposerLifecycle.Closed, composer.state.value.lifecycle)
                     if (code == BusinessErrorCode.UNAUTHENTICATED) {
@@ -650,6 +655,9 @@ private suspend fun withExecutionFixture(
             Global.listSessionGroupHeads.id -> emptyList<Nothing>()
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
             Global.listAcpClientConfigs.id -> listOf(profile)
+            Global.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
+                TabLookup.Found(id, id, null, settings.name, settings.cwd, SessionLifecycle.Active, null, false, false)
+            })
             Stateless.reopenAgent.id -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as BusinessParameters.Agent).agentId, true,
             )
@@ -732,6 +740,6 @@ private suspend fun withExecutionFixture(
 
     withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
         val session = app.viewModel.openSession(agentId)
-        run(app, assertIs<RpcAgentViewModel>(session.rootAgent.value), fixture)
+        run(app, assertIs<RpcAgentViewModel>(session.agent.value), fixture)
     }
 }

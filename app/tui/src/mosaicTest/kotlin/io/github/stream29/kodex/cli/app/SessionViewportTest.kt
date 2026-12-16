@@ -163,7 +163,7 @@ val sessionViewportTest by testSuite {
     test("sidebar width changes keep runtime drawing inside the terminal without any context menu") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
-            val agent = requireNotNull(fixture.persistedSession("Narrow").rootAgent.value)
+            val agent = requireNotNull(fixture.persistedSession("Narrow").agent.value)
             var columns by mutableStateOf(110)
             var sidebarColumns by mutableStateOf(24)
             runMosaicTest {

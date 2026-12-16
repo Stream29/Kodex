@@ -16,16 +16,16 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
     test("release disposes only the frontend and reopens a fresh view of the same backend") {
         frontend {
             val session = create("retained")
-            val index = session.rootAgentId
-            val first = requireNotNull(session.rootAgent.value)
+            val index = session.agentId
+            val first = requireNotNull(session.agent.value)
             assertSame(session, views.open(index))
             views.release(index)
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
-            assertNull(session.rootAgent.value)
+            assertNull(session.agent.value)
             assertTrue(services.global.getSessionCatalog(true).single().isActive)
             val second = views.open(index)
             assertNotSame(session, second)
-            assertNotSame(first, second.rootAgent.value)
+            assertNotSame(first, second.agent.value)
             second.name.first { it == "retained" }
         }
     }
@@ -36,11 +36,11 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             val session = create()
             session.current().submit(listOf(ContentItem.InputText("run")))
             entered.await()
-            views.release(session.rootAgentId)
+            views.release(session.agentId)
             assertTrue(services.global.getSessionCatalog(true).single().running)
             finish.complete(Unit)
-            val fresh = views.open(session.rootAgentId)
-            requireNotNull(fresh.rootAgent.value).state.first { it == AgentStateValue.AssistantMessage }
+            val fresh = views.open(session.agentId)
+            requireNotNull(fresh.agent.value).state.first { it == AgentStateValue.AssistantMessage }
         }
     }
     test("create, archived open and fork never issue Reopen") {
@@ -55,17 +55,17 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
         }) {
             val session = create("source")
             assertEquals(SessionLifecycle.Active, services.global.getSessionCatalog(true).single().lifecycle)
-            views.archiveSession(session.rootAgentId)
+            views.archiveSession(session.agentId)
             assertTrue(services.global.getSessionCatalog(true).single().lifecycle.isArchived)
-            assertSame(session, views.open(session.rootAgentId))
+            assertSame(session, views.open(session.agentId))
             val afterOpen = services.global.getSessionCatalog(true).single()
             assertTrue(afterOpen.lifecycle.isArchived)
             val fork = services.global.forkAgent(session.agentId)
             views.open(fork).name.first { it == "[fork] source" }
             assertEquals(0, reopenCalls)
-            assertTrue(views.delete(session.rootAgentId))
+            assertTrue(views.delete(session.agentId))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
-            assertFalse(views.delete(session.rootAgentId))
+            assertFalse(views.delete(session.agentId))
             assertEquals(listOf(fork), services.global.getSessionCatalog(true).map { it.rootAgentId })
         }
     }

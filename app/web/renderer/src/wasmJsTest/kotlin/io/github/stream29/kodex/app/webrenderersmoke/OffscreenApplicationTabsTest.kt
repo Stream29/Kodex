@@ -23,9 +23,9 @@ val offscreenApplicationTabsTest by testSuite {
     test("shared projection follows exact name and Agent observations without merging same-index replacements") { offscreenTest {
         val firstAgent = NavigationAgent()
         val secondAgent = NavigationAgent()
-        val first = NavigationSession(1, "Same", firstAgent)
-        val second = NavigationAgentTab(2, "Same", secondAgent)
-        val replacement = NavigationSession(1, "Replacement", NavigationAgent())
+        val first = NavigationAgentTab(1, "Same", firstAgent)
+        val second = NavigationAgentTab(2, "Same", secondAgent, AgentTabRole.Subagent(first.agentId, first.agentId))
+        val replacement = NavigationAgentTab(1, "Replacement", NavigationAgent())
         val app = NavigationApplication(listOf(first, second))
         val probe = NavigationProbe()
         val scene = OffscreenScene.create { NavigationHost(app, probe) }
@@ -37,11 +37,12 @@ val offscreenApplicationTabsTest by testSuite {
             scene.clickDescription("Session tab: ${secondIdentity.value}")
             scene.settle { app.selected.singleOrNull() === second && app.navigation.value.selectedTab === second }
             first.name.value = "Renamed"
-            firstAgent.turnState.value = activeTestTurnState()
+            first.running.value = true
             scene.settle { scene.hasText("Renamed") && scene.hasDescription("Running") }
             assertEquals(firstIdentity, assertNotNull(probe.projection).state.tabs.first().identity)
             val newAgent = NavigationAgent()
-            first.rootAgent.value = newAgent
+            first.agent.value = newAgent
+            first.running.value = false
             scene.settle { !scene.hasDescription("Running") }
             firstAgent.turnState.value = TurnState.NotActive
             firstAgent.turnState.value = activeTestTurnState()
@@ -83,7 +84,7 @@ val offscreenApplicationTabsTest by testSuite {
         assertEquals(0, firstAgent.closeCount + secondAgent.closeCount)
     } }
     test("navigation intents report an ordinary failure once and do not report or replay cancellation") { offscreenTest {
-        val session = NavigationSession(7, "Target", NavigationAgent())
+        val session = NavigationAgentTab(7, "Target", NavigationAgent())
         val app = NavigationApplication(listOf(session))
         val probe = NavigationProbe()
         val scene = OffscreenScene.create { NavigationHost(app, probe) }
@@ -145,28 +146,17 @@ internal class NavigationAgent : SidebarTestAgent() {
     override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
 }
 
-internal class NavigationAgentTab(
-    override val agentId: AgentId, name: String, agent: AgentViewModel,
-) : AgentTabViewModel {
-    constructor(agentId: Int, name: String, agent: AgentViewModel) : this(AgentId(agentId), name, agent)
+internal open class NavigationAgentTab(
+    agentId: Int, name: String, agent: AgentViewModel, role: AgentTabRole = AgentTabRole.Root,
+) : AgentTabViewModel, AgentSettingsViewModel by agent {
+    override val agentId = AgentId(agentId)
+    override val role = MutableStateFlow(role)
+    override val running = MutableStateFlow(agent.turnState.value != TurnState.NotActive)
     override val name = MutableStateFlow(name)
     override val agent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
-    override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(null)
+    override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(if (role == AgentTabRole.Root) SessionLifecycle.Active else null)
     override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
-    override val hasError = MutableStateFlow(false)
-    override fun close() { error("The renderer must not close a borrowed tab.") }
-}
-
-/** Only observations used by tab projection are supplied; unexpected Session work fails. */
-internal open class NavigationSession(
-    override val agentId: AgentId, name: String, agent: AgentViewModel,
-) : PersistedSessionViewModel, AgentSettingsViewModel by agent {
-    constructor(rootAgentId: Int, name: String, agent: AgentViewModel) : this(AgentId(rootAgentId), name, agent)
-    override val name = MutableStateFlow(name)
-    override val rootAgent = MutableStateFlow<AgentViewModel?>(agent)
-    override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
-    override val sessionLifecycle = MutableStateFlow<SessionLifecycle?>(SessionLifecycle.Active)
     override val hasError = MutableStateFlow(false)
     var closeCount = 0
     override fun close() { closeCount++ }
@@ -204,23 +194,24 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
         navigation.value = navigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
     override fun close() { closeCount++ }
-    override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel = unused()
+    override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel = unused()
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = unused()
+    override suspend fun restoreTabs(expected: ApplicationNavigationState, agentIds: List<AgentId>, selected: AgentId?): Unit = unused()
     override suspend fun enterChild(
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ): Unit = unused()
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit = unused()
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = unused()
-    override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean = unused()
-    override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean = unused()
+    override suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean): Boolean = unused()
+    override suspend fun unarchiveSession(target: AgentTabViewModel): Boolean = unused()
     override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean = unused()
     override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = unused()
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean = true
     override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? = unused()
-    override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings = unused()
-    override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession = unused()
+    override suspend fun openSettingsPopup(target: AgentTabViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings = unused()
+    override suspend fun openRenameSessionPopup(target: AgentTabViewModel): ApplicationPopupState.RenameSession = unused()
     override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession? = unused()
-    override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession? = unused()
+    override suspend fun openDeleteSessionPopup(target: AgentTabViewModel): ApplicationPopupState.DeleteSession? = unused()
     override suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,
         target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,

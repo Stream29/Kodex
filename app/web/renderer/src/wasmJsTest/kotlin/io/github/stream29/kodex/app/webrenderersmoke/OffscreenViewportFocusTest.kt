@@ -87,7 +87,7 @@ val offscreenViewportFocusTest by testSuite {
     test("a drawer evicts page focus and rejects late requests without focusing its scrim") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("Drawer focus", runtime, owner)
-            val tab = NavigationSession(23, "Drawer focus", agent)
+            val tab = NavigationAgentTab(23, "Drawer focus", agent)
             val app = object : NavigationApplication(listOf(tab)) {
                 override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
             }

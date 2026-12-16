@@ -90,13 +90,13 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
      * @throws Exception if creation, opening, initial append or synchronous resume admission fails.
      * An exception does not establish whether an entity or message was already persisted.
      */
-    public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
+    public suspend fun submit(expectedRevision: Long): AgentTabViewModel?
 
     /** Opens the created tab and installs its live observations before admitting the first Turn. */
     public suspend fun submit(
         expectedRevision: Long,
-        open: suspend (AgentId) -> PersistedSessionViewModel,
-    ): PersistedSessionViewModel? = submit(expectedRevision)
+        open: suspend (AgentId) -> AgentTabViewModel,
+    ): AgentTabViewModel? = submit(expectedRevision)
 }
 
 /** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */

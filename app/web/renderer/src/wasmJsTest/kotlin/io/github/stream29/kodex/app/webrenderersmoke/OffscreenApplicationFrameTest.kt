@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
@@ -20,8 +21,9 @@ val offscreenApplicationFrameTest by testSuite {
     test("a retained child page action cannot become current again after leaving its mount") { offscreenTest {
         val a = NavigationAgent()
         val b = NavigationAgent()
-        val tab = NavigationAgentTab(12, "child A", a)
-        val other = NavigationAgentTab(13, "child B", b)
+        val childRole = AgentTabRole.Subagent(AgentId(1), AgentId(1))
+        val tab = NavigationAgentTab(12, "child A", a, childRole)
+        val other = NavigationAgentTab(13, "child B", b, childRole)
         val opened = mutableListOf<AgentViewModel>()
         val app = object : NavigationApplication(listOf(tab, other)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
@@ -69,9 +71,9 @@ val offscreenApplicationFrameTest by testSuite {
         val completion = MutableStateFlow(false)
         var observations = 0
         var disposals = 0
-        val child = NavigationAgentTab(42, "Child", NavigationAgent())
-        val parent = object : NavigationSession(1, "Parent", NavigationAgent()) {
-            override fun observeCompletionAnchor(childAgentId: io.github.stream29.kodex.agentstorage.cleanmodels.AgentId) = flow {
+        val child = NavigationAgentTab(42, "Child", NavigationAgent(), AgentTabRole.Subagent(AgentId(1), AgentId(1)))
+        val parent = object : NavigationAgentTab(1, "Parent", NavigationAgent()) {
+            override fun observeCompletionAnchor(childAgentId: AgentId) = flow {
                 assertEquals(child.agentId, childAgentId)
                 observations++
                 try { emitAll(completion) } finally { disposals++ }
@@ -118,19 +120,19 @@ val offscreenApplicationFrameTest by testSuite {
     test("selected lifecycle is keyed by exact child and the frame never rereads a replaced Agent") { offscreenTest {
         val agent = SidebarTestAgent()
         var retries = 0
-        val first = object : NavigationSession(1, "first", agent) {
+        val first = object : NavigationAgentTab(1, "first", agent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Failed("first failure", true))
             override fun retry() { retries++ }
-        }.also { it.rootAgent.value = null }
-        val second = object : NavigationSession(2, "second", agent) {
+        }.also { it.agent.value = null }
+        val second = object : NavigationAgentTab(2, "second", agent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-        }.also { it.rootAgent.value = null }
+        }.also { it.agent.value = null }
         val app = object : NavigationApplication(listOf(first, second)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
         }
         app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(0))
         var frame: ApplicationFrame? = null
-        val seen = mutableListOf<Pair<PersistedSessionViewModel?, PersistedSessionLifecycleState?>>()
+        val seen = mutableListOf<Pair<AgentTabViewModel?, PersistedSessionLifecycleState?>>()
         val scene = OffscreenScene.create {
             val current = collectApplicationFrame(app)
             frame = current
@@ -154,12 +156,12 @@ val offscreenApplicationFrameTest by testSuite {
             scene.advance()
             assertTrue(scene.hasText("Loading Agent…"))
             second.lifecycle.value = PersistedSessionLifecycleState.Open
-            second.rootAgent.value = agent
+            second.agent.value = agent
             scene.settle { frame.selectedAgent === agent && scene.hasText("Agent surface") }
             assertNull(frozen.selectedAgent)
             assertEquals(PersistedSessionLifecycleState.Loading, frozen.selectedLifecycle)
             assertSame(agent, frame.tabs.tabs.single { it.target === second }.agent)
-            second.rootAgent.value = null
+            second.agent.value = null
             second.lifecycle.value = PersistedSessionLifecycleState.Closed
             scene.settle { scene.hasText("Agent view closed.") && !scene.hasText("Agent surface") }
             app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.NewSession)
@@ -171,10 +173,10 @@ val offscreenApplicationFrameTest by testSuite {
     test("root settings and directory actions keep captured targets and report only ordinary failure to the latest outlet") { offscreenTest {
         val oldAgent = SidebarTestAgent()
         val newAgent = SidebarTestAgent()
-        val oldSession = NavigationSession(7, "old", oldAgent)
-        val replacement = NavigationSession(7, "new", newAgent)
+        val oldSession = NavigationAgentTab(7, "old", oldAgent)
+        val replacement = NavigationAgentTab(7, "new", newAgent)
         val directory = mutableListOf<ExecutionSettingsEditor>()
-        val settings = mutableListOf<Pair<PersistedSessionViewModel?, SettingsPage>>()
+        val settings = mutableListOf<Pair<AgentTabViewModel?, SettingsPage>>()
         val gate = CompletableDeferred<Unit>()
         val failure = IllegalStateException("directory unavailable in root fixture")
         val app = object : NavigationApplication(listOf(oldSession)) {
@@ -183,7 +185,7 @@ val offscreenApplicationFrameTest by testSuite {
                 gate.await()
                 throw failure
             }
-            override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
+            override suspend fun openSettingsPopup(target: AgentTabViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
                 settings += target to initialPage
                 throw CancellationException("command observation only")
             }

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -62,8 +62,8 @@ public interface SettingsViewModel : AutoCloseable {
 
 /** Exact inputs for one independently owned Settings popup child; neither value is retargeted. */
 public data class SettingsViewModelArguments(
-    /** Captured persisted handle; null means no target, never a lookup of the latest tab. */
-    public val target: PersistedSessionViewModel?,
+    /** Captured tab; null means no target, never a lookup of the latest tab. */
+    public val target: AgentTabViewModel?,
     /** Initial render destination. */
     public val initialPage: SettingsPage,
     /** Exact Agent settings owner for an Agent-page popup; absent for Session management and global settings. */

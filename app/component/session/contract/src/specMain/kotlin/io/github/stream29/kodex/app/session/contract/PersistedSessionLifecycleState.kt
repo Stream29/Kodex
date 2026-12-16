@@ -1,17 +1,17 @@
 package io.github.stream29.kodex.app.session.contract
 
 /**
- * UI-facing lifetime of one persisted Session handle, not backend execution.
+ * Local tab lifetime, independent of backend execution.
  *
  * A handle can temporarily lose its borrowed local child while RPC observations
- * recover. Observe [PersistedSessionViewModel.rootAgent] separately; publication
+ * recover. Observe [AgentTabViewModel.agent] separately; publication
  * of these two flows is not a single atomic state. Keep last-known name/settings
  * available during recovery, but do not admit commands using those cached values.
  */
 public sealed interface PersistedSessionLifecycleState {
     /** Render loading/recovery without invoking commands on an absent old Agent. */
     public data object Loading : PersistedSessionLifecycleState
-    /** Render the current non-null rootAgent when available. */
+    /** Render the current non-null Agent when available. */
     public data object Open : PersistedSessionLifecycleState
 
     /**
@@ -23,6 +23,8 @@ public sealed interface PersistedSessionLifecycleState {
         public val detail: String,
         /** Whether the user can explicitly start a new open attempt. */
         public val retryable: Boolean = false,
+        /** True only for an authoritative AgentNotFound or SessionNotFound response. */
+        public val notFound: Boolean = false,
     ) : PersistedSessionLifecycleState {
         init {
             require(detail.isNotBlank()) {

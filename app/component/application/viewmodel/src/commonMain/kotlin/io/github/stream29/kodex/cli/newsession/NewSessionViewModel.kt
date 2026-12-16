@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.*
 public actual class DefaultNewSessionViewModelFactory actual constructor(
     private val createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     private val models: StateFlow<List<ModelInfo>>,
-    private val sessions: PersistedSessionViewModelRegistry,
+    private val sessions: AgentTabRegistry,
     private val scope: CoroutineScope,
     private val acpClients: NewSessionAcpClientsPort?,
 ) : NewSessionViewModelFactory {
@@ -34,7 +34,7 @@ private class DefaultNewSessionViewModel(
     arguments: NewSessionViewModelArguments,
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     override val models: StateFlow<List<ModelInfo>>,
-    private val sessions: PersistedSessionViewModelRegistry,
+    private val sessions: AgentTabRegistry,
     scope: CoroutineScope,
     private val acpPort: NewSessionAcpClientsPort?,
 ) : NewSessionViewModel {
@@ -225,13 +225,13 @@ private class DefaultNewSessionViewModel(
         }
     }
 
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? =
+    override suspend fun submit(expectedRevision: Long): AgentTabViewModel? =
         submit(expectedRevision, sessions::open)
 
     override suspend fun submit(
         expectedRevision: Long,
-        open: suspend (AgentId) -> PersistedSessionViewModel,
-    ): PersistedSessionViewModel? {
+        open: suspend (AgentId) -> AgentTabViewModel,
+    ): AgentTabViewModel? {
         owner.ensureActive()
         return draft.submit(expectedRevision, ::canUseAcp, open)
     }

@@ -4,38 +4,56 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.historyindex.*
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.*
 import kotlin.test.*
+
+private class OverlayTab(override val agentId: AgentId, title: String) : AgentTabViewModel {
+    override val name = MutableStateFlow(title)
+    override val role = MutableStateFlow<AgentTabRole>(AgentTabRole.Resolving)
+    override val running = MutableStateFlow(false)
+    override val agent = MutableStateFlow<AgentViewModel?>(null)
+    override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
+    override val settings: StateFlow<KodexAgentSettings> get() = unused()
+    override val models: StateFlow<List<ModelInfo>> get() = unused()
+    override suspend fun updateModel(model: OpenAiModelId) = unused()
+    override suspend fun updateWorkingDirectory(workingDirectory: String) = unused()
+    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort) = unused()
+    override suspend fun updateServiceTier(serviceTier: ServiceTier) = unused()
+    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = unused()
+    override suspend fun updateModelConfiguration(
+        model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
+    ) = unused()
+    override suspend fun rename(name: String) = unused()
+    override suspend fun shutdown() = unused()
+    override fun close() = unused()
+    private fun unused(): Nothing = error("The overlay does not own tabs")
+}
 
 val applicationOverlaysTest by testSuite {
     test("tab and sidebar menus replace each other and an application popup excludes menus and hover") { runTest {
         val state = ApplicationOverlayStateImpl(this)
         val placement = object : SessionTabMenuPlacement {}
-        val firstTab = object : AgentTabViewModel {
-            override val agentId = AgentId(1)
-            override val name = MutableStateFlow("First")
-            override val agent = MutableStateFlow<AgentViewModel?>(null)
-            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-            override fun close() = error("The overlay does not own tabs")
-        }
-        val secondTab = object : AgentTabViewModel {
-            override val agentId = AgentId(2)
-            override val name = MutableStateFlow("Second")
-            override val agent = MutableStateFlow<AgentViewModel?>(null)
-            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
-            override fun close() = error("The overlay does not own tabs")
-        }
+        val firstTab = OverlayTab(AgentId(1), "First")
+        val secondTab = OverlayTab(AgentId(2), "Second")
         val first = ApplicationOverlayMenu.Tab(ApplicationTabMenuTarget(firstTab, "First", placement))
         val second = ApplicationOverlayMenu.Tab(ApplicationTabMenuTarget(secondTab, "Second", placement))
         val side = ApplicationOverlayMenu.Index(SessionSidebarSide.Right, HistoryIndexMenuOpening(OverlayIndex))

@@ -23,7 +23,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory as deleteTestDirectory
@@ -405,30 +405,30 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val current = collectApplicationFrame(root).tabs
                     projection = current
-                    Text(current.tabs.joinToString(prefix = "Tabs:[", postfix = "]") { (it.target as PersistedSessionViewModel).rootAgentId.toString() })
+                    Text(current.tabs.joinToString(prefix = "Tabs:[", postfix = "]") { it.target.agentId.toString() })
                 }
                 }
                 val survivorIdentity = requireNotNull(projection).state.tabs.single().identity
                 repeat(40) { index ->
                     val departed = root.submitRendererSession("departed-$index")
-                    awaitRootText("Tabs:[${survivor.rootAgentId}, ${departed.rootAgentId}]")
+                    awaitRootText("Tabs:[${survivor.agentId}, ${departed.agentId}]")
                     val departedIdentity = requireNotNull(projection).state.tabs.last().identity
                     // Retain the original exact target, not the later slot or label.
                     val staleClose: suspend () -> Boolean = { root.closeTab(departed) }
                     assertTrue(root.closeTab(departed))
-                    awaitRootText("Tabs:[${survivor.rootAgentId}]")
+                    awaitRootText("Tabs:[${survivor.agentId}]")
                     val current = requireNotNull(projection)
                     assertSame(survivor, current.targetFor(survivorIdentity))
                     assertEquals(survivorIdentity, current.state.tabs.single().identity)
                     assertNull(current.targetFor(departedIdentity))
                     val replacement = root.submitRendererSession("replacement-$index")
-                    awaitRootText("Tabs:[${survivor.rootAgentId}, ${replacement.rootAgentId}]")
+                    awaitRootText("Tabs:[${survivor.agentId}, ${replacement.agentId}]")
                     val before = root.navigation.value
                     assertFalse(staleClose())
                     assertSame(before, root.navigation.value)
                     assertSame(replacement, root.navigation.value.selectedSession)
                     assertTrue(root.closeTab(replacement))
-                    awaitRootText("Tabs:[${survivor.rootAgentId}]")
+                    awaitRootText("Tabs:[${survivor.agentId}]")
                 }
             }
         }
@@ -778,11 +778,12 @@ internal suspend fun withSettingsApplication(block: suspend (KodexApplication) -
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 }
 
-internal suspend fun ApplicationViewModel.submitRendererSession(text: String): PersistedSessionViewModel {
+internal suspend fun ApplicationViewModel.submitRendererSession(text: String): AgentTabViewModel {
     val revision = newSession.composer.update(text)
-    val session = assertIs<PersistedSessionViewModel>(assertIs<ApplicationTab.BuiltInAgent>(submitNewSession(revision)).tab)
-    val agent = requireNotNull(session.rootAgent.value)
+    val session = assertIs<ApplicationTab.BuiltInAgent>(submitNewSession(revision)).tab
     withTimeout(5_000) {
+        val agent = requireNotNull(session.agent.first { it != null })
+        assertIs<AgentTabRole.Root>(session.role.first { it != AgentTabRole.Resolving })
         // Resume admission can return while the initial idle state is still visible.
         agent.state.first { it == AgentStateSnapshot.AssistantFinal }
         agent.turnState.first { it == TurnState.NotActive }

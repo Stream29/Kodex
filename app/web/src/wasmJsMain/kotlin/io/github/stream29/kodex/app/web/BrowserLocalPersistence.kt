@@ -11,7 +11,6 @@ import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
@@ -364,8 +363,11 @@ internal class BrowserLocalPersistenceController(
         controllerScope.launch {
             observeTabComposers()
         }
+        val initialNavigation = viewModel.navigation.value
         controllerScope.launch {
-            runTabsPersistence()
+            val initialPersisted = restoreOpenTabs(initialNavigation)
+            tabsRestoreCompleted = true
+            observeNavigationForTabsPersistence(initialPersisted)
         }
     }
 
@@ -536,11 +538,10 @@ internal class BrowserLocalPersistenceController(
         if (sessionDurabilityInvalidatedByPageHide) {
             return BrowserPersistenceFlushResult(confirmed = false, reason = "pagehide-durability-unverified")
         }
-        // Check tabs loading state (any built-in tab whose agent has not attached yet cannot be confirmed).
-        for (tab in viewModel.navigation.value.builtInTabs) {
-            if (tab.agent.value == null) {
-                return BrowserPersistenceFlushResult(confirmed = false, reason = "tab-agent-loading")
-            }
+        // A dormant tab has no local edits. Its ID is already covered by the tabs receipt.
+        val selected = viewModel.navigation.value.selectedTab
+        if (selected != null && selected.agent.value == null) {
+            return BrowserPersistenceFlushResult(confirmed = false, reason = "tab-agent-loading")
         }
         for ((key, composer) in collectLiveActiveComposers()) {
             val tracked = trackedComposers[key]
@@ -620,6 +621,8 @@ internal class BrowserLocalPersistenceController(
                     activeTabJobs.remove(agentId)?.second?.cancel()
                 }
                 for ((agentId, tab) in currentTabs) {
+                    // Start on first selection and keep observing an activated tab across switches.
+                    if (tab !== nav.selectedTab && tab.agent.value == null) continue
                     if (agentId !in activeTabJobs) {
                         val key = agentDraftStorageKey(agentId)
                         val job = controllerScope.launch {
@@ -690,6 +693,7 @@ internal class BrowserLocalPersistenceController(
                 } else {
                     persistDraftLocked(key, text)
                 }
+                if (!observerActive || closed) return
                 if (durability != null) {
                     lastAttemptedGeneration = expectedGeneration
                     if (durability == ClientLocalStoreDurability.Persistent) {
@@ -821,12 +825,16 @@ internal class BrowserLocalPersistenceController(
             if (trackedComposers[key] === tracked) {
                 trackedComposers.remove(key)
             }
+            if (persistentDraftReceipts[key]?.composer === composer) {
+                persistentDraftReceipts.remove(key)
+            }
         }
     }
 
     private suspend fun restoreDraftIfUntouched(key: String, composer: ComposerViewModel): String? {
         if (!composer.state.value.canRestoreDraft()) return null
         val raw = readDraftRaw(key) ?: return null
+        currentCoroutineContext().ensureActive()
         val saved = decodeDraftEnvelope(raw)
         if (saved.text.isBlank()) return null
         if (!composer.state.value.canRestoreDraft()) return null
@@ -972,20 +980,15 @@ internal class BrowserLocalPersistenceController(
         }
     }
 
-    private suspend fun runTabsPersistence() {
-        val initialPersisted = restoreOpenTabs()
-        tabsRestoreCompleted = true
-        observeNavigationForTabsPersistence(initialPersisted)
-    }
-
-    private suspend fun restoreOpenTabs(): PersistedTabsSnapshot? {
-        if (viewModel.navigation.value.tabs.isNotEmpty()) {
+    private suspend fun restoreOpenTabs(expected: ApplicationNavigationState): PersistedTabsSnapshot? {
+        if (expected.tabs.isNotEmpty()) {
             tabsDirtiedOrNonEmpty = true
             return null
         }
-        return when (val read = readTabsRaw()) {
-            TabsReadResult.IoFailure -> currentNavigationSnapshot()
-            TabsReadResult.Missing -> currentNavigationSnapshot()
+        val read = readTabsRaw()
+        currentCoroutineContext().ensureActive()
+        return when (read) {
+            TabsReadResult.IoFailure, TabsReadResult.Missing -> expected.toPersistedTabsSnapshot()
             is TabsReadResult.Value -> when (val decoded = decodeTabsSnapshot(read.raw)) {
                 DecodedTabsSnapshot.Corrupted -> {
                     logWarning("Ignoring corrupted persisted workspace tabs snapshot and repairing storage.")
@@ -1002,66 +1005,12 @@ internal class BrowserLocalPersistenceController(
                 }
                 is DecodedTabsSnapshot.Valid -> {
                     val snapshot = decoded.snapshot
-                    if (snapshot.tabs.isEmpty()) {
-                        snapshot
-                    } else {
+                    if (snapshot.tabs.isNotEmpty()) {
                         tabsDirtiedOrNonEmpty = true
-                        applyRestoredTabs(snapshot)
-                        snapshot
+                        viewModel.restoreTabs(expected, snapshot.tabs, snapshot.selected)
                     }
+                    snapshot
                 }
-            }
-        }
-    }
-
-    private suspend fun applyRestoredTabs(snapshot: PersistedTabsSnapshot) {
-        if (viewModel.navigation.value.tabs.isNotEmpty()) return
-        val expectedTabs = mutableListOf<AgentId>()
-        var expectedSelection = viewModel.navigation.value.selection
-
-        for (agentId in snapshot.tabs) {
-            val before = viewModel.navigation.value
-            if (before.builtInTabs.map { it.agentId } != expectedTabs || before.selection != expectedSelection) {
-                return
-            }
-            try {
-                viewModel.openAgent(agentId)
-                expectedTabs += agentId
-                expectedSelection = viewModel.navigation.value.selection
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                logWarning("Skipping unavailable persisted tab Agent #${agentId.value}: ${failure.diagnosticSummary()}")
-            }
-        }
-
-        val afterOpen = viewModel.navigation.value
-        if (afterOpen.builtInTabs.map { it.agentId } != expectedTabs || afterOpen.selection != expectedSelection) {
-            return
-        }
-
-        val targetId = snapshot.selected
-        if (targetId != null) {
-            val target = afterOpen.builtInTabs.firstOrNull { it.agentId == targetId }
-            if (target != null && afterOpen.selectedTab !== target) {
-                try {
-                    viewModel.selectTab(target)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    logWarning("Failed to select restored tab Agent #${targetId.value}: ${failure.diagnosticSummary()}")
-                }
-            }
-        } else if (expectedTabs.isNotEmpty() && afterOpen.selection != ApplicationTabSelection.NewSession) {
-            try {
-                viewModel.openNewSession()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                logWarning("Failed to restore New Session selection: ${failure.diagnosticSummary()}")
             }
         }
     }

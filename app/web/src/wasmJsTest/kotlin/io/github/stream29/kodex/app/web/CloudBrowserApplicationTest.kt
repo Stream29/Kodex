@@ -110,7 +110,8 @@ internal val cloudBrowserApplicationTest by testSuite {
                     subscriptionFixtureCount(wire, "A54") == 1
                 }
                 val tab = withTimeout(10_000) { app.viewModel.openSession(AgentId(37)) }
-                val agent = assertNotNull(tab.rootAgent.value)
+                awaitFixture("attach the selected agent") { tab.agent.value != null }
+                val agent = assertNotNull(tab.agent.value)
                 val composer = agent.composer
                 val draft = "Unsent draft during a direct SSE outage"
                 val revision = composer.update(draft)
@@ -124,10 +125,10 @@ internal val cloudBrowserApplicationTest by testSuite {
                     assertSame(app, host.app)
                     assertEquals(1, host.mounts)
                     assertEquals(0, host.unmounts)
-                    assertSame(tab, app.viewModel.navigation.value.selectedSession)
+                    assertSame(tab, app.viewModel.navigation.value.selectedTab)
                 }
                 fun assertDraftPreserved() {
-                    assertSame(composer, tab.rootAgent.value?.composer, "Active agent composer was detached")
+                    assertSame(composer, tab.agent.value?.composer, "Active agent composer was detached")
                     assertEquals(draft, fixtureEditor(surface)?.value)
                     assertEquals(draft, composer.state.value.text)
                     assertEquals(revision, composer.state.value.revision)

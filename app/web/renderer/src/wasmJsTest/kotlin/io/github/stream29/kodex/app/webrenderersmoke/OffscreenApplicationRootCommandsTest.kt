@@ -9,7 +9,7 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -24,7 +24,7 @@ import kotlin.test.*
 
 val offscreenApplicationRootCommandsTest by testSuite {
     test("root tab commands admit the exact opening once and share failure and cancellation routing") { offscreenTest {
-        val session = NavigationSession(19, "captured", SidebarTestAgent())
+        val session = NavigationAgentTab(19, "captured", SidebarTestAgent())
         val calls = mutableListOf<Pair<String, Any>>()
         var closeFailure: Throwable? = null
         val app = object : NavigationApplication(listOf(session)) {
@@ -33,15 +33,15 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 closeFailure?.let { throw it }
                 return true
             }
-            override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean {
+            override suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean): Boolean {
                 calls += (if (closeTab) "archive-and-close" else "archive") to target
                 return true
             }
-            override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession {
+            override suspend fun openRenameSessionPopup(target: AgentTabViewModel): ApplicationPopupState.RenameSession {
                 calls += "rename" to target
                 throw CancellationException("command observation only")
             }
-            override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession {
+            override suspend fun openDeleteSessionPopup(target: AgentTabViewModel): ApplicationPopupState.DeleteSession {
                 calls += "delete" to target
                 throw CancellationException("command observation only")
             }
@@ -101,8 +101,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
     } }
 
     test("a Child tab has copy, local close and completion without closing tab and no root management") { offscreenTest {
-        val root = NavigationSession(4, "root", NavigationAgent())
-        val child = NavigationAgentTab(41, "child", NavigationAgent())
+        val root = NavigationAgentTab(4, "root", NavigationAgent())
+        val child = NavigationAgentTab(41, "child", NavigationAgent(), AgentTabRole.Subagent(root.agentId, root.agentId))
         val closed = mutableListOf<AgentTabViewModel>()
         val completed = mutableListOf<Pair<AgentTabViewModel, AgentCompletionOutcome>>()
         val app = object : NavigationApplication(listOf(root, child)) {
@@ -161,7 +161,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 return AgentId(99)
             }
         }
-        val session = NavigationSession(23, "captured", agent)
+        val session = NavigationAgentTab(23, "captured", agent)
         val opened = mutableListOf<AgentId>()
         val rename = createSessionRenameViewModel("captured") { error("No rename command in focus fixture") }
         val popup = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by rename {
@@ -169,7 +169,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
         })
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-            override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel { opened += rootAgentId; return session }
+            override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel { opened += rootAgentId; return session }
         }
         app.navigation.value = builtInNavigation(listOf(session), ApplicationTabSelection.SelectedTab(0))
         var opening by mutableStateOf<ApplicationHistoryMenuOpening?>(null)
@@ -179,7 +179,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
         val scene = OffscreenScene.create {
             val navigation = app.navigation.collectAsState().value
             val selected = navigation.selectedSession
-            val child = selected?.rootAgent?.collectAsState()?.value
+            val child = selected?.agent?.collectAsState()?.value
             ApplicationMenusContent(
                 app, navigation, child, null, opening, renderer, { false },
                 admitHistory = { if (opening === it) { opening = null; true } else false },
@@ -250,8 +250,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
         val first = pageAgent("selected", runtime, owner)
         val hidden = pageAgent("hidden", runtime, owner)
         val replacement = pageAgent("replacement", runtime, owner)
-        val firstTab = NavigationSession(1, "selected", first)
-        val hiddenTab = NavigationSession(2, "hidden", hidden)
+        val firstTab = NavigationAgentTab(1, "selected", first)
+        val hiddenTab = NavigationAgentTab(2, "hidden", hidden)
         val app = NavigationApplication(listOf(firstTab, hiddenTab))
         val states = mutableListOf<Pair<AgentHistoryViewModel, ComposeHistoryViewState>>()
         var tabs: List<SessionTabRenderState> = emptyList()
@@ -265,10 +265,10 @@ val offscreenApplicationRootCommandsTest by testSuite {
             scene.settle { states.size == 2 }
             val firstState = applicationHistoryWidgetStateFor(states, first.history, ::ComposeHistoryViewState)
             val hiddenState = applicationHistoryWidgetStateFor(states, hidden.history, ::ComposeHistoryViewState)
-            hiddenTab.rootAgent.value = replacement
+            hiddenTab.agent.value = replacement
             scene.settle { tabs.last().agent === replacement && states.none { it.first === hidden.history } }
             assertSame(firstState, applicationHistoryWidgetStateFor(states, first.history, ::ComposeHistoryViewState))
-            hiddenTab.rootAgent.value = hidden
+            hiddenTab.agent.value = hidden
             scene.settle { tabs.last().agent === hidden }
             assertNotSame(hiddenState, applicationHistoryWidgetStateFor(states, hidden.history, ::ComposeHistoryViewState))
             app.navigation.value = builtInNavigation(listOf(firstTab), ApplicationTabSelection.NewSession)

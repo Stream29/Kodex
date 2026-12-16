@@ -48,7 +48,7 @@ val historyEntryContextMenuTest by testSuite {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val tab = fixture.persistedSession("Mailbox")
-            val real = requireNotNull(tab.rootAgent.value)
+            val real = requireNotNull(tab.agent.value)
             val note = object : MessageCommitHistoryItemViewModel {
                 override val commitIndex = 19
                 override val message = "Open note\nStill working"

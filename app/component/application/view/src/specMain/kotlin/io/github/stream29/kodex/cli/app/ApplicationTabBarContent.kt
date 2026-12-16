@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 
@@ -17,6 +18,7 @@ public data class SessionTabRenderState(
     public val sessionName: String,
     public val running: Boolean = false,
     public val agent: AgentViewModel? = null,
+    public val role: AgentTabRole = target.role.value,
 )
 
 /** Prunes widget state only, by exact currently owned History child; never closes a child. */

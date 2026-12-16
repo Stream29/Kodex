@@ -89,7 +89,7 @@ val offscreenSessionConfigPanelTest by testSuite {
             base.tokenCount.value = 64_000
             base.latestResponseTpsSample.value = ResponseTpsSample(40, 2_000_000_000)
 
-            val session = object : NavigationSession(81, "Built-in config", agent) {
+            val session = object : NavigationAgentTab(81, "Built-in config", agent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
             val app = object : NavigationApplication(listOf(session)) {
@@ -290,7 +290,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                 override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
                 override val environmentId = MutableStateFlow("")
                 override val submissionBlock = MutableStateFlow<String?>(null)
-                override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = null
+                override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = null
                 override fun close() = Unit
             }
             val acpOptions = listOf(
@@ -365,7 +365,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                     acpRuntimePorts.runner.value = committedRunner
                 }
             }
-            val acpSession = object : NavigationSession(82, "ACP config", acpAgent) {
+            val acpSession = object : NavigationAgentTab(82, "ACP config", acpAgent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
             val app = object : NavigationApplication(listOf(acpSession)) {

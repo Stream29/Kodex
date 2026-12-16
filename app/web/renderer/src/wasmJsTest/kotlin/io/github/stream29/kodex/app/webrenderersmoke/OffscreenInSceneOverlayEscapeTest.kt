@@ -61,7 +61,7 @@ val offscreenInSceneOverlayEscapeTest by testSuite(compartment = { TestCompartme
     test("Drawer consumes modified keys, closes once by either channel and restores the rail") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("Drawer Escape", runtime, owner)
-            val tab = NavigationSession(19, "Drawer Escape", agent)
+            val tab = NavigationAgentTab(19, "Drawer Escape", agent)
             val app = OverlayApplication(tab)
             app.selectTab(tab)
             val sidebars = TestSidebarPreferences(SidebarSettings(activeLeft = null, activeRight = ToolWindowId.Subagents))
@@ -104,7 +104,7 @@ val offscreenInSceneOverlayEscapeTest by testSuite(compartment = { TestCompartme
     test("Docked Subagents and the workspace leave Escape unconsumed") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("Docked Escape", runtime, owner)
-            val tab = NavigationSession(20, "Docked Escape", agent)
+            val tab = NavigationAgentTab(20, "Docked Escape", agent)
             val app = OverlayApplication(tab)
             app.selectTab(tab)
             val initial = SidebarSettings(activeLeft = ToolWindowId.Sessions, activeRight = ToolWindowId.Subagents)
@@ -167,7 +167,7 @@ val offscreenInSceneOverlayEscapeTest by testSuite(compartment = { TestCompartme
     test("HTML preview and Drawer arbitrate Canvas keys and native Back with modal and local popups") {
         runtimeScene { _, runtime, owner ->
             val agent = pageAgent("HTML Escape", runtime, owner)
-            val tab = NavigationSession(21, "HTML Escape", agent)
+            val tab = NavigationAgentTab(21, "HTML Escape", agent)
             val preview = EscapePreview()
             val draft = object : NewSessionViewModel, ExecutionSettingsEditor by agent {
                 override val settings = MutableStateFlow(NewSessionDraftSettings(agent.settings.value.cwd, DraftProviderSelection.Unselected))
@@ -176,7 +176,7 @@ val offscreenInSceneOverlayEscapeTest by testSuite(compartment = { TestCompartme
                 override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
                 override val environmentId = MutableStateFlow("")
                 override val submissionBlock = MutableStateFlow<String?>(null)
-                override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
+                override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = error("Unexpected submission")
                 override fun close() = Unit
             }
             val app = object : OverlayApplication(tab) {
@@ -318,7 +318,7 @@ private fun OverlayApplicationContent(app: ApplicationViewModel, sidebars: TestS
     ComposeApplicationScreen(app, newLineKey, sidebars, { throw it }, { false })
 }
 
-private open class OverlayApplication(tab: NavigationSession) : NavigationApplication(listOf(tab)) {
+private open class OverlayApplication(tab: NavigationAgentTab) : NavigationApplication(listOf(tab)) {
     override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
     override fun dismissPopup(expected: ApplicationPopupState.Open) = popup.compareAndSet(expected, ApplicationPopupState.Closed)
     override val subagentsSidebar = object : SubagentsSidebarViewModel {

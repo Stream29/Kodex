@@ -46,7 +46,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 // Updating defaults changes the reusable draft, not this persisted Session.
                 assertTrue(services.global.compareAndSetSettings(defaults, old))
                 assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
-                val agent = requireNotNull(view.rootAgent.value)
+                val agent = requireNotNull(view.agent.value)
                 agent.updateModel(OpenAiModelId("changed-model"))
                 binding.settings.first { it.responses().providerConfig.model == OpenAiModelId("changed-model") }
                 assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
@@ -61,7 +61,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val fork = views.open(forked)
                 assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.responses().providerConfig.serviceTier)
                 views.release(view)
-                val reopened = views.open(view.rootAgentId)
+                val reopened = views.open(view.agentId)
                 assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.responses().providerConfig.serviceTier)
             } finally {
                 draft.close()
@@ -82,7 +82,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             )))
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
-            val agent = requireNotNull(view.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             try {
                 agent.composer.submit(agent.composer.update("test response"))
                 started.await()
@@ -103,9 +103,9 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals(ServiceTier.Default, binding.settings.value.responses().providerConfig.serviceTier)
                 assertTrue(failures.value.isEmpty())
                 views.release(view)
-                val reopened = views.open(view.rootAgentId)
+                val reopened = views.open(view.agentId)
                 yield(); yield()
-                val reopenedAgent = requireNotNull(reopened.rootAgent.value)
+                val reopenedAgent = requireNotNull(reopened.agent.value)
                 assertEquals(sample, withTimeout(5_000) { reopenedAgent.latestResponseTpsSample.first { it != null } })
                 assertTrue(failures.value.isEmpty())
             } finally {
@@ -134,7 +134,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             )))
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
-            val agent = requireNotNull(view.rootAgent.value)
+            val agent = requireNotNull(view.agent.value)
             try {
                 agent.composer.submit(agent.composer.update("test"))
                 started.await()
@@ -162,7 +162,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 )))
                 val view = views.open(services.global.spawnFixtureSession(home.toString()))
                 val binding = view.current()
-                val agent = requireNotNull(view.rootAgent.value)
+                val agent = requireNotNull(view.agent.value)
                 agent.composer.submit(agent.composer.update("test response"))
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }

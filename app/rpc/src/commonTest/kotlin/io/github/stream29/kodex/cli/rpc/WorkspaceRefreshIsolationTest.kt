@@ -33,6 +33,9 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabLookup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.TabsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -76,7 +79,6 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CancellationException
@@ -169,7 +171,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
         )
         withFrontendApplication(httpFrontendServices(http)) { app ->
             val tab = app.viewModel.openSession(WorkspaceTestSessionId)
-            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val agent = withTimeout(5.seconds) { tab.agent.first { it != null }!! }
             val initial = agent.settings.value.cwd
             val staged = AgentCwd("remote", "/staged/")
             val canonical = staged.copy(path = "/staged")
@@ -311,7 +313,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
         val http = WorkspaceFaultHttpClient(originalWorkspace)
         withFrontendApplication(httpFrontendServices(http), workingDirectory = originalWorkspace.path) { app ->
             val tab = app.viewModel.openSession(WorkspaceTestSessionId)
-            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val agent = withTimeout(5.seconds) { tab.agent.first { it != null }!! }
             withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
             val vm = agent.runtimeConfiguration
             val selection = RuntimeMenuSelection.ResponsesModel(
@@ -360,7 +362,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
         withFrontendApplication(httpFrontendServices(http), workingDirectory = original.path) { app ->
             val root = app.viewModel
             val tab = root.openSession(WorkspaceTestSessionId)
-            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val agent = withTimeout(5.seconds) { tab.agent.first { it != null }!! }
             withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
             val target = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
             val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(target))
@@ -410,7 +412,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
         }
         withFrontendApplication(httpFrontendServices(http), workingDirectory = original.path) { app ->
             val tab = app.viewModel.openSession(WorkspaceTestSessionId)
-            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val agent = withTimeout(5.seconds) { tab.agent.first { it != null }!! }
             val runner = agent.settings.value.runner
             withTimeout(5.seconds) { agent.updateWorkingDirectory("../project") }
             withTimeout(5.seconds) { agent.settings.first { it.cwd == canonical } }
@@ -424,10 +426,10 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
     test("root and child metadata share G87 and a transient read does not replace the binding") {
         val http = WorkspaceFaultHttpClient(AgentCwd("local", "/workspace"))
         withFrontendApplication(httpFrontendServices(http)) { app ->
-            val first = assertIs<RpcSessionView>(app.viewModel.openSession(WorkspaceTestSessionId))
+            val first = assertIs<RpcAgentTab>(app.viewModel.openSession(WorkspaceTestSessionId))
             val second = app.viewModel.openSession(AgentId(93))
             val child = app.viewModel.openAgent(WorkspaceTestChildId)
-            val agent = assertNotNull(first.rootAgent.value)
+            val agent = assertNotNull(first.agent.value)
             val settings = RpcSessionSettingsSource(first, this)
             try {
                 withTimeout(5.seconds) {
@@ -444,10 +446,10 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     throw BusinessCallException(BusinessCallFailure.Transient)
                 }
                 http.catalogChanges.emit(1L)
-                // Only the selected tab (child) triggers a live G106 read; background tabs stay dirty without fanning out.
+                // The selected child refreshes its parent name in the same G121 read.
                 withTimeout(5.seconds) { failedReads.first { it >= 1 } }
                 assertEquals("Persisted title", first.name.value)
-                assertSame(agent, first.rootAgent.value)
+                assertSame(agent, first.agent.value)
                 assertEquals(PersistedSessionLifecycleState.Open, first.lifecycle.value)
 
                 // A head update must not observe a different server-side title without a catalog signal.
@@ -480,7 +482,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 }
                 assertNull(first.completionStatus.value)
                 assertNull(child.sessionLifecycle.value)
-                assertSame(agent, first.rootAgent.value)
+                assertSame(agent, first.agent.value)
                 assertEquals(1, http.catalogOpens.value)
 
                 // No G87 frame is emitted by the stub for this local rename.
@@ -600,37 +602,20 @@ private class WorkspaceFaultHttpClient(
             "A66" -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
-            G.isRootAgent.id -> !isChild
-            G.listSubagents.id -> {
-                val id = (parameters as BusinessParameters.Agent).agentId
-                suspend fun summary(target: AgentId): io.github.stream29.kodex.rpc.models.SubagentSummary {
-                    val child = target == WorkspaceTestChildId
-                    val hasError = errors.value[target] == true
-                    return io.github.stream29.kodex.rpc.models.SubagentSummary(
-                        agentId = target,
-                        parentAgentId = WorkspaceTestSessionId.takeIf { child },
-                        rootAgentId = if (child) WorkspaceTestSessionId else target,
-                        name = if (child) "Worker" else sessionNames.value[target] ?: sessionNameRead(target),
-                        cwd = initialWorkspace,
-                        providerConfig = (settingsCommit.commit as KodexAgentSettings).runner.providerConfig,
-                        running = false,
-                        hasPendingAsk = false,
-                        awaitingEvent = false,
-                        completionStatus = if (child) completions.value[target] else null,
-                        updatedAt = ts,
-                        online = true,
-                        createdAt = ts,
-                        hasError = hasError,
-                    )
-                }
-                val query = body as io.github.stream29.kodex.rpc.models.SubagentsQuery
-                SubagentsSnapshot(
-                    children = emptyList(),
-                    parent = if (isChild) summary(WorkspaceTestSessionId) else null,
-                    selected = if (query.metadataOnly) summary(id) else null,
-                    selectedSessionLifecycle = if (isChild) null else lifecycles.value[id] ?: SessionLifecycle.Active,
+            G.readTabs.id -> TabsSnapshot((body as TabsQuery).agentIds.map { id ->
+                val child = id == WorkspaceTestChildId
+                TabLookup.Found(
+                    agentId = id,
+                    parentAgentId = WorkspaceTestSessionId.takeIf { child },
+                    rootAgentId = if (child) WorkspaceTestSessionId else id,
+                    name = if (child) "Worker" else sessionNames.value[id] ?: sessionNameRead(id),
+                    cwd = initialWorkspace,
+                    running = false,
+                    completionStatus = if (child) completions.value[id] else null,
+                    lifecycle = if (child) null else lifecycles.value[id] ?: SessionLifecycle.Active,
+                    hasError = errors.value[id] == true,
                 )
-            }
+            })
             A.renameSession.id -> {
                 val id = (parameters as BusinessParameters.Agent).agentId
                 sessionNames.update { it + (id to (body as BusinessRequests.RenameSession).name) }

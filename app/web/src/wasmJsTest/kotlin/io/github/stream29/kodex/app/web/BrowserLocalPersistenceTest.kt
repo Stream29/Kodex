@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
+import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentTerminalRegistry
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
@@ -29,11 +30,11 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.agent.createComposerDraft
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
@@ -153,10 +154,13 @@ internal val browserLocalPersistenceTest by testSuite {
 
                 assertEquals("draft for new session", remountedApp.newSession.composer.state.value.text)
                 assertEquals(listOf(AgentId(1), AgentId(2)), remountedApp.navigation.value.builtInTabs.map { it.agentId })
-                val restoredAgent1 = assertNotNull(remountedApp.navigation.value.builtInTabs[0].agent.value)
+                val firstTab = remountedApp.navigation.value.builtInTabs[0]
+                assertNull(firstTab.agent.value)
                 val restoredAgent2 = assertNotNull(remountedApp.navigation.value.builtInTabs[1].agent.value)
-                assertEquals("draft for agent 1", restoredAgent1.composer.state.value.text)
                 assertEquals("draft for agent 2", restoredAgent2.composer.state.value.text)
+                assertTrue(remountedApp.selectTab(firstTab))
+                delay(20)
+                assertEquals("draft for agent 1", assertNotNull(firstTab.agent.value).composer.state.value.text)
 
                 val legacyTab3 = remountedApp.openAgent(AgentId(3))
                 val legacyTab4 = remountedApp.openAgent(AgentId(4))
@@ -639,9 +643,10 @@ internal val browserLocalPersistenceTest by testSuite {
                 tabsGetGate.complete(Unit)
                 delay(50)
 
-                assertEquals(listOf(AgentId(10), AgentId(20), AgentId(30)), app.openedAgentsInOrder)
+                assertEquals(1, app.restoreCalls)
                 assertEquals(listOf(AgentId(10), AgentId(20), AgentId(30)), app.navigation.value.builtInTabs.map { it.agentId })
                 assertEquals(AgentId(20), app.navigation.value.selectedTab?.agentId)
+                assertEquals(listOf(AgentId(20)), app.navigation.value.builtInTabs.filter { it.agent.value != null }.map { it.agentId })
 
                 // Restoring the exact saved snapshot must not trigger a redundant write-back.
                 delay(350)
@@ -695,6 +700,7 @@ internal val browserLocalPersistenceTest by testSuite {
 
                 assertEquals(listOf(AgentId(10), AgentId(20)), app.navigation.value.builtInTabs.map { it.agentId })
                 assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+                assertTrue(app.navigation.value.builtInTabs.all { it.agent.value == null })
 
                 controller.close()
                 app.close()
@@ -702,33 +708,36 @@ internal val browserLocalPersistenceTest by testSuite {
         }
     }
 
-    test("cold-start tab restore silently skips failing AgentIds and repairs corrupted tab JSON") {
+    test("cold-start persistence tracks dormant tabs, subsequent removals and corrupted tab JSON") {
         withPersistenceTestScope { scope ->
-            inMemoryClientLocalStore().use { store ->
-                store.put(deviceScope, TabsStorageNamespace, OpenTabsStorageKey, """{"v":1,"tabs":[10,404,20,403,30],"selected":20}""")
-                val warnings = mutableListOf<String>()
-                val app = FakeApplicationViewModel(
-                    scope = scope,
-                    failingAgents = setOf(AgentId(404), AgentId(403)),
-                )
-                val controller = BrowserLocalPersistenceController(
-                    scope = scope,
-                    viewModel = app,
-                    store = store,
-                    logWarning = warnings::add,
-                )
+            inMemoryClientLocalStore().use { backing ->
+                val ids = (1..32).map { AgentId(it) }
+                val selected = AgentId(20)
+                val key = agentDraftStorageKey(ids.first())
+                backing.put(deviceScope, TabsStorageNamespace, OpenTabsStorageKey, encodeTabsSnapshot(PersistedTabsSnapshot(ids, selected)))
+                backing.put(deviceScope, DraftsStorageNamespace, key, "unopened draft")
+                val draftReads = mutableListOf<String>()
+                val store = InterceptingClientLocalStore(backing).apply {
+                    durabilityProvider = { ClientLocalStoreDurability.Persistent }
+                    onGet = { _, namespace, draftKey -> if (namespace == DraftsStorageNamespace) draftReads += draftKey }
+                }
+                val app = FakeApplicationViewModel(scope)
+                val controller = BrowserLocalPersistenceController(scope, app, store)
                 controller.start()
                 delay(50)
 
-                assertEquals(listOf(AgentId(10), AgentId(20), AgentId(30)), app.navigation.value.builtInTabs.map { it.agentId })
-                assertEquals(AgentId(20), app.navigation.value.selectedTab?.agentId)
-                assertTrue(warnings.any { "404" in it })
-                assertTrue(warnings.any { "403" in it })
+                val tabs = app.navigation.value.builtInTabs
+                assertEquals(ids, tabs.map { it.agentId })
+                assertEquals(listOf(selected), tabs.filter { it.agent.value != null }.map { it.agentId })
+                assertEquals(setOf(NewSessionDraftKey, agentDraftStorageKey(selected)), draftReads.toSet())
+                assertTrue(controller.flushPendingWithReceipt(forceVerify = true).confirmed)
 
-                // After debounce, the stored list prunes the dead AgentIds.
+                assertTrue(app.closeTab(tabs.first()))
                 delay(300)
+                assertNull(tabs.first().agent.value)
+                assertEquals("unopened draft", backing.get(deviceScope, DraftsStorageNamespace, key))
                 assertEquals(
-                    """{"v":1,"tabs":[10,20,30],"selected":20}""",
+                    encodeTabsSnapshot(PersistedTabsSnapshot(ids.drop(1), selected)),
                     store.get(deviceScope, TabsStorageNamespace, OpenTabsStorageKey),
                 )
 
@@ -1211,7 +1220,6 @@ internal class InterceptingClientLocalStore(
 
 internal class FakeApplicationViewModel(
     private val scope: CoroutineScope,
-    private val failingAgents: Set<AgentId> = emptySet(),
     private val submitPort: ComposerSubmitPort = ComposerSubmitPort { _, request ->
         TurnControlAccepted(request.commandId)
     },
@@ -1222,24 +1230,34 @@ internal class FakeApplicationViewModel(
             selection = ApplicationTabSelection.NewSession,
         ),
     )
-    val openedAgentsInOrder = mutableListOf<AgentId>()
+    var restoreCalls = 0
+        private set
     override val navigation: StateFlow<ApplicationNavigationState> = mutableNavigation.asStateFlow()
     override val newSession: NewSessionViewModel = StubNewSessionViewModel(
         createComposerDraft(ComposerOwnerId("new-session"), scope),
     )
     override val popup: StateFlow<ApplicationPopupState> = MutableStateFlow(ApplicationPopupState.Closed)
 
-    override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel =
+    override suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel =
         error("Unused in persistence test")
+
+    override suspend fun restoreTabs(expected: ApplicationNavigationState, agentIds: List<AgentId>, selected: AgentId?) {
+        restoreCalls++
+        if (navigation.value !== expected) return
+        val tabs = agentIds.map { id ->
+            ApplicationTab.BuiltInAgent(StubAgentTabViewModel(id, if (id == selected) createAgent(id) else null))
+        }
+        mutableNavigation.value = expected.copy(
+            tabs = tabs,
+            selection = selected?.let { ApplicationTabSelection.SelectedTab(agentIds.indexOf(it)) }
+                ?: ApplicationTabSelection.NewSession,
+        )
+    }
 
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel =
         openAgent(agentId, initialAgent = true)
 
     fun openAgent(agentId: AgentId, initialAgent: Boolean): AgentTabViewModel {
-        if (agentId in failingAgents) {
-            throw IllegalStateException("Agent #${agentId.value} is unavailable")
-        }
-        openedAgentsInOrder += agentId
         val current = mutableNavigation.value
         val existingIndex = current.builtInTabs.indexOfFirst { it.agentId == agentId }
         if (existingIndex >= 0) {
@@ -1288,6 +1306,7 @@ internal class FakeApplicationViewModel(
         val current = mutableNavigation.value
         val index = current.builtInTabs.indexOfFirst { it === target }
         if (index < 0) return false
+        if (target.agent.value == null) attachAgent(target as StubAgentTabViewModel)
         mutableNavigation.value = current.copy(selection = ApplicationTabSelection.SelectedTab(index))
         return true
     }
@@ -1315,22 +1334,22 @@ internal class FakeApplicationViewModel(
         return true
     }
 
-    override suspend fun archiveSession(target: PersistedSessionViewModel, closeTab: Boolean): Boolean = false
-    override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean = false
+    override suspend fun archiveSession(target: AgentTabViewModel, closeTab: Boolean): Boolean = false
+    override suspend fun unarchiveSession(target: AgentTabViewModel): Boolean = false
     override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean = false
     override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = false
     override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? = null
     override suspend fun openSettingsPopup(
-        target: PersistedSessionViewModel?,
+        target: AgentTabViewModel?,
         initialPage: SettingsPage,
     ): ApplicationPopupState.Settings = error("Unused in persistence test")
 
-    override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession =
+    override suspend fun openRenameSessionPopup(target: AgentTabViewModel): ApplicationPopupState.RenameSession =
         error("Unused in persistence test")
 
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean = true
     override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession? = null
-    override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession? = null
+    override suspend fun openDeleteSessionPopup(target: AgentTabViewModel): ApplicationPopupState.DeleteSession? = null
     override suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,
         target: OpenAiOAuthTarget,
@@ -1367,14 +1386,18 @@ private class StubNewSessionViewModel(
         serviceTier: ServiceTier,
     ) = Unit
 
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = null
+    override suspend fun submit(expectedRevision: Long): AgentTabViewModel? = null
     override fun close() = composer.close()
 }
 
 internal class StubAgentTabViewModel(
     override val agentId: AgentId,
     initialAgent: AgentViewModel?,
-) : AgentTabViewModel {
+) : AgentTabViewModel, AgentSettingsViewModel by StubAgentSettings {
+    override val role: StateFlow<AgentTabRole> = MutableStateFlow(AgentTabRole.Root)
+    override val running: StateFlow<Boolean> = MutableStateFlow(false)
+    override suspend fun rename(name: String) = Unit
+    override suspend fun shutdown() = close()
     override val name: StateFlow<String> = MutableStateFlow("Agent #${agentId.value}")
     val mutableAgent: MutableStateFlow<AgentViewModel?> = MutableStateFlow(initialAgent)
     override val agent: StateFlow<AgentViewModel?> = mutableAgent.asStateFlow()
@@ -1386,11 +1409,24 @@ internal class StubAgentTabViewModel(
     }
 }
 
-private class StubAgentViewModel(
-    override val composer: ComposerViewModel,
-) : AgentViewModel {
+private object StubAgentSettings : AgentSettingsViewModel {
     override val models: StateFlow<List<ModelInfo>> = MutableStateFlow(emptyList())
     override val settings: StateFlow<KodexAgentSettings> get() = error("Unused in persistence test")
+    override suspend fun updateModel(model: OpenAiModelId) = Unit
+    override suspend fun updateWorkingDirectory(workingDirectory: String) = Unit
+    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
+    override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
+    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
+    override suspend fun updateModelConfiguration(
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ) = Unit
+}
+
+private class StubAgentViewModel(
+    override val composer: ComposerViewModel,
+) : AgentViewModel, AgentSettingsViewModel by StubAgentSettings {
     override val history: AgentHistoryViewModel get() = error("Unused in persistence test")
     override val historyIndex: HistoryIndexViewModel get() = error("Unused in persistence test")
     override val runtimeConfiguration: RuntimeConfigurationViewModel get() = error("Unused in persistence test")
@@ -1403,17 +1439,6 @@ private class StubAgentViewModel(
     override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> = MutableStateFlow(emptyList())
     override val historyAction: StateFlow<AgentHistoryActionState> = MutableStateFlow(AgentHistoryActionState.None)
     override val lifecycle: StateFlow<AgentLifecycleState> = MutableStateFlow(AgentLifecycleState.Open)
-
-    override suspend fun updateModel(model: OpenAiModelId) = Unit
-    override suspend fun updateWorkingDirectory(workingDirectory: String) = Unit
-    override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
-    override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
-    override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
-    override suspend fun updateModelConfiguration(
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ) = Unit
 
     override fun resume() = Unit
     override fun cancel() = Unit
