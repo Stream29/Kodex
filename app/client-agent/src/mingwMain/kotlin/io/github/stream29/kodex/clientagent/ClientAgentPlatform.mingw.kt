@@ -25,6 +25,8 @@ import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import platform.windows.BOOL
 import platform.windows.CTRL_BREAK_EVENT
 import platform.windows.CTRL_CLOSE_EVENT
@@ -95,6 +97,10 @@ internal actual fun createPlatformClientAgentHttpClient(
     block: HttpClientConfig<*>.() -> Unit,
 ): HttpClient = createPlatformHttpClient {
     block()
+    // Ktor 3.6.2's WinHttpWebSocket reader and writer both register callbacks in the
+    // same mutable WinHttpConnect.handlers map. Serialize those engine continuations;
+    // WinHTTP I/O stays asynchronous and the daemon dispatches calls in its own scope.
+    engine { dispatcher = Dispatchers.IO.limitedParallelism(1) }
     install(WebSockets) {
         // WinHTTP flush() is a no-op. Hand off Close only after the writer has finished
         // AgentDraining, before Ktor releases the request on outgoing channel closure.
