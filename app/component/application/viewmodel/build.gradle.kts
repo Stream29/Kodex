@@ -24,6 +24,9 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
+        commonMain.dependencies {
+            implementation(libs.kotlincrypto.sha2)
+        }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
         }

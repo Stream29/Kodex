@@ -14,8 +14,9 @@ private class AssetPort(private val contents: Map<String, WorkspaceFilePayload>)
     }
     override suspend fun listEntries(environmentId: String, directory: String, workingDirectory: String?, maxEntries: Int): WorkspaceDirectoryPage =
         error("Bundling must not list directories")
-    override suspend fun writeText(environmentId: String, canonicalPath: String, expectedSha256: String, text: String) =
-        error("Bundling must not write files")
+    override suspend fun writeText(
+        environmentId: String, canonicalPath: String, expectedSha256: String, bytes: ByteArray, submittedSha256: String,
+    ): WorkspaceFileWriteResult = error("Bundling must not write files")
     override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?): WorkspaceOpenLocalResult =
         error("Bundling must not open local files")
 }
@@ -61,7 +62,7 @@ val htmlPreviewBundlerTest by testSuite {
             val port = AssetPort(mapOf("/root/linked.svg" to text("/outside/linked.svg", "<svg/>", "image/svg+xml")))
             val bundle = HtmlPreviewBundler.bundle("device", "/root", "/root/index.html", """
                 <base href="https://example.invalid/"><meta http-equiv=refresh content="0;url=https://example.invalid/">
-                <img src="../../escape.png"><img src="%2e%2e/escape.png"><img src="//example.invalid/image.png">
+                <img src="../../escape.png"><img src="/outside/picture.svg"><img src="%2e%2e/escape.png"><img src="//example.invalid/image.png">
                 <link rel="stylesheet" href="file:/tmp/styles.css"><link rel="stylesheet" href="file:///root/styles.css">
                 <img src="file:///root/picture.svg"><script src=javascript:ignored></script>
                 <a href="https://example.invalid/" ping="https://example.invalid/ping">blocked</a><a href="#section">allowed</a>
@@ -98,17 +99,17 @@ val htmlPreviewBundlerTest by testSuite {
         }
     }
 
-    test("conversation links accept rooted local paths and never cross the originating workspace") {
+    test("explicit conversation links resolve local paths outside the originating workspace") {
         assertEquals("/repo/docs/a b.md", resolveWorkspaceFileReference("/repo", "./docs/a%20b.md#section"))
         assertEquals("/repo/a.kt", resolveWorkspaceFileReference("/repo", "/repo/a.kt?view=raw"))
         assertEquals("C:\\Repo\\docs\\a.md", resolveWorkspaceFileReference("C:\\Repo", "docs/a.md"))
-        assertNull(resolveWorkspaceFileReference("/repo", "/repo-other/a.kt"))
-        assertNull(resolveWorkspaceFileReference("/repo", "../a.kt"))
+        assertEquals("/repo-other/a.kt", resolveWorkspaceFileReference("/repo", "/repo-other/a.kt"))
+        assertEquals("/other/a.kt", resolveWorkspaceFileReference("/repo", "../other/a.kt"))
         assertNull(resolveWorkspaceFileReference("/repo", "https://example.invalid/a.kt"))
         assertNull(resolveWorkspaceFileReference("/repo", "a%2fb.md"))
     }
 
-    test("conversation links accept hostless absolute file URIs inside the workspace and reject unsafe forms") {
+    test("conversation links accept hostless file URIs and reject malformed or remote forms") {
         val root = "/Users/stream/ACodeSpace/push/BuildKodex"
         assertEquals(
             "$root/kanban/planning/2026-12-13-unify-cli-clikt-math-model.md",
@@ -126,8 +127,11 @@ val htmlPreviewBundlerTest by testSuite {
         )
         assertEquals("/repo/docs/a b.md", resolveWorkspaceFileReference("/repo", "FILE:///repo/docs/a%20b.md?view=raw#L10-L20"))
         assertEquals("/repo/a.md", resolveWorkspaceFileReference("/repo", "file:///repo/docs/../a.md#L1"))
+        assertEquals("/tmp/a.md", resolveWorkspaceFileReference("/repo", "file:///tmp/a.md"))
         assertEquals("C:\\Repo\\docs\\a b.md", resolveWorkspaceFileReference("C:\\Repo", "file:///C:/Repo/docs/a%20b.md#L5"))
         assertEquals("C:\\Repo\\docs\\a.md", resolveWorkspaceFileReference("C:\\Repo", "file:///C%3A/Repo/docs/a.md"))
+        assertEquals("D:\\Artifacts\\a.md", resolveWorkspaceFileReference("C:\\Repo", "file:///D:/Artifacts/a.md"))
+        assertNull(resolveWorkspaceFileReference("C:\\Repo", "\\/server/share/a.md"))
         listOf(
             "file://remote-host/repo/a.md",
             "file://localhost/repo/a.md",
@@ -137,9 +141,7 @@ val htmlPreviewBundlerTest by testSuite {
             "file:///",
             "file:///repo",
             "file:///repo/",
-            "file:///repo-other/a.md",
             "file:///repo/../../etc/passwd",
-            "file:///etc/passwd",
             "file:///repo/a%2fb.md",
             "file:///repo/a%5cb.md",
             "file:///repo/a%00b.md",
@@ -148,7 +150,6 @@ val htmlPreviewBundlerTest by testSuite {
         ).forEach { invalid ->
             assertNull(resolveWorkspaceFileReference("/repo", invalid), invalid)
         }
-        assertNull(resolveWorkspaceFileReference("C:\\Repo", "file:///C:/Other/a.md"))
         assertNull(resolveWorkspaceFileReference("C:\\Repo", "file:///repo/a.md"))
     }
 }

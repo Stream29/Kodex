@@ -2,12 +2,21 @@
 
 package io.github.stream29.kodex.app.web
 
+import io.github.stream29.kodex.app.application.contract.WorkspaceEntryKind
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileConflictReason
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileStat
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileUnavailableException
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileWriteResult
 import io.github.stream29.kodex.backend.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.js.Promise
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
@@ -28,7 +37,18 @@ internal class BrowserWorkspaceContent(
             if (status == 413 && name != null && size != null && size > limit) {
                 return@exchange workspaceFileTooLarge(name, size, limit)
             }
-            if (status != 200) reject(response, writing = false)
+            if (status != 200) {
+                val error = readBusinessError(response)
+                val reason = when {
+                    error.code == BusinessErrorCode.NOT_FOUND -> WorkspaceFileConflictReason.NotFound
+                    error.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY &&
+                        (error.details as? JsonObject)?.get("category") == JsonPrimitive("workspace_not_a_file") ->
+                        WorkspaceFileConflictReason.RevisionMismatch
+                    else -> null
+                }
+                if (reason != null) throw WorkspaceFileUnavailableException(reason, error.asCallException().message.orEmpty())
+                throw error.asCallException()
+            }
             check(name != null && size != null && size in 0..limit &&
                 header(response, "Content-Type")?.substringBefore(';') == BinaryType &&
                 header(response, "Content-Length") == null
@@ -37,25 +57,61 @@ internal class BrowserWorkspaceContent(
             val raw = readBytes(response, size.toInt()).await()
             val bytes = ByteArray(size.toInt()) { byteAt(raw, it).toByte() }
             val preview = workspaceFilePreview(name, bytes, limit)
-            if (preview.textContent == null || maxBytes != null) preview
-            else preview.copy(contentSha256 = digest(raw).await().toString())
+            if (preview.kind == WorkspaceFileKind.Text || preview.kind == WorkspaceFileKind.Markdown) {
+                preview.copy(contentSha256 = SHA256().digest(bytes).toHexString())
+            } else preview
         }
     }
 
-    suspend fun write(environmentId: String, path: String, expectedSha256: String, text: String): WorkspaceFilePayload {
-        require(expectedSha256.length == 64 && expectedSha256.all { it in '0'..'9' || it in 'a'..'f' })
-        require(text.length <= WorkspaceTextMaxBytes) { "Text exceeds the 512 KiB editing limit." }
-        val bytes = text.encodeToByteArray(throwOnInvalidSequence = true)
-        require(bytes.size <= WorkspaceTextMaxBytes) { "Text exceeds the 512 KiB editing limit." }
-        val preview = workspaceFilePreview(path, bytes, WorkspaceTextMaxBytes)
-        require(preview.textContent == text) { "Only plain UTF-8 files can be saved." }
-        val body = encodeText(text)
-        val sha256 = digest(body).await().toString()
+    suspend fun write(
+        environmentId: String,
+        path: String,
+        expectedSha256: String,
+        bytes: ByteArray,
+        submittedSha256: String,
+    ): WorkspaceFileWriteResult {
+        if (!expectedSha256.isSha256() || !submittedSha256.isSha256()) {
+            return WorkspaceFileWriteResult.NotApplied("Expected lowercase SHA-256 revisions.")
+        }
+        if (bytes.size > WorkspaceTextMaxBytes) {
+            return WorkspaceFileWriteResult.NotApplied("Text exceeds the 512 KiB editing limit.")
+        }
+        if (environmentId.isBlank() || path.isBlank() || '\u0000' in environmentId || '\u0000' in path) {
+            return WorkspaceFileWriteResult.NotApplied("Expected a workspace environment and file path.")
+        }
+        val kind = workspaceFilePreview(path, bytes, WorkspaceTextMaxBytes).kind
+        if (kind != WorkspaceFileKind.Text && kind != WorkspaceFileKind.Markdown) {
+            return WorkspaceFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
+        }
         val url = contentUrl(environmentId, path, null) + "&expectedSha256=$expectedSha256"
-        return exchange(url, body) { response ->
-            if (status(response) != 204) reject(response, writing = true)
-            check(header(response, WorkspaceFileSha256Header) == sha256) { "Missing or incorrect file save receipt." }
-            preview.copy(contentSha256 = sha256)
+        val body = newBytes(bytes.size)
+        for (i in bytes.indices) putByte(body, i, bytes[i].toInt() and 0xff)
+        return try {
+            exchange(url, body) { response ->
+                if (status(response) == 200) {
+                    val written = decodeJson(response, WorkspaceFileWrittenWire.serializer())
+                    check(written.canonicalPath == path && written.bytesWritten == bytes.size.toLong() &&
+                        written.contentSha256 == submittedSha256) { "Incorrect workspace file save receipt." }
+                    WorkspaceFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
+                } else {
+                    val error = readBusinessError(response)
+                    if (error.code == BusinessErrorCode.WORKSPACE_FILE_CONFLICT && error.effect == BusinessEffect.NotApplied) {
+                        val conflict = BusinessJson.decode(WorkspaceFileConflictWire.serializer(), checkNotNull(error.details).toString())
+                        WorkspaceFileWriteResult.Conflict(conflict.reason.toPort(), conflict.actualStat?.toPort())
+                    } else {
+                        throw error.asCallException(writing = true)
+                    }
+                }
+            }
+        } catch (failure: BusinessCallException) {
+            val message = failure.message.orEmpty()
+            val error = failure.reportedError
+            when {
+                failure.failure == BusinessCallFailure.NotSent -> WorkspaceFileWriteResult.NotApplied(message)
+                error != null && error.effect == BusinessEffect.NotApplied &&
+                    error.code in WriteNotAppliedCodes -> WorkspaceFileWriteResult.NotApplied(message)
+                else -> WorkspaceFileWriteResult.OutcomeUnknown(message)
+            }
         }
     }
 
@@ -63,25 +119,33 @@ internal class BrowserWorkspaceContent(
         "$WorkspaceFileContentPath?environmentId=${encodeParam(environmentId)}&path=${encodeParam(path)}" +
             (workingDirectory?.let { "&workingDirectory=${encodeParam(it)}" } ?: "")
 
-    private suspend fun exchange(
+    private suspend fun <T> exchange(
         url: String,
         body: JsAny?,
-        receive: suspend (JsAny) -> WorkspaceFilePayload,
-    ): WorkspaceFilePayload {
+        receive: suspend (JsAny) -> T,
+    ): T {
         currentCoroutineContext().ensureActive()
         val controller = newController()
+        var invokedFetch = false
         try {
             val request = fileRequest(
                 url, controller, BinaryType, body, BusinessProtocolHeader, protocol, Uuid.random().toString(),
                 BusinessCommandNonceHeader, body?.let { "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" },
             )
+            invokedFetch = true
             return receive(fetch(request).await())
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (unavailable: WorkspaceFileUnavailableException) {
+            throw unavailable
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             val error = failure as? BusinessCallException ?: BusinessCallException(
-                if (body == null) BusinessCallFailure.Transient else BusinessCallFailure.Unconfirmed,
+                when {
+                    !invokedFetch -> BusinessCallFailure.NotSent
+                    body == null -> BusinessCallFailure.Transient
+                    else -> BusinessCallFailure.Unconfirmed
+                },
                 WorkspaceFileContentPath, cause = failure,
             )
             observer(error)
@@ -91,13 +155,49 @@ internal class BrowserWorkspaceContent(
         }
     }
 
-    private suspend fun reject(response: JsAny, writing: Boolean): Nothing {
-        val error = BusinessJson.decode(BusinessError.serializer(), readError(response).await().toString())
+    private suspend fun readBusinessError(response: JsAny): BusinessError {
+        val error = decodeJson(response, BusinessError.serializer())
         check(error.code.status == status(response))
-        val failure = if (writing && error.effect == BusinessEffect.Unknown) BusinessCallFailure.Unconfirmed
-            else BusinessCallFailure.Reported(error)
-        throw BusinessCallException(failure, WorkspaceFileContentPath, reportedError = error)
+        return error
     }
+}
+
+private suspend fun <T> decodeJson(response: JsAny, serializer: kotlinx.serialization.KSerializer<T>): T {
+    check(header(response, "Content-Type")?.substringBefore(';') == BusinessJsonContentType)
+    return BusinessJson.decode(serializer, readJson(response).await().toString())
+}
+
+private fun BusinessError.asCallException(writing: Boolean = false): BusinessCallException =
+    BusinessCallException(
+        if (writing && (effect != BusinessEffect.NotApplied || code !in WriteNotAppliedCodes)) {
+            BusinessCallFailure.Unconfirmed
+        } else BusinessCallFailure.Reported(this),
+        WorkspaceFileContentPath, reportedError = this,
+    )
+
+private val WriteNotAppliedCodes = setOf(
+    BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
+    BusinessErrorCode.REQUEST_TOO_LARGE, BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE,
+    BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessErrorCode.UPGRADE_REQUIRED, BusinessErrorCode.UNAVAILABLE,
+)
+
+private fun String.isSha256(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
+
+private fun WorkspaceFileConflictReasonWire.toPort() = when (this) {
+    WorkspaceFileConflictReasonWire.NotFound -> WorkspaceFileConflictReason.NotFound
+    WorkspaceFileConflictReasonWire.RevisionMismatch -> WorkspaceFileConflictReason.RevisionMismatch
+}
+
+private fun WorkspaceFileStatWire.toPort(): WorkspaceFileStat {
+    val sizeBytes = this.sizeBytes
+    val sha256 = this.sha256
+    check((sizeBytes == null || sizeBytes >= 0) && (sha256 == null || sha256.isSha256()))
+    return WorkspaceFileStat(exists, when (kind) {
+        WorkspaceFileKindWire.File -> WorkspaceEntryKind.File
+        WorkspaceFileKindWire.Directory -> WorkspaceEntryKind.Directory
+        WorkspaceFileKindWire.Other -> WorkspaceEntryKind.Other
+        null -> null
+    }, sizeBytes, sha256)
 }
 
 private const val BinaryType = "application/octet-stream"
@@ -110,11 +210,10 @@ private external fun decodePath(value: String): String
 private external fun newController(): JsAny
 @JsFun("(c) => c.abort()")
 private external fun abort(controller: JsAny)
-@JsFun("(s) => new TextEncoder().encode(s)")
-private external fun encodeText(text: String): JsAny
-@JsFun("""(bytes) => crypto.subtle.digest('SHA-256', bytes).then(buf =>
-    Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join(''))""")
-private external fun digest(bytes: JsAny): Promise<JsString>
+@JsFun("(size) => new Uint8Array(size)")
+private external fun newBytes(size: Int): JsAny
+@JsFun("(bytes, index, value) => { bytes[index] = value; }")
+private external fun putByte(bytes: JsAny, index: Int, value: Int)
 @JsFun("""(target, controller, type, bytes, versionKey, version, id, nonceKey, nonce) => {
     const headers = { [versionKey]: version, 'X-Request-ID': id, Accept: type + ', application/json' };
     if (bytes !== null) {
@@ -168,4 +267,4 @@ private external fun byteAt(bytes: JsAny, index: Int): Int
         }
     } finally { reader.releaseLock(); }
 })()""")
-private external fun readError(response: JsAny): Promise<JsString>
+private external fun readJson(response: JsAny): Promise<JsString>

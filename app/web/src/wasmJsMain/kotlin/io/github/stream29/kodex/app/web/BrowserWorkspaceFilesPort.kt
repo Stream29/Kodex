@@ -4,6 +4,7 @@ import io.github.stream29.kodex.app.application.contract.WorkspaceDirectoryPage
 import io.github.stream29.kodex.app.application.contract.WorkspaceEntry
 import io.github.stream29.kodex.app.application.contract.WorkspaceEntryKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileWriteResult
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
 import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalResult
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -57,8 +58,9 @@ internal class BrowserWorkspaceFilesPort(
         environmentId: String,
         canonicalPath: String,
         expectedSha256: String,
-        text: String,
-    ): WorkspaceFilePayload = content.write(environmentId, canonicalPath, expectedSha256, text)
+        bytes: ByteArray,
+        submittedSha256: String,
+    ): WorkspaceFileWriteResult = content.write(environmentId, canonicalPath, expectedSha256, bytes, submittedSha256)
 
     override suspend fun openLocally(
         environmentId: String,

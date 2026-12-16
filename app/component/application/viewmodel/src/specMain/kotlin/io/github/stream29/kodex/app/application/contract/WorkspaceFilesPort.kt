@@ -26,8 +26,9 @@ public interface WorkspaceFilesPort {
         environmentId: String,
         canonicalPath: String,
         expectedSha256: String,
-        text: String,
-    ): WorkspaceFilePayload
+        bytes: ByteArray,
+        submittedSha256: String,
+    ): WorkspaceFileWriteResult
 
     /** Dispatches once on user request; a started result does not mean the file was displayed. */
     public suspend fun openLocally(
@@ -36,6 +37,31 @@ public interface WorkspaceFilesPort {
         workingDirectory: String? = null,
     ): WorkspaceOpenLocalResult
 }
+
+public sealed interface WorkspaceFileWriteResult {
+    public data class Written(
+        val canonicalPath: String, val bytesWritten: Long, val contentSha256: String,
+    ) : WorkspaceFileWriteResult
+
+    public data class Conflict(
+        val reason: WorkspaceFileConflictReason, val actualStat: WorkspaceFileStat?,
+    ) : WorkspaceFileWriteResult
+
+    public data class NotApplied(val message: String) : WorkspaceFileWriteResult
+    public data class OutcomeUnknown(val message: String) : WorkspaceFileWriteResult
+}
+
+public enum class WorkspaceFileConflictReason { NotFound, RevisionMismatch }
+
+public data class WorkspaceFileStat(
+    val exists: Boolean, val kind: WorkspaceEntryKind?, val sizeBytes: Long?, val sha256: String?,
+)
+
+/** The read receiver proved that the requested path is absent or no longer a readable file. */
+public class WorkspaceFileUnavailableException(
+    public val reason: WorkspaceFileConflictReason,
+    message: String,
+) : Exception(message)
 
 public enum class WorkspaceEntryKind { Directory, File, Other }
 

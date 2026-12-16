@@ -459,6 +459,8 @@ internal class FakeWorkspaceFilesPort(
     private val list: suspend (String, String, String?) -> WorkspaceDirectoryPage = { _, path, _ -> emptyPage(path) },
     private val read: suspend (String, String, String?) -> WorkspaceFilePayload = { _, path, _ -> html(path) },
     private val open: suspend (String, String, String?) -> WorkspaceOpenLocalResult = { _, _, _ -> error("Unexpected open") },
+    private val write: suspend (String, String, String, ByteArray, String) -> WorkspaceFileWriteResult =
+        { _, _, _, _, _ -> error("Unexpected file write") },
 ) : WorkspaceFilesPort {
     override suspend fun listEntries(environmentId: String, directory: String, workingDirectory: String?, maxEntries: Int) =
         list(environmentId, directory, workingDirectory)
@@ -466,8 +468,9 @@ internal class FakeWorkspaceFilesPort(
     override suspend fun readFile(environmentId: String, path: String, workingDirectory: String?, maxBytes: Long?) =
         read(environmentId, path, workingDirectory)
 
-    override suspend fun writeText(environmentId: String, canonicalPath: String, expectedSha256: String, text: String) =
-        error("Unexpected file write")
+    override suspend fun writeText(
+        environmentId: String, canonicalPath: String, expectedSha256: String, bytes: ByteArray, submittedSha256: String,
+    ): WorkspaceFileWriteResult = write(environmentId, canonicalPath, expectedSha256, bytes, submittedSha256)
     override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?) =
         open(environmentId, path, workingDirectory)
 }

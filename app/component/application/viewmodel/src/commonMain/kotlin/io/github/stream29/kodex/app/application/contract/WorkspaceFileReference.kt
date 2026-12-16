@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
 public actual fun resolveWorkspaceFileReference(rootDirectory: String, reference: String): String? =
-    WorkspacePath.parse(rootDirectory)?.resolve(reference, allowAbsolute = true, allowFileUri = true)
+    WorkspacePath.parse(rootDirectory)?.resolveConversationLink(reference)
 
 internal data class WorkspacePath(
     val anchor: String,
@@ -14,44 +14,49 @@ internal data class WorkspacePath(
         anchor.equals(other.anchor, ignoreCase = windows) && segments.size <= other.segments.size &&
             segments.indices.all { segments[it].equals(other.segments[it], ignoreCase = windows) }
 
-    fun resolve(
-        reference: String,
-        referencingFile: String? = null,
-        allowAbsolute: Boolean = false,
-        allowFileUri: Boolean = false,
-    ): String? {
-        val urlPath = reference.trim().substringBefore('#').substringBefore('?')
-        if (urlPath.isBlank()) return null
-        if (urlPath.startsWith("file:", ignoreCase = true)) {
-            if (!allowFileUri || !allowAbsolute) return null
-            if (!urlPath.startsWith("file:///", ignoreCase = true) ||
-                urlPath.startsWith("file:////", ignoreCase = true) ||
-                '\\' in urlPath
-            ) return null
-            val decoded = decodePath(urlPath.drop(7)) ?: return null
-            if (decoded.any { it.isISOControl() } || decoded.startsWith("//") || decoded.startsWith("\\\\")) return null
-            val filePath = if (windows && decoded.length >= 4 &&
+    fun resolveConversationLink(reference: String): String? {
+        val urlPath = reference.urlPath()
+        val resolved = if (urlPath.startsWith("file:", ignoreCase = true)) {
+            if (!urlPath.startsWith("file:///", ignoreCase = true) || '\\' in urlPath) return null
+            val decoded = localPath(urlPath.drop(7)) ?: return null
+            val absolute = if (windows && decoded.length >= 4 &&
                 decoded[0] == '/' && decoded[1].isAsciiLetter() && decoded[2] == ':' && decoded[3] == '/'
             ) decoded.drop(1) else decoded
-            val absolute = parse(filePath) ?: return null
-            return absolute.takeIf { contains(it) && it.segments.size > segments.size }?.toString()
+            parse(absolute)
+        } else {
+            val path = localPath(urlPath) ?: return null
+            parse(path) ?: resolveRelative(path, segments, floor = 0)
         }
-        if (urlPath.startsWith("//") || urlPath.startsWith("\\\\")) return null
-        val path = decodePath(urlPath) ?: return null
-        if (path.any { it.isISOControl() } || path.startsWith("//") || path.startsWith("\\\\")) return null
-        val absolute = parse(path)
-        if (absolute != null) {
-            return absolute.takeIf { allowAbsolute && contains(it) && it.segments.size > segments.size }?.toString()
-        }
-        if (path.startsWith('/') || path.startsWith('\\') || ':' in path || (!windows && '\\' in path)) return null
-        val base = if (referencingFile == null) segments else {
-            val file = parse(referencingFile) ?: return null
-            if (!contains(file) || file.segments.size <= segments.size) return null
-            file.segments.dropLast(1)
-        }
-        val resolved = normalize(base, if (windows) path.replace('\\', '/') else path, segments.size) ?: return null
-        return copy(segments = resolved).takeIf { resolved.size > segments.size }?.toString()
+        return resolved?.takeIf {
+            it.windows == windows && it.segments.isNotEmpty() && !it.toString().equals(toString(), ignoreCase = windows)
+        }?.toString()
     }
+
+    /** Untrusted HTML assets may only resolve relative to a file strictly inside this root. */
+    fun resolve(reference: String, referencingFile: String): String? {
+        val path = localPath(reference.urlPath()) ?: return null
+        if (parse(path) != null) return null
+        val file = parse(referencingFile) ?: return null
+        if (!contains(file) || file.segments.size <= segments.size) return null
+        return resolveRelative(path, file.segments.dropLast(1), floor = segments.size)
+            ?.takeIf { it.segments.size > segments.size }?.toString()
+    }
+
+    private fun resolveRelative(path: String, base: List<String>, floor: Int): WorkspacePath? {
+        if (path.startsWith('/') || path.startsWith('\\') || ':' in path || (!windows && '\\' in path)) return null
+        val resolved = normalize(base, if (windows) path.replace('\\', '/') else path, floor) ?: return null
+        return copy(segments = resolved)
+    }
+
+    private fun String.urlPath() = trim().substringBefore('#').substringBefore('?')
+
+    private fun localPath(urlPath: String): String? {
+        if (urlPath.isBlank() || urlPath.startsWithNetworkPath()) return null
+        return decodePath(urlPath)?.takeUnless { it.any(Char::isISOControl) || it.startsWithNetworkPath() }
+    }
+
+    private fun String.startsWithNetworkPath(): Boolean =
+        length >= 2 && (this[0] == '/' || this[0] == '\\') && (this[1] == '/' || this[1] == '\\')
 
     override fun toString(): String =
         if (segments.isEmpty()) anchor else anchor + segments.joinToString(separator)

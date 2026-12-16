@@ -2,12 +2,12 @@ package io.github.stream29.kodex.app.web
 
 import io.github.stream29.kodex.app.application.contract.WorkspaceFileKind
 import io.github.stream29.kodex.app.application.contract.WorkspaceFilePayload
+import io.github.stream29.kodex.backend.http.WorkspaceTextMaxBytes
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
 
 internal const val WorkspacePreviewMaxBytes = 4L * 1024 * 1024
-internal const val WorkspaceTextMaxBytes = 512L * 1024
 private const val WorkspaceImageMaxSide = 4096
 private const val WorkspaceImageMaxPixels = 16_777_216L
 private const val BinaryMime = "application/octet-stream"
@@ -63,7 +63,7 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long
         return unsupported("Binary files of this type cannot be previewed.", detectedMedia ?: BinaryMime)
     }
     val text = try {
-        bytes.decodeToString(throwOnInvalidSequence = true)
+        bytes.decodeWorkspaceText()
     } catch (_: CharacterCodingException) {
         return unsupported("File is not valid UTF-8.")
     }
@@ -73,6 +73,15 @@ internal fun workspaceFilePreview(path: String, bytes: ByteArray, maxBytes: Long
         else -> WorkspaceFileKind.Text
     }
     return WorkspaceFilePayload(path, textMime ?: "text/plain", kind, size, textContent = text)
+}
+
+private fun ByteArray.decodeWorkspaceText(): String {
+    // Wasm's decoder can consume a leading BOM. Preserve every leading BOM for the shared codec.
+    var offset = 0
+    while (size - offset >= 3 && u8(offset) == 0xef && u8(offset + 1) == 0xbb && u8(offset + 2) == 0xbf) {
+        offset += 3
+    }
+    return "\uFEFF".repeat(offset / 3) + decodeToString(startIndex = offset, throwOnInvalidSequence = true)
 }
 
 internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): WorkspaceFilePayload {
