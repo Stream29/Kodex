@@ -78,9 +78,15 @@ export function expectClosed(site, replies) {
 async function fresh(site, closed) {
   const pair = await clients(site);
   try {
-    const replies = await pair.request(site.jettyPort ? '/readyz' : '/healthz');
-    if (!closed) return expectOpen(replies);
+    // /readyz is also reachable by the local operator during a closed restart.
+    const replies = await pair.request('/healthz');
+    if (!closed) {
+      expectOpen(replies);
+      if (site.jettyPort) expectOpen(await pair.request('/readyz'));
+      return;
+    }
     expectClosed(site, replies);
+    if (site.jettyPort) expectClosed(site, await pair.request('/readyz', 'POST'));
     expectClosed(site, await pair.request('/rpc/v1/ingress-probe', 'POST'));
     expectClosed(site, await pair.request('/agent/v1/connect'));
   } finally {

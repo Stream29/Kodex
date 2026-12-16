@@ -30,8 +30,9 @@ an include for the system service. It uses the event MPM, TLS with ALPN,
 The only listener is a temporary `127.0.0.1` high port; the fixture backend
 has only a private Unix socket. `GATE` is the private directory, `PORT` the
 listener port and `MARK` a per-instance random response marker, not a secret.
-Absent `GATE/open`, each request gets a local 503 with that marker and
-`Cache-Control: no-store`. No restart or reload is needed to change state.
+Absent `GATE/open`, business requests get a local 503 with that marker and
+`Cache-Control: no-store`. Only the Jetty configuration has the local read
+exceptions below. No restart or reload is needed to change state.
 
 Run unprivileged from the checkout with Node 24, `/usr/sbin/httpd` and
 `/opt/homebrew/opt/openssl@3/bin/openssl`. Only the drill needs the project's
@@ -77,8 +78,9 @@ these calls with one owner. `close_ingress` requires a working open baseline,
 removes `open`, then verifies reused connections plus fresh connections.
 Only success writes `closed`, bound to this freeze, marker and port.
 `verify_closed` independently connects over TLS and checks marked 503s for
-health, a POST probe and the agent path; neither the file nor a connection
-failure suffices. A 503 may close HTTP/1.1 **after** the denied request.
+`GET /healthz`, a POST probe and the agent path; neither the file nor a
+connection failure suffices. For Jetty it also checks `POST /readyz`.
+A 503 may close HTTP/1.1 **after** the denied request.
 
 For a verified closure, explicitly run `reopen` then `verify_open` only after
 the backend is approved. The driver checks the upstream (`/readyz` for TCP),
@@ -176,8 +178,61 @@ Require it in the private deployment mode reached by `CloudBackendServerImpl.kt`
 and provision the same endpoint contract on restart and rollback. Never use
 the v9 class on another version: F4 changes this Jetty configuration. The
 drain overlay edits `CloudBackendServerImpl.kt`, not the Jetty class; their
-combined startup still needs verification. An already-running direct JVM is
-unaffected and requires separate initial handover.
+combined startup is covered below. An already-running direct JVM is unaffected
+and requires separate initial handover.
+
+### Closed restart and joint v9 rehearsal
+
+For `site-v11.py` keep `backend_url` on the same trusted HTTPS origin. Its
+direct TCP peer at Apache must be `127.0.0.1` or `::1` (the isolated listener
+uses IPv4). A public address reached via hairpin routing does not qualify.
+Do not place another local proxy in front that would make remote callers
+look local. During closure the only local exceptions are exact GETs without
+an upgrade, query or alternate spelling:
+
+* `/readyz`
+* `/downloads/cli/manifest.json`
+* `/downloads/cli/kodex-core-0.14.4-macos-arm64` or
+  `/downloads/cli/kodex-core-0.14.5-macos-arm64`
+
+These go through the same mTLS upstream. Use `--cli-release-base-url=` to
+serve the JAR assets locally. The `.gz` suffix belongs to the packaged
+resource, not the request. After a drain request the old JVM itself rejects
+readiness. Run the site readiness, manifest and launcher checks **after**
+bootstrapping the approved replacement or recovery writer. `verify_closed`
+remains independent of readiness. `verify_open` requires both `/healthz`
+and `/readyz` from Jetty via the gate.
+
+The joint rehearsal used `verify-drained-v9` at `c34fea480`, the v9 JAR
+above, empty PG17 and Redis and the same private Apache instance throughout.
+For the maintenance JVM only, add `KODEX_V9_DRAIN_DIR` (fresh, absolute,
+mode 0700) to the isolated environment and use
+`-cp "$CLASSES:$DRAIN_CLASSES:$JAR"` with separate Jetty and drain outputs.
+Follow the drain verifier's own instructions for publishing the one-shot
+request and pinning the generation. Do not reuse the drain classes on restart.
+
+1. Jetty rejected absent and unapproved client certificates. An authenticated
+   frontend session returned 200 through Apache. A small synthetic login POST
+   received `100 Continue` and held its last body byte across `close_ingress`
+   and `verify_closed`. New business requests received marked 503s.
+2. After publishing the same `FREEZE_ID`, `/readyz` returned an unmarked
+   upstream 503 and `verify-drained-v9.py --once` exited 1 without proof.
+   Completing the POST returned the normal 400 (`Device token is required.`).
+   The verifier then confirmed the same generation, PID and freeze twice.
+   `verify_closed` succeeded with Jetty stopped and again after JVM exit.
+3. A fresh v9 writer with only the Jetty overlay started behind the closed
+   gate. Before drain and after this restart, local readiness and manifest
+   matched the release. The gzip response decompressed to 39,875,408 bytes
+   with the manifest SHA-256. H2 and H1 both allowed the reads then denied
+   `/healthz`. Queries, an encoded spelling, a doubled slash, HEAD, an upgrade,
+   `.gz`, another version and a business path with a forwarded loopback header
+   all received marked 503s. `reopen` and `verify_open` restored access with
+   the same authenticated backend identity.
+
+This verified HTTP delivery on isolated 0.14.4. The native macOS launcher
+uses Darwin system trust; the temporary leaf was trusted only by the rehearsal
+clients. Actual `launcher update`, the 0.14.5 asset, public routing, launchd,
+the schedule lock and store audit were not exercised in this joint run.
 
 ### Earlier plain TCP baseline (historical, not the current config)
 
